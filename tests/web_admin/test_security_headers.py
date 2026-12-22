@@ -1046,6 +1046,13 @@ def test_shared_router_resolves_security_policy_from_each_app() -> None:
 
     responses = [TestClient(app).get("/queues") for app in apps]
     static_responses = [TestClient(app).get("/static/admin.css") for app in apps]
+    router_errors = [
+        [
+            TestClient(app).request(method, path, headers={"Accept": "text/html"})
+            for method, path in (("GET", "/no-such-page"), ("PUT", "/queues"))
+        ]
+        for app in apps
+    ]
 
     assert [response.status_code for response in responses] == [200, 200]
     assert responses[0].headers["x-frame-options"] == "SAMEORIGIN"
@@ -1059,6 +1066,51 @@ def test_shared_router_resolves_security_policy_from_each_app() -> None:
         "SAMEORIGIN",
         "DENY",
     ]
+    assert [[response.status_code for response in pair] for pair in router_errors] == [
+        [404, 405],
+        [404, 405],
+    ]
+    assert [
+        [response.headers["x-frame-options"] for response in pair] for pair in router_errors
+    ] == [["SAMEORIGIN", "SAMEORIGIN"], ["DENY", "DENY"]]
+    assert [
+        [response.headers["content-security-policy"] for response in pair] for pair in router_errors
+    ] == [
+        ["frame-ancestors 'self'", "frame-ancestors 'self'"],
+        ["frame-ancestors 'none'", "frame-ancestors 'none'"],
+    ]
+
+
+def test_live_framing_policy_tightening_reaches_pages_and_router_errors(
+    make_app: Callable[..., TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing live settings tightens pages, 404 and 405 responses together."""
+    from taskq.settings import TaskQSettings
+
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    client = make_app()
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.taskq_settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_ADMIN_UI_FRAME_ANCESTORS": "none",
+        }
+    )
+
+    page = client.get("/queues")
+    not_found = client.request("GET", "/no-such-page", headers={"Accept": "text/html"})
+    method_not_allowed = client.request("PUT", "/queues", headers={"Accept": "text/html"})
+
+    assert page.status_code == 200
+    assert not_found.status_code == 404
+    assert method_not_allowed.status_code == 405
+    for response in (page, not_found, method_not_allowed):
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    for response in (not_found, method_not_allowed):
+        assert response.headers["content-type"].startswith("text/html")
 
 
 def test_scheme_mismatch_warning_latches_once_per_app(

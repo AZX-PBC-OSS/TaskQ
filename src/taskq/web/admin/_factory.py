@@ -1247,12 +1247,14 @@ class AdminBundle:
     # host's conventional ``index`` route and stable across a same-surface
     # bundle rebuild, whose already-mounted router must remain resolvable.
     index_route_name: str
-    # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
-    # against `db_clock_offset`, the mode badge's 5 s Redis verdict lives in
+    # The bundle's UI caches. The Jinja `time_ago` filter renders against
+    # `db_clock_offset`, the mode badge's 5 s Redis verdict lives in
     # `redis_health_cache`, and the fleet snapshot's 5 s single-flight document
-    # cache is `fleet_snapshot_memo`; all three are scoped to this bundle so two
-    # admin apps in one process never share a measurement, a failure, or a
-    # snapshot. `setup_admin_state` publishes them and `teardown_admin_state`
+    # cache is `fleet_snapshot_memo`. All three are owned by this bundle: apps
+    # bound to distinct bundles (including per-app `AdminBlueprint.bind()`)
+    # never share a measurement, a failure, or a snapshot, while a legacy
+    # `create_router()` bundle mounted on multiple apps shares its bundle
+    # caches. `setup_admin_state` publishes them and `teardown_admin_state`
     # invalidates them, so nothing measured in one lifespan survives into the
     # next.
     db_clock_offset: _DbClockOffset
@@ -1472,7 +1474,8 @@ def _warn_if_redis_unwired(
             "create_router(redis_client=...), "
             "AdminBlueprint.bind(redis_client=...), or "
             "setup_admin_state(app, bundle, redis_client=...), or wire a "
-            f"TaskQ client with create_router(client=...); without it {consequence}"
+            "TaskQ client with create_router(client=...) or "
+            f"AdminBlueprint.bind(client=...); without it {consequence}"
         )
     else:
         # The host already wired a client, so the remedy names what that
@@ -1804,8 +1807,8 @@ def setup_admin_state(
                 "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
                 "pg_pool=... here, pass it to create_router or "
                 "AdminBlueprint.bind, or wire a TaskQ client with "
-                "create_router(client=...); the admin routes have "
-                "nothing to read without one."
+                "create_router(client=...) or AdminBlueprint.bind(client=...); "
+                "the admin routes have nothing to read without one."
             )
         live_pg_pool = resolved_pool
         resolved_redis_client = redis_client if redis_client is not None else existing_redis_client
@@ -2426,9 +2429,11 @@ def _compile_router_surface(
     # different story about staleness than the next. Read requests reuse each
     # measurement for _CLOCK_OFFSET_TTL instead of querying on every request.
     #
-    # The same dependency publishes the bundle's cache instances on the
+    # The same dependency publishes the active bundle's cache instances on the
     # request, so a route handler resolves exactly the objects the filter and
-    # the badge read, and two apps mounted in one process never share them.
+    # the badge read. Apps with distinct bundles never share them, while a
+    # legacy `create_router()` bundle mounted on multiple apps publishes that
+    # bundle's shared cache instances.
     #
     # The principal capture sits first (where the bare auth dependency used
     # to be): it wraps that same dependency, keeps it running before every
@@ -2994,9 +2999,9 @@ def create_router(
     override, so its admin and SSO routes stay out of the schema.
 
     ``redirect_bare_prefix`` (default ``False``) registers a GET route on
-    the empty sub-path so a request for the bare mount prefix itself —
-    ``/admin`` with no trailing slash, which Starlette would otherwise
-    404 because the router's own root route only serves ``/admin/`` —
+    the empty sub-path so a request for the bare mount prefix itself
+    (``/admin`` with no trailing slash, which Starlette would otherwise
+    404 because the router's own root route only serves ``/admin/``)
     answers a 307 redirect to ``{base_path}/`` that preserves the query
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
@@ -3013,7 +3018,7 @@ def create_router(
     redirected to ``login_url`` (with the caller's page appended under
     ``login_next_param``, ``None`` to append nothing), and a pre-auth ``403``
     offers ``home_url`` as its escape hatch. Both are validated at
-    construction — anything but a single-slash same-origin path raises
+    construction: anything but a single-slash same-origin path raises
     ``ValueError``, as does a ``login_url`` naming the mount root itself (a
     guaranteed redirect loop) or one whose query already carries
     ``login_next_param``. Without them the mount renders its own refusal page;

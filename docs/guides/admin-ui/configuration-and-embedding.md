@@ -641,11 +641,16 @@ route and can replace the header; append rather than assign if you own one.
   budgets but still shares the bundle's own caches, templates, and
   polling; use `AdminBlueprint.bind()` per app for full isolation.
 - **Cache isolation.** `taskq_db_clock_offset`, `taskq_redis_health_cache`, and
-  `taskq_fleet_snapshot_memo` are per-app caches. `taskq_fleet_snapshot_memo`
-  holds the 5 s single-flight snapshots shared by the fleet console,
-  `/admin/api/fleet`, and `/admin/insights` (keyed separately per surface,
-  window, and wait grouping). Two admin apps in one process never share another
-  app's clock offset, Redis verdict, or snapshots.
+  `taskq_fleet_snapshot_memo` are owned per `AdminBundle` and published on
+  `app.state` at setup. `taskq_fleet_snapshot_memo` holds the 5 s single-flight
+  snapshots shared by the fleet console, `/admin/api/fleet`, and
+  `/admin/insights` (keyed separately per surface, window, and wait grouping).
+  Apps bound from a blueprint with `AdminBlueprint.bind()` each get distinct
+  caches, so they never share clock offsets, Redis verdicts, or snapshots.
+  A legacy `create_router()` bundle mounted on multiple apps still shares that
+  bundle's caches, and its snapshot memo entries can retain the pool they were
+  read through; see the Runtime isolation caveat above and call
+  `AdminBlueprint.bind()` per app for full isolation.
 
 ## Related documentation
 

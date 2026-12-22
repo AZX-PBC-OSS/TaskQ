@@ -19,13 +19,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import benchmarks.run_bench as run_bench
 import pytest
 from benchmarks.run_bench import (
     BENCH_GROUP_NAMES,
     baseline_rejection_reasons,
+    compare,
     git_metadata,
     save_baseline,
     validate_baseline_doc,
@@ -94,6 +97,16 @@ def test_a_dirty_tree_is_refused() -> None:
     reasons = validate_baseline_doc(_doc(git_dirty=True))
     assert len(reasons) == 1
     assert "dirty" in reasons[0]
+
+
+def test_a_missing_cleanliness_marker_is_refused() -> None:
+    """A document that never recorded tree cleanliness cannot certify the baseline."""
+    doc = _doc()
+    del doc["git_dirty"]
+    reasons = validate_baseline_doc(doc)
+    assert len(reasons) == 1
+    assert "dirty" in reasons[0]
+    assert "cleanliness" in reasons[0]
 
 
 def test_a_run_without_a_commit_sha_is_refused() -> None:
@@ -220,6 +233,21 @@ def test_a_wide_a_side_spread_is_refused_with_the_bound_named() -> None:
     assert "50%" in reasons[0]
 
 
+@pytest.mark.parametrize(
+    "spread",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_a_non_finite_a_side_spread_is_refused_and_named(spread: float) -> None:
+    """A non-finite spread must not slip past the numeric bound."""
+    doc = _doc(results=[_row(name="bench_a", a_spread=spread), _row(name="bench_b")])
+    reasons = validate_baseline_doc(doc)
+    assert len(reasons) == 1
+    assert "bench_a" in reasons[0]
+    assert "a_spread" in reasons[0]
+    assert "finite" in reasons[0]
+
+
 def test_every_offending_row_is_reported_not_just_the_first() -> None:
     """One refusal reason per defect: the operator sees the whole repair list."""
     doc = _doc(
@@ -278,3 +306,238 @@ def test_save_acceptance_writes_the_canonical_and_versioned_copies(
     for path in [canonical, *versioned]:
         assert json.loads(path.read_text(encoding="utf-8")) == doc
     assert "baseline.json" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    (
+        "current_rows",
+        "baseline_rows",
+        "expected_verdict",
+        "expected_failed",
+        "expected_baseline_ns",
+        "expected_current_ns",
+    ),
+    [
+        pytest.param(
+            [_row(name="bench_a", a_ns=1000.0, correct=False)],
+            [],
+            "MISMATCH",
+            True,
+            None,
+            1000.0,
+            id="incorrect-new",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            [],
+            "NEW",
+            False,
+            None,
+            1000.0,
+            id="correct-new",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=1000.0, correct=False)],
+            [_row(name="bench_a", a_ns=900.0, correct=True)],
+            "MISMATCH",
+            True,
+            900.0,
+            1000.0,
+            id="incorrect-current-match",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            [_row(name="bench_a", a_ns=900.0, correct=False)],
+            "MISMATCH",
+            True,
+            900.0,
+            1000.0,
+            id="incorrect-baseline-match",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=1500.0, correct=True)],
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            "REGRESSION",
+            True,
+            1000.0,
+            1500.0,
+            id="regression",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=500.0, correct=True)],
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            "IMPROVED",
+            False,
+            1000.0,
+            500.0,
+            id="improved",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=1050.0, correct=True)],
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            "OK",
+            False,
+            1000.0,
+            1050.0,
+            id="steady",
+        ),
+        pytest.param(
+            [_row(name="bench_a", a_ns=150.0, correct=True)],
+            [_row(name="bench_a", a_ns=100.0, correct=True)],
+            "OK",
+            False,
+            100.0,
+            150.0,
+            id="ratio-over-threshold-but-small-absolute-delta",
+        ),
+        pytest.param(
+            [],
+            [_row(name="bench_a", a_ns=1000.0, correct=True)],
+            "MISSING",
+            False,
+            1000.0,
+            None,
+            id="missing",
+        ),
+    ],
+)
+def test_compare_verdict_table(
+    current_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    expected_verdict: str,
+    expected_failed: bool,
+    expected_baseline_ns: float | None,
+    expected_current_ns: float | None,
+) -> None:
+    """Compare verdicts fail closed on correctness mismatches and keep the ratio paths."""
+    rows, failed = compare(
+        _doc(results=current_rows),
+        _doc(results=baseline_rows),
+        threshold=1.2,
+        min_abs_delta_ns=100.0,
+    )
+
+    assert failed is expected_failed
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["verdict"] == expected_verdict
+    assert row["baseline_ns"] == expected_baseline_ns
+    assert row["current_ns"] == expected_current_ns
+    if expected_verdict in {"REGRESSION", "IMPROVED", "OK"}:
+        assert row["delta_pct"] is not None
+    else:
+        assert row["delta_pct"] is None
+
+
+def _stub_bench_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[dict[str, Any]],
+) -> None:
+    """Stub bench collection and history writing for one main() call."""
+    doc = _doc(results=results)
+    history_path = tmp_path / "run-history.json"
+
+    def _fake_collect(_only: str, _stall: bool) -> dict[str, Any]:
+        return doc
+
+    def _fake_write_history(_doc: dict[str, Any]) -> Path:
+        return history_path
+
+    monkeypatch.setattr(run_bench, "collect", _fake_collect)
+    monkeypatch.setattr(run_bench, "write_history", _fake_write_history)
+
+
+@pytest.mark.parametrize(
+    ("current_row", "expected_exit", "expected_verdict"),
+    [
+        pytest.param(_row(name="new_bench", correct=False), 1, "MISMATCH", id="incorrect-new"),
+        pytest.param(_row(name="new_bench", correct=True), 0, "NEW", id="correct-new"),
+    ],
+)
+def test_check_exit_code_for_new_row_correctness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    current_row: dict[str, Any],
+    expected_exit: int,
+    expected_verdict: str,
+) -> None:
+    """A NEW row passes --check only when its current correctness result is true."""
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(_doc(results=[])), encoding="utf-8")
+    _stub_bench_run(tmp_path, monkeypatch, [current_row])
+    monkeypatch.setattr(sys, "argv", ["run_bench.py", "--check", str(baseline_path)])
+
+    exit_code = run_bench.main()
+
+    assert exit_code == expected_exit
+    assert expected_verdict in capsys.readouterr().out
+
+
+def test_check_missing_baseline_returns_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing baseline file still exits 2 with a named error."""
+    _stub_bench_run(tmp_path, monkeypatch, [_row(name="bench_a")])
+    missing_path = tmp_path / "missing-baseline.json"
+    monkeypatch.setattr(sys, "argv", ["run_bench.py", "--check", str(missing_path), "--json"])
+
+    exit_code = run_bench.main()
+
+    assert exit_code == 2
+    assert "baseline not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["{not-json", json.dumps({"results": "not-a-list"})],
+    ids=["invalid-json", "wrong-shape"],
+)
+def test_check_unusable_baseline_returns_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    contents: str,
+) -> None:
+    """A corrupt or wrong-shaped baseline exits 2 rather than masquerading as a verdict."""
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(contents, encoding="utf-8")
+    _stub_bench_run(tmp_path, monkeypatch, [_row(name="bench_a")])
+    monkeypatch.setattr(sys, "argv", ["run_bench.py", "--check", str(baseline_path), "--json"])
+
+    exit_code = run_bench.main()
+
+    assert exit_code == 2
+    assert "baseline unusable" in capsys.readouterr().err
+
+
+def test_check_unreadable_baseline_returns_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unreadable baseline exits 2 with the unusable-baseline context."""
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(_doc(results=[])), encoding="utf-8")
+    _stub_bench_run(tmp_path, monkeypatch, [_row(name="bench_a")])
+    original_read_text = Path.read_text
+
+    def _deny_baseline_read(
+        self: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        if self == baseline_path:
+            raise PermissionError("denied")
+        return original_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", _deny_baseline_read)
+    monkeypatch.setattr(sys, "argv", ["run_bench.py", "--check", str(baseline_path), "--json"])
+
+    exit_code = run_bench.main()
+
+    assert exit_code == 2
+    stderr = capsys.readouterr().err
+    assert "baseline unusable" in stderr
+    assert "denied" in stderr

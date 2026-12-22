@@ -170,11 +170,11 @@ comparison for the engineer running it, not a CI gate. The rule:
   (default 1.20x) and more than `--min-abs-delta` (default 100 ns/op).
   Requiring both conditions keeps sub-microsecond benches from flip-flopping
   on timer jitter.
-- IMPROVED is symmetric; NEW and MISSING benches are reported but do not fail
-  the comparison.
-- A correctness mismatch (`correct=False` in either run) is MISMATCH and fails
-  the comparison, because a variant that stopped being output-identical is
-  worse than a slow one.
+- IMPROVED is symmetric; NEW and MISSING benches are reported and do not fail
+  the comparison, but only when a NEW bench is correct.
+- A correctness mismatch (`correct=False` in either run, including a NEW
+  bench) is MISMATCH and fails the comparison, because a variant that stopped
+  being output-identical is worse than a slow one.
 
 ## Cross-version matrix
 

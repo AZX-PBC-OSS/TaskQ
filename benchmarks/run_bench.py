@@ -50,6 +50,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import platform
 import re
 import subprocess
@@ -246,7 +247,7 @@ def validate_baseline_doc(doc: dict[str, Any], *, max_a_spread: float = 0.50) ->
 
     An empty list means the document is baseline material: a commit sha, a
     clean tree (``git_dirty`` false), at least one result, every result
-    correct, and every A-side spread present, numeric, and within
+    correct, and every A-side spread present, finite, numeric, and within
     *max_a_spread*. The
     spread bound exists because the gate compares medians of interleaved
     batches: a bench whose own samples swing wider than 50% has medians
@@ -260,9 +261,10 @@ def validate_baseline_doc(doc: dict[str, Any], *, max_a_spread: float = 0.50) ->
             "the run has no Git commit sha: run from a committed checkout "
             "so the baseline records the code it measures"
         )
-    if doc.get("git_dirty"):
+    if doc.get("git_dirty") is not False:
         reasons.append(
-            "the working tree is dirty: commit the code first, then re-run "
+            "the working tree is dirty or its cleanliness is unrecorded "
+            "(git_dirty must be false): commit the code first, then re-run "
             "on the clean tree so the baseline records the sha it measures"
         )
     results: object = doc.get("results", [])
@@ -280,6 +282,10 @@ def validate_baseline_doc(doc: dict[str, Any], *, max_a_spread: float = 0.50) ->
         spread: object = row.get("a_spread")
         if not isinstance(spread, (int, float)) or isinstance(spread, bool):
             reasons.append(f"{name}: a_spread is missing or non-numeric ({spread!r})")
+        elif not math.isfinite(spread):
+            reasons.append(
+                f"{name}: a_spread is not finite ({spread!r}); re-run on a quieter machine"
+            )
         elif spread > max_a_spread:
             reasons.append(
                 f"{name}: A-side spread {spread:.0%} exceeds the {max_a_spread:.0%} "
@@ -354,12 +360,13 @@ def compare(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Merge on bench name; returns (rows, failed). See module docstring for the rule.
 
-    Verdicts that never fail the gate: NEW (bench absent from the baseline)
-    and MISSING (bench absent from the current run). NEW is inevitable for a
-    freshly added bench; MISSING keeps ``--only`` subset checks viable. A
-    full run that dropped a bench therefore passes the gate with a MISSING
-    row in the table - the suite itself is code-owned, so that shows up in
-    review rather than in the exit code.
+    Verdicts that never fail the gate: NEW (a correct bench absent from the
+    baseline) and MISSING (bench absent from the current run). NEW is
+    inevitable for a freshly added correct bench; MISSING keeps ``--only``
+    subset checks viable. A full run that dropped a bench therefore passes
+    the gate with a MISSING row in the table - the suite itself is
+    code-owned, so that shows up in review rather than in the exit code. An
+    incorrect NEW row is MISMATCH and fails, like an incorrect matched row.
     """
     base_by_name = {r["name"]: r for r in baseline.get("results", [])}
     rows: list[dict[str, Any]] = []
@@ -374,11 +381,17 @@ def compare(
             "verdict": "NEW",
         }
         base = base_by_name.pop(name, None)
+        if base is not None:
+            row["baseline_ns"] = base["a_ns"]
+        if not cur.get("correct"):
+            row["verdict"] = "MISMATCH"
+            failed = True
+            rows.append(row)
+            continue
         if base is None:
             rows.append(row)
             continue
-        row["baseline_ns"] = base["a_ns"]
-        if base["a_ns"] > 0 and cur["a_ns"] > 0 and cur["correct"] and base.get("correct", True):
+        if base["a_ns"] > 0 and cur["a_ns"] > 0 and base.get("correct", True):
             ratio = cur["a_ns"] / base["a_ns"]
             abs_delta = cur["a_ns"] - base["a_ns"]
             row["delta_pct"] = (ratio - 1) * 100
@@ -530,12 +543,13 @@ def main() -> int:
                 # table renderer, not in compare.
                 print_check_table(rows, args.threshold, args.min_abs_delta)
                 print(f"baseline: {baseline_path}")
-        except (ValueError, KeyError, TypeError) as exc:
-            # ValueError covers JSONDecodeError (and UnicodeDecodeError): a
-            # corrupt or wrong-shaped baseline cannot be distinguished from
-            # a missing one, so it takes the same exit code instead of an
-            # uncaught traceback whose accidental exit 1 would masquerade
-            # as a regression verdict.
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            # ValueError covers JSONDecodeError (and UnicodeDecodeError), and
+            # OSError covers an unreadable baseline: a corrupt, wrong-shaped,
+            # or unreadable baseline cannot be distinguished from a missing
+            # one, so it takes the same exit code instead of an uncaught
+            # traceback whose accidental exit 1 would masquerade as a
+            # regression verdict.
             print(f"error: baseline unusable: {baseline_path}: {exc}", file=sys.stderr)
             return 2
         return 1 if failed else 0

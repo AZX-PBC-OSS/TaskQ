@@ -580,8 +580,9 @@ class FakeRecord(dict[str, Any]):
 
 
 def bench_job_row_decode() -> list[ABResult]:
-    """A: _job_row_from_record as-is. B: tightened variant (single dict.get
-    pass, hoisted jsonb checks). 1000-row dispatch batch."""
+    """A: _job_row_from_record as-is. B: locally cached full-field mirror of
+    the same decode. 1000-row batch spanning rich, default/empty, falsy-JSON,
+    and dispatch-shaped records."""
     from taskq.backend._protocol import (
         IdempotencyKey,
         IdentityKey,
@@ -592,17 +593,80 @@ def bench_job_row_decode() -> list[ABResult]:
     )
     from taskq.backend._records import _job_row_from_record, jsonb_to_dict, jsonb_to_value
 
-    def make_record(i: int, *, dispatch_shaped: bool = False) -> FakeRecord:
-        """One row with every mirrored field distinguishable from its default.
+    def make_record(
+        i: int, *, dispatch_shaped: bool = False, default_shaped: bool = False
+    ) -> FakeRecord:
+        """One row with transformed fields set for exact JobRow parity checks.
 
-        ``dispatch_shaped`` adds the synthetic ``claimed_routing_queue``
-        column only the dispatch claim's RETURNING projects, so both record
-        shapes the production decoder handles are represented. Every field
-        the decoder transforms carries a non-default value: a variant that
-        silently drops one would fall back to the dataclass default and
-        fail the exact JobRow equality below.
+        The rich shape carries a non-default value for every field the decoder
+        transforms, so a variant that drops one falls back to the dataclass
+        default and fails the equality check. ``default_shaped`` instead uses
+        the schema defaults and nullable or empty values ordinary rows carry.
+        ``dispatch_shaped`` adds the synthetic ``claimed_routing_queue`` column
+        only the dispatch claim's RETURNING projects, so both record shapes the
+        production decoder handles are represented.
         """
         ts = datetime(2026, 9, 12, 10, 0, tzinfo=UTC)
+        if default_shaped:
+            record = FakeRecord(
+                id=JobId(UUID(int=i, version=4)),
+                actor="orders.ship",
+                queue="orders",
+                identity_key=None,
+                fairness_key=None,
+                payload="{}",
+                payload_schema_ver=1,
+                status="pending",
+                priority=0,
+                attempt=0,
+                claim_epoch=0,
+                parent_id=None,
+                max_attempts=3,
+                retry_kind="transient",
+                schedule_to_close=None,
+                start_to_close=None,
+                heartbeat_timeout=None,
+                created_at=ts,
+                scheduled_at=ts,
+                started_at=None,
+                finished_at=None,
+                last_heartbeat_at=None,
+                locked_by_worker=None,
+                lock_expires_at=None,
+                cancel_requested_at=None,
+                cancel_phase=0,
+                error_class=None,
+                error_message=None,
+                error_traceback=None,
+                progress_state="{}",
+                progress_seq=0,
+                result=None,
+                result_size_bytes=None,
+                result_expires_at=None,
+                idempotency_key=None,
+                idempotency_scope="",
+                trace_id=None,
+                span_id=None,
+                metadata="{}",
+                tags=[],
+                snooze_count=0,
+                rate_limit_blocked_count=0,
+                interrupt_count=0,
+                retry_base_seconds=5.0,
+                retry_cap_seconds=3600.0,
+                retry_backoff="exponential",
+                retry_jitter=0.2,
+                assignment_routed=False,
+                completed_at=None,
+                consecutive_failures=0,
+                expected_size=None,
+                failure_threshold=None,
+                finalizer_job_id=None,
+                originating_actor=None,
+            )
+            if dispatch_shaped:
+                record["claimed_routing_queue"] = "orders-routed"
+            return record
         record = FakeRecord(
             id=JobId(str(UUID(int=i, version=4))),
             actor="orders.ship",
@@ -740,11 +804,33 @@ def bench_job_row_decode() -> list[ABResult]:
         )
 
     rows = [make_record(i, dispatch_shaped=(i % 2 == 1)) for i in range(1000)]
-    # A slice covering both record shapes, compared for exact JobRow
-    # equality: a variant that omits or reinterprets any column fails here
-    # instead of agreeing on a six-field subset.
-    a_out = [_job_row_from_record(r) for r in rows[:4]]
-    b_out = [b_decode(r) for r in rows[:4]]
+    # Default/empty, falsy-JSON, and synthetic defensive shapes replace the
+    # tail of the batch while the rich fixtures above keep their field coverage.
+    edge_specs: list[tuple[bool, dict[str, object]]] = [
+        (False, {}),
+        (True, {}),
+        (False, {"payload": "[]"}),
+        (True, {"payload": "0"}),
+        (False, {"payload": '""'}),
+        (True, {"payload": "null"}),
+        (False, {"payload": None}),
+        (True, {"progress_state": None}),
+        (False, {"metadata": None}),
+        (True, {"tags": None}),
+        (False, {"tags": []}),
+    ]
+    edge_rows: list[FakeRecord] = []
+    for offset, (dispatch_shaped, overrides) in enumerate(edge_specs):
+        edge = make_record(1000 + offset, dispatch_shaped=dispatch_shaped, default_shaped=True)
+        for key, value in overrides.items():
+            edge[key] = value
+        edge_rows.append(edge)
+    rows[-len(edge_rows) :] = edge_rows
+    # Compare every generated row once outside the timed batches: a variant
+    # that omits or reinterprets any column, normalization branch, or record
+    # shape fails here instead of agreeing on a small slice.
+    a_out = [_job_row_from_record(r) for r in rows]
+    b_out = [b_decode(r) for r in rows]
     ok = len(a_out) == len(b_out) and a_out == b_out
 
     def a_batch() -> object:
@@ -761,7 +847,7 @@ def bench_job_row_decode() -> list[ABResult]:
             batch=1,
             batches=5,
             correct=ok,
-            note="B = tightened decode (pre-validated)",
+            note="B = locally cached full-field decode mirror",
         )
     ]
 
