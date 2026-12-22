@@ -196,8 +196,10 @@ finished run's key is never reused.
 Inside a body, `ctx.substep("name", fn)` records its result and replays it on a
 later attempt. The record is keyed on the calling node execution (its job row,
 plus the loop iteration when there is one) and the name, not on the attempt.
-`idempotent=False` opts a call out. See
-[Substeps](workflows/reliability.md#substeps) for the collision rules.
+A replay returns decoded ledger JSON (`object`), so validate with
+`Model.model_validate(...)` when the body needs a model. `idempotent=False`
+opts a call out. See [Substeps](workflows/reliability.md#substeps) for the
+collision rules.
 
 ## The human gate in the middle
 

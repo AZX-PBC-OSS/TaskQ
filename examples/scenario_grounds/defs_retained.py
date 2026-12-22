@@ -48,7 +48,7 @@ async def join_step(ctx: StepContext, b: Fact, c: Fact) -> Summary:
 
 
 @app.workflow("ground_retained")
-def ground_retained() -> Promise[object]:
+def ground_retained() -> Promise[Summary]:
     subject = step(source_step, key="a")
     b = step(branch_b, subject, key="b")
     c = step(branch_c, subject, key="c")
@@ -76,7 +76,7 @@ async def held_step(ctx: StepContext) -> Keep:
 
 
 @app.workflow("ground_keeper")
-def ground_keeper() -> Promise[object]:
+def ground_keeper() -> Promise[Keep]:
     return build(step(held_step, key="wait"))
 
 

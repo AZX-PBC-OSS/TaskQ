@@ -386,7 +386,7 @@ async def recon_body(ctx: StepContext, deps: LedgerWatchDeps) -> ReconReport:
 
 def _wire_ledger_watch(app: WorkflowApp) -> None:
     @app.workflow("ledger_watch")
-    def ledger_watch() -> Promise[object]:
+    def ledger_watch() -> Promise[CompletionReport]:
         # one actor, one queue. the ingest step carries the enrich cohort (the
         # map's children inherit the source's actor); the branch, the arms and
         # the report ride the cpu cohort.
@@ -413,7 +413,7 @@ def _wire_ledger_watch(app: WorkflowApp) -> None:
 
 def _wire_txn_review(app: WorkflowApp) -> None:
     @app.workflow("txn_review")
-    def txn_review() -> Promise[object]:
+    def txn_review() -> Promise[ReviewVerdict]:
         return build(
             step(
                 review_body,
@@ -427,7 +427,7 @@ def _wire_txn_review(app: WorkflowApp) -> None:
 
 def _wire_reconciliation(app: WorkflowApp) -> None:
     @app.workflow("reconciliation")
-    def reconciliation() -> Promise[object]:
+    def reconciliation() -> Promise[ReconReport]:
         return build(
             step(
                 recon_body,

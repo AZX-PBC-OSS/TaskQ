@@ -3,19 +3,25 @@
 The public surface, behind ``taskq-py[flows]`` (the import law: ``import
 taskq`` never imports this package). The wiring:
 
-    from taskq.workflows import WorkflowApp, gather, step
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, gather, step
 
     app = WorkflowApp()
 
     @app.actor(queue="cpu")
-    async def fetch(ctx, params: Ingest) -> Report: ...
+    async def fetch(ctx: StepContext, params: Ingest) -> Report: ...
+
+    @app.actor(queue="cpu")
+    async def consume(ctx: StepContext, reports: list[Report]) -> dict[str, int]: ...
 
     @app.workflow("doc_ingest")
-    def doc_ingest() -> Promise[object]:
-        # The @app.actor handle currently erases Report to object.
-        fetched = step(fetch, Ingest(doc_id="d1"))   # Promise[object] today
-        both = gather([fetched])                      # the ALL-upstream join
-        return build(consume(both))                   # the completeness point
+    def doc_ingest() -> Promise[dict[str, int]]:
+        fetched = step(fetch, Ingest(doc_id="d1"))   # Promise[Report]
+        both = gather([fetched])                      # Promise[list[Report]], the ALL-upstream join
+        return build(step(consume, both))             # Promise[dict[str, int]], the completeness point
+
+``@app.actor`` bodies produce ``WorkflowActor[P, R]`` handles whose return
+type flows through the wiring verbs; a strict external annotation that omits
+the parameters spells the erased handle ``WorkflowActor[..., object]``.
 
 Module homes: ``_graph`` owns the recorder + the wiring verbs; ``_app``
 owns the app/decorators/compiled-workflow; ``_validate`` owns

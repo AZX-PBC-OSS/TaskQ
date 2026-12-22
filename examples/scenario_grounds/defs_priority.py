@@ -37,7 +37,7 @@ async def process_item(ctx: StepContext) -> TenantOutcome:
 
 
 @app.workflow("ground_tenant")
-def ground_tenant() -> Promise[object]:
+def ground_tenant() -> Promise[TenantOutcome]:
     return build(
         step(process_item, key="process", actor="wf_tenant_worker", queue="grounds-tenant")
     )

@@ -48,7 +48,7 @@ async def tail(ctx: StepContext, total: Stats) -> Stats:
 
 
 @app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[Stats]:
     a = step(stage_a, Ingest(doc_id="d1"), key="a")
     b = step(stage_b, Ingest(doc_id="d1"), key="b")
     reducer = step(reduce, a, b, key="reducer")  # two parents: a join
@@ -59,10 +59,10 @@ compiled = app.get("doc_ingest")
 compiled.validate()  # returns a tuple of diagnostics; empty here
 ```
 
-This builder is annotated `Promise[object]` because `stage_a`, `stage_b`,
-`reduce`, and `tail` are `@app.actor` handles: `WorkflowActor.__call__`
-currently returns `object`, erasing the terminal `Stats`. The planned
-actor-handle inference will let it declare `Promise[Stats]`.
+This builder is annotated `Promise[Stats]` because `stage_a`, `stage_b`,
+`reduce`, and `tail` are `@app.actor` handles: each `WorkflowActor` handle
+carries its body's return type through `step` and `build`, so the terminal
+`Stats` reaches the builder without a cast.
 
 The reducer declares two `Stats` parameters and receives two decoded parent
 results, in wiring order. Nothing in its body knows it is a join; the second
@@ -127,14 +127,14 @@ raises `TypeError` at wiring time, before any row exists.
 ### Actors as reusable bodies
 
 `@app.actor(...)` registers a body and records its placement and capacity.
-Wiring that handle with `step()` makes its declared terms the node's
-defaults (`step(extract, "doc-1", key="extract")` picks up the handle's
-`queue=` and `max_attempts=`), and an explicit `step()` argument wins.
+Wiring that handle with `step()` makes its declared retry and capacity terms
+the node's defaults (`step(extract, "doc-1", key="extract")` picks up the
+handle's `max_attempts=`), and an explicit `step()` argument wins.
 
 The decorator's own defaults (`max_attempts=3`, `retry_kind="transient"`) are
 not declarations: an actor that does not state them leaves the node as an
 unwired body would be. Placement stays the step's decision, so the handle's
-`name` does not become the node's actor.
+`name` and `queue` do not become the node's actor and queue.
 
 ## What a body receives
 
@@ -181,16 +181,16 @@ async def enrich(ctx: StepContext, doc_id: str, deps: EnrichDeps) -> str:
 
 
 @app.workflow("doc_enrich")
-def doc_enrich() -> Promise[list[object]]:
+def doc_enrich() -> Promise[list[str]]:
     ingested = step(list_docs, key="ingest")
     enriched = map_source(ingested, enrich)  # map children get the same instance
     return build(enriched)
 ```
 
-`doc_enrich` returns `Promise[list[object]]`: `map_source` preserves the list
-shape, but `enrich` is an `@app.actor` handle whose `__call__` currently
-returns `object`, erasing each mapped `str` to `object`. Inferring the actor
-handle's parameters and return is planned work.
+`doc_enrich` returns `Promise[list[str]]`: `map_source` preserves the list
+shape, and the `@app.actor` handle `enrich` carries its `str` return type
+into the mapped element type. The intermediate handles keep their inferred
+types without explicit annotations.
 
 The checks at `app.get(...)`:
 
@@ -291,27 +291,31 @@ questions.
 
 The workflow builder's type is `WorkflowSymbol[R]`, which is
 `Callable[[], Promise[R]]`, not `Callable[[], object]`. `step`,
-`map_source`, `route`, `gather`, and `build` carry `R` from a
-plain-function body's return annotation. An
-`@app.actor` handle is the current exception: `WorkflowActor.__call__` returns
-`object`, so a builder wiring one erases the body's result to `object` (and a
-mapped result to `list[object]`). Inferring the handle's parameters and
-return is planned work; until it lands, the actor-handle examples keep those
-wide result types and the table below records the wide boundaries that are not
-the builder's type.
+`map_source`, `route`, `gather`, and `build` carry `R` from a body's return
+annotation. An `@app.actor` body is a `WorkflowActor[P, R]` handle: the
+decorator infers `P` from the post-context parameters and `R` from the
+body's return annotation, and the wiring verbs preserve `R` through the
+graph. A direct call on the handle returns `R`; its positional arguments
+are erased to `object`, and keyword arguments are rejected. Strict external
+annotations that do not name the parameter list spell the erased handle
+`WorkflowActor[..., object]`; call sites need no explicit type arguments or
+casts. The table below records the boundaries that stay wide by design and
+their reasons.
 
-| Boundary | Annotation | Why it stays wide |
+| Boundary | Annotation | Why this boundary has this type |
 | --- | --- | --- |
+| Actor handle | `WorkflowActor[P, R]` | Carries the body's parameter and return types through the wiring verbs; `step`, `map_source`, `route`, and `build` preserve `R`. |
 | Flow input | `StepContext.input: object` | Runtime-decoded input JSON; no declared input model; validate with `Model.model_validate(ctx.input)`. |
-| Substep | `substep(...) -> Any` | Replay returns decoded ledger JSON; the first run is `fn`'s result; validate a model if needed. The return annotation narrows to `object` in planned work. |
+| Substep | `substep(...) -> object` | Replay returns decoded ledger JSON; the first run returns `fn`'s result; validate with `Model.model_validate(...)` when a model is needed. |
 | Progress data | `dict[str, object] \| None` | Arbitrary optional JSON validated by `progress_schema=`; runtime requires a dict. |
 | Decision data | `Mapping[str, object] \| BaseModel \| None` | Redacted JSON/model detail, normalized to bounded jsonb. |
 | `for_each` callback | `Callable[[T], Awaitable[object]]` | Callback result is awaited and discarded; item type `T` is preserved in `ItemOutcomes[T]`. |
 | Handle attribute forwarding | `WorkflowActor.__getattr__ -> object` | Forwards wrapped-function attributes (`__name__`, `__doc__`, stamps); only the known API is typed. |
+| Direct actor call | `__call__(ctx, /, *args: object) -> R` | Positional-only runtime call; payload and arity are not statically checked; the return type `R` is preserved; keyword arguments are rejected. |
 | Wiring arguments | `step(*args: object)` | Bodies receive decoded data, not handles; `validate()` owns payload compatibility (`E5`/`E15`). |
 | Compiled graph | `CompiledWorkflow` unparameterized; `app.get(str)` | A name/shared-registry mutable graph has no static terminal type; pass a typed `WorkflowSymbol[R]` if needed. |
-| Run / runner result | `WorkflowRunResult.result: object \| None`; `FlowRunner.result(...) -> object` | JSONB-decoded result; models become dicts, not rehydrated; validate with `Model.model_validate(...)`. |
-| Loop terminal | `Promise[Any]` | `loop` returns `Promise[Any]` today; `Done[R]` inference is planned work. |
+| Run / runner result | `WorkflowRunResult.result: object \| None`; `FlowRunner.result(...) -> object \| None` | JSONB-decoded result; models become dicts, not rehydrated; validate with `Model.model_validate(...)`. |
+| Loop terminal | `Promise[R]` for `Done[R]`; `Promise[Any]` fallback | A plain callable or `@app.actor` body returning `Done[R] \| Refine[Any]` infers `Promise[R]`; a `Refine`-only, unresolved, or otherwise unshaped body stays on the permissive `Promise[Any]` fallback. |
 
 Wired arguments are erased to `object` at the `step()` call, because a value
 may be a promise or plain data. That is why a producer/consumer mismatch is not
@@ -358,11 +362,11 @@ def scored_rows() -> Promise[list[object]]:
     return build(scores)
 ```
 
-`scored_rows` uses the wide `Promise[list[object]]` here because its bodies
-(`list_rows`, `score`) live in the application, not in this excerpt, so the
-mapped element type is not visible; the list shape is still explicit. In the
-application, replace `object` with `score`'s declared result `R`, giving
-`Promise[list[R]]`.
+`scored_rows` retains the wide `Promise[list[object]]` here only because its
+bodies (`list_rows`, `score`) live in the application, not in this excerpt,
+so the mapped element type is not visible; the list shape is still explicit.
+In the application, replace `object` with `score`'s declared result `R`,
+giving `Promise[list[R]]`.
 
 `map_source` takes no `key=`: naming the node means naming the source. Its
 `max_attempts` is stamped on every child row, so each child gets its own
@@ -518,7 +522,7 @@ async def sub_investigate(ctx: StepContext) -> SubReport:
 
 
 @child_app.workflow("docs_childflow_child")
-def docs_childflow_child() -> Promise[object]:
+def docs_childflow_child() -> Promise[SubReport]:
     return build(step(sub_investigate, key="probe"))
 
 
@@ -547,7 +551,7 @@ async def investigate(ctx: StepContext, params: Probe) -> Digest:
 
 
 @parent_app.workflow("docs_childflow_parent")
-def docs_childflow_parent() -> Promise[object]:
+def docs_childflow_parent() -> Promise[Digest]:
     return build(step(investigate, Probe(topic="the-estate"), key="spawn_join"))
 
 
@@ -575,10 +579,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Both builders return `Promise[object]` because the wired bodies
-(`sub_investigate`, `investigate`) are `@app.actor` handles whose `__call__`
-currently returns `object`; the planned inference will preserve `SubReport`
-and `Digest`.
+The builders return `Promise[SubReport]` and `Promise[Digest]` because the
+wired bodies (`sub_investigate`, `investigate`) are `@app.actor` handles,
+and each `WorkflowActor` handle preserves its declared return type through
+`step` and `build`.
 
 The wait is a closed union, so the checker forces you to handle failure,
 cancellation, and expiry.
@@ -639,8 +643,6 @@ silently re-running the child's side effects.
 once per iteration.
 
 ```python no-exec - excerpt: the loop body and its declaration
-from typing import Any
-
 from pydantic import BaseModel
 
 from taskq.workflows import Done, Promise, Refine, StepContext, WorkflowApp, build, loop
@@ -661,7 +663,7 @@ async def improve(ctx: StepContext, carry: Draft) -> Done[Draft] | Refine[Draft]
 
 
 @app.workflow("drafting")
-def drafting() -> Promise[Any]:
+def drafting() -> Promise[Draft]:
     return build(
         loop(
             "improve",
@@ -677,10 +679,10 @@ def drafting() -> Promise[Any]:
 app.get("drafting")
 ```
 
-The builder declares `Promise[Any]` because `loop(...)` returns `Promise[Any]`
-today; the body's `Done[Draft] | Refine[Draft]` contract is still typed, and
-the planned `Done[R]` inference for `loop` will let the terminal name
-`Promise[Draft]`.
+The builder declares `Promise[Draft]` because `loop(...)` infers `R` from
+the body's `Done[R] | Refine[...]` return annotation. A `Refine`-only,
+unresolved, or otherwise unshaped body stays accepted through the permissive
+`Promise[Any]` fallback.
 
 | Argument | Meaning |
 | --- | --- |

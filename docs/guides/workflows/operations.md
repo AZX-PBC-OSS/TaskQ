@@ -61,16 +61,16 @@ async def extract(ctx: StepContext, params: Ingest) -> str:
 
 
 @app.workflow("ingest")
-def ingest_flow() -> Promise[object]:
+def ingest_flow() -> Promise[str]:
     return build(step(extract, Ingest(doc_id="d"), key="extract"))
 
 
 ACTORS = {}
 ```
 
-The builder returns `Promise[object]` because `extract` is an `@app.actor`
-handle whose `__call__` currently returns `object`; inferring the actor
-handle's parameters and return is planned work.
+The builder returns `Promise[str]` because `extract` is an `@app.actor`
+handle, and the `WorkflowActor[P, R]` handle carries its `str` return type
+through `step` and `build`.
 
 ```bash
 taskq worker --actors myapp.workflows:ACTORS

@@ -316,7 +316,7 @@ flows_app = WorkflowApp()
 
 
 @flows_app.workflow(SUMMARY_WORKFLOW_NAME, actor="flows-pub", queue="flows-pub")
-def flows_demo_summary() -> Promise[object]:
+def flows_demo_summary() -> Promise[SummaryResult]:
     """The child flow spawned by the static graph."""
     return build(step(summarize_child, key="summarize", actor="flows-pub", queue="flows-pub"))
 
@@ -332,7 +332,7 @@ def flows_demo_summary() -> Promise[object]:
         policy=ExecutionPolicy(actor="flows-terminal", queue="flows-terminal"),
     ),
 )
-def flows_demo() -> Promise[object]:
+def flows_demo() -> Promise[Digest]:
     """Wire the static DAG."""
     source = step(
         fanout_source,

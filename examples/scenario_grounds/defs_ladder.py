@@ -41,7 +41,7 @@ async def confirm_step(ctx: StepContext, result: FlakyOutcome) -> Confirmed:
 
 
 @app.workflow("ground_ladder")
-def ground_ladder() -> Promise[object]:
+def ground_ladder() -> Promise[Confirmed]:
     worked = step(flaky_step, key="flaky", max_attempts=3)
     return build(step(confirm_step, worked, key="confirm"))
 

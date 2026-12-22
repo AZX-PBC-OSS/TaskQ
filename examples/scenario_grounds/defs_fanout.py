@@ -88,7 +88,7 @@ async def publish(ctx: StepContext, verdict: Verdict) -> Report:
 
 
 @app.workflow("ground_fanout")
-def ground_fanout() -> Promise[object]:
+def ground_fanout() -> Promise[Report]:
     fast_items = step(split_fast, key="split_fast")
     fast = map_source(fast_items, polish_fast, queue="grounds-fast")
     heavy_items = step(split_heavy, key="split_heavy")

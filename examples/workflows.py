@@ -323,7 +323,7 @@ async def publish_body(
 
 
 @wf_app.workflow("doc_screen_router")
-def doc_screen_router() -> Promise[object]:
+def doc_screen_router() -> Promise[None]:
     """LEG 4's workflow: the chain source fans each record's chain; the
     ROUTE (the conditional edge map) sends the readable docs to index,
     the unreadable to the dead-letter — the conditional routing LIVE."""
@@ -354,7 +354,7 @@ REVIEW_GATE = GateDecl(
 
 
 @wf_app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[PublishReport]:
     # the map's children inherit the source's actor — the enrich queue's actor
     # rides the ingest step (one actor, one queue).
     ingested = step(

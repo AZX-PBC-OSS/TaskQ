@@ -32,7 +32,7 @@ async def damped_step(ctx: StepContext) -> DampedOutcome:
 
 
 @app.workflow("ground_damped")
-def ground_damped() -> Promise[object]:
+def ground_damped() -> Promise[DampedOutcome]:
     return build(step(damped_step, key="work", actor="wf_damped", queue="grounds-damped"))
 
 

@@ -142,9 +142,11 @@ claim=created outcome=terminal result={'published': ['doc-1', 'doc-2', 'doc-3', 
 
 Change the input list and the published list changes with it. That is the
 whole loop: typed values in, a validated result out, every step a row you can
-query afterwards. The builder carries `Report` through `Promise[Report]`; the
-run result itself is JSONB-decoded at the boundary, which is why the example
-validates `outcome.result` with `Report.model_validate(...)`.
+query afterwards. The builder carries `Report` through `Promise[Report]`. The
+run result is still JSONB-decoded at the boundary and typed `object | None`:
+models decode to dicts rather than rehydrated instances, which is why the
+example validates `outcome.result` with `Report.model_validate(...)`. The same
+holds for `FlowRunner.result(...)`, which returns `object | None`.
 
 `@app.workflow("doc_pipeline")` is one of five forms: bare `@app.workflow`
 (which takes the builder's own `__name__`), `@app.workflow()`,
@@ -192,13 +194,13 @@ still resumes.
 
 | Verb | What it declares |
 | --- | --- |
-| `step(body, *args, key=...)` | One node. Wired `*args` are its parents; the promise's type comes from the body's return annotation (an `@app.actor` handle currently erases it to `object`). |
+| `step(body, *args, key=...)` | One node. Wired `*args` are its parents; the promise's type comes from the body's return annotation, including an `@app.actor` handle's `WorkflowActor[P, R]` return type. |
 | `build(result)` | The terminal node of the graph, plus a static check that every produced value is either consumed or explicitly sunk. |
 | `sink(promise)` | Fire-and-forget: the node still runs and is still recorded, but nothing consumes its result. |
 | `map_source(source, body, ...)` | Fan out over the source's list, one child job per item, and collect the results at `<source-key>.join`. |
 | `route(source, {Type: RouteArm(...)})` | Fan out by element type: each element runs the branch declared for its class. |
 | `gather([p1, p2], on_failure=...)` | Join several parents into one collected list. |
-| `loop(name, body, initial=..., until=..., max_iterations=...)` | Re-run a body while it returns `Refine`, stopping on `Done`. |
+| `loop(name, body, initial=..., until=..., max_iterations=...)` | Re-run a body while it returns `Refine`, stopping on `Done`; the `Done[R]` payload types the promise as `Promise[R]`. |
 | `chain_source(chain, source_body, key=...)` | A paged source that emits one record per chain branch, with a durable cursor. |
 | `chain_barrier(source)` | A node that resolves after the source finished emitting and every emitted record finished. |
 | `run(flow, pool, schema, ...)` | Create, drive, and read a run in one call (the in-process driver). `flow` is a `CompiledWorkflow` or a decorated workflow symbol. |
