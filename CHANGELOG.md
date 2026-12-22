@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.9.0...v0.10.0) (2026-12-22)
+
+
+### Features
+
+* **web-admin:** compile the admin router once and bind isolated per-app state ([d03a6b2](https://github.com/AZX-PBC-OSS/TaskQ/commit/d03a6b226800471401c876a8c988b3304db07950))
+
 ## [0.9.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.8.2...v0.9.0) (2026-12-22)
 
 
