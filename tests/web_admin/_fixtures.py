@@ -777,7 +777,7 @@ class _ProgressPubSub:
         return None
 
 
-class _ProgressRedis:
+class StubPubSubRedis:
     """Redis client double whose ``pubsub()`` answers one ``_ProgressPubSub``."""
 
     def __init__(self) -> None:
@@ -787,7 +787,7 @@ class _ProgressRedis:
         return self.pubsub_instance
 
 
-class _TimeoutRecordingPool(_StubPool):
+class TimeoutRecordingPool(_StubPool):
     """A render-capable pool that records every bounded checkout timeout."""
 
     def __init__(self, *, progress_seq: int = 1) -> None:
@@ -810,10 +810,10 @@ class _TimeoutRecordingPool(_StubPool):
         return super().acquire(timeout=timeout)
 
 
-_PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
+PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
-def _scripted_progress_pool(schema: str, *, progress_seq: int) -> _StubPool:
+def scripted_progress_pool(schema: str, *, progress_seq: int) -> _StubPool:
     """A pool answering one schema's progress read plus the render tier's pages.
 
     The progress statement is scripted with its schema qualifier, so a router

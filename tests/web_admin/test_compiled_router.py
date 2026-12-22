@@ -47,17 +47,17 @@ from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
 from . import RENDER_ONLY_SCRIPTS, CheckoutRecordingPool, RedisProbe, StubBackend, StubPool
 from ._fixtures import (
-    _PROGRESS_JOB_ID,
-    _ProgressRedis,
-    _scripted_progress_pool,
-    _TimeoutRecordingPool,
+    PROGRESS_JOB_ID,
+    StubPubSubRedis,
+    TimeoutRecordingPool,
     postgres_backend_for_pool,
+    scripted_progress_pool,
 )
 
 pytestmark = [pytest.mark.fastapi]
 
-_PROGRESS_STATE_PATH = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state"
-_PROGRESS_STREAM_PATH = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+_PROGRESS_STATE_PATH = f"/admin/jobs/api/job/{PROGRESS_JOB_ID}/state"
+_PROGRESS_STREAM_PATH = f"/admin/jobs/api/job/{PROGRESS_JOB_ID}/progress/stream"
 
 
 def _dev_settings(**values: str) -> TaskQSettings:
@@ -215,8 +215,8 @@ def test_compile_and_bind_signatures_match_the_public_contract() -> None:
 def test_blueprint_binds_share_one_frozen_router_and_keep_route_objects_stable() -> None:
     """One compiled router is reused by every bind, and no step mutates it."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    pool_a = _scripted_progress_pool("taskq", progress_seq=1)
-    pool_b = _scripted_progress_pool("taskq", progress_seq=2)
+    pool_a = scripted_progress_pool("taskq", progress_seq=1)
+    pool_b = scripted_progress_pool("taskq", progress_seq=2)
     first = blueprint.bind(pool_a, settings=_dev_settings())
     second = blueprint.bind(pool_b, settings=_dev_settings())
 
@@ -379,7 +379,7 @@ def test_blueprint_workflow_surface_is_fixed_at_compile_time() -> None:
     with pytest.raises(ValueError, match="workflow_app was supplied"):
         disabled.bind(StubPool(), settings=_dev_settings(), workflow_app=object())
 
-    pool = _scripted_progress_pool("taskq", progress_seq=1)
+    pool = scripted_progress_pool("taskq", progress_seq=1)
     disabled_bundle = disabled.bind(pool, settings=_dev_settings())
     disabled_app = FastAPI()
     setup_admin_state(disabled_app, disabled_bundle)
@@ -461,6 +461,31 @@ def test_blueprint_include_in_schema_controls_openapi_membership(
 # -- Two-app isolation from one blueprint --
 
 
+def test_two_apps_keep_their_own_inclusion_dependencies() -> None:
+    """Each host's inclusion-time dependencies run only for that host."""
+    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    calls: list[str] = []
+
+    def mark_host(marker: str) -> Any:
+        def mark() -> None:
+            calls.append(marker)
+
+        return Depends(mark)
+
+    apps: list[FastAPI] = []
+    for marker in ("alpha", "beta"):
+        bundle = blueprint.bind(StubPool(), settings=_dev_settings())
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin", dependencies=[mark_host(marker)])
+        apps.append(app)
+
+    for app in apps:
+        assert TestClient(app).get("/admin/queues").status_code == 200
+
+    assert calls == ["alpha", "beta"]
+
+
 def test_two_apps_bound_from_one_blueprint_keep_every_bound_resource_isolated() -> None:
     """Each bind publishes its own resources and its own template environment."""
     blueprint = compile_admin_router(
@@ -468,8 +493,8 @@ def test_two_apps_bound_from_one_blueprint_keep_every_bound_resource_isolated() 
         auth_dependency=_allow_everyone,
         base_path="/admin",
     )
-    pool_a = _scripted_progress_pool("alpha_schema", progress_seq=1)
-    pool_b = _scripted_progress_pool("beta_schema", progress_seq=2)
+    pool_a = scripted_progress_pool("alpha_schema", progress_seq=1)
+    pool_b = scripted_progress_pool("beta_schema", progress_seq=2)
     registry_a = RateLimitRegistry()
     registry_b = RateLimitRegistry()
     backend_a = StubBackend()
@@ -655,11 +680,11 @@ def test_two_apps_bound_from_one_blueprint_keep_their_own_login_and_home_targets
 async def test_two_bound_apps_isolate_nested_progress_budgets_and_timeouts() -> None:
     """Each app resolves its own nested progress cap and acquire bound."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    pool_a = _TimeoutRecordingPool(progress_seq=1)
-    pool_b = _TimeoutRecordingPool(progress_seq=2)
+    pool_a = TimeoutRecordingPool(progress_seq=1)
+    pool_b = TimeoutRecordingPool(progress_seq=2)
     bundle_a = blueprint.bind(
         pool_a,
-        redis_client=_ProgressRedis(),
+        redis_client=StubPubSubRedis(),
         settings=_dev_settings(
             TASKQ_SCHEMA_NAME="taskq",
             TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.5",
@@ -668,7 +693,7 @@ async def test_two_bound_apps_isolate_nested_progress_budgets_and_timeouts() -> 
     )
     bundle_b = blueprint.bind(
         pool_b,
-        redis_client=_ProgressRedis(),
+        redis_client=StubPubSubRedis(),
         settings=_dev_settings(
             TASKQ_SCHEMA_NAME="taskq",
             TASKQ_ADMIN_ACQUIRE_TIMEOUT="2.5",
@@ -698,29 +723,42 @@ async def test_two_bound_apps_isolate_nested_progress_budgets_and_timeouts() -> 
     assert pool_b.acquire_timeouts
     assert set(pool_b.acquire_timeouts) == {2.5}
 
-    release_a = asyncio.Event()
-    release_b = asyncio.Event()
-    opened_a = asyncio.Event()
-    opened_b = [asyncio.Event(), asyncio.Event()]
-    held_a = asyncio.create_task(
-        open_sse_stream(app_a, _PROGRESS_STREAM_PATH, hold_until=release_a, opened=opened_a)
-    )
-    held_b = [
-        asyncio.create_task(
-            open_sse_stream(app_b, _PROGRESS_STREAM_PATH, hold_until=release_b, opened=opened)
+    async with settled_sse_shutdown_watcher():
+        release_a = asyncio.Event()
+        release_b = asyncio.Event()
+        opened_a = asyncio.Event()
+        opened_b = [asyncio.Event(), asyncio.Event()]
+        held_a = asyncio.create_task(
+            open_sse_stream(
+                app_a,
+                _PROGRESS_STREAM_PATH,
+                hold_until=release_a,
+                opened=opened_a,
+                settle_watcher=False,
+            )
         )
-        for opened in opened_b
-    ]
-    try:
-        await asyncio.wait_for(opened_a.wait(), timeout=5.0)
-        for opened in opened_b:
-            await asyncio.wait_for(opened.wait(), timeout=5.0)
-        rejected_a = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH)
-        rejected_b = await open_sse_stream(app_b, _PROGRESS_STREAM_PATH)
-    finally:
-        release_a.set()
-        release_b.set()
-        held_statuses = await asyncio.gather(held_a, *held_b)
+        held_b = [
+            asyncio.create_task(
+                open_sse_stream(
+                    app_b,
+                    _PROGRESS_STREAM_PATH,
+                    hold_until=release_b,
+                    opened=opened,
+                    settle_watcher=False,
+                )
+            )
+            for opened in opened_b
+        ]
+        try:
+            await asyncio.wait_for(opened_a.wait(), timeout=5.0)
+            for opened in opened_b:
+                await asyncio.wait_for(opened.wait(), timeout=5.0)
+            rejected_a = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH, settle_watcher=False)
+            rejected_b = await open_sse_stream(app_b, _PROGRESS_STREAM_PATH, settle_watcher=False)
+        finally:
+            release_a.set()
+            release_b.set()
+            held_statuses = await asyncio.gather(held_a, *held_b)
 
     assert held_statuses == [200, 200, 200]
     assert rejected_a == 429
@@ -745,14 +783,14 @@ async def test_two_bound_apps_keep_nested_session_verifiers_isolated() -> None:
 
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
     bundle_a = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=1),
-        redis_client=_ProgressRedis(),
+        scripted_progress_pool("taskq", progress_seq=1),
+        redis_client=StubPubSubRedis(),
         session_verifier=deny,
         settings=_dev_settings(),
     )
     bundle_b = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=2),
-        redis_client=_ProgressRedis(),
+        scripted_progress_pool("taskq", progress_seq=2),
+        redis_client=StubPubSubRedis(),
         session_verifier=allow,
         settings=_dev_settings(),
     )
@@ -785,16 +823,16 @@ async def test_two_bound_apps_revoke_mid_stream_independently() -> None:
     async def verifier_beta(_request: Request) -> bool:
         return True
 
-    redis_alpha = _ProgressRedis()
-    redis_beta = _ProgressRedis()
+    redis_alpha = StubPubSubRedis()
+    redis_beta = StubPubSubRedis()
     bundle_alpha = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=1),
+        scripted_progress_pool("taskq", progress_seq=1),
         redis_client=redis_alpha,
         session_verifier=verifier_alpha,
         settings=_dev_settings(),
     )
     bundle_beta = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=2),
+        scripted_progress_pool("taskq", progress_seq=2),
         redis_client=redis_beta,
         session_verifier=verifier_beta,
         settings=_dev_settings(),
@@ -809,7 +847,7 @@ async def test_two_bound_apps_revoke_mid_stream_independently() -> None:
         return json.dumps(
             {
                 "kind": "progress",
-                "job_id": str(_PROGRESS_JOB_ID),
+                "job_id": str(PROGRESS_JOB_ID),
                 "actor": "test_actor",
                 "ts": datetime.now(UTC).isoformat(),
                 "seq": seq,
@@ -820,48 +858,51 @@ async def test_two_bound_apps_revoke_mid_stream_independently() -> None:
             }
         )
 
-    frames_alpha: list[str] = []
-    frames_beta: list[str] = []
-    opened_alpha = asyncio.Event()
-    opened_beta = asyncio.Event()
-    release_alpha = asyncio.Event()
-    release_beta = asyncio.Event()
-    held_alpha = asyncio.create_task(
-        open_sse_stream(
-            app_alpha,
-            _PROGRESS_STREAM_PATH,
-            hold_until=release_alpha,
-            opened=opened_alpha,
-            frames=frames_alpha,
+    async with settled_sse_shutdown_watcher():
+        frames_alpha: list[str] = []
+        frames_beta: list[str] = []
+        opened_alpha = asyncio.Event()
+        opened_beta = asyncio.Event()
+        release_alpha = asyncio.Event()
+        release_beta = asyncio.Event()
+        held_alpha = asyncio.create_task(
+            open_sse_stream(
+                app_alpha,
+                _PROGRESS_STREAM_PATH,
+                hold_until=release_alpha,
+                opened=opened_alpha,
+                frames=frames_alpha,
+                settle_watcher=False,
+            )
         )
-    )
-    held_beta = asyncio.create_task(
-        open_sse_stream(
-            app_beta,
-            _PROGRESS_STREAM_PATH,
-            hold_until=release_beta,
-            opened=opened_beta,
-            frames=frames_beta,
+        held_beta = asyncio.create_task(
+            open_sse_stream(
+                app_beta,
+                _PROGRESS_STREAM_PATH,
+                hold_until=release_beta,
+                opened=opened_beta,
+                frames=frames_beta,
+                settle_watcher=False,
+            )
         )
-    )
-    try:
-        await asyncio.wait_for(opened_alpha.wait(), timeout=5.0)
-        await asyncio.wait_for(opened_beta.wait(), timeout=5.0)
-        allow_alpha["value"] = False
-        redis_alpha.pubsub_instance.queue_message(envelope(10, "alpha-revoked-marker"))
-        redis_beta.pubsub_instance.queue_message(envelope(10, "beta-live-marker"))
+        try:
+            await asyncio.wait_for(opened_alpha.wait(), timeout=5.0)
+            await asyncio.wait_for(opened_beta.wait(), timeout=5.0)
+            allow_alpha["value"] = False
+            redis_alpha.pubsub_instance.queue_message(envelope(10, "alpha-revoked-marker"))
+            redis_beta.pubsub_instance.queue_message(envelope(10, "beta-live-marker"))
 
-        assert await asyncio.wait_for(held_alpha, timeout=5.0) == 200
-        await wait_for_condition(
-            lambda: "beta-live-marker" in "".join(frames_beta),
-            description="the beta app's stream keeps delivering after alpha is revoked",
-        )
-        assert "alpha-revoked-marker" not in "".join(frames_alpha)
-        assert not held_beta.done()
-    finally:
-        release_alpha.set()
-        release_beta.set()
-        await asyncio.gather(held_alpha, held_beta)
+            assert await asyncio.wait_for(held_alpha, timeout=5.0) == 200
+            await wait_for_condition(
+                lambda: "beta-live-marker" in "".join(frames_beta),
+                description="the beta app's stream keeps delivering after alpha is revoked",
+            )
+            assert "alpha-revoked-marker" not in "".join(frames_alpha)
+            assert not held_beta.done()
+        finally:
+            release_alpha.set()
+            release_beta.set()
+            await asyncio.gather(held_alpha, held_beta)
 
 
 def test_two_bound_apps_keep_nested_progress_degraded_latches_isolated(
@@ -1029,7 +1070,7 @@ def test_blueprint_mounts_before_and_after_setup_and_in_a_sub_app() -> None:
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
     for setup_first in (True, False):
         bundle = blueprint.bind(
-            _scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
+            scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
         )
         app = FastAPI()
         if setup_first:
@@ -1041,7 +1082,7 @@ def test_blueprint_mounts_before_and_after_setup_and_in_a_sub_app() -> None:
         assert TestClient(app).get("/admin/queues").status_code == 200
 
     bundle = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
+        scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
     )
     sub_app = FastAPI()
     sub_app.include_router(bundle.router)
@@ -1059,7 +1100,7 @@ def test_replacing_a_bound_bundle_adopts_the_runtime_and_teardown_clears_the_app
 ) -> None:
     """A rebuilt bundle keeps the app's runtime latches; teardown clears all."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    pool = _scripted_progress_pool("taskq", progress_seq=1)
+    pool = scripted_progress_pool("taskq", progress_seq=1)
     first_bundle = blueprint.bind(
         pool,
         settings=_dev_settings(
@@ -1118,10 +1159,10 @@ def test_teardown_of_one_bound_app_leaves_the_other_healthy() -> None:
     """Teardown is per app even when both share one compiled router."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
     bundle_a = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
+        scripted_progress_pool("taskq", progress_seq=1), settings=_dev_settings()
     )
     bundle_b = blueprint.bind(
-        _scripted_progress_pool("taskq", progress_seq=2), settings=_dev_settings()
+        scripted_progress_pool("taskq", progress_seq=2), settings=_dev_settings()
     )
     app_a = FastAPI()
     app_b = FastAPI()
@@ -1143,13 +1184,13 @@ def test_bound_app_re_enters_a_second_lifespan_with_a_fresh_runtime() -> None:
     app = FastAPI()
     app.include_router(bundle.router, prefix="/admin")
 
-    first_pool = _scripted_progress_pool("taskq", progress_seq=1)
+    first_pool = scripted_progress_pool("taskq", progress_seq=1)
     setup_admin_state(app, bundle, pg_pool=first_pool)
     assert TestClient(app).get("/admin/queues").status_code == 200
     first_runtime = app.state.taskq_runtime_state
     teardown_admin_state(app)
 
-    second_pool = _scripted_progress_pool("taskq", progress_seq=2)
+    second_pool = scripted_progress_pool("taskq", progress_seq=2)
     setup_admin_state(app, bundle, pg_pool=second_pool)
     assert TestClient(app).get("/admin/queues").status_code == 200
     assert app.state.taskq_pg_pool is second_pool
