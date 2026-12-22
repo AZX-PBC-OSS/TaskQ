@@ -132,9 +132,7 @@ def lifespan_for(
                 base_path=ADMIN_BASE_PATH,
                 login_url="/login",
                 home_url="/",
-                actor_fire_policies={
-                    process_item.name: project_actor_fire_policy(process_item)
-                },
+                actor_fire_policies={process_item.name: project_actor_fire_policy(process_item)},
                 workflow_app=workflow_app,
             )
             progress_router = create_progress_router(
@@ -767,9 +765,7 @@ async def test_v1_routers_use_their_own_tokens(example_app) -> None:
         assert row is not None
         assert row.metadata["tenant"] == DEMO_TENANT
         assert row.metadata["request_id"] == "request-1"
-        progress = await http.get(
-            f"/progress/api/job/{job_id}/state", headers=admin_headers
-        )
+        progress = await http.get(f"/progress/api/job/{job_id}/state", headers=admin_headers)
         assert progress.status_code == 200
 
         assert (await http.get("/v1/runs")).status_code == 401
