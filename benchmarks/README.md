@@ -202,8 +202,8 @@ benchmarks/stress_dispatch.py`.
 ## Adding a new A/B bench
 
 Write it in `bench_hotspots.py` following the house rules, then register it in
-both `bench_hotspots.main()`'s dispatch and `run_bench.py`'s `BENCH_GROUPS` so
-the runner and local comparison see it:
+both `bench_hotspots.main()`'s dispatch and `run_bench.py`'s `BENCH_GROUP_NAMES`
+and `_bench_groups()` so the runner and local comparison see it:
 
 1. **Interleaved batches, always.** Measure A and B in alternating batches
    (`ab_bench()` does this) so thermal and frequency drift cancel; never run
@@ -218,7 +218,8 @@ the runner and local comparison see it:
    too small and timer resolution dominates; too large and interleaving stops
    canceling drift. Use `batch=1` (plus `batches`) for naturally batched work
    like 1000-row decodes; 200 to 500 for ns to microsecond-scale primitives.
-   Keep `batches` at 5 to 7 because the median needs odd counts.
+   Keep `batches` odd: 5 to 7 suits most groups, while a noisy single-op
+   assembly benchmark can use more to tighten its median.
 
 ## Results file schema
 

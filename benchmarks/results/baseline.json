@@ -1,163 +1,179 @@
 {
   "schema": 1,
-  "timestamp": "2026-09-12T23:23:28.225139+00:00",
-  "git_sha": "e89ba7ab02b596ac7bdb1b2b71aae1af40e6e701",
+  "timestamp": "2026-12-22T15:42:10.114555+00:00",
+  "git_sha": "587c1193418e14dcddc863aa72a7571f10dbfe4f",
   "git_dirty": true,
-  "python_version": "3.13.15",
-  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "python_version": "3.14.11",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
   "cpu_brand": "Apple M4 Max",
   "results": [
     {
       "name": "di_solver (2 deps, per-job)",
-      "a_ns": 39612.085,
-      "b_ns": 3829.585,
-      "speedup": 10.343701732694274,
+      "a_ns": 18537.705,
+      "b_ns": 14065.42,
+      "speedup": 1.3179631322776,
       "correct": true,
-      "note": "per solve over 200-solve batch [A spread 7%]"
+      "note": "per solve over 200-solve batch [A spread 154%]"
     },
     {
       "name": "di_introspection_only (1 call)",
-      "a_ns": 21774.585,
-      "b_ns": 43.545,
-      "speedup": 500.04788150189455,
+      "a_ns": 31893.33,
+      "b_ns": 72.08,
+      "speedup": 442.47128190899,
       "correct": true,
-      "note": " [A spread 10%]"
+      "note": " [A spread 99%]"
     },
     {
       "name": "jsonb_str[small] A=cur B=bytes",
-      "a_ns": 863.125,
-      "b_ns": 834.795,
-      "speedup": 1.0339364754221096,
+      "a_ns": 913.335,
+      "b_ns": 933.545,
+      "speedup": 0.9783513381786632,
       "correct": true,
-      "note": "B returns bytes (asyncpg contract change?) [A spread 6%]"
+      "note": "B returns bytes (asyncpg contract change?) [A spread 1619%]"
     },
     {
       "name": "jsonb_str[small] A=cur B=str-v2",
-      "a_ns": 840.835,
-      "b_ns": 859.79,
-      "speedup": 0.9779539189802162,
+      "a_ns": 930.0,
+      "b_ns": 1014.375,
+      "speedup": 0.9168207024029574,
       "correct": true,
-      "note": " [A spread 7%]"
+      "note": " [A spread 2351%]"
     },
     {
       "name": "jsonb_str[medium] A=cur B=bytes",
-      "a_ns": 4077.915,
-      "b_ns": 3906.25,
-      "speedup": 1.04394624,
+      "a_ns": 2747.08,
+      "b_ns": 4354.375,
+      "speedup": 0.6308781398019233,
       "correct": true,
-      "note": " [A spread 19%]"
+      "note": " [A spread 152%]"
     },
     {
       "name": "jsonb_str[medium] A=cur B=str-v2",
-      "a_ns": 4096.875,
-      "b_ns": 4115.205,
-      "speedup": 0.9955457869049051,
+      "a_ns": 3404.165,
+      "b_ns": 3472.5,
+      "speedup": 0.980321094312455,
       "correct": true,
-      "note": " [A spread 11%]"
+      "note": " [A spread 90%]"
     },
     {
       "name": "jsonb_str[large] A=cur B=bytes",
-      "a_ns": 71143.75,
-      "b_ns": 68112.5,
-      "speedup": 1.0445035786382824,
+      "a_ns": 40914.6,
+      "b_ns": 69991.65,
+      "speedup": 0.5845640158504621,
       "correct": true,
-      "note": " [A spread 8%]"
+      "note": " [A spread 227%]"
     },
     {
       "name": "jsonb_str[large] A=cur B=str-v2",
-      "a_ns": 70037.5,
-      "b_ns": 71443.75,
-      "speedup": 0.9803166827049252,
+      "a_ns": 41850.0,
+      "b_ns": 55264.6,
+      "speedup": 0.7572659532503628,
       "correct": true,
-      "note": " [A spread 6%]"
+      "note": " [A spread 366%]"
     },
     {
       "name": "jsonb_str[nul_literal] A=cur B=bytes",
-      "a_ns": 20051.25,
-      "b_ns": 11071.045,
-      "speedup": 1.811143392516244,
+      "a_ns": 2142.08,
+      "b_ns": 9454.795,
+      "speedup": 0.2265601739646391,
       "correct": true,
-      "note": " [A spread 5%]"
+      "note": " [A spread 235%]"
     },
     {
       "name": "jsonb_str[nul_literal] A=cur B=str-v2",
-      "a_ns": 20160.0,
-      "b_ns": 11206.045,
-      "speedup": 1.799029006219411,
+      "a_ns": 2088.335,
+      "b_ns": 9448.955,
+      "speedup": 0.22101227066908458,
       "correct": true,
-      "note": " [A spread 4%]"
+      "note": " [A spread 544%]"
     },
     {
       "name": "terminal_write[size check] A B",
-      "a_ns": 4183.96,
-      "b_ns": 4175.625,
-      "speedup": 1.001996108367011,
+      "a_ns": 2831.455,
+      "b_ns": 4352.915,
+      "speedup": 0.6504733035218928,
       "correct": true,
-      "note": "fused kills re-encode [A spread 6%]"
+      "note": "fused kills re-encode [A spread 142%]"
     },
     {
       "name": "decode_jsonb[small] stdlib vs orjson",
-      "a_ns": 646.582,
-      "b_ns": 191.584,
-      "speedup": 3.374926925004176,
+      "a_ns": 985.166,
+      "b_ns": 256.918,
+      "speedup": 3.8345542157419876,
       "correct": true,
-      "note": " [A spread 31%]"
+      "note": " [A spread 380%]"
     },
     {
       "name": "decode_jsonb[medium-50row] stdlib vs orjson",
-      "a_ns": 11079.17,
-      "b_ns": 5058.33,
-      "speedup": 2.1902821682254814,
+      "a_ns": 12346.25,
+      "b_ns": 14808.33,
+      "speedup": 0.8337368224506072,
       "correct": true,
-      "note": " [A spread 8%]"
+      "note": " [A spread 117%]"
     },
     {
       "name": "decode_jsonb[large-16kb] stdlib vs orjson",
-      "a_ns": 72641.25,
-      "b_ns": 23790.41,
-      "speedup": 3.0533836953629634,
+      "a_ns": 92640.83,
+      "b_ns": 26729.58,
+      "speedup": 3.465854308223324,
       "correct": true,
-      "note": " [A spread 6%]"
+      "note": " [A spread 100%]"
     },
     {
       "name": "encode_json-50row stdlib vs orjson",
-      "a_ns": 18595.0,
-      "b_ns": 4918.54,
-      "speedup": 3.780593428131112,
+      "a_ns": 41761.25,
+      "b_ns": 3607.29,
+      "speedup": 11.576903991639153,
       "correct": true,
-      "note": " [A spread 8%]"
+      "note": " [A spread 578%]"
     },
     {
       "name": "cron_next_fire[12 combos] A B",
-      "a_ns": 541000.0,
-      "b_ns": 576025.0,
-      "speedup": 0.9391953474241569,
+      "a_ns": 841691.8,
+      "b_ns": 1136683.4,
+      "speedup": 0.7404804187340117,
       "correct": true,
-      "note": "B = cached ZoneInfo only (honest: croniter unparsed) [A spread 9%]"
+      "note": "B = cached ZoneInfo only (honest: croniter unparsed) [A spread 92%]"
     },
     {
       "name": "job_row_decode[1000 rows] A B",
-      "a_ns": 5038458.0,
-      "b_ns": 5199208.0,
-      "speedup": 0.9690818293863219,
+      "a_ns": 8471042.0,
+      "b_ns": 9545625.0,
+      "speedup": 0.8874266483336607,
       "correct": true,
-      "note": "B = tightened decode (pre-validated) [A spread 5%]"
+      "note": "B = tightened decode (pre-validated) [A spread 314%]"
     },
     {
       "name": "retry_policy_reconstruct A B",
-      "a_ns": 1632.418,
-      "b_ns": 860.334,
-      "speedup": 1.8974235587574129,
+      "a_ns": 1725.168,
+      "b_ns": 957.916,
+      "speedup": 1.8009595830949685,
       "correct": true,
-      "note": "B = model_copy, skips re-validation [A spread 9%]"
+      "note": "B = model_copy, skips re-validation [A spread 63%]"
     },
     {
       "name": "evict_keyed[10000 entries] A B",
-      "a_ns": 73875.0,
-      "b_ns": 250.0,
-      "speedup": 295.5,
+      "a_ns": 103209.0,
+      "b_ns": 4584.0,
+      "speedup": 22.51505235602094,
       "correct": true,
-      "note": "A linear scan; B heap-index pop (one-shot) [A spread 29%]"
+      "note": "A linear scan; B heap-index pop (one-shot) [A spread 9%]"
+    },
+    {
+      "name": "admin_assembly[workflows-on] A=precompiled B=factory",
+      "a_ns": 226959.0,
+      "b_ns": 32968709.0,
+      "speedup": 0.006884073016022557,
+      "correct": true,
+      "note": "A = precompiled blueprint.bind + include; B = full create_router factory; lower A is desired [A spread 220%]"
+    },
+    {
+      "name": "admin_assembly[workflows-off] A=precompiled B=factory",
+      "a_ns": 188000.0,
+      "b_ns": 20312375.0,
+      "speedup": 0.009255441571948134,
+      "correct": true,
+      "note": "A = precompiled blueprint.bind + include; B = full create_router factory; lower A is desired [A spread 89%]"
     }
   ],
   "stall_probes": []

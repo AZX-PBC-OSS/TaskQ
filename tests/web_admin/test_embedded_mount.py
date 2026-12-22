@@ -414,6 +414,9 @@ async def test_legacy_manual_wiring_keeps_each_app_redis_verdict(
     """Two hand-wired hosts in one process keep their own Redis verdict for
     HTML renders and ``/sse/mode``, each probing at most once per TTL."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    # Keep the cache-reuse assertion independent of whole-suite host load;
+    # the cache unit tests own expiry behavior.
+    monkeypatch.setattr("taskq.web.admin._factory._CACHE_TTL", 3600.0)
     healthy = RedisProbe(reachable=True)
     broken = RedisProbe(reachable=False)
     app_a, _bundle_a = legacy_wired_admin_app(
@@ -3247,6 +3250,9 @@ async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
     host.
     """
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    # Cache reuse must not depend on a loaded host finishing two requests
+    # within five seconds; expiry itself is covered by the cache unit tests.
+    monkeypatch.setattr("taskq.web.admin._factory._CACHE_TTL", 3600.0)
     entered_at = datetime.now(UTC) - timedelta(seconds=5)
     healthy = RedisProbe(reachable=True)
     broken = RedisProbe(reachable=False)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
 import json as stdlib_json
 import statistics
 import sys
@@ -54,13 +55,28 @@ class ABResult:
 
 
 def time_callable(fn: Callable[[], object], batch: int, batches: int) -> list[float]:
-    """Return per-batch wall times; caller computes stats."""
+    """Return per-batch wall times; caller computes stats.
+
+    GC is disabled inside each timed region and a full collection runs
+    between batches, matching timeit's methodology: without this, collection
+    pauses from one side's allocations (the admin factory allocates heavily)
+    land inside the other side's samples and dominate the tail.
+    """
     times: list[float] = []
     for _ in range(batches):
-        t0 = time.perf_counter_ns()
-        for _ in range(batch):
-            fn()
-        times.append((time.perf_counter_ns() - t0) / batch)
+        gc.collect()
+        # Preserve the caller's GC state: an embedding driver may run with
+        # collection disabled and must not have that silently undone.
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            t0 = time.perf_counter_ns()
+            for _ in range(batch):
+                fn()
+            times.append((time.perf_counter_ns() - t0) / batch)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
     return times
 
 
@@ -587,6 +603,9 @@ def bench_job_row_decode() -> list[ABResult]:
             # 01.00.18_02_pre_claim_epoch.sql), which _job_row_from_record
             # binds into every JobRow.
             claim_epoch=1,
+            # Fan-out ledger column read on every row decode; an ordinary
+            # row has no parent.
+            parent_id=None,
             max_attempts=3,
             retry_kind="transient",
             schedule_to_close=timedelta(hours=1),
@@ -679,6 +698,7 @@ def bench_job_row_decode() -> list[ABResult]:
             metadata=jsonb_to_dict(meta) or {},
             tags=tuple(tags) if tags else (),
             claim_epoch=rec["claim_epoch"],
+            parent_id=rec["parent_id"],
         )
 
     rows = [make_record(i) for i in range(1000)]
@@ -931,7 +951,7 @@ def bench_admin_router() -> list[ABResult]:
                 a,
                 b,
                 batch=1,
-                batches=7,
+                batches=15,
                 correct=correct,
                 note="A = precompiled blueprint.bind + include; B = full create_router factory; lower A is desired",
             )
