@@ -115,8 +115,9 @@ The map's item is the document, not the chunk. That is the first scaling
 lesson: a 500-document batch chunks to roughly 2300 chunks, and a join over
 more than 1000 parents is refused. Mapping over documents fans 500 children
 and runs the per-chunk mock calls inside each item. The full example also
-memoizes successful extractions through `ctx.substep`; this miniature calls the
-mock directly.
+memoizes successful extractions through `ctx.substep`; because a replay
+returns decoded ledger JSON (`object`), the body validates it back into
+`ExtractedChunk`. This miniature calls the mock directly.
 
 ## The pieces, and what each one bought
 
@@ -132,7 +133,7 @@ mock directly.
 | The cross-run cache | `step(reprocess_doc, ..., cache=True)` | The hit row names the producing run, and the API is not called again |
 | The durable timer | `cron(...)` plus the tick actor | The fire happens no earlier than `next_fire_at` |
 | The durable cursor | `advance_cursor`'s GREATEST update | Only the increment is reprocessed; the cursor never rewinds |
-| The typed result | `FlowRunner.result(...)` decoded JSONB validated as a `ShelfDigest` | Every scenario's final assertion |
+| The typed result | `FlowRunner.result(...)` returns decoded JSONB (`object \| None`), validated as a `ShelfDigest` | Every scenario's final assertion |
 
 ## Child flows in full
 

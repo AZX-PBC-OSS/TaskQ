@@ -297,7 +297,7 @@ streaming_app = WorkflowApp(deps_factory=managed_demo_deps)
     queue=STREAMING_QUEUE,
     max_in_flight=MAX_IN_FLIGHT,
 )
-def flows_demo_streaming() -> Promise[object]:
+def flows_demo_streaming() -> Promise[StreamingReport]:
     """Wire the streaming chain source, barrier, and manifest step."""
     source = chain_source(
         STREAM_CHAIN,

@@ -46,7 +46,7 @@ def test_spawn_result_model_error_is_a_top_level_workflow_export() -> None:
     top-level ``taskq.workflows`` export, IDENTICAL to its defining-module
     class and a member of ``__all__``."""
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
     from taskq.workflows import SpawnResultModelError
 
     assert "SpawnResultModelError" in wf.__all__
@@ -59,7 +59,7 @@ def test_child_result_contract_error_is_a_top_level_workflow_export() -> None:
     ``ValueError`` (the shape pydantic's ``ValidationError`` had), the
     defining-module class itself, and a member of ``__all__``."""
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
     from taskq.workflows import ChildResultContractError
 
     assert "ChildResultContractError" in wf.__all__
@@ -74,7 +74,7 @@ def test_spawn_target_not_a_workflow_error_is_a_top_level_workflow_export() -> N
     ``ChildWorkflowUnknownError`` subclass so ``except ChildWorkflowUnknownError``
     keeps catching every spawn target refusal."""
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
     from taskq.workflows import SpawnTargetNotAWorkflowError
 
     assert "SpawnTargetNotAWorkflowError" in wf.__all__
@@ -88,9 +88,9 @@ def test_every_childflow_symbol_the_root_reexports_is_in_the_module_all() -> Non
     agree: every name the package root re-exports out of ``_childflow`` must
     appear in ``_childflow.__all__``. ``RUF022`` enforces sortedness only, so
     a MISSING member is invisible to lint."""
-    _childflow_module = "taskq.workflows._childflow"
+    _childflow_module = "taskq.workflows.api._childflow"
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
 
     reexported = {
         name
@@ -103,10 +103,22 @@ def test_every_childflow_symbol_the_root_reexports_is_in_the_module_all() -> Non
     )
     missing = sorted(reexported - set(childflow.__all__))
     assert not missing, (
-        "taskq.workflows re-exports these out of taskq.workflows._childflow but the "
+        "taskq.workflows re-exports these out of taskq.workflows.api._childflow but the "
         f"defining module's __all__ omits them: {missing} — the module's declared "
         "surface is shorter than the surface it actually supplies"
     )
+
+
+def test_childflow_compat_facade_reexports_defining_module_all_by_identity() -> None:
+    """The compatibility facade ``taskq.workflows._childflow`` declares the
+    same ``__all__`` as the defining module, and every re-export is the same
+    object rather than a shadow."""
+    import taskq.workflows._childflow as facade
+    import taskq.workflows.api._childflow as defining
+
+    assert facade.__all__ == defining.__all__
+    for name in defining.__all__:
+        assert getattr(facade, name) is getattr(defining, name), name
 
 
 def test_map_index_schema_error_is_a_top_level_workflow_export() -> None:
@@ -161,7 +173,7 @@ def test_spawn_key_reserved_error_is_a_top_level_workflow_export() -> None:
     and a ``ValueError`` subclass (callers that guarded the older plain
     refusal keep working)."""
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
     from taskq.workflows import SpawnKeyReservedError
 
     assert "SpawnKeyReservedError" in wf.__all__
@@ -177,7 +189,7 @@ def test_child_workflow_no_terminal_error_is_a_top_level_workflow_export() -> No
     ``__all__``, and a ``ChildWorkflowUnknownError`` subclass (a caller that
     guarded the older spawn-target refusal keeps working)."""
     import taskq.workflows as wf
-    import taskq.workflows._childflow as childflow
+    import taskq.workflows.api._childflow as childflow
     from taskq.workflows import ChildWorkflowNoTerminalError, ChildWorkflowUnknownError
 
     assert "ChildWorkflowNoTerminalError" in wf.__all__

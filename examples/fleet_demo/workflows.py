@@ -107,7 +107,7 @@ SCREEN_CHAIN = Chain(
 
 
 @wf_app.workflow("fleet_doc_ingest")
-def fleet_doc_ingest() -> Promise[object]:
+def fleet_doc_ingest() -> Promise[None]:
     return build(
         chain_source(
             SCREEN_CHAIN,

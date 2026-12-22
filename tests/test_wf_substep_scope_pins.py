@@ -83,10 +83,14 @@ async def test_two_nodes_sharing_a_substep_name_each_run_their_own(
         return v
 
     async def sa(ctx: StepContext) -> str:
-        return await ctx.substep("x", ret, "A")
+        got = await ctx.substep("x", ret, "A")
+        assert isinstance(got, str)
+        return got
 
     async def sb(ctx: StepContext, _a: str) -> str:
-        return await ctx.substep("x", ret, "B")
+        got = await ctx.substep("x", ret, "B")
+        assert isinstance(got, str)
+        return got
 
     async def pair(ctx: StepContext, a: str, b: str) -> dict[str, str]:
         return {"a": a, "b": b}
@@ -152,7 +156,9 @@ async def test_a_substep_named_after_its_own_node_keeps_the_node_record(
         return v
 
     async def selfie(ctx: StepContext) -> dict[str, str]:
-        return {"inner": await ctx.substep("selfie", ret, "raw-substep-value")}
+        inner = await ctx.substep("selfie", ret, "raw-substep-value")
+        assert isinstance(inner, str)
+        return {"inner": inner}
 
     app = WorkflowApp()
 
@@ -189,10 +195,14 @@ async def test_two_maps_sharing_a_substep_name_keep_their_own_values(
         return [Item(n=0), Item(n=1)]
 
     async def child_a(ctx: StepContext, item: Item) -> str:
-        return await ctx.substep("item", ret, f"a{item.n}")
+        got = await ctx.substep("item", ret, f"a{item.n}")
+        assert isinstance(got, str)
+        return got
 
     async def child_b(ctx: StepContext, item: Item) -> str:
-        return await ctx.substep("item", ret, f"b{item.n}")
+        got = await ctx.substep("item", ret, f"b{item.n}")
+        assert isinstance(got, str)
+        return got
 
     async def both(ctx: StepContext, a: list[str], b: list[str]) -> dict[str, list[str]]:
         return {"a": a, "b": b}
@@ -232,14 +242,18 @@ async def test_concurrent_nodes_sharing_a_substep_name_get_separate_records(
         return "B"
 
     async def sa(ctx: StepContext) -> str:
-        return await ctx.substep("x", ret_a)
+        got = await ctx.substep("x", ret_a)
+        assert isinstance(got, str)
+        return got
 
     async def sb(ctx: StepContext) -> str:
         await asyncio.wait_for(sa_in_fn.wait(), timeout=10)
         try:
-            return await ctx.substep("x", ret_b)
+            got = await ctx.substep("x", ret_b)
         finally:
             sb_done.set()
+        assert isinstance(got, str)
+        return got
 
     async def pair(ctx: StepContext, a: str, b: str) -> dict[str, str]:
         return {"a": a, "b": b}
@@ -307,14 +321,18 @@ async def test_concurrent_same_name_substeps_in_one_body_refuse_the_second(
     async def body(ctx: StepContext) -> dict[str, object]:
         async def second_call() -> str:
             await asyncio.wait_for(first_in_fn.wait(), timeout=10)
-            return await ctx.substep("x", fast)
+            got = await ctx.substep("x", fast)
+            assert isinstance(got, str)
+            return got
 
         got = await asyncio.gather(ctx.substep("x", slow), second_call(), return_exceptions=True)
         replay = await ctx.substep("x", fast)
 
         async def second_loose() -> str:
             await asyncio.wait_for(loose_in_fn.wait(), timeout=10)
-            return await ctx.substep("y", loose, "loose-2", idempotent=False)
+            got = await ctx.substep("y", loose, "loose-2", idempotent=False)
+            assert isinstance(got, str)
+            return got
 
         both = await asyncio.gather(
             ctx.substep("y", loose, "loose-1", idempotent=False), second_loose()
@@ -365,6 +383,7 @@ async def test_loop_iterations_sharing_a_substep_name_run_per_iteration(
     async def body(ctx: StepContext, carry: object) -> object:
         i = 0 if carry is None else int(str(carry))
         got = await ctx.substep("tick", tick, i)
+        assert isinstance(got, int)
         if i >= 2:
             return Done({"last": got})
         return Refine(got + 1)
@@ -405,10 +424,14 @@ async def test_separator_bearing_node_keys_and_names_never_collide(
         return Done(await ctx.substep("c", ret, "a/b:c"))
 
     async def sa(ctx: StepContext, _u: object) -> str:
-        return await ctx.substep("x", ret, "sa:x")
+        got = await ctx.substep("x", ret, "sa:x")
+        assert isinstance(got, str)
+        return got
 
     async def a(ctx: StepContext, _ab: object) -> str:
-        return await ctx.substep("b/c", ret, "a:b/c")
+        got = await ctx.substep("b/c", ret, "a:b/c")
+        assert isinstance(got, str)
+        return got
 
     async def pair(ctx: StepContext, x: str, y: str) -> dict[str, str]:
         return {"sa": x, "a": y}
@@ -448,6 +471,7 @@ async def test_a_self_named_substep_replays_across_node_retries(
 
     async def selfie(ctx: StepContext) -> str:
         got = await ctx.substep("selfie", ret, "v")
+        assert isinstance(got, str)
         if ctx.attempt < 3:
             raise RuntimeError("the transient after the substep")
         return got
@@ -518,7 +542,9 @@ async def test_a_legacy_bare_row_owned_by_this_node_replays_without_rerunning(
         return v
 
     async def solo(ctx: StepContext) -> str:
-        return await ctx.substep(name, ret, "fresh")
+        got = await ctx.substep(name, ret, "fresh")
+        assert isinstance(got, str)
+        return got
 
     app = WorkflowApp()
 
@@ -566,7 +592,9 @@ async def test_a_legacy_bare_row_owned_by_another_node_is_never_adopted(
         return "other-done"
 
     async def solo(ctx: StepContext, _o: str) -> str:
-        return await ctx.substep("x", ret, "mine")
+        got = await ctx.substep("x", ret, "mine")
+        assert isinstance(got, str)
+        return got
 
     app = WorkflowApp()
 
@@ -636,6 +664,7 @@ async def test_a_substep_recorded_on_the_direct_driver_replays_on_the_fleet_door
 
     async def body(ctx: StepContext) -> str:
         got = await ctx.substep("x", ret, "v")
+        assert isinstance(got, str)
         if ctx.attempt < 2:
             raise RuntimeError("the transient after the substep")
         return got
@@ -897,7 +926,10 @@ async def test_concurrent_same_name_substeps_fail_the_node_on_its_first_attempt(
 
     async def body(ctx: StepContext) -> list[str]:
         prefix.append(ctx.attempt)
-        return list(await asyncio.gather(ctx.substep("x", slow), ctx.substep("x", fast)))
+        first, second = await asyncio.gather(ctx.substep("x", slow), ctx.substep("x", fast))
+        assert isinstance(first, str)
+        assert isinstance(second, str)
+        return [first, second]
 
     app = WorkflowApp()
 
@@ -1006,6 +1038,7 @@ async def test_a_substep_replays_across_a_hold_resume(
 
     async def body(ctx: StepContext) -> str:
         got = await ctx.substep("x", ret, "v")
+        assert isinstance(got, str)
         await ctx.wait_signal(Approval, timeout_s=120.0)
         return got
 
@@ -1052,6 +1085,7 @@ async def test_a_loop_iteration_replays_its_substep_across_a_hold_resume(
     async def body(ctx: StepContext, carry: object) -> object:
         i = 0 if carry is None else int(str(carry))
         got = await ctx.substep("tick", tick, i)
+        assert isinstance(got, int)
         await ctx.wait_signal(Approval, timeout_s=120.0)
         if i >= 2:
             return Done({"last": got})
@@ -1088,6 +1122,7 @@ async def test_a_loop_held_mid_iteration_across_the_upgrade_replays_only_that_it
     async def body(ctx: StepContext, carry: object) -> object:
         i = 0 if carry is None else int(str(carry))
         got = await ctx.substep("tick", tick, i)
+        assert isinstance(got, int)
         await ctx.wait_signal(Approval, timeout_s=120.0)
         if got >= 2:
             return Done({"last": got})

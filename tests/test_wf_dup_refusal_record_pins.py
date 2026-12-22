@@ -74,7 +74,9 @@ async def test_a_taskgroup_wrapped_refusal_keeps_its_name_on_the_node_record(
 
             async def second() -> str:
                 await asyncio.wait_for(in_fn.wait(), timeout=10)
-                return await ctx.substep("enrich", fast)
+                got = await ctx.substep("enrich", fast)
+                assert isinstance(got, str)
+                return got
 
             tg.create_task(ctx.substep("enrich", slow))
             tg.create_task(second())
@@ -119,7 +121,9 @@ async def test_a_taskgroup_wrapped_refusal_still_names_the_class_in_the_loop_rec
 
         async def second() -> str:
             await asyncio.wait_for(in_fn.wait(), timeout=10)
-            return await ctx.substep("enrich", fast)
+            got = await ctx.substep("enrich", fast)
+            assert isinstance(got, str)
+            return got
 
         async with asyncio.TaskGroup() as tg:
             tg.create_task(ctx.substep("enrich", slow))

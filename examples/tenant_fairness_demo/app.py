@@ -79,7 +79,7 @@ tenant_app = WorkflowApp()
 
 
 @tenant_app.workflow("tenant_pipeline")
-def tenant_pipeline() -> Promise[object]:
+def tenant_pipeline() -> Promise[Processed]:
     source_step = step(source, key="source", queue=QUEUE)
     mapped = map_source(source_step, process_item, queue=QUEUE, rate_limits=[TENANT_API])
     return build(step(last, mapped, key="last", queue=QUEUE))

@@ -73,14 +73,15 @@ def test_actor_projects_the_estate_carrier() -> None:
 
 def test_actor_preserves_the_function_identity() -> None:
     """The decorator is SUGAR: the handle preserves ``__name__``/
-    ``__doc__`` (attribute reads fall through) and is DIRECTLY callable
-    for unit tests (the body's own signature)."""
+    ``__doc__``/``__annotations__`` (attribute reads fall through) and is
+    DIRECTLY callable for unit tests (the body's own signature)."""
     app = WorkflowApp()
     decorate = app.actor()
     handle = decorate(_body)
     assert handle.name == "_body"
     assert handle.__name__ == "_body"  # type: ignore[attr-defined]  # Why: the fall-through is the pin (the callable-preserving decorator).
     assert "workflow actor handle" in handle.__doc__  # type: ignore[attr-defined]
+    assert handle.__annotations__ is _body.__annotations__
     # The direct call (the unit-test form) runs the body.
     report = asyncio_run(handle(None, Ingest(doc_id="d1")))
     assert isinstance(report, Report)
@@ -345,3 +346,48 @@ def test_cancel_carrier_annotations_resolve_for_runtime_reflection() -> None:
     )
     for door in doors:
         assert get_type_hints(door)["cancel_state"] == CancelCarrier | None, door
+
+
+def test_actor_and_loop_annotations_resolve_for_runtime_reflection() -> None:
+    """Public actor-handle and loop doors stay introspectable at runtime so
+    documentation and reflection tools can resolve their annotations via
+    ``typing.get_type_hints``."""
+    from typing import get_overloads, get_type_hints
+
+    from taskq.workflows import StepContext, WorkflowApp, loop
+    from taskq.workflows.api import WorkflowActor
+
+    fn_getter = WorkflowActor.fn.fget
+    assert fn_getter is not None
+
+    assert get_type_hints(WorkflowActor) == {}
+    init_hints = get_type_hints(WorkflowActor.__init__)
+    fn_hints = get_type_hints(fn_getter)
+    call_hints = get_type_hints(WorkflowActor.__call__)
+    actor_hints = get_type_hints(WorkflowApp.actor)
+    loop_hints = get_type_hints(loop)
+
+    assert "fn" in init_hints
+    assert "return" in fn_hints
+    assert StepContext in call_hints.values()
+    assert "return" in actor_hints
+    assert "body" in loop_hints
+
+    for door in (WorkflowApp.actor, loop):
+        overloads = get_overloads(door)
+        assert overloads
+        for overload in overloads:
+            assert "return" in get_type_hints(overload), overload
+
+
+def test_map_source_annotations_resolve_for_runtime_reflection() -> None:
+    """Mapping overloads stay resolvable for runtime documentation tools."""
+    from typing import get_overloads, get_type_hints
+
+    from taskq.workflows import map_source
+
+    assert "body" in get_type_hints(map_source)
+    overloads = get_overloads(map_source)
+    assert overloads
+    for overload in overloads:
+        assert "body" in get_type_hints(overload), overload

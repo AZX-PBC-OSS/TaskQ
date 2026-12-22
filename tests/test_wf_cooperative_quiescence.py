@@ -1274,7 +1274,7 @@ async def test_flow_failed_gated_and_failure_attribution_exclude_effects_and_esc
 
     # A parent joining this failed child reads the same causal failure, not a
     # post-terminal obligation that happened to fail later.
-    from taskq.workflows._childflow import (
+    from taskq.workflows.api._childflow import (
         _CHILD_FAILURE_READ_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the spawn handle's production failure-attribution statement is the boundary under test.
     )
 

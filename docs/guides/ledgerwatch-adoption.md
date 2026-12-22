@@ -358,11 +358,13 @@ asyncio.run(main())
    API, which is a performance choice, not a replacement for the ladder.
 5. **Use `ctx.substep` only for calls that cannot tolerate a re-run.**
    `ctx.substep` memoizes by node execution and name, not by attempt, so a
-   replayed body returns the recorded result instead of calling again. The
-   enrichment call is deliberately not memoized: its result is a pure function
-   of the transaction, so a re-run lands the same value. The claim and the
-   terminal write each take their own pool acquisition, so the body holds no
-   connection between them.
+   replayed body returns the recorded result instead of calling again. A replay
+   returns decoded ledger JSON (`object`), so validate with
+   `Model.model_validate(...)` when the body needs a model. The enrichment call
+   is deliberately not memoized: its result is a pure function of the
+   transaction, so a re-run lands the same value. The claim and the terminal
+   write each take their own pool acquisition, so the body holds no connection
+   between them.
 
 ## The full product
 

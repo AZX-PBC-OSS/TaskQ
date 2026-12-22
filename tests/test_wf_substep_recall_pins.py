@@ -97,6 +97,7 @@ async def test_same_attempt_substep_recall_after_failure_records_success_and_rep
             with contextlib.suppress(ValueError):
                 await ctx.substep("x", flaky)
         got = await ctx.substep("x", flaky)
+        assert isinstance(got, str)
         if ctx.attempt == 1:
             raise RuntimeError("downstream failure after inline recovery")
         return got
@@ -249,7 +250,9 @@ async def test_same_attempt_substep_recall_replays_within_same_attempt(
         with contextlib.suppress(ValueError):
             await ctx.substep("x", flaky)
         second = await ctx.substep("x", flaky)
+        assert isinstance(second, str)
         third = await ctx.substep("x", flaky)
+        assert isinstance(third, str)
         return [second, third]
 
     app = WorkflowApp()
@@ -292,6 +295,7 @@ async def test_same_attempt_substep_recall_in_map_child_replays_on_child_retry(
             with contextlib.suppress(ValueError):
                 await ctx.substep("fetch", flaky, item.n)
         got = await ctx.substep("fetch", flaky, item.n)
+        assert isinstance(got, str)
         if ctx.attempt == 1:
             raise RuntimeError(f"child {item.n} fails after inline recovery")
         return got
@@ -837,7 +841,9 @@ async def test_a_retired_substep_failure_is_logged_with_the_error_it_cleared(
     async def body(ctx: StepContext) -> str:
         with contextlib.suppress(ValueError):
             await ctx.substep("x", flaky)
-        return await ctx.substep("x", flaky)
+        got = await ctx.substep("x", flaky)
+        assert isinstance(got, str)
+        return got
 
     app = WorkflowApp()
 

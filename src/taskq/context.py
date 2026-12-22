@@ -150,6 +150,7 @@ def _normalize_abort_on(abort_on: object) -> tuple[type[BaseException], ...]:
 
 async def _for_each[T](
     items: Iterable[T],
+    # Callback result is awaited and discarded; T is preserved in ItemOutcomes[T].
     fn: Callable[[T], Awaitable[object]],
     *,
     check_cancelled: Callable[[], None],
@@ -564,6 +565,7 @@ class JobContext[P: BaseModel]:
         *,
         reason: str | None = None,
         alternatives: Sequence[str] | None = None,
+        # jsonb/BaseModel boundary: redacted detail normalized to bounded jsonb.
         data: Mapping[str, object] | BaseModel | None = None,
         correlation_key: str | None = None,
     ) -> DecisionReceipt:
@@ -622,6 +624,7 @@ class JobContext[P: BaseModel]:
     async def for_each[T](
         self,
         items: Iterable[T],
+        # Callback result is awaited and discarded; T is preserved in ItemOutcomes[T].
         fn: Callable[[T], Awaitable[object]],
         *,
         on_error: Literal["collect", "raise"] = "collect",
@@ -697,6 +700,7 @@ class JobContext[P: BaseModel]:
         step: int | None = None,
         percent: float | None = None,
         detail: str | None = None,
+        # jsonb boundary: arbitrary optional JSON data; the runtime requires a dict with str keys.
         data: dict[str, object] | None = None,
     ) -> None:
         """Report incremental progress for this job.

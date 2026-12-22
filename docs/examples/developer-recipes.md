@@ -549,7 +549,7 @@ asyncio.run(main())
 
 What to notice:
 
-- `step(...)` returns a `Promise[T]` inferred from a plain body's return annotation. Passing a promise as an argument to another `step` creates the dependency edge. An `@app.actor` handle currently erases `T` to `object`; see [Typing and build-time validation](../guides/workflows/building-flows.md#typing-and-build-time-validation).
+- `step(...)` returns a `Promise[T]` inferred from a plain body's return annotation. Passing a promise as an argument to another `step` creates the dependency edge. An `@app.actor` handle is a `WorkflowActor[P, R]` that preserves `R` through the wiring verbs; see [Typing and build-time validation](../guides/workflows/building-flows.md#typing-and-build-time-validation).
 - `map_source(docs, extract)` forks one child job per item. The derived join collects the results as `list[Extracted]`. With `on_failure="collect"`, successful items reach the reduce step and the failed items are recorded on the join row.
 - `review` holds on a typed `Approval`. `ctx.wait_signal()` returns the decision or `Expired`, and the `match` handles both. The timeout at the wait site sets the runtime deadline; `GateDecl.timeout_s` feeds compile-time checks and diagrams, so keep them equal.
 - `HitlClient.list(run=...)` returns one entry per pending hold. `resolve()` validates the payload against the gate's declared models, then resumes the node.

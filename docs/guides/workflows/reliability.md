@@ -50,6 +50,10 @@ calling node execution (its job row, plus the loop iteration when there is
 one) and to the name. The same name in two nodes, two map children, or two
 iterations is a different record.
 
+`ctx.substep` returns `object`: the first run returns `fn`'s result, while a
+replay returns the decoded ledger JSON. Validate with
+`Model.model_validate(...)` when the body needs a model.
+
 Within one execution, calling a succeeded name again returns the recorded
 result. Calling it again after a failure runs `fn` and records the new
 outcome; the previous error is replaced and logged. Calling a name that is

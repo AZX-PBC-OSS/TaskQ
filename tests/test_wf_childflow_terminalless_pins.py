@@ -72,9 +72,9 @@ from taskq.workflows import (
     sink,
     step,
 )
-from taskq.workflows._childflow import _SPAWN_NAME_DISPLAY_MAX, CtxSpawnOps
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
 from taskq.workflows._worker_execution import get_compiled_workflow
+from taskq.workflows.api._childflow import _SPAWN_NAME_DISPLAY_MAX, CtxSpawnOps
 from taskq.workflows.api._runner_ladder import is_deterministic_authoring_failure
 from tests._wf_fixtures import StubSpawnHost, expire_holds
 
@@ -106,7 +106,7 @@ def _register_terminalless_child(app: WorkflowApp, name: str) -> None:
     assert compiled.terminal is None, compiled.terminal
 
 
-def _spawn_refusal(host: Any, name: str | WorkflowSymbol[Any]) -> ChildWorkflowUnknownError:
+def _spawn_refusal(host: Any, name: str | WorkflowSymbol[object]) -> ChildWorkflowUnknownError:
     """Invoke the spawn on ``host`` and return the refusal it raised."""
     with pytest.raises(ChildWorkflowUnknownError) as exc_info:
         asyncio.run(CtxSpawnOps.spawn_flow(host, name, result=_LeafOut))

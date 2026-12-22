@@ -140,7 +140,9 @@ checker forces you to handle `Expired`, which is the fail-close path.
 
 The body re-executes from the top when the hold resumes. There is no
 determinism requirement, because side effects before the wait are recorded
-with `ctx.substep` and replay from the ledger.
+with `ctx.substep` and replay from the ledger. A substep replay returns the
+decoded ledger JSON (`object`), so validate with `Model.model_validate(...)`
+when the resumed body needs a model.
 
 Delivered holds form the node's answer queue. Each execution consumes answers
 in epoch order, so a retry or a resume replays the answers already delivered
@@ -376,7 +378,7 @@ await ctx.progress(75, "page 3/4", {"page": 3})
 | --- | --- |
 | `pct` | An int from 0 to 100, or `None`. |
 | `message` | Text, capped at 1024 characters. |
-| `data` | JSON-serialisable, capped at 8 KiB. |
+| `data` | A `dict[str, object]` of JSON values, capped at 8 KiB. |
 
 The call is best-effort by design. It updates an in-memory buffer
 latest-wins and arms a cadence flush (about 20 writes per second at the 50 ms

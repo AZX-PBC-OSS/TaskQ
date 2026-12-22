@@ -17,7 +17,7 @@ context at the claim seam (``_runner``).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -35,12 +35,12 @@ from taskq._decisions import record_decision as _record_decision
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.obs import get_logger
-from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._decision_events import PoolDecisionSink
 from taskq.workflows._machinery import machinery_region, machinery_statement
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
+from taskq.workflows.api._childflow import CtxSpawnOps
 from taskq.workflows.api._ctx_cancel import (
     BodyTaskCarrier,
     CancelCarrier,
@@ -186,6 +186,8 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     job_id: JobId
     node_key: str
     attempt: int
+    # Runtime-decoded input JSON; no declared input model. Narrow with
+    # Model.model_validate(ctx.input).
     input: object
     _pool: asyncpg.Pool
     _wsql: WorkflowSql
@@ -312,6 +314,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         *,
         reason: str | None = None,
         alternatives: Sequence[str] | None = None,
+        # jsonb/BaseModel boundary: redacted detail normalized to bounded jsonb.
         data: Mapping[str, object] | BaseModel | None = None,
         correlation_key: str | None = None,
     ) -> DecisionReceipt:
@@ -626,6 +629,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         self,
         pct: int | None = None,
         message: str | None = None,
+        # jsonb boundary: arbitrary optional JSON validated by progress_schema=; the runtime requires a dict.
         data: dict[str, object] | None = None,
     ) -> None:
         """Report the node's progress:
@@ -661,10 +665,20 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         # never reached around the gate.
         await emitter.emit(pct, message, data)
 
-    async def substep(self, name: str, fn: Any, *args: Any, idempotent: bool = True) -> Any:
+    async def substep(
+        self,
+        name: str,
+        fn: Callable[..., Awaitable[object]],
+        *args: object,
+        idempotent: bool = True,
+    ) -> object:
         """Run *fn* once per calling node execution, loop iteration, and name;
         replay returns the recorded result. Pre-wait side effects are
         substep-ledgered and replay cheaply.
+
+        The first run returns *fn*'s result; a replay returns the decoded
+        ledger JSON, so the return type is ``object``. Validate with
+        ``Model.model_validate(...)`` when a model is needed.
 
         The same name in two nodes, two map children, two maps, or two loop
         iterations is a different record. The same name twice in one execution

@@ -19,6 +19,8 @@ and generic mismatches on the inferred ``ItemOutcomes[T]`` and its
 
 from __future__ import annotations
 
+from typing import assert_type
+
 from pydantic import BaseModel
 
 from taskq import ItemOutcomes, JobContext, JobHandle, actor
@@ -93,6 +95,20 @@ async def testing_mirror_accepts_value_returning_async_callable(
 ) -> ItemOutcomes[int]:
     """Green face: the testing ``JobContext`` mirror accepts value-returning callables too."""
     return await ctx.for_each([1, 2], process_int_value)
+
+
+async def for_each_infers_item_outcomes_and_failed_tuple(
+    ctx: JobContext[Payload],
+    mirror_ctx: TestingJobContext[Payload],
+) -> None:
+    """Green face: ``assert_type`` pins the inferred ``ItemOutcomes[int]``
+    and its ``tuple[int, Exception]`` failed entries on both contexts."""
+    outcomes = await ctx.for_each([1, 2], process_int_value)
+    assert_type(outcomes, ItemOutcomes[int])
+    assert_type(outcomes.failed[0], tuple[int, Exception])
+    mirror_outcomes = await mirror_ctx.for_each([1, 2], process_int_value)
+    assert_type(mirror_outcomes, ItemOutcomes[int])
+    assert_type(mirror_outcomes.failed[0], tuple[int, Exception])
 
 
 async def abort_on_accepts_single_class_and_tuple_of_classes(

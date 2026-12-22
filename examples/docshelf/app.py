@@ -680,7 +680,7 @@ _EMPTY_BATCH = DeliveryBatch(delivery_id="docshelf-demo", docs=[])
 
 
 @SHELF_APP.workflow("docshelf_batch")
-def docshelf_batch() -> Promise[object]:
+def docshelf_batch() -> Promise[ShelfDigest]:
     ingested = step(
         feed_in,
         _EMPTY_BATCH,
@@ -742,7 +742,7 @@ def docshelf_batch() -> Promise[object]:
 
 
 @SHELF_APP.workflow("docshelf_sub_analysis")
-def docshelf_sub_analysis() -> Promise[object]:
+def docshelf_sub_analysis() -> Promise[SubAnalysisReport]:
     tasks = step(
         sub_tasks,
         SubAnalysisIn(parent_flow_id="", doc_id="", n_chunks=0),
@@ -759,7 +759,7 @@ def docshelf_sub_analysis() -> Promise[object]:
 
 
 @SHELF_APP.workflow("docshelf_reprocess")
-def docshelf_reprocess() -> Promise[object]:
+def docshelf_reprocess() -> Promise[IndexedDoc]:
     ref = step(
         unpack_ref,
         DocRef(doc_id="doc-demo", content="demo content"),
@@ -781,7 +781,7 @@ def docshelf_reprocess() -> Promise[object]:
 
 
 @SHELF_APP.workflow("docshelf_reindex")
-def docshelf_reindex() -> Promise[object]:
+def docshelf_reindex() -> Promise[ReindexReport]:
     pending = step(
         pending_docs,
         ReindexInput(from_seq=0),

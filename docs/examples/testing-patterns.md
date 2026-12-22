@@ -750,7 +750,7 @@ async def test_adder(pool: asyncpg.Pool, schema: str) -> None:
     assert await runner.result(claim.flow_id) == {"value": 42}
 ```
 
-`runner.result()` returns the decoded JSON document, so compare it as a mapping.
+`runner.result()` returns the decoded JSON document as `object | None`, so compare it as a mapping or validate a model with `Model.model_validate(...)`.
 
 ### Human approvals
 

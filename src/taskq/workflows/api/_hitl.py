@@ -1394,7 +1394,7 @@ async def sweep_due_timers(
 
 #: The join hold's signal-name prefix (the arm's query keys on it; the
 #: payload contract is the child's declared result model). one home: the
-#: join site (``workflows/_childflow.py``) imports it.
+#: join site (``workflows/api/_childflow.py``) imports it.
 CHILD_JOIN_SIGNAL_PREFIX = "__child__:"
 
 #: the child's terminal wake — one knock per delivered join hold, the
@@ -1456,7 +1456,7 @@ async def sweep_child_joins(
     its parent node resumed, and the transport knocks
     :data:`CHILD_TERMINAL_CHANNEL`. The wait site's resume reads the
     child's row and returns the typed member (the union's arms —
-    ``workflows/_childflow.py``).
+    ``workflows/api/_childflow.py``).
 
     The arm is idempotent (the delivery's ``status='held'`` CAS) and
     bounded (LIMIT); the terminal filter rides INSIDE the window, so a

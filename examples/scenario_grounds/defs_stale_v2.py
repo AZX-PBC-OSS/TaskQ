@@ -30,7 +30,7 @@ async def finish_step(ctx: StepContext, prep: str) -> FinishOutcome:
 
 
 @app.workflow("ground_stale")
-def ground_stale() -> Promise[object]:
+def ground_stale() -> Promise[FinishOutcome]:
     prep = step(prep_v2_step, key="prep_v2", actor="wf_stale", queue="grounds-stale")
     return build(step(finish_step, prep, key="finish", actor="wf_stale", queue="grounds-stale"))
 

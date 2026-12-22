@@ -38,7 +38,7 @@ async def render_scene(ctx: StepContext) -> SceneOutcome:
 
 
 @app.workflow("ground_reserved")
-def ground_reserved() -> Promise[object]:
+def ground_reserved() -> Promise[SceneOutcome]:
     return build(
         step(
             render_scene,

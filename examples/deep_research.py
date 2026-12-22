@@ -165,7 +165,7 @@ CONTINUE_GATE = GateDecl(
 
 
 @dr_app.workflow("deep_research")
-def deep_research() -> Promise[object]:
+def deep_research() -> Promise[ResearchState]:
     """The loop IS the terminal: the Done payload (the ResearchState)
     is the run's result — readable from the rows alone."""
     research = loop(

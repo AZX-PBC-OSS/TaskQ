@@ -198,7 +198,7 @@ CONTINUE_GATE = GateDecl(
 
 
 @dr_app.workflow("deep_research")
-def deep_research() -> Promise[Any]:
+def deep_research() -> Promise[ResearchState]:
     research = loop(
         "research",
         research_iteration,
@@ -211,10 +211,10 @@ def deep_research() -> Promise[Any]:
     return build(research)
 ```
 
-The declared `Promise[Any]` is the loop's current terminal boundary: `loop(...)`
-returns `Promise[Any]` until `Done[R]` inference lands, and the shipped
-`examples/deep_research.py` keeps its own `Promise[object]` annotation until
-`examples/` is swept to the narrower types.
+The builder declares `Promise[ResearchState]` because `loop(...)` infers `R`
+from the body's `Done[ResearchState] | Refine[ResearchState]` return
+annotation. The shipped `examples/deep_research.py` carries the same
+annotation.
 
 | Wall | Value | What it stops |
 | --- | --- | --- |

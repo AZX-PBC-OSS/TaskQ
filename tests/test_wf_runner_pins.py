@@ -90,7 +90,10 @@ async def _second_timer_pause(ctx: StepContext, previous: str) -> str:
 
 async def _prepare(ctx: StepContext, params: Ingest) -> Report:
     report = await ctx.substep("prepare.inner", _echo, {"ref": params.doc_id})
-    return Report(ref=report["ref"])
+    assert isinstance(report, dict)
+    ref = report["ref"]
+    assert isinstance(ref, str)
+    return Report(ref=ref)
 
 
 async def _double(ctx: StepContext, report: Report) -> dict[str, int]:
@@ -503,7 +506,9 @@ async def test_a_substep_checkout_timeout_reclaims_without_burning_the_ladder(
         if not armed["done"]:
             armed["done"] = True
             pool.expire_next_bounded_checkout()
-        return await ctx.substep("inner", returns_one)
+        got = await ctx.substep("inner", returns_one)
+        assert isinstance(got, int)
+        return got
 
     @app.workflow("substep_checkout_timeout_flow")
     def substep_checkout_timeout_flow() -> Promise[object]:
@@ -567,7 +572,9 @@ async def test_a_substep_statement_timeout_reclaims_without_burning_the_ladder(
         return 1
 
     async def run_substep(ctx: StepContext) -> int:
-        return await ctx.substep("inner", returns_one)
+        got = await ctx.substep("inner", returns_one)
+        assert isinstance(got, int)
+        return got
 
     @app.workflow("substep_statement_timeout_flow")
     def substep_statement_timeout_flow() -> Promise[object]:
@@ -667,9 +674,11 @@ async def test_an_author_exception_wrapping_a_substep_checkout_timeout_is_a_body
     async def wrap_substep_timeout(ctx: StepContext) -> int:
         pool.expire_next_bounded_checkout()
         try:
-            return await ctx.substep("inner", returns_one)
+            got = await ctx.substep("inner", returns_one)
         except TimeoutError as exc:
             raise AuthorRefusalError("author decided this substep timeout is fatal") from exc
+        assert isinstance(got, int)
+        return got
 
     @app.workflow("wrapped_substep_checkout_timeout_flow")
     def wrapped_substep_checkout_timeout_flow() -> Promise[object]:
@@ -724,7 +733,9 @@ async def test_a_messageless_substep_checkout_timeout_persists_the_expired_opera
         if not armed["done"]:
             armed["done"] = True
             pool.expire_next_bounded_checkout(message=None)
-        return await ctx.substep("inner", returns_one)
+        got = await ctx.substep("inner", returns_one)
+        assert isinstance(got, int)
+        return got
 
     @app.workflow("messageless_substep_checkout_timeout_flow")
     def messageless_substep_checkout_timeout_flow() -> Promise[object]:
@@ -1017,7 +1028,9 @@ async def test_an_idle_drive_backs_off_instead_of_polling_at_fifty_hertz(
 
     @app.workflow("idle_poll_flow")
     def idle_poll_flow() -> Promise[object]:
-        return build(step(_echo, {"value": 1}, key="only"))
+        return build(
+            step(_echo, {"value": 1}, key="only")  # pyright: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
+        )
 
     compiled = app.get("idle_poll_flow")
     flow_id = (await FlowRunner(compiled, wf_pool, wf_schema).create_flow()).flow_id
@@ -1060,7 +1073,9 @@ async def test_an_idle_drive_still_sees_a_finishing_run_promptly(
 
     @app.workflow("idle_wait_flow")
     def idle_wait_flow() -> Promise[object]:
-        return build(step(_echo, {"value": 1}, key="only"))
+        return build(
+            step(_echo, {"value": 1}, key="only")  # pyright: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
+        )
 
     compiled = app.get("idle_wait_flow")
     fleet = FlowRunner(compiled, wf_pool, wf_schema)

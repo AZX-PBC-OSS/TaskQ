@@ -359,9 +359,13 @@ async def recon_body(ctx: StepContext, deps: LedgerWatchDeps) -> ReconReport:
     the resume re-executes this body from the top (the armed schedule
     replays from the step ledger — cheap, exactly-once)."""
     _ = ctx
-    scheduled_at = datetime.fromisoformat(
-        await ctx.substep("arm-recon-timer", _arm_timer, ctx, deps)
-    )
+    raw_deadline = await ctx.substep("arm-recon-timer", _arm_timer, ctx, deps)
+    if not isinstance(raw_deadline, str):
+        raise TypeError(
+            "the recon timer substep must return an ISO-format deadline string, "
+            f"got {type(raw_deadline).__name__}"
+        )
+    scheduled_at = datetime.fromisoformat(raw_deadline)
     _ = await ctx.wait_signal(
         (ReconTick,),
         timeout_s=deps.settings.recon_delay_s,
@@ -386,7 +390,7 @@ async def recon_body(ctx: StepContext, deps: LedgerWatchDeps) -> ReconReport:
 
 def _wire_ledger_watch(app: WorkflowApp) -> None:
     @app.workflow("ledger_watch")
-    def ledger_watch() -> Promise[object]:
+    def ledger_watch() -> Promise[CompletionReport]:
         # one actor, one queue. the ingest step carries the enrich cohort (the
         # map's children inherit the source's actor); the branch, the arms and
         # the report ride the cpu cohort.
@@ -413,7 +417,7 @@ def _wire_ledger_watch(app: WorkflowApp) -> None:
 
 def _wire_txn_review(app: WorkflowApp) -> None:
     @app.workflow("txn_review")
-    def txn_review() -> Promise[object]:
+    def txn_review() -> Promise[ReviewVerdict]:
         return build(
             step(
                 review_body,
@@ -427,7 +431,7 @@ def _wire_txn_review(app: WorkflowApp) -> None:
 
 def _wire_reconciliation(app: WorkflowApp) -> None:
     @app.workflow("reconciliation")
-    def reconciliation() -> Promise[object]:
+    def reconciliation() -> Promise[ReconReport]:
         return build(
             step(
                 recon_body,

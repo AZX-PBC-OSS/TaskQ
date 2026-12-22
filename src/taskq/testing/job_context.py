@@ -179,6 +179,7 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
         step: int | None = None,
         percent: float | None = None,
         detail: str | None = None,
+        # jsonb boundary: arbitrary optional JSON data; the runtime requires a dict with str keys.
         data: dict[str, object] | None = None,
     ) -> None:
         """Record a progress report on the context (see

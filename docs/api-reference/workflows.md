@@ -44,7 +44,7 @@ async def summarize(ctx: StepContext, reports: list[Report]) -> dict[str, int]:
 
 
 @app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[dict[str, int]]:
     fetched = step(fetch, Ingest(doc_id="d1"), queue="cpu")
     both = gather([fetched])
     return build(step(summarize, both, queue="cpu"))
@@ -55,11 +55,9 @@ compiled.validate()
 print(compiled.mermaid())
 ```
 
-The builder returns `Promise[object]` because both wired bodies are
-`@app.actor` handles: `WorkflowActor.__call__` currently returns `object`, so
-the handle erases `Report` and `dict[str, int]` at the wiring. Inferring the
-actor handle's parameters and return is planned work; once it lands, the
-same flow declares `Promise[dict[str, int]]`.
+The builder returns `Promise[dict[str, int]]`: both wired bodies are
+`@app.actor` handles, and each `WorkflowActor[P, R]` handle carries its
+declared return type through `step`, `gather`, and `build`.
 
 `Promise[T]` is the wiring. A promise consumed downstream becomes an edge, and a
 call with several promise arguments is the fan-in join whose user body is that
@@ -107,9 +105,16 @@ below on each symbol.
 
 `step()` is the only verb that names a node, and most policy lives on its
 arguments. `gather`, `map_source`, `route`, `sink`, `build`, and `loop` cover
-the remaining graph shapes. The [Building flows
-guide](../guides/workflows/building-flows.md) walks through the arguments,
-joins, fan-out, fan-in bounds, skipping, early exit, and route contracts.
+the remaining graph shapes. `gather([p])` keeps the element type: a list of
+`Promise[Report]` becomes `Promise[list[Report]]`, and mixed inputs keep
+their union when the list is annotated, so
+`mixed: list[Promise[Report | Config]]` gathers to
+`Promise[list[Report | Config]]` and an explicit `list[Promise[object]]`
+upcast gathers to `Promise[list[object]]`; an unannotated mixed list is not
+promised across type checkers. The
+[Building flows guide](../guides/workflows/building-flows.md) walks through the
+arguments, joins, fan-out, fan-in bounds, skipping, early exit, and route
+contracts.
 
 ### The workflow declaration {#the-workflow-declaration}
 
@@ -123,11 +128,37 @@ and the run-level terminal hook.
 
 ### `@app.actor` {#appactor}
 
-`@app.actor` registers a workflow body and projects into the same actor registry
-and config-sync surface as `taskq.actor`. Its placement, retry, and capacity
-terms seed the actor's cohort and are overridden by explicit step arguments.
-See [Building flows](../guides/workflows/building-flows.md) and [Capacity
+`@app.actor` wraps a body in a reusable `WorkflowActor[P, R]` handle carrying
+retry, capacity, and row-default terms. Wiring that handle with `step()` seeds
+those terms onto the node, and explicit step arguments override them. The
+handle's `queue` is recorded in the app's known-queue universe for validation.
+Placement (`actor=`/`queue=`) stays the step's decision: the handle's `name`
+and `queue` are not inherited. Boot projection compiles the workflows and
+projects `ActorConfig` rows from the compiled effective placement and folded
+capacity terms.
+An `@app.actor` body is a `WorkflowActor[P, R]` handle, with `P` inferred from
+the parameters after `ctx` and `R` from the body's return annotation; `step`,
+`map_source`, `route`, and `build` preserve `R`. A direct call
+`await handle(ctx, ...)` returns `R` with positional arguments erased to
+`object`; keyword arguments are rejected. The handle type is exported from
+`taskq.workflows.api`; a strict external annotation that does not name the
+parameters uses `WorkflowActor[..., object]`. See [Building
+flows](../guides/workflows/building-flows.md) and [Capacity
 declarations](../guides/workflows/operations.md).
+
+::: taskq.workflows.api.WorkflowActor
+    options:
+      show_source: false
+      heading_level: 4
+      show_root_heading: true
+      show_root_full_path: false
+      show_root_toc_entry: false
+      filters:
+        - "!^_[^_]"
+        - "!^__slots__$"
+        - "!^__post_init__$"
+        - "!^__repr__$"
+        - "!^__cause__$"
 
 ### `validate()`: the checker-independent validator {#validate-the-checker-independent-validator}
 
@@ -196,9 +227,12 @@ golden-testable. The node and edge formats are documented on
 ### The loop (`loop`, `Done`, `Refine`) {#the-loop-loop-done-refine}
 
 `loop()` runs fresh jobs per iteration, stops on `Done`, and threads
-`Refine(feedback)` into the next iteration. The carry contract, iteration
-bounds, escalation policy, and wait-shape rules are documented on `loop` and in
-the [Building flows guide](../guides/workflows/building-flows.md).
+`Refine(feedback)` into the next iteration. It infers `Promise[R]` from a
+callable or `@app.actor` body returning `Done[R] | Refine[Any]`; a
+`Refine`-only, unresolved, or otherwise unshaped body stays accepted on the
+permissive `Promise[Any]` fallback. The carry contract, iteration bounds,
+escalation policy, and wait-shape rules are documented on `loop` and in the
+[Building flows guide](../guides/workflows/building-flows.md).
 
 ## Execution & Context {#execution-context}
 
@@ -248,10 +282,14 @@ cancellation carriers, dependency rotation, and the read-side progress surface.
 ### The runner (create, drive, result) {#the-runner-create-drive-result}
 
 `FlowRunner(compiled, pool, schema)` is the reference worker, while `run(...)`
-is the packaged one-call path that creates, drives, and reads a run. The
-[Running workflows in production guide](../guides/workflows/operations.md) and
-the [Reliability guide](../guides/workflows/reliability.md) cover worker
-capability, orchestration-only drives, run keys, and failure recovery.
+is the packaged one-call path that creates, drives, and reads a run.
+`WorkflowRunResult.result` and `FlowRunner.result(...)` are typed
+`object | None`: the result is decoded JSONB, models decode to dicts rather
+than rehydrated instances, and callers validate with
+`Model.model_validate(...)`. The [Running workflows in production
+guide](../guides/workflows/operations.md) and the [Reliability
+guide](../guides/workflows/reliability.md) cover worker capability,
+orchestration-only drives, run keys, and failure recovery.
 
 ### The read-side progress surface (`run_display`, `read_map_aggregate`) {#the-read-side-progress-surface-run_display-read_map_aggregate}
 
@@ -262,9 +300,12 @@ state and stream channels, display rendering, and aggregate reads.
 ### The body's cancellation surface (`StepContext`) {#the-bodys-cancellation-surface-stepcontext}
 
 `StepContext` composes the cancellation mixin. The members render on
-`StepContext` above; the [Cancellation guide](../guides/cancellation.md) and
-the [Human approvals and timers guide](../guides/workflows/hitl-and-timers.md)
-cover the origin dispositions, resume contracts, and observation latency.
+`StepContext` above; `input` is typed `object` and `substep(...)` returns
+`object`, so validate the run input with `Model.model_validate(ctx.input)` and
+a replayed substep value with `Model.model_validate(...)` when a model is
+needed. The [Cancellation guide](../guides/cancellation.md) and the [Human
+approvals and timers guide](../guides/workflows/hitl-and-timers.md) cover the
+origin dispositions, resume contracts, and observation latency.
 
 ### The dependency binding (`deps=` / `deps_factory=`) {#the-dependency-binding-deps-deps_factory}
 

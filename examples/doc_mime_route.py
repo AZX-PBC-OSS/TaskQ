@@ -211,7 +211,7 @@ mime_app = WorkflowApp()
 
 
 @mime_app.workflow("doc_mime_route")
-def doc_mime_route() -> Promise[object]:
+def doc_mime_route() -> Promise[IndexReport]:
     """The document sync pipeline, spelled by dataflow: the source → the
     mime-type route (the per-arm placement) → the CHUNK BARRIER (the
     fan-in) → the enrich."""

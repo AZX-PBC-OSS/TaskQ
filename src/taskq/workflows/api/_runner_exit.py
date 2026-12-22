@@ -422,7 +422,7 @@ async def cancel_cascade(
     orphan window). Each run's cancel is atomic in its own tx
     (eventually-consistent per child, idempotent by the terminal
     refusal); the walk is bounded by the run tree's own size."""
-    from taskq.workflows._childflow import CHILD_FLOWS_OF_RUN_SQL_TEMPLATE
+    from taskq.workflows.api._childflow import CHILD_FLOWS_OF_RUN_SQL_TEMPLATE
 
     frontier: list[JobId] = [flow_id]
     seen: set[str] = set()

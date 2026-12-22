@@ -54,7 +54,7 @@ from taskq.workflows import (
     loop,
     step,
 )
-from taskq.workflows._childflow import CtxSpawnOps
+from taskq.workflows.api._childflow import CtxSpawnOps
 from taskq.workflows.api._runner_ladder import is_deterministic_authoring_failure
 from tests._wf_fixtures import StubSpawnHost
 

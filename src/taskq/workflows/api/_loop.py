@@ -49,12 +49,26 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Final, Literal
+from typing import (
+    Any,
+    Concatenate,
+    Final,
+    Generic,
+    Literal,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from pydantic import BaseModel
 
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
 from taskq.workflows._types import ConsumerBinding, _consumer_binding_doc, duration_seconds
+
+# Public annotation names live at module scope so typing.get_type_hints
+# resolves loop's implementation and overload signatures at runtime.
+from taskq.workflows.api._app import WorkflowActor
+from taskq.workflows.api._ctx import StepContext
 from taskq.workflows.api._graph import (
     BodyFn,
     GateDecl,
@@ -62,6 +76,7 @@ from taskq.workflows.api._graph import (
     WorkflowBuildError,
     active_graph,
     alias_visit_key,
+    is_workflow_actor,
     resolve_type_alias,
     union_types,
 )
@@ -95,14 +110,17 @@ ExhaustionPolicy = Literal["escalate", "fail"]
 ESCALATION_STEP_KEY: Final[str] = WF_LOOP_ESCALATION_STEP_KEY
 
 
-class Done[T]:
+_DoneResult = TypeVar("_DoneResult", covariant=True)
+
+
+class Done(Generic[_DoneResult]):  # noqa: UP046  # Why: explicit covariance lets loop infer branch-specific Done payload unions on both pinned checkers; PEP 695 variance markers are stub-only.
     """The typed EXIT: the body's ``Done(payload)`` stops the loop; the
     payload is the loop node's result."""
 
     __slots__ = ("payload",)
 
-    def __init__(self, payload: T) -> None:
-        self.payload = payload
+    def __init__(self, payload: _DoneResult) -> None:
+        self.payload: Final[_DoneResult] = payload
 
 
 class Refine[T]:
@@ -306,6 +324,58 @@ def _loop_result_type(body: BodyFn) -> object:
         return object
 
 
+# A Refine-only body also satisfies the Done[R] overloads' ``Refine[Any]``
+# arm while leaving R unsolved, so it is claimed here first: no Done payload
+# is declared, and the honest result type is Any.
+@overload
+def loop(
+    name: str,
+    body: WorkflowActor[..., Refine[Any]] | Callable[..., Awaitable[Refine[Any]]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[Any]: ...
+
+
+@overload
+def loop[**P, R](
+    name: str,
+    body: WorkflowActor[P, Done[R] | Refine[Any]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[R]: ...
+
+
+@overload
+def loop[R](
+    name: str,
+    body: Callable[Concatenate[StepContext, ...], Awaitable[Done[R] | Refine[Any]]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[R]: ...
+
+
+@overload
 def loop(
     name: str,
     body: BodyFn,
@@ -318,13 +388,29 @@ def loop(
     on_exhausted: ExhaustionPolicy = "escalate",
     escalates_to: BodyFn | None = None,
     gates: tuple[GateDecl, ...] = (),
+) -> Promise[Any]: ...
+
+
+def loop(
+    name: str,
+    body: BodyFn | WorkflowActor[..., object],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
 ) -> Promise[Any]:
     """Wire a loop node: fresh jobs per iteration, the carry advanced exactly
     once per iteration (in the atomic advance and cap statement), and the
-    control union consumed with the residual machinery. The returned
-    ``Promise[Any]`` is the loop's terminal boundary today, not the workflow
-    builder's type; the planned ``Done[R]`` inference will let a typed
-    body's loop keep its payload type.
+    control union consumed with the residual machinery. The returned promise
+    preserves the payload type of a ``Done[R]`` body as ``Promise[R]``,
+    whether that body is a plain callable or an ``@app.actor`` handle. A
+    ``Refine``-only, unresolved, or otherwise unshaped body still wires clean
+    through the permissive ``Promise[Any]`` fallback.
 
     *body* receives ``(ctx, carry)`` and returns ``Done(payload)`` or
     ``Refine(feedback)``. A body whose union has an unconsumed member fails the
@@ -397,12 +483,11 @@ def loop(
     a zombie driver's stale advance or exhaust is refused and a healthy loop is
     never killed."""
     from taskq.workflows._policy import declared_retry_kind
-    from taskq.workflows.api._app import WorkflowActor  # the cycle-break
     from taskq.workflows.api._graph import NodeDecl
 
     # Loop-row retry terms belong to the loop driver, but a wired actor handle
     # still crosses this declaration door and must carry a finite kind.
-    if isinstance(body, WorkflowActor):
+    if is_workflow_actor(body):
         declared_retry_kind(body.retry_kind, what="loop body actor retry_kind")
 
     # the loop's derived keys (``<key>.iter<i>``) own the dot.
@@ -442,4 +527,4 @@ def loop(
         result_type=_loop_result_type(body),
     )
     graph.add(node)
-    return Promise(name, object, graph)
+    return cast("Promise[Any]", Promise(name, object, graph))

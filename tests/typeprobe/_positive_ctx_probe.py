@@ -1,7 +1,7 @@
-"""positive type probe — the typed context (the §7b hygiene round's
-complement to the MUST_ERROR corpus): a workflow body declaring
-``ctx: StepContext`` and reading the documented surface must pyright
-clean — zero errors, both faces (``_gate.py`` runs this file under this
+"""Positive type probe for the typed context: the complement to the
+MUST_ERROR corpus. A workflow body declaring ``ctx: StepContext`` and
+reading the documented surface must pass both pinned checkers clean, with
+zero errors from Pyright or ty (``_gate.py`` checks this file under this
 directory's strict pyrightconfig alongside the negative corpus; this probe
 asserts the green door the docs promise).
 
@@ -44,7 +44,9 @@ async def documented_body(ctx: StepContext, params: Params) -> Outcome:
     async def side_effect(_carried: object) -> int:
         return 1
 
-    n: int = await ctx.substep("the-step", side_effect, carried)
+    raw_n = await ctx.substep("the-step", side_effect, carried)
+    assert isinstance(raw_n, int), "the documented substep result is an int"
+    n: int = raw_n
     await ctx.progress(50, "half", {"page": 1})
     approval = await ctx.wait_signal((Approval,), timeout_s=30.0, tool="review")
     _ = n, approval

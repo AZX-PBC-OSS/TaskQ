@@ -117,15 +117,6 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
     ``RouterNotTotal``: a body that raises or chains the public class is not
     an engine refusal and keeps its own retry budget and recorded class."""
     from taskq.exceptions import ReservedTimerNamespaceError
-    from taskq.workflows._childflow import (
-        ChildFlowLostError,
-        ChildResultContractError,
-        ChildWorkflowNoTerminalError,
-        SpawnDepthExceededError,
-        SpawnKeyReservedError,
-        SpawnResultModelError,
-        SpawnTargetNotAWorkflowError,
-    )
     from taskq.workflows._emit import (
         EmitCapacityCorruptionError,
         EmitReservationExceededError,
@@ -134,6 +125,15 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
     )
     from taskq.workflows._progress import ProgressRefusedError
     from taskq.workflows._types import MapIndexSchemaError
+    from taskq.workflows.api._childflow import (
+        ChildFlowLostError,
+        ChildResultContractError,
+        ChildWorkflowNoTerminalError,
+        SpawnDepthExceededError,
+        SpawnKeyReservedError,
+        SpawnResultModelError,
+        SpawnTargetNotAWorkflowError,
+    )
     from taskq.workflows.api._runner_errors import (
         ChainBarrierConservationError,
         ClaimEpochMissingError,

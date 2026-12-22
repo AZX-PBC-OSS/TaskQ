@@ -368,9 +368,7 @@ async def test_8_the_actor_wrapped_bodies_stamp_their_own_code(
         return _Decision(ok=False)
 
     @app.workflow("-8-inner-stamp")
-    def build_wf() -> (
-        Promise[object]
-    ):  # the handle's call face erases R (the actor wrapper's __call__ returns object) — the stamps are the pin's subject, not the generic
+    def build_wf() -> Promise[_Decision]:
         a = step(alpha_body, _Ingest(doc_id="1"))
         p = step(beta_body, _Ingest(doc_id="2"))
         sink(a)

@@ -1,22 +1,22 @@
-"""The API gather probes:
-F1-2) — the honest shapes:
+"""The API gather probes: the honest shapes.
 
-* F1-1: the HETEROGENEOUS gather's truth — the elements unify to the
-  UNION (`Promise[list[Report | Config]]` — sound, the element type
-  preserved as the union); the doc's "degrades to Promise[list[object]]"
-  claim was FALSE in both directions (the union is what infers, and a
-  `list[object]` consumer never reds through the wiring's codec walk —
-  the coerce boundary re-validates). The GREEN probe pins the union
-  shape; the DOC carries the corrected claim.
-* F1-2: the residual slot's door — a REAL promise in the residual slot
-  is the checker's MUST_ERROR (the residual wants produces-nothing;
+* The heterogeneous gather keeps the union element type when the list is
+  annotated at the call site (`Promise[list[Report | Config]]`, sound:
+  the element type preserved as the union); an unannotated mixed list
+  literal is not promised across type checkers, so the green probe pins
+  the union shape through the annotated form.
+* The explicit upcast (`list[Promise[object]]`) is the documented form
+  for a consumer that wants the object-typed list; the upcast is the
+  caller's, at the list.
+* The residual slot's door: a REAL promise in the residual slot is the
+  checker's MUST_ERROR (the residual wants produces-nothing;
   ``Exit[DoneT] <= Never`` is false). The exited promise's accounting is
-  ``sink(p)`` — the docstring's truth (the runner_exit module's).
+  ``sink(p)``, the docstring's truth (the runner_exit module's).
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, assert_type
 
 from pydantic import BaseModel
 
@@ -43,24 +43,27 @@ async def config_body(ctx: Any) -> Config:
     return Config(name="c")
 
 
-# ── F1-1: the heterogeneous gather — the union is the shape (green) ─────
+# ── the heterogeneous gather: the union via the annotated list (green) ───
 
 
 async def probe_heterogeneous_gather_infers_the_union() -> None:
-    """The heterogeneous list infers the UNION element type (sound — the
-    element type preserved as the union; the doc's 'degrades to
-    Promise[list[object]]' claim is cut)."""
+    """The heterogeneous list keeps the UNION element type when the list is
+    annotated at the call site (the element type preserved as the union;
+    an unannotated mixed list literal is not promised across type
+    checkers)."""
     app = WorkflowApp()
 
     @app.workflow("probe_hetero_union")
     def probe_hetero_union() -> Promise[object]:
         p_report = step(report_body, Ingest(doc_id="d"), key="r")
         p_config = step(config_body, key="c")
-        joined = gather([p_report, p_config])  # Promise[list[Report | Config]] — the union infers
+        mixed: list[Promise[Report | Config]] = [p_report, p_config]
+        joined = gather(mixed)
+        assert_type(joined, Promise[list[Report | Config]])
         return build(joined)
 
 
-# ── F1-1: the explicit upcast — the documented form (green) ─────────────
+# ── the explicit upcast: the documented form (green) ─────────────────────
 
 
 async def probe_heterogeneous_gather_explicit_upcast() -> None:
@@ -74,10 +77,11 @@ async def probe_heterogeneous_gather_explicit_upcast() -> None:
         p_config = step(config_body, key="c")
         mixed: list[Promise[object]] = [p_report, p_config]
         joined = gather(mixed)
+        assert_type(joined, Promise[list[object]])
         return build(joined)
 
 
-# ── F1-2: the residual slot never takes a real promise (red) ────────────
+# ── the residual slot never takes a real promise (red) ──────────────────
 
 
 async def probe_residual_takes_real_promise() -> None:
