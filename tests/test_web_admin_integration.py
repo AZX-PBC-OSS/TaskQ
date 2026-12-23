@@ -422,6 +422,22 @@ async def test_schedules_page_no_cron_table(pool: asyncpg.Pool, conn: asyncpg.Co
     assert "cron scheduling not installed" in resp.text
 
 
+# ── Schedules page returns 200 when overlap_policy missing ────────
+
+
+@pytest.mark.asyncio
+async def test_schedules_page_no_overlap_column(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """Schedules page returns 200 with notice on a pre-01.00.59 schema."""
+    await conn.execute(f'ALTER TABLE "{_SCHEMA_LABEL}".cron_schedules DROP COLUMN overlap_policy')
+
+    resp = await _get(_make_app(pool), "/admin/schedules")
+
+    assert resp.status_code == 200
+    assert "cron scheduling not installed" in resp.text
+
+
 # ── Schedules page renders cron_schedules columns ─────────────────
 
 

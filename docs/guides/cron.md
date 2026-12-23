@@ -174,8 +174,12 @@ An `overlap="skip"` schedule never pre-schedules the repeated-hour twin in
 the same tick (mirroring a `singleton` actor): when unblocked it enqueues
 only the first occurrence, and the later occurrence is evaluated on its own
 due tick — suppressed if the first job is still active, fired normally once
-it is terminal. A preflight-blocked fire reserves no twin. The deferral is
-logged as `cron-dst-overlap-second-deferred` with `reason="overlap_skip"`.
+it is terminal. A preflight-blocked fire reserves no twin. A singleton actor's
+deferral is logged as `singleton-dst-overlap-second-deferred` (that check runs
+before the overlap branch in `_plan_fire`), while a non-singleton
+`overlap="skip"` schedule logs `cron-dst-overlap-second-deferred` with
+`reason="overlap_skip"`; both paths defer the repeated-hour twin to its own
+due tick.
 
 ### Changing the mode, convergence, and drift
 
@@ -216,8 +220,11 @@ transient.
 
 ### Operator signals
 
-An overlap suppression is observable only after the tick's transaction
-commits: a rolled-back tick emits neither signal.
+The `cron-overlap-suppressed` log event and the per-actor counter are emitted
+only after the tick's transaction commits (`_emit_on_commit`); a rolled-back
+tick emits neither. The planning `cron fire` span is emitted before commit and
+records the attempt, including its `blocking_job_id` and skipped-slot
+attributes, even when the transaction rolls back.
 
 - **Log:** INFO event `cron-overlap-suppressed` with `kind="cron_fire"`,
   `actor`, `schedule_id`, `worker_id`, `blocking_job_id` (the oldest active

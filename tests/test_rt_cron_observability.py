@@ -1568,15 +1568,23 @@ class TestOverlapSuppressionObservability:
         assert counter_calls == [_ACTOR]
         assert backpressure_calls == [], "an overlap skip is not backpressure"
 
+    @pytest.mark.parametrize(
+        "reuse_planned_next_fire",
+        [False, True],
+        ids=["different-next-fire", "same-next-fire-different-definition"],
+    )
     async def test_concurrent_timing_edit_is_preserved_and_logged(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         monkeypatch: pytest.MonkeyPatch,
+        reuse_planned_next_fire: bool,
     ) -> None:
         """A concurrent timing edit committed between the due read and the
         suppression UPDATE survives (phase guard preserves it), and the log
-        carries the committed next_fire_at with next_fire_at_preserved."""
+        carries the committed next_fire_at with next_fire_at_preserved.
+        The same-timestamp arm changes the definition while reusing the
+        planned next_fire_at, so value equality alone would not detect it."""
         schema = module_pg_schema.schema_name
         settings = cron_settings(schema)
         await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
@@ -1600,30 +1608,27 @@ class TestOverlapSuppressionObservability:
         try:
             new_expr = "15 * * * *"
             new_next = await server_now(other) + timedelta(hours=2)
-            edited = False
+            edited_next_fires: list[datetime] = []
 
-            async def _edit_timing() -> None:
-                nonlocal edited
-                if edited:
-                    return
-                edited = True
-                await other.execute(
-                    f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
-                    "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
-                    new_expr,
-                    new_next,
-                    schedule_id,
-                )
-
-            class _EditOnPreflightConn:
+            class _EditOnSuppressionUpdateConn:
                 def __init__(self, conn: asyncpg.Connection) -> None:
                     self._conn = conn
 
                 async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
-                    result = await self._conn.fetch(sql, *args)
-                    if "JOIN LATERAL" in sql and "blocking_job_id" in sql:
-                        await _edit_timing()
-                    return result
+                    if "SET next_fire_at = CASE" in sql:
+                        planned_next_fires = args[1]
+                        assert isinstance(planned_next_fires, list)
+                        assert len(planned_next_fires) == 1
+                        edited_next = planned_next_fires[0] if reuse_planned_next_fire else new_next
+                        edited_next_fires.append(edited_next)
+                        await other.execute(
+                            f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                            "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
+                            new_expr,
+                            edited_next,
+                            schedule_id,
+                        )
+                    return await self._conn.fetch(sql, *args)
 
                 def __getattr__(self, name: str) -> object:
                     return getattr(self._conn, name)
@@ -1631,7 +1636,7 @@ class TestOverlapSuppressionObservability:
             with structlog.testing.capture_logs() as captured:
                 async with clean_pg_conn.transaction():
                     fired = await tick_cron(
-                        _EditOnPreflightConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        _EditOnSuppressionUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
                         settings,
                         make_backend(settings),
                         schema,
@@ -1639,29 +1644,36 @@ class TestOverlapSuppressionObservability:
                     )
 
             assert fired == 0
-            assert edited is True, "fixture: the concurrent edit must land before the UPDATE"
             row = await schedule_row(clean_pg_conn, schema, schedule_id)
             assert row["cron_expr"] == new_expr
-            assert row["next_fire_at"] == new_next, (
-                "the suppression UPDATE must preserve a concurrent timing edit"
+            assert edited_next_fires == [row["next_fire_at"]], (
+                "the concurrent edit must land before the suppression UPDATE and survive it"
             )
             event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
             assert event["next_fire_at_preserved"] is True
-            assert datetime.fromisoformat(str(event["next_fire_at"])) == new_next
+            assert datetime.fromisoformat(str(event["next_fire_at"])) == edited_next_fires[0]
             assert counter_calls == [_ACTOR]
         finally:
             await other.close()
 
+    @pytest.mark.parametrize(
+        "reuse_planned_next_fire",
+        [False, True],
+        ids=["different-next-fire", "same-next-fire-different-definition"],
+    )
     async def test_preserved_timing_edit_does_not_count_slots_as_dropped(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         monkeypatch: pytest.MonkeyPatch,
+        reuse_planned_next_fire: bool,
     ) -> None:
         """A phase-guard miss leaves the owed slots due, so their planned
         catch-up count must not reach the dropped-slot counter or warning
         stream. The gauge still reports that current depth, and the overlap
-        event carries it alongside the preserved timestamp."""
+        event carries it alongside the preserved timestamp. The same-timestamp
+        arm reuses the planned next_fire_at while changing the definition, so
+        the phase guard must detect it on definition identity, not value."""
         schema = module_pg_schema.schema_name
         settings = cron_settings(schema, TASKQ_CRON_CATCH_UP_WINDOW="300")
         await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
@@ -1706,22 +1718,27 @@ class TestOverlapSuppressionObservability:
         try:
             new_expr = "15 * * * *"
             new_next = await server_now(other) + timedelta(hours=2)
+            edited_next_fires: list[datetime] = []
 
-            class _EditOnPreflightConn:
+            class _EditOnSuppressionUpdateConn:
                 def __init__(self, conn: asyncpg.Connection) -> None:
                     self._conn = conn
 
                 async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
-                    result = await self._conn.fetch(sql, *args)
-                    if "JOIN LATERAL" in sql and "blocking_job_id" in sql:
+                    if "SET next_fire_at = CASE" in sql:
+                        planned_next_fires = args[1]
+                        assert isinstance(planned_next_fires, list)
+                        assert len(planned_next_fires) == 1
+                        edited_next = planned_next_fires[0] if reuse_planned_next_fire else new_next
+                        edited_next_fires.append(edited_next)
                         await other.execute(
                             f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
                             "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
                             new_expr,
-                            new_next,
+                            edited_next,
                             schedule_id,
                         )
-                    return result
+                    return await self._conn.fetch(sql, *args)
 
                 def __getattr__(self, name: str) -> object:
                     return getattr(self._conn, name)
@@ -1729,7 +1746,7 @@ class TestOverlapSuppressionObservability:
             with structlog.testing.capture_logs() as captured:
                 async with clean_pg_conn.transaction():
                     fired = await tick_cron(
-                        _EditOnPreflightConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        _EditOnSuppressionUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
                         settings,
                         make_backend(settings),
                         schema,
@@ -1738,9 +1755,11 @@ class TestOverlapSuppressionObservability:
 
             assert fired == 1, "the healthy sibling fires beside the preserved suppression"
             row = await schedule_row(clean_pg_conn, schema, schedule_id)
-            assert row["next_fire_at"] == new_next
+            assert row["cron_expr"] == new_expr
+            assert edited_next_fires == [row["next_fire_at"]]
             event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
             assert event["next_fire_at_preserved"] is True
+            assert datetime.fromisoformat(str(event["next_fire_at"])) == edited_next_fires[0]
             assert event["skipped_slots"] == 3
             assert skipped_calls == [], "the preserved slot was not dropped and must not be counted"
             assert gauge_calls == [{_ACTOR: 3}], (

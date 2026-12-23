@@ -338,7 +338,7 @@ def schedule_record_from_record(rec: "asyncpg.Record") -> ScheduleRecord:
     d.pop("created", None)
     # The stored column is ``overlap_policy`` (the SQL vocabulary); the public
     # record field is ``overlap``.
-    d["overlap"] = d.pop("overlap_policy", "allow")
+    d["overlap"] = d.pop("overlap_policy")
     raw_meta: object = d.get("metadata")
     if raw_meta is not None and not isinstance(raw_meta, dict):
         d["metadata"] = loads(str(raw_meta))

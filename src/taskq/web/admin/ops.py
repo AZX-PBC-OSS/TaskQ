@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 import structlog
-from asyncpg.exceptions import UndefinedTableError
+from asyncpg.exceptions import UndefinedColumnError, UndefinedTableError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
@@ -329,7 +329,7 @@ def register(router: APIRouter) -> None:
         async with pool.acquire() as conn:
             try:
                 rows = await conn.fetch(schedules_sql)
-            except UndefinedTableError:
+            except (UndefinedTableError, UndefinedColumnError):
                 logger.debug("cron-schedules-table-missing")
                 cron_installed = False
 

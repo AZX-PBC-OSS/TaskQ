@@ -1368,6 +1368,117 @@ ALTER TABLE "{schema}".actor_config
     DROP COLUMN IF EXISTS actor_tags;
 ```
 
+### Cron overlap suppression storage and index (01.00.59)
+
+`01.00.59_01_pre_cron_overlap_policy.sql` adds a non-null `overlap_policy text
+NOT NULL DEFAULT 'allow'` column to `cron_schedules`, a
+`cron_schedules_overlap_policy_check` CHECK limited to `'allow'` and `'skip'`,
+and a column comment. Existing rows and an old writer's inserts read `'allow'`.
+The mode lives in its own column rather than in `cron_schedules.metadata`,
+because `update_schedule(metadata=...)` replaces that map outright. An old
+writer's `ON CONFLICT DO UPDATE` omits the column, so a value written by
+upgraded code is preserved across a mixed-version deploy.
+
+The lock profile is transactional. `ADD COLUMN` with a constant default is
+metadata-only on PostgreSQL 11 and later, so no rows are rewritten. The
+`ALTER TABLE` takes `ACCESS EXCLUSIVE` on `cron_schedules` for the transaction,
+including the `NOT VALID` add and `VALIDATE` of the check constraint, and
+`ddl_lock_timeout` bounds the wait to acquire the lock. `cron_schedules` holds
+one row per schedule, so the validate scan is short. The file is idempotent
+through `ADD COLUMN IF NOT EXISTS`, a `pg_constraint` guard around the check,
+and an unconditional `COMMENT` and `VALIDATE` on re-apply.
+
+`01.00.59_02_pre_jobs_active_cron_schedule_idx.sql` builds
+`jobs_active_cron_schedule_idx`, a partial expression index on
+`((metadata->>'cron_schedule_id'), id)` over rows whose `status` is
+`'pending'`, `'scheduled'`, or `'running'`, that carry the metadata key, and
+whose extracted schedule id is 36 bytes long:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_active_cron_schedule_idx
+    ON "{schema}".jobs ((metadata->>'cron_schedule_id'), id)
+    WHERE status IN ('pending', 'scheduled', 'running')
+      AND metadata ? 'cron_schedule_id'
+      AND octet_length(metadata->>'cron_schedule_id') = 36;
+```
+
+The overlap preflight repeats those three conjuncts so the planner can match
+the partial index and the `ORDER BY id LIMIT 1` probe stops at the oldest
+active blocker without a sort or a terminal-history scan. The plain-text
+expression avoids a `::uuid` cast that could fail on an unparseable legacy
+value, and the byte-length conjunct keeps oversized strings out of the index.
+
+The file is a single `CREATE INDEX CONCURRENTLY` statement under
+`-- taskq:no-transaction`, so it takes only `ShareUpdateExclusive` on `jobs`:
+reads and writes proceed while the index builds, and `ddl_lock_timeout` bounds
+the wait for that lock. An interrupted build leaves only an invalid index,
+which the runner drops and rebuilds on the next run. `jobs` is converted to a
+TimescaleDB hypertable in Timescale deployments, and hypertables and native
+partitioned tables reject `CONCURRENTLY`, so the file declares
+`-- taskq:hypertable-fallback=blocking`. On those shapes the runner downgrades
+the build to one lock-bounded transactional plain `CREATE INDEX`, logs
+`migration-concurrently-downgraded`, and keeps `use_transaction = false` in the
+ledger row. That fallback queues writes to `jobs` for the build duration, so
+apply `pre` during a quiet period if a hypertable `jobs` is large.
+
+Apply both `pre` files before rolling workers. Upgraded workers and the admin
+schedules page read `overlap_policy`; a pod on the previous release ignores the
+column, and a leader still on old code keeps enqueuing every due fire until
+leadership moves to an upgraded worker. The index is additive and no old code
+path names it. A vanilla PostgreSQL fleet that pre-builds the index out of band
+can run the definition above with `CREATE INDEX CONCURRENTLY` before the
+migration, then verify its definition and `indisvalid` rather than trusting
+the name.
+
+Verify the column:
+
+```sql
+SELECT column_name, data_type, is_nullable, column_default
+FROM information_schema.columns
+WHERE table_schema = '{schema}'
+  AND table_name = 'cron_schedules'
+  AND column_name = 'overlap_policy';
+```
+
+It must report `is_nullable = NO` and a default of `'allow'`. Then verify the
+constraint:
+
+```sql
+SELECT c.conname, c.convalidated, pg_get_constraintdef(c.oid) AS definition
+FROM pg_constraint c
+JOIN pg_class t ON t.oid = c.conrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = '{schema}'
+  AND t.relname = 'cron_schedules'
+  AND c.conname = 'cron_schedules_overlap_policy_check';
+```
+
+It must be present with `convalidated = true`. Verify the index:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname = 'jobs_active_cron_schedule_idx';
+```
+
+It must be present with `indisvalid = true` and the definition above. Revert
+(forward-only: restoring from backup is the only supported path once the column
+is in use):
+
+```sql
+ALTER TABLE "{schema}".cron_schedules
+    DROP CONSTRAINT IF EXISTS cron_schedules_overlap_policy_check;
+ALTER TABLE "{schema}".cron_schedules
+    DROP COLUMN IF EXISTS overlap_policy;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_active_cron_schedule_idx;
+```
+
+On a converted hypertable use plain `DROP INDEX` instead, because the
+concurrent form is refused there.
+
 ### `BackendSettings.lock_lease`
 
 The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim
