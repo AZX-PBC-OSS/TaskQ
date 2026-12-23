@@ -606,6 +606,14 @@ stale_after = 30
     assert cfg.workers[1].health.check_interval == 10.0
 
 
+def test_from_toml_max_concurrency_defaults_to_eight(tmp_path: Path) -> None:
+    toml = 'actors = "myapp:reg"\n[[workers]]\nname = "w"\n'
+
+    cfg = WorkgroupConfig.from_toml(_write_toml(tmp_path, toml))
+
+    assert cfg.workers[0].max_concurrency == 8
+
+
 def test_from_toml_missing_actors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="actors"):
         _write_toml(tmp_path, '[[workers]]\nname = "w"\n')

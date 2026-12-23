@@ -1548,6 +1548,42 @@ exit_code = worker_main(
 
 ---
 
+## Sizing against denial churn
+
+A denial is cheap one at a time and expensive a million times a day, and the
+arithmetic that decides which you get is oversubscription: the concurrency every
+actor feeding a shared ceiling requests, divided by what that ceiling allows. A
+queue capped at 20 jobs whose actors' `max_concurrent` values sum to 389 runs at
+19.4x oversubscription, so nearly every admission attempt lands in a full bucket.
+
+A production deployment in exactly that shape measured about 1.06M denials per
+day. Moving the socket-bound actors to their own tier with its own ceiling cut
+the ratio to 1.60x and denials to 6,341 per day: a 167x reduction, with no other
+change. Two lessons carry the result:
+
+- **Tier by the resource a job occupies.** A socket-bound actor (LLM and API
+  calls) holds its slot waiting on a remote peer; a CPU-bound actor (OCR, image
+  work) holds the host instead. Mixing them under one ceiling lets whichever
+  resource runs scarce first deny the other's jobs. Give each resource class its
+  own queue cap or `ConcurrencyReservation` so one tier's saturation cannot deny
+  the other's admissions.
+- **Prefer blocking inside the actor over releasing and re-queuing.** An actor
+  that waits on its limiter inside the job body (`await asyncio.sleep(...)` while
+  holding its slot) generates zero denials: the wait is ordinary occupancy, and
+  the slot is released once, when the work is done. The admission path's
+  release-and-reschedule cycle costs a dispatch round, a denial counter bump,
+  and a re-promotion pass per denial. When one job already knows it must wait,
+  sleeping inside the held slot is cheaper for the fleet than handing the slot
+  back and queuing again.
+
+How denials are accounted is not repeated here: the attempt refund on denial,
+`rate_limit_blocked_count`, the `taskq.ratelimit.denials` counter, and the
+`schedule_to_close` interaction are covered under **Queue depth under sustained
+rate limiting** above, [Backpressure](ops.md#backpressure-rate-limits-snooze-retryafter)
+in the operations guide, and [Jobs stay scheduled](troubleshooting.md#jobs-stay-scheduled).
+
+---
+
 ## Testing Rate Limits
 
 Use `backend="memory"` and `FakeClock` for deterministic tests with no external
