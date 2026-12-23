@@ -89,7 +89,8 @@ _HELD_SLOTS_PAGE_SIZE = 200
 
 _SCHEDULES_SQL = (
     "SELECT id, actor, cron_expr, timezone, enabled, next_fire_at, "
-    "last_fired_at, last_fire_error, consecutive_failures, metadata "
+    "last_fired_at, last_fire_error, consecutive_failures, metadata, "
+    "overlap_policy "
     'FROM "{schema}".cron_schedules ORDER BY next_fire_at '
     f"LIMIT {_SCHEDULES_PAGE_SIZE}"
 )

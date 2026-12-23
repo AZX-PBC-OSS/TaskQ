@@ -3,6 +3,7 @@
 Runs against real Postgres (testcontainers) with seeded data.
 """
 
+import re
 import signal
 import socket
 import subprocess
@@ -426,11 +427,7 @@ async def test_schedules_page_no_cron_table(pool: asyncpg.Pool, conn: asyncpg.Co
 
 @pytest.mark.asyncio
 async def test_schedules_page_renders_columns(pool: asyncpg.Pool, conn: asyncpg.Connection) -> None:
-    """Schedules page renders actor, consecutive_failures, and last_fire_error."""
-    import re
-
-    from taskq._json import dumps_str
-
+    """Schedules page renders stored columns and an old writer's default overlap mode."""
     sid = new_uuid()
     next_fire = datetime.now(UTC) + timedelta(minutes=5)
     await conn.execute(
@@ -450,11 +447,54 @@ async def test_schedules_page_renders_columns(pool: asyncpg.Pool, conn: asyncpg.
     assert resp.status_code == 200
     html = resp.text
     assert "my_cron_actor" in html
+    # This insert deliberately omits overlap_policy, as an old writer does
+    # during a rolling deploy; the database default must read as Allow.
+    assert ">Allow</span>" in html
     # consecutive_failures renders inside a <td class="..."> with inner span tag
     assert re.search(r"<td[^>]*>.*?2.*?</td>", html, re.DOTALL), (
         "consecutive_failures=2 not found in table cell"
     )
     assert "test error" in html
+
+
+# ── Schedules page renders overlap mode ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_schedules_page_renders_overlap_mode(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """Schedules page shows each schedule's overlap mode as badge text.
+
+    The badge is the only overlap surface on the page: the setting is a
+    definition field changed through update_schedule and convergence, so
+    no form may target it here.
+    """
+    await _seed_schedule(conn, actor="overlap_allow_actor")
+    await _seed_schedule(conn, actor="overlap_skip_actor", overlap_policy="skip")
+
+    resp = await _get(_make_app(pool), "/admin/schedules")
+
+    assert resp.status_code == 200
+    html = resp.text
+    assert "Overlap" in html
+
+    def _row(actor_name: str) -> str:
+        matches = [row for row in html.split("<tr") if actor_name in row]
+        assert len(matches) == 1, f"expected exactly one row for {actor_name}"
+        return matches[0]
+
+    # The badge is a <span>; the skip action's button never matches, so the
+    # assertion pins the mode display per row, not the action column.
+    allow_row = _row("overlap_allow_actor")
+    skip_row = _row("overlap_skip_actor")
+    assert ">Allow</span>" in allow_row and ">Skip</span>" not in allow_row
+    assert ">Skip</span>" in skip_row and ">Allow</span>" not in skip_row
+
+    form_actions = re.findall(r'<form[^>]*action="([^"]*)"', html)
+    assert not any("overlap" in action for action in form_actions), (
+        "the schedules page must expose no mutation form for overlap"
+    )
 
 
 # ── SSE endpoint returns text/event-stream ─────────────────────────
@@ -1602,6 +1642,7 @@ async def _seed_schedule(
     consecutive_failures: int = 0,
     last_fire_error: str | None = None,
     static_payload: dict[str, object] | None = None,
+    overlap_policy: str = "allow",
 ) -> uuid.UUID:
     sid = new_uuid()
     next_fire = datetime.now(UTC) + timedelta(minutes=5)
@@ -1611,8 +1652,8 @@ async def _seed_schedule(
     await conn.execute(
         f"""INSERT INTO {_SCHEMA_LABEL}.cron_schedules
             (id, actor, cron_expr, timezone, enabled, next_fire_at,
-             consecutive_failures, last_fire_error, metadata)
-            VALUES ($1, $2, $3, 'UTC', $4, $5, $6, $7, $8::jsonb)""",
+             consecutive_failures, last_fire_error, metadata, overlap_policy)
+            VALUES ($1, $2, $3, 'UTC', $4, $5, $6, $7, $8::jsonb, $9)""",
         sid,
         actor,
         cron_expr,
@@ -1621,6 +1662,7 @@ async def _seed_schedule(
         consecutive_failures,
         last_fire_error,
         dumps_str(metadata),
+        overlap_policy,
     )
     return sid
 

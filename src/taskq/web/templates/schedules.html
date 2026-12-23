@@ -23,7 +23,7 @@
 <div class="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3 text-sm text-yellow-700 dark:text-yellow-300">{{ notice_text }}</div>
 {% elif schedules %}
 {% call styled_table() %}
-    {{ table_header(["Actor", "Cron", "TZ", "Enabled", "Next Fire", "Last Fire", "Last Error", "Failures", "Actions"]) }}
+    {{ table_header(["Actor", "Cron", "TZ", "Enabled", "Overlap", "Next Fire", "Last Fire", "Last Error", "Failures", "Actions"]) }}
     {% call table_body() %}
     {% for s in schedules %}
         {% call table_row() %}
@@ -37,6 +37,16 @@
                 </span>
                 {% else %}
                 <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400">Off</span>
+                {% endif %}
+            </td>
+            {# Overlap is a read-only definition field: like cron_expr and
+               timezone it is changed through update_schedule and
+               convergence, never through a form on this page. #}
+            <td class="px-4 py-2.5">
+                {% if s.overlap_policy == "skip" %}
+                <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-300">Skip</span>
+                {% else %}
+                <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300">Allow</span>
                 {% endif %}
             </td>
             <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ s.next_fire_at }}</td>
