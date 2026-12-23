@@ -637,7 +637,8 @@ to fix a fleet-wide condition is the mistake these sections exist to prevent.
 - `heartbeat_timeout` below one heartbeat interval reclaims healthy jobs.
 - Catching a failure and returning it makes the job succeed. Raise instead.
 - One giant sync job blocks the pipeline and repeats on resync. Chunk it.
-- `unique_for` without `identity_key` silently disables dedup.
+- `unique_for` without `identity_key` leaves the window inert and emits a
+  warn-once `actor_config_unique_for_ignored` event.
 - Everything through transaction-mode PgBouncer breaks listeners and advisory
   locks. Pool only `worker_pool`.
 - A TaskQ client sharing the request-handler pool can deadlock the process.
@@ -652,6 +653,7 @@ to fix a fleet-wide condition is the mistake these sections exist to prevent.
   platform recipes.
 - [Configuration](configuration.md): the settings behind every knob here.
 - [Runbooks](runbooks.md): per-alert response procedures.
+- [Sweep Patterns](sweeps.md): recurring page, fan-out, and cursor-chain sweeps, and their idempotency discipline.
 - [Troubleshooting](troubleshooting.md): symptom-first diagnosis.
 - [Insights](insights.md): the SQL behind queue imbalance, drain estimates,
   and cron ledgers.
