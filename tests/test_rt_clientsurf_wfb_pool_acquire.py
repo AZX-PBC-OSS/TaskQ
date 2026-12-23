@@ -14,12 +14,12 @@ timeout, so on an exhausted pool every poll - the first one and every
 snooze-loop iteration after it - parks forever.
 
 The project already treats this exact shape as a defect elsewhere:
-``JobsClient._schedule_seed_now`` wraps its pool acquire in
-``asyncio.wait_for(..., DEFAULT_CAPACITY_READ_TIMEOUT)`` with the
-rationale "asyncpg acquire has no default timeout, so an unbounded
-acquire wedges every create_schedule/update_schedule on an exhausted
-pool" (src/taskq/client/_jobs.py:1509-1517), and the workgroup health
-check passes ``pg_pool.acquire(timeout=2.0)`` for the same reason
+``JobsClient._schedule_seed_now`` bounds its pool checkout at the
+configured connect budget (``pg_connect_timeout``, routed through
+``_bounded_checkout``) because asyncpg's acquire has no default timeout
+and an unbounded acquire would wedge every
+create_schedule/converge_schedule on an exhausted pool, and the workgroup
+health check passes ``pg_pool.acquire(timeout=2.0)`` for the same reason
 (src/taskq/worker/workgroup.py:433). The batch-blocking path is the one
 unbounded acquire left on a caller-facing wait surface, and the snooze
 loop is documented for scripts - the callers least equipped to notice a
@@ -51,8 +51,10 @@ pytestmark = pytest.mark.integration
 
 _OBSERVE_SECS = 4.0
 """Bounded observation window: long enough to prove the call did not
-return or raise within any plausible acquire bound (the project's own
-acquire bounds are 2 s), short enough to never hang the suite."""
+return or raise within any plausible acquire bound for this path (the
+2 s acquire bounds here and in the worker health checks; the
+schedule-seed checkout's acquire instead runs to the connect budget),
+short enough to never hang the suite."""
 
 
 @pytest_asyncio.fixture

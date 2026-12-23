@@ -84,8 +84,8 @@ asyncpg's ``Pool.acquire`` has no default timeout, so an unbounded
 acquire parks the poll, the first one and every snooze-loop iteration
 after it, for as long as the pool stays exhausted. This is the same
 bound and rationale as the project's other caller-facing pool waits
-(``pg_pool.acquire(timeout=2.0)`` in the workgroup health check,
-``DEFAULT_CAPACITY_READ_TIMEOUT`` around JobsClient's schedule-seed
+(``pg_pool.acquire(timeout=2.0)`` in the workgroup health check, the
+connect-budget-bounded checkout around JobsClient's schedule-seed
 read): a wait on something outside the process is bounded, and
 exceeding the bound is reported as a :class:`TimeoutError` instead of
 wedging the caller. Only the acquire is bounded, the poll's statement
