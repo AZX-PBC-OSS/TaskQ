@@ -85,7 +85,7 @@ from taskq.client._handle import JobHandle
 from taskq.client._redis_health import ping_redis_bounded
 from taskq.connections import (
     DEFAULT_PG_CONNECT_TIMEOUT,
-    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool checkout (the release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises over the op's real outcome); a local copy in the schedule-seed path would drift from the discipline every backend call already shares.
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool checkout (a raw asyncpg pool's release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises over the op's real outcome; context-manager adapters own their release); a local copy in the schedule-seed path would drift from the discipline every backend call already shares.
     _guard_caller_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 )
 from taskq.constants import (
@@ -2478,12 +2478,16 @@ class JobsClient:
         bounded by :data:`_SCHEDULE_SEED_QUERY_TIMEOUT`: a live
         connection hanging on the one-row SELECT fails fast no matter
         how far the operator raised the connect budget. Every exit path
-        releases through :func:`_bounded_checkout` (a bounded reset that
-        never raises over the real outcome), and each phase surfaces a
-        clear :class:`TimeoutError` naming its own budget; falling back
-        to the client clock here is deliberately not an option, because
-        a skewed seed would phase-shift the fire chain for the
-        schedule's life.
+        releases through :func:`_bounded_checkout`: for a raw asyncpg
+        pool that is a bounded reset that never raises over the real
+        outcome, while a context-manager-only pool adapter owns its own
+        release. Each local deadline expiry surfaces a clear
+        :class:`TimeoutError` naming its own budget, and a driver or
+        pool ``TimeoutError`` raised before the local deadline expired
+        is labelled as such rather than attributed to that budget;
+        falling back to the client clock here is deliberately not an
+        option, because a skewed seed would phase-shift the fire chain
+        for the schedule's life.
         """
         pool = self._server_clock_pool()
         if pool is None:
@@ -2495,30 +2499,67 @@ class JobsClient:
         acquire_timeout = self._schedule_seed_acquire_timeout()
         query_timeout = _SCHEDULE_SEED_QUERY_TIMEOUT
         acquired = False
+        query_completed = False
+        acquire_deadline = asyncio.timeout(acquire_timeout)
+        query_deadline: asyncio.Timeout | None = None
         try:
-            async with _bounded_checkout(
-                pool, "schedule_seed_clock", acquire_timeout=acquire_timeout
-            ) as conn:
+            async with (
+                acquire_deadline,
+                _bounded_checkout(
+                    pool, "schedule_seed_clock", acquire_timeout=acquire_timeout
+                ) as conn,
+            ):
+                # The local acquire deadline has done its job; disable it
+                # so the post-acquire read is governed by the query bound.
+                acquire_deadline.reschedule(None)
                 acquired = True
-                async with asyncio.timeout(query_timeout):
+                query_deadline = asyncio.timeout(query_timeout)
+                async with query_deadline:
                     # Why: annotated assignment; clock_timestamp() is non-null in Postgres.
                     seed_now: datetime = await conn.fetchval("SELECT clock_timestamp()")
+                query_completed = True
             return seed_now
         except TimeoutError as exc:
             if acquired:
+                if query_deadline is not None and query_deadline.expired():
+                    raise TimeoutError(
+                        f"schedule seed clock read timed out after "  # noqa: S608  # Why: operator error message quoting the fixed statement; the only interpolation is the numeric query budget, never caller input.
+                        f"{query_timeout}s executing SELECT clock_timestamp() "
+                        "on the acquired connection. Refusing to seed next_fire_at "
+                        "from the client clock, that would mix clock domains "
+                        "against the server-side due-check."
+                    ) from exc
+                if query_completed:
+                    raise TimeoutError(
+                        "schedule seed clock read timed out after SELECT "
+                        "clock_timestamp() completed while releasing the pool "
+                        "connection: the context-manager adapter's release raised "
+                        "TimeoutError. Refusing to seed next_fire_at from the "
+                        "client clock, that would mix clock domains against the "
+                        "server-side due-check."
+                    ) from exc
                 raise TimeoutError(
-                    f"schedule seed clock read timed out after "  # noqa: S608  # Why: operator error message quoting the fixed statement; the only interpolation is the numeric query budget, never caller input.
-                    f"{query_timeout}s executing SELECT clock_timestamp() "
-                    "on the acquired connection. Refusing to seed next_fire_at "
-                    "from the client clock, that would mix clock domains "
-                    "against the server-side due-check."
+                    "schedule seed clock read timed out executing SELECT "  # noqa: S608  # Why: operator error message quoting the fixed statement; the only interpolation is the numeric query budget, never caller input.
+                    f"clock_timestamp() on the acquired connection before the local "
+                    f"{query_timeout}s query budget expired: the driver or pool "
+                    "raised TimeoutError (for example a shorter command timeout). "
+                    "Refusing to seed next_fire_at from the client clock, that "
+                    "would mix clock domains against the server-side due-check."
+                ) from exc
+            if acquire_deadline.expired():
+                raise TimeoutError(
+                    f"schedule seed clock read timed out after {acquire_timeout}s "
+                    "waiting for a pool connection: the pool is exhausted, wedged, "
+                    "or unable to open a new connection within the connect budget. "
+                    "Refusing to seed next_fire_at from the client clock, that "
+                    "would mix clock domains against the server-side due-check."
                 ) from exc
             raise TimeoutError(
-                f"schedule seed clock read timed out after {acquire_timeout}s "
-                "waiting for a pool connection: the pool is exhausted, wedged, "
-                "or unable to open a new connection within the connect budget. "
-                "Refusing to seed next_fire_at from the client clock, that "
-                "would mix clock domains against the server-side due-check."
+                "schedule seed clock read timed out waiting for a pool connection "
+                f"before the local {acquire_timeout}s connect budget expired: the "
+                "driver or pool raised TimeoutError (for example a shorter connect "
+                "timeout). Refusing to seed next_fire_at from the client clock, "
+                "that would mix clock domains against the server-side due-check."
             ) from exc
 
     async def _prepare_schedule_create_args(
