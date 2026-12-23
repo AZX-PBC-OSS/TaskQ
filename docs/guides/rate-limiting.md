@@ -1578,11 +1578,17 @@ change. Two lessons carry the result:
   inside the actor's timeout budgets, and do not trade a lower denial count for
   lower fleet throughput.
 
-How denials are accounted is not repeated here: the attempt refund on denial,
-`rate_limit_blocked_count`, the `taskq.ratelimit.denials` counter, and the
-`schedule_to_close` interaction are covered under **Queue depth under sustained
-rate limiting** above, [Backpressure](ops.md#backpressure-rate-limits-snooze-retryafter)
-in the operations guide, and [Jobs stay scheduled](troubleshooting.md#jobs-stay-scheduled).
+How denials are accounted is not repeated here. For queue-cap or reservation
+tuning, watch `taskq.reservation.denials` (Prometheus
+`taskq_reservation_denials_total`, with `source="reservation"` for queue-cap
+denials). Limiter decisions are logged by the decision logger into
+`taskq.ratelimit.denials` (`taskq_ratelimit_denials_total`), which remains the
+counter for rate-limit tuning. Denials refund the claim's attempt and do not
+consume retry budget. The `rate_limit_blocked_count` column, the absence of
+denial event and attempt rows, and the `schedule_to_close` interaction are
+covered under **Queue depth under sustained rate limiting** above,
+[Backpressure](ops.md#backpressure-rate-limits-snooze-retryafter) in the
+operations guide, and [Jobs stay scheduled](troubleshooting.md#jobs-stay-scheduled).
 
 ---
 

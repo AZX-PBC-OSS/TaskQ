@@ -172,18 +172,20 @@ The four properties this shape gives you:
 ### Fan-out enqueue choice
 
 For a small page, one `ctx.jobs.enqueue()` per item with a per-item key gives
-straightforward per-item handling. For a large page, `client.enqueue_batch()`
-writes the page in one INSERT and returns a `BatchHandle` with one handle per
-item. `ctx.jobs.enqueue_batch()` uses a bulk write on its connection and
-managed-batch arms; only the plain no-connection fallback writes each item
-through scalar enqueue. The bulk arms do not apply `unique_for`; that scalar
-fallback does. Per-item `idempotency_key`s therefore provide consistent dedup
-across arms, and `enqueue_batch_fast()` rejects a duplicate key and rolls back
-its batch. Sized batch calls validate every payload before any INSERT, so one
-invalid item rejects the whole call; validate and separate bad rows first when
-they must not block their siblings. See [Batches](jobs/batches.md) for the
-limits, the plain-sub-batch fallback, and the connection/transactional
-differences.
+straightforward per-item handling. For a large page, prefer
+`ctx.jobs.enqueue_batch()` from inside the actor: `SubJobEnqueuer` uses the
+parent transaction connection, so its children join that transaction, and it
+returns a `BatchHandle` with one handle per item. It uses a bulk write on that
+connection and managed-batch arms; only the plain no-connection fallback writes
+each item through scalar enqueue. The bulk arms do not apply `unique_for`; that
+scalar fallback does. Per-item `idempotency_key`s therefore provide consistent
+dedup across arms, and `enqueue_batch_fast()` rejects a duplicate key and rolls
+back its batch. A `client.enqueue_batch()` call joins the parent transaction
+only when given a connection; without one it writes autonomously. Sized batch
+calls validate every payload before any INSERT, so one invalid item rejects the
+whole call; validate and separate bad rows first when they must not block their
+siblings. See [Batches](jobs/batches.md) for the limits, the plain-sub-batch
+fallback, and the connection/transactional differences.
 
 ## Keyset paging over a column the walk does not write
 

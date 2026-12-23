@@ -849,17 +849,15 @@ match on a `succeeded` row is still a terminal dedup: it logs
 | Preconditions | Key within length and non-blank | Both `unique_for` and `identity_key`; omitted `identity_key` is warn-once `actor_config_unique_for_ignored` |
 | Observability | `enqueue_deduplicated` at `WARNING` on terminal targets, `INFO` otherwise, aggregate batch `WARNING`, `taskq.enqueue.dedups`, `JobHandle.deduplicated_onto_terminal`, `was_existing` | Same signals |
 
-The three sweep roles want different mechanisms:
-
-| Role | Mechanism | Why |
-| --- | --- | --- |
-| **Root** (recurring starter) | An enumeration-chain run guard keyed idempotently to the root job id. For client-started duplicate-root suppression only, `unique_for` plus `identity_key` with `unique_states=("pending", "scheduled", "running")`. No `idempotency_key` stable across runs. | A fresh key per tick never dedups anything; a stable key dedups the second tick onto the first until the row prunes. Default `unique_states` also suppresses a later client-started run while the previous root is `succeeded` and inside the window. Cron fires do not run `unique_for` preflight. |
-| **Successor** (self-continuation page) | `idempotency_key` carrying the run or chain identity and the advancing link ordinal, for example `refresh-page:{payload.link + 1}`. No chain-wide `identity_key` under `unique_for` on the chained actor. | A constant key stops the chain on the next enqueue, and a cursor-only key stops it as soon as the cursor repeats. The cursor is deliberately excluded from the key so a page retry that recomputes a cursor still deduplicates its successor. A successor that reuses its parent's `identity_key` under `unique_for` dedups against that still `running` parent. |
-| **Child** (per item) | `idempotency_key` (with `idempotency_scope`) identifying the run and the item, for example `refresh-item:{row.id}`. | A page retry re-enqueues the page; the key makes that a no-op per already-enqueued item. Bulk batch writes skip `unique_for`, so per-item idempotency keys are the mechanism there. |
-
-See [Sweep Patterns: Idempotency by role](sweeps.md#idempotency-by-role),
-[Single-flight the chain](sweeps.md#single-flight-the-chain), and
-[When a sweep legitimately cannot chain](sweeps.md#when-a-sweep-legitimately-cannot-chain).
+The three sweep roles use different mechanisms: the root relies on an
+enumeration-chain run guard, the successor on an `idempotency_key` carrying the
+run identity and advancing link ordinal, and the child on a per-item
+`idempotency_key` under the run scope. See
+[Sweep Patterns: Idempotency by role](sweeps.md#idempotency-by-role) for the
+detailed role table and keying rules, and
+[Single-flight the chain](sweeps.md#single-flight-the-chain) and
+[When a sweep legitimately cannot chain](sweeps.md#when-a-sweep-legitimately-cannot-chain)
+for the surrounding guidance.
 
 ### `unique_for` applies to single enqueue and one sub-job batch arm
 

@@ -509,14 +509,20 @@ whatever the logs say.
 ## A job chain stops after one link
 
 **What you see.** A sweep or self-chaining job completes its first link and no
-successor row appears. The first page and its items are `succeeded`, the
-destination stops growing, and either no new job is created or
-`enqueue_deduplicated` appears for the successor key.
+successor row appears. The page's item jobs are `succeeded`; the page itself
+may be `failed`, exposing the error in the selected `status` and `error_class`
+columns (for example `SingletonCollisionError` or `MaxPendingExceededError`),
+or `succeeded` when it returned without enqueuing a successor. The destination
+stops growing, and either no new job is created or `enqueue_deduplicated`
+appears for the successor key.
 
 **What to check.**
 
-List recent jobs for the chaining actor and inspect the root lineage and
-idempotency keys:
+The first query lists recent jobs for the chaining actor. It has no
+actor-leading, `created_at`-ordered index over the retained table, so it walks
+and sorts retained terminal history; run it off-peak or against a replica, or
+replace the actor filter with a genuinely selective predicate such as a known
+job id or idempotency key. The second query inspects the root lineage:
 
 ```sql
 SELECT id, status, attempt, max_attempts, error_class,
@@ -526,14 +532,21 @@ WHERE actor = 'refresh_sweep'
 ORDER BY created_at DESC
 LIMIT 20;
 
--- Widen the time window when diagnosing an older root.
+-- Served by jobs_metadata_gin_idx: containment matches live and terminal descendants.
 SELECT actor, status, parent_id, idempotency_key, error_class
 FROM {schema}.jobs
-WHERE metadata->>'root_job_id' = '<root-job-id>'
-  AND created_at > clock_timestamp() - interval '24 hours'
+WHERE metadata @> jsonb_build_object('root_job_id', '<root-job-id>')
 ORDER BY created_at DESC
 LIMIT 200;
 ```
+
+The containment form `metadata @> ...` is served by `jobs_metadata_gin_idx`, a
+GIN index over `metadata` with `jsonb_path_ops`; `metadata->>'root_job_id' = ...`
+equality is not served by that index, and a `created_at` window does not bound
+the scan. The containment query matches every descendant row carrying the
+marker, both live and terminal. The root row itself has no `root_job_id`
+metadata marker (its lineage `root_job_id` is `None`), so the first query or
+the job detail view returns it, not this descendant query.
 
 Also search logs for `enqueue_deduplicated` on the successor key and check
 `taskq_enqueue_dedups_total`; a terminal hit logs at `WARNING` and sets
@@ -648,13 +661,22 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
-Use the scope from the first query, or `''` for the global scope. The scope
-predicate narrows the lookup to the intended run and enables a selective
-`(idempotency_scope, idempotency_key)` index lookup.
+The first query is an actor history: with no actor-leading, `created_at`-ordered
+index over the retained table, it walks and sorts retained terminal history.
+Run it off-peak or against a replica, or replace the actor filter with a
+genuinely selective predicate such as a known job id or the idempotency key
+lookup below. Use the scope from the first query, or `''` for the global
+scope. The scope predicate narrows the second lookup to the intended run and
+enables a selective `(idempotency_scope, idempotency_key)` index lookup.
 
 Look for a terminal `enqueue_deduplicated` `WARNING` naming the cancelled status
 and a rising `taskq_enqueue_dedups_total`. A cancelled job also records its
-cancellation in `job_events`.
+cancellation in `job_events`, but `job_events` rows are deleted after
+`TASKQ_EVENT_RETENTION_PERIOD` (7 days by default, regardless of parent-job
+status), while cancelled job rows stay in the hot `jobs` table for 30 days by
+default. Beyond the event horizon, the durable row fields already selected
+(`status`, `error_class`, `cancel_requested_at`, `finished_at`) remain as
+evidence.
 
 **Why.**
 
