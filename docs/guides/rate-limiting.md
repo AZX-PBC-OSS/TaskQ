@@ -1567,14 +1567,16 @@ change. Two lessons carry the result:
   resource runs scarce first deny the other's jobs. Give each resource class its
   own queue cap or `ConcurrencyReservation` so one tier's saturation cannot deny
   the other's admissions.
-- **Prefer blocking inside the actor over releasing and re-queuing.** An actor
-  that waits on its limiter inside the job body (`await asyncio.sleep(...)` while
-  holding its slot) generates zero denials: the wait is ordinary occupancy, and
-  the slot is released once, when the work is done. The admission path's
-  release-and-reschedule cycle costs a dispatch round, a denial counter bump,
-  and a re-promotion pass per denial. When one job already knows it must wait,
-  sleeping inside the held slot is cheaper for the fleet than handing the slot
-  back and queuing again.
+- **Trade denial churn against held-slot occupancy.** A bounded wait inside the
+  actor body (`await asyncio.sleep(...)`) generates zero admission denials, but
+  the worker slot and any reservation stay occupied until the work finishes.
+  For a short, predictable wait where competing jobs need the same resource,
+  that can be cheaper than the admission path's release-and-reschedule cycle,
+  which costs a dispatch round, a denial counter bump, and a re-promotion pass
+  per denial. For a long wait, or when other work could use the slot, releasing
+  and re-queuing is the better trade despite that cost. Keep any in-body wait
+  inside the actor's timeout budgets, and do not trade a lower denial count for
+  lower fleet throughput.
 
 How denials are accounted is not repeated here: the attempt refund on denial,
 `rate_limit_blocked_count`, the `taskq.ratelimit.denials` counter, and the

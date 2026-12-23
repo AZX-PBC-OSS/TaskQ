@@ -526,9 +526,11 @@ WHERE actor = 'refresh_sweep'
 ORDER BY created_at DESC
 LIMIT 20;
 
+-- Widen the time window when diagnosing an older root.
 SELECT actor, status, parent_id, idempotency_key, error_class
 FROM {schema}.jobs
 WHERE metadata->>'root_job_id' = '<root-job-id>'
+  AND created_at > clock_timestamp() - interval '24 hours'
 ORDER BY created_at DESC
 LIMIT 200;
 ```
@@ -560,7 +562,7 @@ Causes:
   [Single-flight the chain](sweeps.md#single-flight-the-chain).
 - Move `max_pending` from the chained actor to the leaf, with capacity set as
   described in [Capacity ownership](ops.md#capacity-ownership).
-- Raise the link ceiling check instead of returning success when a cursor stops
+- Fail at the link ceiling instead of returning success when a cursor stops
   advancing. See
   [Runaway bounds and `max_pending`](sweeps.md#runaway-bounds-and-max_pending).
 
@@ -586,6 +588,7 @@ SELECT actor, status, count(*) AS jobs,
        count(*) FILTER (WHERE finished_at > clock_timestamp() - interval '5 minutes') AS finished_5m
 FROM {schema}.jobs
 WHERE actor IN ('refresh_sweep', 'refresh_item')
+  AND (finished_at IS NULL OR finished_at > clock_timestamp() - interval '1 hour')
 GROUP BY actor, status ORDER BY actor, status;
 ```
 
@@ -597,7 +600,7 @@ Causes:
 | Cursor predicate or ordering is wrong, so the same page repeats | `payload->>'cursor'` repeats while `link` advances; the link ceiling, if any, eventually raises |
 | Successor deduplicates onto a terminal row | `was_existing=True` and `deduplicated_onto_terminal=True`, terminal `enqueue_deduplicated` `WARNING`, `taskq.enqueue.dedups` rising |
 | Per-item enqueue faults are swallowed and the page returns success | no child rows and no failure rows for skipped items |
-| A page chains work its own leaves have not yet excluded | successor re-reads the unchanged head and fans out duplicates; this pass must be cron-paced |
+| A page chains work its own leaves have not yet excluded | successor re-reads the unchanged head and re-issues the same item enqueues, burning page capacity without adding coverage; this pass must be cron-paced |
 
 **Fix.**
 
@@ -639,8 +642,15 @@ LIMIT 20;
 
 SELECT id, actor, status, idempotency_scope, idempotency_key, finished_at
 FROM {schema}.jobs
-WHERE idempotency_key = 'extract:file_123';
+WHERE idempotency_scope = '<scope-from-the-row>'
+  AND idempotency_key = 'extract:file_123'
+ORDER BY created_at DESC
+LIMIT 20;
 ```
+
+Use the scope from the first query, or `''` for the global scope. The scope
+predicate narrows the lookup to the intended run and enables a selective
+`(idempotency_scope, idempotency_key)` index lookup.
 
 Look for a terminal `enqueue_deduplicated` `WARNING` naming the cancelled status
 and a rising `taskq_enqueue_dedups_total`. A cancelled job also records its

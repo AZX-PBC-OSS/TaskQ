@@ -150,7 +150,7 @@ The four properties this shape gives you:
 - **Throughput is decoupled from the cadence.** A full page enqueues its
   successor immediately, bounded by dispatch capacity, concurrency, and rate
   limits rather than by the cron period.
-- **Termination is data-driven.** A short page enqueues nothing. A healthy
+- **Termination is data-driven.** A short page enqueues no successor. A healthy
   chain ends on a short page; a failed or cancelled link stops it and must be
   visible to alerting. The absence of a pending successor alone does not prove
   completion.
@@ -635,18 +635,19 @@ Not every sweep should chain, and the distinction is sharp enough to test.
 
 A chain requires that **consuming a page moves the head of the walk**. Where
 that does not hold, a successor re-reads the same head, finds the same rows,
-and the chain becomes a tight loop that starves the very leaves it is waiting
-on.
+and the chain becomes a tight loop of useless page jobs.
 
-The diagnostic case: a pass whose cursor is over rows that its own leaves
-produce. An audit or projection sweep that reads "the next unprocessed audit
-row" and whose leaves write new audit rows has a head that advances only once a
-leaf has run. Self-enqueue immediately after fan-out and the successor arrives
-before any leaf finishes, reads the unmoved head, fans out duplicates, and
-enqueues another successor. Each link has a fresh ordinal in its key, so the
-repeated head produces another successor rather than deduplicating. The chain
-spends the fleet's dispatch capacity on itself while almost none of the work
-completes.
+The diagnostic case: a pass whose selection changes only when its own leaves
+finish. An audit or projection sweep reads "the next unprocessed audit row",
+and each leaf marks that row processed or advances its projection checkpoint.
+Before that write lands, the head has not moved. Self-enqueue immediately after
+fan-out and the successor can arrive before any leaf finishes, read the unmoved
+head, re-issue the same item enqueues, and enqueue another successor. Per-item keys prevent duplicate leaf
+rows, but they do not make the repeated page free: each link still spends a page
+dispatch and a page of enqueue attempts. Each link also has a fresh ordinal in
+its key, so the repeated head produces another successor rather than
+deduplicating. The chain burns dispatch and database capacity on itself while
+adding no coverage.
 
 Such a pass is correctly **cron-paced**: it must let its leaves land before it
 looks again. The distinction is not the shape of the code but the answer to one
@@ -729,8 +730,8 @@ Before a sweep goes near production:
 
 - [ ] Chained sweep: a full page enqueues a successor immediately; no "capped"
       log that returns and no dependence on the cron period for throughput
-- [ ] A short page enqueues nothing; with a run guard, completion also confirms
-      that no earlier attempt committed a successor
+- [ ] A short page enqueues no successor; with a run guard, completion also
+      confirms that no earlier attempt committed a successor
 - [ ] Keyset cursor, not `OFFSET`, ordered by a tuple ending in a unique column
 - [ ] The cursor column is not written by the walk, or the walk pages an
       immutable snapshot
