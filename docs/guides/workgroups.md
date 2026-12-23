@@ -87,6 +87,13 @@ or clear it with `{}` on that worker. The supervisor always passes explicit
 including `'{}'`, so ambient environment variables cannot inject an unvalidated
 policy.
 
+`max_concurrency` is forwarded the same way: the supervisor appends
+`--max-concurrency` to every child's command line, resolved from the `[[workers]]`
+entry, then `[defaults]`, then the built-in default of `8`. An explicit command-line
+flag overrides the environment, so `TASKQ_MAX_CONCURRENCY` set on the pod is ignored
+by every child in the workgroup. Tune concurrency in the TOML and restart the
+supervisor to apply it (see [Limits](#limits)).
+
 ### `[supervisor]` options
 
 | Key | Type | Default | Description |

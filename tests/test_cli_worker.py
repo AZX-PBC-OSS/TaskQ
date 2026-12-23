@@ -165,6 +165,25 @@ def test_env_var_force_update_config(monkeypatch: Any) -> None:
     assert captured_settings.force_update_actor_config is True
 
 
+def test_max_concurrency_flag_overrides_environment(monkeypatch: Any) -> None:
+    captured_settings: Any = None
+
+    def fake_worker_main(settings: Any, *, actor_registry: Any = None, **kwargs: Any) -> int:
+        nonlocal captured_settings
+        captured_settings = settings
+        return 0
+
+    monkeypatch.setattr("taskq.cli._worker_main", fake_worker_main)
+    monkeypatch.setenv("TASKQ_MAX_CONCURRENCY", "32")
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--max-concurrency", "6"],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured_settings.max_concurrency == 6
+
+
 def test_drift_error_produces_exit_one_and_hint(monkeypatch: Any) -> None:
     """ActorConfigDriftList caught at CLI - exit 1 with drift message and hint."""
     drift_error = ActorConfigDriftError(

@@ -642,5 +642,5 @@ oriented fields such as `status`, `actor`, and `tags`.
 
 - [Jobs and Clients](../jobs-clients.md): `enqueue()`, `JobHandle`, deduplication, Redis health checks.
 - [Actors](../actors.md): sub-job fan-out from inside a body, and tag inheritance.
-- [Operations](../ops.md): fan-out patterns at scale, chunking, and cursor chains.
+- [Sweep Patterns](../sweeps.md): paging, fan-out, chunking, cursor chains, and idempotency by role at scale.
 - [Cancellation](../cancellation.md): `cancel_where()` by `batch_id`.

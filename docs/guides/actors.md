@@ -781,7 +781,7 @@ async def sync_account(payload: SyncPayload) -> None: ...
 Semantics:
 
 - **`unique_for` only takes effect when you also pass `identity_key` at enqueue
-  time.** Without it, the window is a silent no-op: the library logs a warn-once
+  time.** Without it, the window is inert: the library logs a warn-once
   `actor_config_unique_for_ignored` event and creates a fresh job every time.
   Configuring `unique_for` on the actor and forgetting `identity_key` at the call
   site is the most common mistake with this feature.

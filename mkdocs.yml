@@ -129,6 +129,7 @@ nav:
           - Concurrency & Fairness: guides/concurrency-and-fairness.md
           - Rate Limiting: guides/rate-limiting.md
           - Cron Scheduling: guides/cron.md
+          - Sweep Patterns: guides/sweeps.md
           - Dependency Injection: guides/dependency-injection.md
           - Progress Tracking: guides/progress.md
           - Lifecycle Events: guides/lifecycle-events.md
