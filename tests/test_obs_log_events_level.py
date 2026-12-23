@@ -72,6 +72,8 @@ _HAPPY_REPRESENTATIVES = (
     "cron-schedule-registered",
     "cron-schedule-converged",
     "cron-orphan-schedules-pruned",
+    "cron-overlap-suppressed",
+    "cron-dst-overlap-second-deferred",
     "stale-batches-completed",
     "migration-concurrent-index-completed",
     "isolated-pool-opened",

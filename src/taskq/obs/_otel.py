@@ -20,13 +20,14 @@ Metric dimensions are limited to values that are bounded by construction:
   user ships) on every instrument whose actor flows through registration
  , job-side emitters receive ``ActorRef`` names, and the cron loop's
   success/suppression paths only emit after the tick resolved the actor
-  against ``actor_config``.  The one exception is
-  ``taskq.cron.consecutive_failures``: its failure path emits the raw
-  ``cron_schedules.actor`` string, and schedule rows accept any string
-  at creation time, so that label is capped like ``queue`` (see the
-  cardinality note above ``_bounded_cron_actor``); its per-schedule
-  attribution lives on log lines and the cron-fire span instead (see
-  the cardinality note above ``_lock_expires_in_seconds``).
+  against ``actor_config``.  The raw ``cron_schedules.actor`` string can
+  still reach ``taskq.cron.consecutive_failures`` (its failure path) and
+  ``taskq.cron.overlap_suppressions`` (a schedule row accepts any actor
+  string at creation time), so both cap the actor label like ``queue`` (see
+  the cardinality note above ``_bounded_cron_actor``); per-schedule
+  attribution and schedule/blocking job ids live on log lines and the
+  cron-fire span instead (see the cardinality note above
+  ``_lock_expires_in_seconds``).
 - ``sweep_name`` / ``lock`` / ``status`` / ``outcome``: closed enums, carried
   as-is.
 - ``queue``: caller-supplied per enqueue and only charset-validated -- the
@@ -120,6 +121,7 @@ __all__ = [
     "record_chain_barrier_settled",
     "record_consumed_message",
     "record_cron_failure",
+    "record_cron_overlap_suppression",
     "record_cron_skipped_slots",
     "record_dead_letter_classified",
     "record_deadline_exceeded_swept",
@@ -3304,11 +3306,12 @@ def record_election_attempt(worker_id: str, *, won: bool) -> None:
 #: refs), and the cron loop's success/suppression paths
 #: (:func:`record_published_message`, :func:`record_backpressure_error`)
 #: only emit after the tick resolved the actor against ``actor_config``.
-#: :func:`record_cron_failure`'s failure path cannot lean on that: it
-#: emits the raw ``cron_schedules.actor`` string, and ``create_schedule``
-#: accepts any string at creation time (validation is deferred to fire
-#: time by design -- a schedule may legitimately reference an actor that
-#: registers later).  A dangling, misspelled or tenant-generated actor
+#: :func:`record_cron_failure`'s failure path and
+#: :func:`record_cron_overlap_suppression` cannot lean on that: they emit
+#: the raw ``cron_schedules.actor`` string, and ``create_schedule`` accepts
+#: any string at creation time (validation is deferred to fire time by
+#: design -- a schedule may legitimately reference an actor that registers
+#: later).  A dangling, misspelled or tenant-generated actor
 #: name then fails every tick's planning loop, each failure adding +1
 #: under its own arbitrary string -- one metric series per distinct
 #: string, unbounded, the exact otlp cardinality failure the module
@@ -3467,6 +3470,39 @@ def record_cron_budget_deferral(actor: str) -> None:
         return
     label = _bounded_cron_actor(actor)
     _cron_budget_deferrals.add(1, {"actor": label})
+
+
+def record_cron_overlap_suppression(actor: str) -> None:
+    """Count one cron fire suppressed because its schedule already has an active job.
+
+    Emitted from the tick's commit-gated emission (``cron_loop._emit``), so a
+    rolled-back tick reports nothing. One increment per committed due fire
+    skipped under ``overlap_policy='skip'``; a sustained rate means the
+    schedule's work outlasts its period, and ``last_fired_at`` not advancing
+    is the schedule-level confirmation. The actor label is admitted through
+    the same cap as :func:`record_cron_failure` (schedule rows accept any
+    string at creation time); per-schedule attribution and the blocking job
+    id ride the ``cron-overlap-suppressed`` log line and cron-fire span, never
+    the metric label.
+    Respects ``_otel_enabled``: no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    label = _bounded_cron_actor(actor)
+    _lazy_counter(
+        "taskq.cron.overlap_suppressions",
+        description=(
+            "Cron fires skipped because the same schedule already had a job "
+            "in pending, scheduled, or running (overlap_policy='skip'). One "
+            "increment per committed suppressed due fire; a sustained rate "
+            "means the schedule's work outlasts its period. Read beside "
+            "taskq.cron.skipped_slots and taskq.cron.slots_behind; the "
+            "blocking job id and per-schedule attribution ride the "
+            "cron-overlap-suppressed log line and cron-fire span. The actor "
+            "label is capped like taskq.cron.consecutive_failures (first 100 "
+            "distinct names, overflow collapses to '_other_')."
+        ),
+    ).add(1, {"actor": label})
 
 
 #: Why the skipped-slots counter resolves lazily

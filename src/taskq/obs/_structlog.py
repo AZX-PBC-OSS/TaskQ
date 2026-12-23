@@ -121,6 +121,8 @@ preserved``,
 ``cron-schedule-converged``,
 ``cron-schedule-already-registered``,
 ``cron-orphan-schedules-pruned``,
+``cron-overlap-suppressed``,
+``cron-dst-overlap-second-deferred``,
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
@@ -499,6 +501,11 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-converged",
         "cron-schedule-already-registered",
         "cron-orphan-schedules-pruned",
+        # Intentional healthy skip under overlap_policy='skip' (the counter
+        # and last_fired_at carry the operator signal when the event stream
+        # is quieted), and the DST allof sequential deferral it causes.
+        "cron-overlap-suppressed",
+        "cron-dst-overlap-second-deferred",
         # Migration lifecycle completion line. ``migration-starting`` and
         # ``migration-concurrent-index-started`` are intentionally left
         # unclassified (fail-open) so a migration's start, and multi-hour

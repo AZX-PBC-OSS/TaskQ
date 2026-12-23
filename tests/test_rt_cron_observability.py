@@ -22,7 +22,7 @@ committed writes, with the values a real tick produces):
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import asyncpg
@@ -46,8 +46,10 @@ from .test_rt_cron_harness import (
     make_backend,
     schedule_row,
     seed_actor_config,
+    seed_cron_job,
     seed_schedule,
     server_hour_floor,
+    server_now,
 )
 
 pytestmark = pytest.mark.integration
@@ -1389,6 +1391,167 @@ class TestReconciliationRequiresADueSchedule:
             "assertion fails, self-correction is not merely delayed until "
             "the next active tick -- it is broken outright"
         )
+
+
+class TestOverlapSuppressionObservability:
+    """Post-commit log, counter and phase-guard behavior for overlap skips."""
+
+    async def test_oldest_blocker_is_logged_and_counter_incremented(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two active stamped blockers: the log names the deterministic
+        oldest job id; the actor counter increments once; no backpressure
+        error is emitted."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="overlap-observability",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            overlap_policy="skip",
+        )
+        oldest_id = await seed_cron_job(
+            clean_pg_conn,
+            schema,
+            _ACTOR,
+            schedule_id=schedule_id,
+            job_id=UUID(int=1),
+            status="running",
+        )
+        await seed_cron_job(
+            clean_pg_conn,
+            schema,
+            _ACTOR,
+            schedule_id=schedule_id,
+            job_id=UUID(int=2),
+            status="pending",
+        )
+        counter_calls: list[str] = []
+        backpressure_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(cron_loop, "record_cron_overlap_suppression", counter_calls.append)
+        monkeypatch.setattr(
+            cron_loop,
+            "record_backpressure_error",
+            lambda actor, *, kind="max_pending": backpressure_calls.append((actor, kind)),
+        )
+        worker_id = new_uuid()
+
+        with structlog.testing.capture_logs() as captured:
+            async with clean_pg_conn.transaction():
+                fired = await tick_cron(
+                    clean_pg_conn, settings, make_backend(settings), schema, worker_id
+                )
+
+        assert fired == 0
+        events = [e for e in captured if e["event"] == "cron-overlap-suppressed"]
+        assert len(events) == 1, f"expected one overlap event; saw {captured}"
+        event = events[0]
+        assert event["log_level"] == "info"
+        assert event["kind"] == "cron_fire"
+        assert event["actor"] == _ACTOR
+        assert event["schedule_id"] == str(schedule_id)
+        assert event["worker_id"] == str(worker_id)
+        assert event["blocking_job_id"] == str(oldest_id), (
+            "ORDER BY id LIMIT 1 must pick the oldest active blocker deterministically"
+        )
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert datetime.fromisoformat(str(event["next_fire_at"])) == row["next_fire_at"]
+        assert event["skipped_slots"] == 0
+        assert event["skipped_slots_partial"] is False
+        assert counter_calls == [_ACTOR]
+        assert backpressure_calls == [], "an overlap skip is not backpressure"
+
+    async def test_concurrent_timing_edit_is_preserved_and_logged(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A concurrent timing edit committed between the due read and the
+        suppression UPDATE survives (phase guard preserves it), and the log
+        carries the committed next_fire_at with next_fire_at_preserved."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="overlap-concurrent-edit",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            overlap_policy="skip",
+        )
+        await seed_cron_job(
+            clean_pg_conn, schema, _ACTOR, schedule_id=schedule_id, status="running"
+        )
+        counter_calls: list[str] = []
+        monkeypatch.setattr(cron_loop, "record_cron_overlap_suppression", counter_calls.append)
+
+        other = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            new_expr = "15 * * * *"
+            new_next = await server_now(other) + timedelta(hours=2)
+            edited = False
+
+            async def _edit_timing() -> None:
+                nonlocal edited
+                if edited:
+                    return
+                edited = True
+                await other.execute(
+                    f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                    "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
+                    new_expr,
+                    new_next,
+                    schedule_id,
+                )
+
+            class _EditOnPreflightConn:
+                def __init__(self, conn: asyncpg.Connection) -> None:
+                    self._conn = conn
+
+                async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+                    result = await self._conn.fetch(sql, *args)
+                    if "JOIN LATERAL" in sql and "blocking_job_id" in sql:
+                        await _edit_timing()
+                    return result
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._conn, name)
+
+            with structlog.testing.capture_logs() as captured:
+                async with clean_pg_conn.transaction():
+                    fired = await tick_cron(
+                        _EditOnPreflightConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                    )
+
+            assert fired == 0
+            assert edited is True, "fixture: the concurrent edit must land before the UPDATE"
+            row = await schedule_row(clean_pg_conn, schema, schedule_id)
+            assert row["cron_expr"] == new_expr
+            assert row["next_fire_at"] == new_next, (
+                "the suppression UPDATE must preserve a concurrent timing edit"
+            )
+            event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
+            assert event["next_fire_at_preserved"] is True
+            assert datetime.fromisoformat(str(event["next_fire_at"])) == new_next
+            assert counter_calls == [_ACTOR]
+        finally:
+            await other.close()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────

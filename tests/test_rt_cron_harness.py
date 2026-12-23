@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -468,21 +469,23 @@ async def seed_schedule(
     consecutive_failures: int = 0,
     enabled: bool = True,
     disabled_by: str | None = None,
+    overlap_policy: str = "allow",
 ) -> UUID:
     """Insert one cron_schedules row and return its id."""
     schedule_id = new_uuid()
     await conn.execute(
         f'INSERT INTO "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
-        "(id, actor, name, cron_expr, timezone, dst_strategy, payload_factory, "
-        "enabled, next_fire_at, metadata, identity_key, consecutive_failures, "
-        "disabled_by) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}'::jsonb, $10, $11, $12)",
+        "(id, actor, name, cron_expr, timezone, dst_strategy, overlap_policy, "
+        "payload_factory, enabled, next_fire_at, metadata, identity_key, "
+        "consecutive_failures, disabled_by) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '{}'::jsonb, $11, $12, $13)",
         schedule_id,
         actor,
         name,
         cron_expr,
         timezone,
         dst_strategy,
+        overlap_policy,
         payload_factory,
         enabled,
         next_fire_at,
@@ -491,6 +494,34 @@ async def seed_schedule(
         disabled_by,
     )
     return schedule_id
+
+
+async def seed_cron_job(
+    conn: asyncpg.Connection,
+    schema: str,
+    actor: str,
+    *,
+    schedule_id: UUID,
+    status: str = "pending",
+    job_id: UUID | None = None,
+    identity_key: str | None = None,
+    queue: str = "rt_queue",
+) -> UUID:
+    """Insert one job stamped with *schedule_id* as its cron provenance."""
+    job_id = job_id if job_id is not None else new_uuid()
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, metadata, identity_key) "
+        f"VALUES ($1, $2, $3, '{{}}'::jsonb, 1, 'transient', "
+        f'$4::"{schema}".job_status, $5::jsonb, $6)',
+        job_id,
+        actor,
+        queue,
+        status,
+        json.dumps({"cron_schedule_id": str(schedule_id)}),
+        identity_key,
+    )
+    return job_id
 
 
 async def schedule_row(conn: asyncpg.Connection, schema: str, schedule_id: UUID) -> dict[str, Any]:

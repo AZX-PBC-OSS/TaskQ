@@ -254,19 +254,22 @@ async def _insert_schedule(
     enabled: bool = True,
     timezone: str = "UTC",
     dst_strategy: str = "skip",
+    overlap_policy: str = "allow",
 ) -> UUID:
     schedule_id = new_uuid()
     nfa = next_fire_at or compute_next_fire_after(cron_expr, timezone, datetime.now(UTC))[0]
     meta_json = dumps_str(metadata) if metadata else "{}"
     await conn.execute(
         f'INSERT INTO "{schema}".cron_schedules '
-        "(id, actor, cron_expr, timezone, dst_strategy, payload_factory, enabled, next_fire_at, metadata) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+        "(id, actor, cron_expr, timezone, dst_strategy, overlap_policy, payload_factory, "
+        "enabled, next_fire_at, metadata) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)",
         schedule_id,
         actor,
         cron_expr,
         timezone,
         dst_strategy,
+        overlap_policy,
         payload_factory,
         enabled,
         nfa,

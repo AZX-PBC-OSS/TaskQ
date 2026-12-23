@@ -1025,6 +1025,61 @@ async def test_cron_overlap_policy_migration_reapplies_over_its_own_result(
     assert constraints[0]["convalidated"] is True
 
 
+async def test_jobs_active_cron_schedule_index_shape_and_reapply(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.59_02`` builds the partial expression index the overlap
+    preflight seeks, accepts oversized legacy provenance metadata through its
+    36-byte predicate guard, and is valid and idempotent on re-apply."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_01")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, metadata) "
+        "VALUES ($1, 'legacy', 'default', '{}'::jsonb, 'pending', 3, 'transient', "
+        "jsonb_build_object('cron_schedule_id', $2::text))",
+        new_uuid(),
+        "x" * 4096,
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
+
+    row = await pg_conn.fetchrow(
+        "SELECT ix.indisvalid AS valid, "
+        "pg_get_indexdef(ix.indexrelid) AS indexdef, "
+        "pg_get_expr(ix.indpred, ix.indrelid) AS predicate "
+        "FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_active_cron_schedule_idx'",
+        schema,
+    )
+    assert row is not None, "01.00.59_02 did not build jobs_active_cron_schedule_idx"
+    assert row["valid"] is True
+    indexdef = str(row["indexdef"])
+    assert "metadata ->> 'cron_schedule_id'" in indexdef
+    assert "id" in indexdef
+    predicate = " ".join(str(row["predicate"]).split())
+    assert "status" in predicate and "pending" in predicate and "running" in predicate
+    assert "cron_schedule_id" in predicate and "36" in predicate
+
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "01.00.59_02:pre",
+    )
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
+    still_valid = await pg_conn.fetchval(
+        "SELECT ix.indisvalid FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_active_cron_schedule_idx'",
+        schema,
+    )
+    assert still_valid is True
+
+
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────
 
 

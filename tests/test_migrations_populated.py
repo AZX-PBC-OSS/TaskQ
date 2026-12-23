@@ -881,12 +881,21 @@ async def _check_cron_overlap_pre(conn: asyncpg.Connection, schema: str) -> None
     assert validated is True, "cron_schedules_overlap_policy_check must exist and be validated"
 
 
+async def _check_jobs_active_cron_schedule_index_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.59_02:pre``: the active cron-schedule partial expression
+    index exists and is VALID on the populated table."""
+    assert await _index_validity(conn, schema, "jobs_active_cron_schedule_idx") is True, (
+        "jobs_active_cron_schedule_idx must exist and be VALID after 01.00.59_02:pre"
+    )
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
     "01.00.50_01:pre": _check_reservation_slots_draining_pre,
     "01.00.58_01:pre": _check_actor_defaults_pre,
     "01.00.59_01:pre": _check_cron_overlap_pre,
+    "01.00.59_02:pre": _check_jobs_active_cron_schedule_index_pre,
 }
 
 
