@@ -1658,6 +1658,7 @@ async def _register_cron_schedules(
             timezone=spec.timezone,
             next_fire_at=next_fire,
             dst_strategy=spec.dst_strategy,
+            overlap=spec.overlap,
             payload_factory=spec.payload_factory,
             enabled=spec.enabled,
             owner=spec.owner,
@@ -1796,8 +1797,8 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
 
     Never raises. Drift detection must not be able to prevent a worker from
     starting -- unlike the actor_config equivalent, whose fail-fast is
-    essential for dispatch correctness. A cron mismatch means the wrong
-    cadence, not a broken worker.
+    essential for dispatch correctness. A cron mismatch means the wrong stored
+    definition, not a broken worker.
     """
     try:
         row = await backend.get_schedule_by_name(spec.actor, spec.name)
@@ -1819,6 +1820,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
         ("cron_expr", spec.cron_expr),
         ("timezone", spec.timezone),
         ("dst_strategy", spec.dst_strategy),
+        ("overlap", spec.overlap),
     ):
         stored_value = getattr(row, field)
         if stored_value != code_value:
@@ -1843,7 +1845,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
         remedy=(
             "cron registration is create-only when definition_owner='operator' "
             "(default), so the stored row keeps the OLD values and this worker "
-            "fires on the stored cadence, not the one in code. Apply the new "
+            "fires with the stored definition, not the one in code. Apply the new "
             "values with TaskQ.update_schedule(...) (or delete_schedule and "
             "restart to let registration recreate it), or opt into "
             "definition_owner='code' to converge definitions at worker startup."
@@ -4399,8 +4401,9 @@ def worker_main(
     * **Opt-in (``definition_owner="code"``):** startup registration calls
       :meth:`Backend.converge_schedule` to atomically insert or converge
       definition columns (``cron_expr``, ``timezone``, ``dst_strategy``,
-      ``payload_factory``, ``identity_key``, and ``metadata["static_payload"]``),
-      recomputing ``next_fire_at`` only when timing changed while preserving
+      ``overlap``, ``payload_factory``, ``identity_key``, and
+      ``metadata["static_payload"]``), recomputing ``next_fire_at`` only when
+      timing changed while preserving
       ``enabled``, ``disabled_by``, failure counters, and unrelated metadata
       keys. Existing rows emit ``cron-schedule-converged``, skip drift
       warnings, and run stale auto-disable recovery when

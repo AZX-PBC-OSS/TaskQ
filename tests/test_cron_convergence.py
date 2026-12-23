@@ -142,6 +142,93 @@ class TestDefinitionOwnershipSpec:
             register_cron(spec)
         assert scheduler_mod._CRON_REGISTRY == []
 
+    def test_spec_and_create_args_reject_invalid_overlap(self) -> None:
+        with pytest.raises(ValueError, match=r"Invalid overlap: 'bogus'.*'allow'.*'skip'"):
+            CronScheduleSpec(
+                actor="bad_overlap_actor",
+                cron_expr="0 3 * * *",
+                overlap="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid overlap for boundary check
+            )
+        with pytest.raises(ValueError, match=r"Invalid overlap: 'bogus'.*'allow'.*'skip'"):
+            ScheduleCreateArgs(
+                actor="bad_overlap_actor",
+                cron_expr="0 3 * * *",
+                timezone="UTC",
+                next_fire_at=START_TIME,
+                overlap="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid overlap for boundary check
+            )
+
+    def test_spec_positional_definition_fields_keep_their_meaning(self) -> None:
+        spec = CronScheduleSpec(
+            "positional_actor",
+            "0 3 * * *",
+            "America/New_York",
+            "allof",
+            "myapp.payloads.build",
+            None,
+            "nightly",
+            "tenant-1",
+            False,
+            "operator",
+            "code",
+        )
+
+        assert spec.payload_factory == "myapp.payloads.build"
+        assert spec.static_payload is None
+        assert spec.name == "nightly"
+        assert spec.identity_key == "tenant-1"
+        assert spec.enabled is False
+        assert spec.owner == "operator"
+        assert spec.definition_owner == "code"
+        assert spec.overlap == "allow"
+
+    def test_create_args_positional_definition_fields_keep_their_meaning(self) -> None:
+        args = ScheduleCreateArgs(
+            "positional_actor",
+            "0 3 * * *",
+            "UTC",
+            START_TIME,
+            "firstof",
+            "myapp.payloads.build",
+            False,
+            "operator",
+            "nightly",
+            "tenant-1",
+            {"keep": True},
+        )
+
+        assert args.payload_factory == "myapp.payloads.build"
+        assert args.enabled is False
+        assert args.owner == "operator"
+        assert args.name == "nightly"
+        assert args.identity_key == "tenant-1"
+        assert args.metadata == {"keep": True}
+        assert args.overlap == "allow"
+
+    def test_update_args_positional_fields_keep_their_meaning(self) -> None:
+        next_fire_at = START_TIME + timedelta(days=1)
+        args = ScheduleUpdateArgs(
+            "0 4 * * *",
+            "Europe/London",
+            "allof",
+            next_fire_at,
+            False,
+            None,
+            True,
+            {"keep": True},
+            3,
+            "boom",
+        )
+
+        assert args.next_fire_at == next_fire_at
+        assert args.enabled is False
+        assert args.payload_factory is None
+        assert args.clear_payload_factory is True
+        assert args.metadata == {"keep": True}
+        assert args.consecutive_failures == 3
+        assert args.last_fire_error == "boom"
+        assert args.overlap is None
+
     @pytest.mark.parametrize(
         ("kwargs", "match"),
         [
@@ -151,6 +238,7 @@ class TestDefinitionOwnershipSpec:
             ({"timezone": "No/Such_Zone"}, "Invalid timezone"),
             ({"cron_expr": "not-valid"}, "Invalid cron expression"),
             ({"dst_strategy": "bogus"}, "Invalid dst_strategy"),
+            ({"overlap": "bogus"}, "Invalid overlap"),
         ],
         ids=[
             "nul_cron_expr",
@@ -159,6 +247,7 @@ class TestDefinitionOwnershipSpec:
             "unknown_timezone",
             "invalid_cron_expr",
             "invalid_dst_strategy",
+            "invalid_overlap",
         ],
     )
     def test_schedule_update_args_validates_at_boundary(
@@ -194,6 +283,12 @@ class TestClientBoundaryValidationNoDbWork:
                     "0 * * * *",
                     dst_strategy="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
                 )
+            with pytest.raises(ValueError, match="Invalid overlap"):
+                await method(
+                    "actor_a",
+                    "0 * * * *",
+                    overlap="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
+                )
             with pytest.raises(ValueError, match="Invalid owner"):
                 await method(
                     "actor_a",
@@ -209,6 +304,11 @@ class TestClientBoundaryValidationNoDbWork:
             await client.update_schedule(
                 new_uuid(),
                 dst_strategy="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
+            )
+        with pytest.raises(ValueError, match="Invalid overlap"):
+            await client.update_schedule(
+                new_uuid(),
+                overlap="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
             )
 
     async def test_pool_backed_create_and_converge_validate_before_pool_acquire_or_clock_read(
@@ -250,6 +350,7 @@ class TestClientBoundaryValidationNoDbWork:
             (("actor_a", "0 * * * *"), {"timezone": "Mars/Base"}, "Invalid timezone"),
             (("actor_a", "0 * * * *"), {"timezone": "UTC\x00"}, "timezone contains a NUL"),
             (("actor_a", "0 * * * *"), {"dst_strategy": "bogus"}, "Invalid dst_strategy"),
+            (("actor_a", "0 * * * *"), {"overlap": "bogus"}, "Invalid overlap"),
             (("actor_a", "0 * * * *"), {"owner": "bogus"}, "Invalid owner"),
             (
                 ("actor_a", "0 * * * *"),
@@ -415,6 +516,59 @@ class TestScheduleUpdateParity:
         # Missing ID raises KeyError.
         with pytest.raises(KeyError):
             await client.update_schedule(new_uuid(), timezone="UTC")
+
+    async def test_overlap_create_converge_update_parity(self, parity_backend: Backend) -> None:
+        """Both backends store, return, converge, and update overlap identically,
+        and changing overlap never recomputes next_fire_at."""
+        client = JobsClient(
+            parity_backend,
+            clock=parity_backend._clock if isinstance(parity_backend, InMemoryBackend) else None,
+        )
+        default_handle = await client.create_schedule("overlap_actor", "0 9 * * *", name="default")
+        skip_handle = await client.create_schedule(
+            "overlap_actor", "0 9 * * *", name="skip", overlap="skip"
+        )
+        assert default_handle.overlap == "allow"
+        assert skip_handle.overlap == "skip"
+
+        stored = await parity_backend.get_schedule_by_name("overlap_actor", "skip")
+        assert stored is not None and stored.overlap == "skip"
+        listed = {
+            rec.name: rec.overlap
+            for rec in await parity_backend.list_schedules(actor="overlap_actor")
+        }
+        assert listed == {"default": "allow", "skip": "skip"}
+
+        custom_fire = now_for_backend(parity_backend) + timedelta(days=2, minutes=13)
+        seeded = await parity_backend.update_schedule(
+            skip_handle.schedule_id, ScheduleUpdateArgs(next_fire_at=custom_fire)
+        )
+        assert seeded.overlap == "skip"
+
+        unchanged = await client.update_schedule(skip_handle.schedule_id, overlap=None)
+        assert unchanged.overlap == "skip"
+        assert unchanged.next_fire_at == custom_fire
+
+        allowed = await client.update_schedule(skip_handle.schedule_id, overlap="allow")
+        assert allowed.overlap == "allow"
+        assert allowed.next_fire_at == custom_fire
+
+        toggled = await client.update_schedule(skip_handle.schedule_id, overlap="skip")
+        assert toggled.overlap == "skip"
+        assert toggled.next_fire_at == custom_fire
+
+        converged = await client.converge_schedule(
+            "overlap_actor", "0 9 * * *", name="skip", overlap="allow"
+        )
+        assert converged.created is False
+        assert converged.schedule.overlap == "allow"
+        assert converged.schedule.next_fire_at == custom_fire
+
+        fresh = await client.converge_schedule(
+            "overlap_actor", "0 9 * * *", name="fresh", overlap="skip"
+        )
+        assert fresh.created is True
+        assert fresh.schedule.overlap == "skip"
 
     async def test_re_enable_with_explicit_failure_fields_lets_explicit_values_win(
         self, parity_backend: Backend

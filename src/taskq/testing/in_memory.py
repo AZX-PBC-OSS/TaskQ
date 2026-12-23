@@ -309,7 +309,7 @@ __all__ = [
 
 logger = structlog.get_logger("taskq.testing.in_memory")
 
-_EXPECTED_PROTOCOL_VERSION = 3
+_EXPECTED_PROTOCOL_VERSION = 4
 if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
     raise RuntimeError(
         f"InMemoryBackend was built for protocol v{_EXPECTED_PROTOCOL_VERSION}; "
@@ -1734,6 +1734,7 @@ class InMemoryBackend:
             cron_expr=args.cron_expr,
             timezone=args.timezone,
             dst_strategy=args.dst_strategy,
+            overlap=args.overlap,
             payload_factory=args.payload_factory,
             identity_key=args.identity_key,
             enabled=args.enabled,
@@ -1800,6 +1801,7 @@ class InMemoryBackend:
                 "cron_expr": args.cron_expr,
                 "timezone": args.timezone,
                 "dst_strategy": args.dst_strategy,
+                "overlap": args.overlap,
                 "payload_factory": args.payload_factory,
                 "identity_key": args.identity_key,
                 "metadata": merged_meta,
@@ -1846,6 +1848,8 @@ class InMemoryBackend:
             updates["timezone"] = args.timezone
         if args.dst_strategy is not None:
             updates["dst_strategy"] = args.dst_strategy
+        if args.overlap is not None:
+            updates["overlap"] = args.overlap
         if args.next_fire_at is not None:
             updates["next_fire_at"] = args.next_fire_at
         elif (

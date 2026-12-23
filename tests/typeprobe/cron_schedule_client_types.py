@@ -91,6 +91,8 @@ def cron_binds_a_typed_actor_to_its_payload_model() -> CronScheduleSpec:
 
     payloadless_spec = cron("0 * * * *", produce, name="hourly", timezone="Europe/Amsterdam")
     assert_type(payloadless_spec, CronScheduleSpec)
+    _ = cron("0 * * * *", produce, overlap="allow")
+    _ = cron("0 * * * *", produce, overlap="skip")
     return payloadless_spec
 
 
@@ -104,6 +106,7 @@ def cron_keeps_string_actor_and_dict_callers_working() -> None:
     _ = cron(
         "0 * * * *", produce.name, payload_factory="myapp.payloads.build_payload", enabled=False
     )
+    _ = cron("0 * * * *", "produce", overlap="skip")
 
 
 def accepts_an_actor_ref_argument(ref: ActorRef[Payload, Result]) -> None:
@@ -123,6 +126,8 @@ async def jobs_client_accepts_typed_schedule_payloads(client: JobsClient) -> Non
     _ = await client.create_schedule("produce", "0 * * * *", static_payload=Payload(value=1))
     _ = await client.create_schedule("produce", "0 * * * *", payload_factory=build_payload)
     _ = await client.create_schedule("produce", "0 * * * *", payload_factory=build_dict_payload)
+    _ = await client.create_schedule(produce, "0 * * * *", overlap="skip")
+    _ = await client.create_schedule("produce", "0 * * * *", overlap="allow")
 
     converged = await client.converge_schedule(
         produce, "0 * * * *", static_payload=Payload(value=1), name="hourly"
@@ -135,6 +140,7 @@ async def jobs_client_accepts_typed_schedule_payloads(client: JobsClient) -> Non
     _ = await client.converge_schedule(
         "produce", "0 * * * *", payload_factory=build_dict_payload_async
     )
+    _ = await client.converge_schedule(produce, "0 * * * *", overlap="skip")
 
 
 async def jobs_client_accepts_typed_updates_and_actor_filters(client: JobsClient) -> None:
@@ -147,6 +153,8 @@ async def jobs_client_accepts_typed_updates_and_actor_filters(client: JobsClient
     _ = await client.update_schedule(new_uuid(), payload_factory=build_dict_payload)
     _ = await client.update_schedule(new_uuid(), payload_factory="myapp.payloads.build")
     _ = await client.update_schedule(new_uuid(), static_payload={"value": 1})
+    _ = await client.update_schedule(new_uuid(), overlap="skip")
+    _ = await client.update_schedule(new_uuid(), overlap=None)
 
     schedules = await client.list_schedules(actor=produce, enabled=True)
     assert_type(schedules, list[ScheduleRecord])
@@ -176,12 +184,14 @@ async def taskq_protocol_and_facade_accept_the_same_shapes(
     """Green face: the injection protocol and the production facade carry the overloads."""
     from_protocol = await client.create_schedule(produce, "0 * * * *", static_payload=Payload())
     assert_type(from_protocol, ScheduleHandle)
+    _ = await client.create_schedule(produce, "0 * * * *", overlap="skip")
     _ = await client.converge_schedule(produce, "0 * * * *", payload_factory=build_payload)
     protocol_schedules = await client.list_schedules(actor=produce)
     assert_type(protocol_schedules, list[ScheduleRecord])
 
     from_facade = await facade.create_schedule(produce, "0 * * * *", payload_factory=build_payload)
     assert_type(from_facade, ScheduleHandle)
+    _ = await facade.create_schedule(produce, "0 * * * *", overlap="skip")
     _ = await facade.converge_schedule(produce, "0 * * * *", static_payload=Payload())
     _ = await facade.update_schedule(new_uuid(), static_payload=Payload())
     facade_schedules = await facade.list_schedules(actor=produce)
@@ -293,3 +303,27 @@ async def rejects_a_non_actor_configuration_target(actors: ActorsClient) -> None
     await actors.deregister(
         42
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): not a ref or a name
+
+
+def rejects_an_invalid_cron_overlap_literal() -> None:
+    cron(
+        "0 * * * *", produce, overlap="bogus"
+    )  # MUST_ERROR(reportArgumentType, no-matching-overload): overlap is allow or skip
+
+
+async def rejects_an_invalid_overlap_on_create_schedule(client: JobsClient) -> None:
+    await client.create_schedule(
+        produce, "0 * * * *", overlap="bogus"
+    )  # MUST_ERROR(reportArgumentType, no-matching-overload): overlap is allow or skip
+
+
+async def rejects_an_invalid_overlap_on_converge_schedule(client: TaskQClient) -> None:
+    await client.converge_schedule(
+        produce, "0 * * * *", overlap="bogus"
+    )  # MUST_ERROR(reportArgumentType, no-matching-overload): overlap is allow or skip
+
+
+async def rejects_an_invalid_overlap_on_update_schedule(client: JobsClient) -> None:
+    await client.update_schedule(
+        new_uuid(), overlap="bogus"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): overlap is allow or skip

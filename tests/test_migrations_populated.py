@@ -585,6 +585,9 @@ _WORKERS_COLUMNS: tuple[str, ...] = (
 )
 _QUEUES_COLUMNS: tuple[str, ...] = ("name", "mode", "created_at", "updated_at", "max_concurrent")
 _CRON_COLUMNS: tuple[str, ...] = (
+    # overlap_policy (01.00.59_01) is deliberately omitted so every seeded
+    # slice after the migration models an old writer omitting the column and
+    # exercises the catalog default ('allow').
     "id",
     "actor",
     "cron_expr",
@@ -854,11 +857,36 @@ async def _check_actor_defaults_pre(conn: asyncpg.Connection, schema: str) -> No
     )
 
 
+async def _check_cron_overlap_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.59_01:pre``: every PRE-EXISTING cron_schedules row reads
+    ``overlap_policy='allow'`` and the allow/skip CHECK is validated."""
+    total = await conn.fetchval(f'SELECT count(*) FROM "{schema}".cron_schedules')
+    assert total > 0, "precondition: earlier slices must have seeded cron_schedules rows"
+    non_default = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".cron_schedules '
+        "WHERE overlap_policy IS DISTINCT FROM 'allow'"
+    )
+    assert non_default == 0, (
+        "cron_schedules: pre-existing rows must read overlap_policy='allow' after "
+        f"01.00.59_01:pre - {non_default}/{total} rows did not default to allow"
+    )
+    validated = await conn.fetchval(
+        "SELECT c.convalidated FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = 'cron_schedules' "
+        "AND c.conname = 'cron_schedules_overlap_policy_check'",
+        schema,
+    )
+    assert validated is True, "cron_schedules_overlap_policy_check must exist and be validated"
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
     "01.00.50_01:pre": _check_reservation_slots_draining_pre,
     "01.00.58_01:pre": _check_actor_defaults_pre,
+    "01.00.59_01:pre": _check_cron_overlap_pre,
 }
 
 

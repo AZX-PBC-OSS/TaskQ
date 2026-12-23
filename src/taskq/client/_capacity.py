@@ -54,7 +54,7 @@ Consequences, all by design:
   pre-invalidation snapshot for another full TTL.
 * **Fail-fast on contract drift.** The first capacity resolution
   requires the backend to implement ``get_actor_max_pending``
-  (``BACKEND_PROTOCOL_VERSION`` 3) and, under ``actor_defaults="stored"``,
+  (pinned by protocol v3) and, under ``actor_defaults="stored"``,
   the folded ``get_actor_snapshots`` read, raising ``TypeError`` if
   either is missing. A backend built against an older protocol would
   otherwise hit ``AttributeError`` inside the fail-open handler on every

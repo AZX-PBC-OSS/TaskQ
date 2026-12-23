@@ -28,8 +28,10 @@ from taskq._reaper import reap_cancelled_child
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
+    CRON_OVERLAPS,
     DST_STRATEGIES,
     Backend,
+    CronOverlap,
     CronScheduleOwner,
     DstStrategy,
     IdentityKey,
@@ -37,6 +39,7 @@ from taskq.backend._protocol import (
     ScheduleRecord,
     ScheduleUpdateArgs,
     validate_cron_expr,
+    validate_cron_overlap,
     validate_cron_owner,
     validate_timezone,
 )
@@ -45,8 +48,10 @@ from taskq.exceptions import SystemExitCarrierError
 from taskq.obs import get_logger
 
 __all__ = [
+    "CRON_OVERLAPS",
     "DST_STRATEGIES",
     "CronDefinitionOwner",
+    "CronOverlap",
     "CronScheduleOwner",
     "CronScheduleSpec",
     "DstStrategy",
@@ -57,6 +62,7 @@ __all__ = [
     "compute_next_fire_after",
     "cron",
     "resolve_payload",
+    "validate_cron_overlap",
 ]
 
 type CronDefinitionOwner = Literal["operator", "code"]
@@ -1199,14 +1205,20 @@ class CronScheduleSpec:
     """Immutable specification for a cron schedule row.
 
     Created by the :func:`cron` decorator or constructed directly for
-    ``register_cron()``. ``owner`` and ``definition_owner`` are validated at
-    construction time (``__post_init__``), while ``cron_expr``, ``timezone``,
-    ``dst_strategy``, and ``payload_factory``/``static_payload`` mutual
-    exclusion are validated at registration (:func:`cron` /
+    ``register_cron()``. ``owner``, ``definition_owner``, and ``overlap`` are
+    validated at construction time (``__post_init__``), while ``cron_expr``,
+    ``timezone``, ``dst_strategy``, and ``payload_factory``/``static_payload``
+    mutual exclusion are validated at registration (:func:`cron` /
     :func:`~taskq.scheduler.register_cron`).
 
     ``dst_strategy`` controls how DST gaps and overlaps are handled.
     See :data:`DstStrategy` for the semantics of each strategy.
+
+    ``overlap`` controls whether a due fire is suppressed while a job from
+    the same schedule is still active. ``"allow"`` (default) keeps today's
+    behaviour; ``"skip"`` suppresses the fire until the schedule has no
+    ``pending``, ``scheduled``, or ``running`` job, advancing the next fire
+    without recording a failure strike. See :data:`CronOverlap`.
 
     ``owner`` controls who owns the schedule's enable/disable lifecycle:
 
@@ -1222,8 +1234,8 @@ class CronScheduleSpec:
 
     ``definition_owner`` is orthogonal to ``owner`` and controls whether worker
     startup converges an existing row's definition columns (``cron_expr``,
-    ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``, and
-    ``metadata["static_payload"]``):
+    ``timezone``, ``dst_strategy``, ``overlap``, ``payload_factory``,
+    ``identity_key``, and ``metadata["static_payload"]``):
 
     * ``"operator"`` (default): create-only, skip-on-conflict with drift
       warnings when the stored row differs from the code declaration.
@@ -1244,8 +1256,11 @@ class CronScheduleSpec:
     enabled: bool = True
     owner: CronScheduleOwner = "code"
     definition_owner: CronDefinitionOwner = "operator"
+    # Appended to preserve the positional constructor layout of existing callers.
+    overlap: CronOverlap = "allow"
 
     def __post_init__(self) -> None:
+        validate_cron_overlap(self.overlap)
         validate_cron_owner(self.owner)
         if self.definition_owner not in _CRON_DEFINITION_OWNERS:
             raise ValueError(
@@ -1279,6 +1294,8 @@ class ScheduleHandle:
     dst_strategy: DstStrategy = "skip"
     name: str = ""
     identity_key: IdentityKey | None = None
+    # Appended to preserve the positional constructor layout of existing callers.
+    overlap: CronOverlap = "allow"
 
     async def disable(self) -> None:
         """Disable this schedule.
@@ -1348,6 +1365,7 @@ def cron[P: BaseModel](
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
+    overlap: CronOverlap = "allow",
     enabled: bool = True,
     definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec: ...
@@ -1364,6 +1382,7 @@ def cron[P: BaseModel](
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
+    overlap: CronOverlap = "allow",
     enabled: bool = True,
     definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec: ...
@@ -1380,6 +1399,7 @@ def cron[P: BaseModel](
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
+    overlap: CronOverlap = "allow",
     enabled: bool = True,
     definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec: ...
@@ -1396,6 +1416,7 @@ def cron(
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
+    overlap: CronOverlap = "allow",
     enabled: bool = True,
     definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec: ...
@@ -1411,6 +1432,7 @@ def cron(
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
+    overlap: CronOverlap = "allow",
     enabled: bool = True,
     definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec:
@@ -1421,8 +1443,8 @@ def cron(
     matches no calendar date (day 30 in February, day 31 in a 30-day
     month) also raises :class:`ValueError`.  Raises
     :class:`ValueError` if both *payload_factory* and *static_payload*
-    are provided, or if *timezone*, *dst_strategy*, or *definition_owner*
-    is invalid.
+    are provided, or if *timezone*, *dst_strategy*, *overlap*, or
+    *definition_owner* is invalid.
 
     *actor* is either an :class:`~taskq.actor.ActorRef` symbol or the
     actor's registered name. With a typed ref, static typing checks
@@ -1458,6 +1480,11 @@ def cron(
             earlier wall-clock time in overlaps. ``allof`` fires at
             both occurrences in overlaps (the caller receives two
             datetimes from ``compute_next_fire_after``).
+        overlap: Whether a due fire is suppressed while a job from the
+            same schedule is active. ``allow`` (default) enqueues every
+            due fire; ``skip`` suppresses the fire while a job stamped
+            with this schedule's id is ``pending``, ``scheduled``, or
+            ``running``.
         definition_owner: Controls whether worker startup leaves existing
             definitions untouched (``"operator"``, default) or converges
             them to match the declaration (``"code"``).
@@ -1473,6 +1500,7 @@ def cron(
         cron_expr=expression,
         timezone=timezone,
         dst_strategy=dst_strategy,
+        overlap=overlap,
         payload_factory=_resolve_payload_factory_path(payload_factory),
         static_payload=_serialize_static_payload(static_payload, actor=actor),
         name=name,

@@ -311,7 +311,7 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-_EXPECTED_PROTOCOL_VERSION = 3
+_EXPECTED_PROTOCOL_VERSION = 4
 if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
     raise RuntimeError(
         f"PostgresBackend was built for protocol v{_EXPECTED_PROTOCOL_VERSION}; "
