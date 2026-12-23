@@ -17,6 +17,7 @@ either an :class:`~taskq.testing.in_memory.InMemoryBackend` (tests) or a
 import asyncio
 import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 import dataclasses
+import math
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime, timedelta
@@ -82,7 +83,11 @@ from taskq.client._capacity import (
 from taskq.client._enqueuer import current_parent_id, current_root_job_id
 from taskq.client._handle import JobHandle
 from taskq.client._redis_health import ping_redis_bounded
-from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
+from taskq.connections import (
+    DEFAULT_PG_CONNECT_TIMEOUT,
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool checkout (the release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises over the op's real outcome); a local copy in the schedule-seed path would drift from the discipline every backend call already shares.
+    _guard_caller_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
+)
 from taskq.constants import (
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
@@ -355,6 +360,18 @@ def _declared_schedule_pairs(
             f"not a bare {type(specs).__name__}"
         )
     return [_schedule_pair_from_spec(spec) for spec in specs]
+
+
+_SCHEDULE_SEED_QUERY_TIMEOUT: float = 2.0
+"""Bound for the server-clock query in ``JobsClient._schedule_seed_now``
+(``SELECT clock_timestamp()``), deliberately decoupled from
+``DEFAULT_CAPACITY_READ_TIMEOUT`` (the fail-open capacity/backpressure read
+budget): the schedule seed is fail-closed control-plane work, and the
+checkout's pool-acquire half is bounded separately by the connect budget
+(``pg_connect_timeout``). A live connection hanging on the one-row read
+fails fast at this bound no matter how far the operator raised the connect
+budget. Module-level so tests shrink it as a seam (the ``CLOSE_TIMEOUT_SECS``
+convention)."""
 
 
 class JobsClient:
@@ -2405,6 +2422,31 @@ class JobsClient:
                 return candidate
         return None
 
+    def _schedule_seed_acquire_timeout(self) -> float:
+        """The connect budget that bounds the seed checkout's pool acquire.
+
+        ``self._settings`` carries ``pg_connect_timeout`` on every client
+        TaskQ opens (``TaskQ.open`` passes the loaded settings through).
+        The check is a predicate with a fallback rather than the raising
+        :func:`validate_acquire_timeout` discipline for caller-supplied
+        arguments: a client built with no settings, or handed one that
+        does not expose a positive finite number here, falls back to
+        :data:`DEFAULT_PG_CONNECT_TIMEOUT`, read at call time so the
+        module constant stays a timeout-shrink test seam (the
+        ``CLOSE_TIMEOUT_SECS`` convention).
+        """
+        candidate: object = None
+        if self._settings is not None:
+            candidate = getattr(self._settings, "pg_connect_timeout", None)
+        if (
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and math.isfinite(candidate)
+            and candidate > 0
+        ):
+            return candidate
+        return DEFAULT_PG_CONNECT_TIMEOUT
+
     async def _schedule_seed_now(self) -> datetime:
         """Read the clock that arbitrates a schedule's due-check, for
         seeding ``next_fire_at``.
@@ -2412,7 +2454,7 @@ class JobsClient:
         The cron loop's due-check is server-side
         (``next_fire_at <= clock_timestamp()``) and its normal-path
         recompute re-anchors on the STORED fire time, only a miss
-        beyond ``cron_catch_up_window`` re-anchors on the server clock ,
+        beyond ``cron_catch_up_window`` re-anchors on the server clock,
         so the seed fixes the fire chain's phase for the schedule's
         life. Pool-backed (Postgres) clients therefore read the server
         clock first: one row, ``SELECT clock_timestamp()``, mirroring
@@ -2422,15 +2464,26 @@ class JobsClient:
         domain (falling back to the client's ``Clock`` only if a custom
         backend exposes none).
 
-        The pool acquire + read is bounded by
-        ``DEFAULT_CAPACITY_READ_TIMEOUT``, the same discipline as
-        ``ActorCapacityCache._refresh``: asyncpg acquire has no default
-        timeout, so an unbounded acquire wedges every
-        ``create_schedule``/``converge_schedule`` on an exhausted pool. On
-        timeout a clear :class:`TimeoutError` is raised; falling back to
-        the client clock here is deliberately not an option, because a
-        skewed seed would phase-shift the fire chain for the schedule's
-        life, a wedged pool must surface.
+        The checkout carries two separate bounds. The pool acquire is
+        bounded at the operator's connect budget
+        (:meth:`_schedule_seed_acquire_timeout`) as a single total cap:
+        asyncpg's ``Pool._acquire(timeout)`` wraps the queue wait,
+        ``connect()`` (DNS, TCP, TLS, PostgreSQL startup), and the pool's
+        ``init`` hook in one deadline, so a cold connect that
+        legitimately outlasts a short read budget completes instead of
+        being misread as a wedged pool, while a genuinely exhausted or
+        wedged pool blocks this low-frequency control-plane call for at
+        most the connect budget (asyncpg offers no race-free way to
+        bound queue wait and connect separately). The read itself is
+        bounded by :data:`_SCHEDULE_SEED_QUERY_TIMEOUT`: a live
+        connection hanging on the one-row SELECT fails fast no matter
+        how far the operator raised the connect budget. Every exit path
+        releases through :func:`_bounded_checkout` (a bounded reset that
+        never raises over the real outcome), and each phase surfaces a
+        clear :class:`TimeoutError` naming its own budget; falling back
+        to the client clock here is deliberately not an option, because
+        a skewed seed would phase-shift the fire chain for the
+        schedule's life.
         """
         pool = self._server_clock_pool()
         if pool is None:
@@ -2439,20 +2492,33 @@ class JobsClient:
                 return backend_clock.now()
             return self._clock.now()
 
-        async def _read_server_now() -> datetime:
-            async with pool.acquire() as conn:
-                # Why: annotated assignment, clock_timestamp() is non-null in Postgres; mirrors the worker bootstrap's read.
-                seed_now: datetime = await conn.fetchval("SELECT clock_timestamp()")
-            return seed_now
-
+        acquire_timeout = self._schedule_seed_acquire_timeout()
+        query_timeout = _SCHEDULE_SEED_QUERY_TIMEOUT
+        acquired = False
         try:
-            return await asyncio.wait_for(_read_server_now(), timeout=DEFAULT_CAPACITY_READ_TIMEOUT)
+            async with _bounded_checkout(
+                pool, "schedule_seed_clock", acquire_timeout=acquire_timeout
+            ) as conn:
+                acquired = True
+                async with asyncio.timeout(query_timeout):
+                    # Why: annotated assignment; clock_timestamp() is non-null in Postgres.
+                    seed_now: datetime = await conn.fetchval("SELECT clock_timestamp()")
+            return seed_now
         except TimeoutError as exc:
+            if acquired:
+                raise TimeoutError(
+                    f"schedule seed clock read timed out after "  # noqa: S608  # Why: operator error message quoting the fixed statement; the only interpolation is the numeric query budget, never caller input.
+                    f"{query_timeout}s executing SELECT clock_timestamp() "
+                    "on the acquired connection. Refusing to seed next_fire_at "
+                    "from the client clock, that would mix clock domains "
+                    "against the server-side due-check."
+                ) from exc
             raise TimeoutError(
-                f"schedule seed clock read timed out after "
-                f"{DEFAULT_CAPACITY_READ_TIMEOUT}s: the pool is exhausted or "
-                "wedged. Refusing to seed next_fire_at from the client clock, "
-                "that would mix clock domains against the server-side due-check."
+                f"schedule seed clock read timed out after {acquire_timeout}s "
+                "waiting for a pool connection: the pool is exhausted, wedged, "
+                "or unable to open a new connection within the connect budget. "
+                "Refusing to seed next_fire_at from the client clock, that "
+                "would mix clock domains against the server-side due-check."
             ) from exc
 
     async def _prepare_schedule_create_args(
