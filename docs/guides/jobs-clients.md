@@ -761,9 +761,30 @@ in-process count and no lock, so tests on it cannot catch a regression here.
   raisable to 1300). The bound comes from the composite unique index, whose
   Postgres btree entry cannot exceed 2704 bytes. Empty and whitespace-only keys
   raise `ValueError` before any backend call.
-- **No TTL.** There is no `idempotency_ttl`. A key still dedupes until pruned;
-  scope decouples the horizon by namespace, not by time. To dedupe for an hour,
-  encode the window into the scope string.
+- **No TTL, and no status predicate.** There is no `idempotency_ttl`. The
+  insert conflict clause is
+  `ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL`:
+  the `WHERE` is the partial unique index predicate, not a filter on job status.
+  A key therefore collides with a row in any status, `succeeded` and `cancelled`
+  included, for as long as that row stays in the hot `jobs` table. The prune
+  sweep moves terminal rows to `jobs_archive` rather than deleting them
+  immediately: 30 days by default for `succeeded` and `cancelled`, 90 days for
+  `failed` and `abandoned` (which also governs `crashed`). Archived rows remain
+  there for `archive_retention_period` before hard deletion, and the hot
+  `(scope, key)` is released once the row leaves `jobs`. Scope decouples the
+  horizon by namespace, not by time. To dedupe for an hour, encode the window
+  into the scope string.
+- **Collisions are not silent.** A dedup onto a terminal target logs
+  `enqueue_deduplicated` at `WARNING`; a dedup onto a non-terminal target logs
+  the same event at `INFO`. At batch scale the per-hit terminal `WARNING` lines
+  are bounded per call and the remaining hits are reported in one aggregate
+  summary `WARNING`. Every dedup increments the `taskq.enqueue.dedups` counter
+  (exported as `taskq_enqueue_dedups_total`) with its `dedup_reason`, and
+  `JobHandle.deduplicated_onto_terminal` is `True` when the matched row was
+  already terminal. `JobHandle.was_existing` is `True` for any dedup hit. See
+  [Sweep Patterns: Idempotency by role](sweeps.md#idempotency-by-role) for
+  keying rules that let retries deduplicate their own work without letting new
+  work collide with finished rows.
 - **`idempotency_key` does not bypass `max_pending`.** The cap check at step 4
   runs before the upsert at step 5, so a duplicate key on an actor at its cap
   raises `MaxPendingExceededError` rather than returning the existing handle.
@@ -803,6 +824,42 @@ With both set and an `identity_key` provided, `unique_for` is evaluated first. A
 dedup hit returns the existing handle without reaching the singleton check. If
 the window has elapsed and a new row is being inserted, the singleton check
 fires and may raise `SingletonCollisionError`.
+
+`unique_for` is the status-scoped alternative: its preflight runs only when
+both `unique_for` and `identity_key` are present, and it matches only jobs whose
+status is in `unique_states` inside the window. Omitting `identity_key` leaves
+the window inert and emits a warn-once `actor_config_unique_for_ignored` event
+on both `JobsClient.enqueue()` and `SubJobEnqueuer.enqueue()`. The default
+`unique_states` is `("pending", "scheduled", "running", "succeeded")`, which
+includes `succeeded` so the window means "at most one job for this identity in
+this period"; `cancelled`, `failed`, `crashed`, and `abandoned` are excluded.
+Pass `unique_states=("pending", "scheduled", "running")` explicitly to block
+only concurrent execution and let a completed predecessor free the identity. A
+match on a `succeeded` row is still a terminal dedup: it logs
+`enqueue_deduplicated` at `WARNING`, increments `taskq.enqueue.dedups`, and sets
+`JobHandle.deduplicated_onto_terminal`.
+
+### Idempotency by sweep role
+
+| Property | `idempotency_key` | `unique_for` |
+| --- | --- | --- |
+| Uniqueness | `(idempotency_scope, idempotency_key)`, schema-wide | `(actor, identity_key)` inside the window |
+| Status filter | None; collides with any status in hot `jobs` | Only `unique_states`; default includes `succeeded`, excludes `cancelled`, `failed`, `crashed`, and `abandoned` |
+| Lifetime | Until the hot row is pruned to `jobs_archive`: 30 days for `succeeded` and `cancelled`, 90 days for `failed` and `abandoned` (also `crashed`) | Sliding `unique_for` window from `created_at` |
+| Preconditions | Key within length and non-blank | Both `unique_for` and `identity_key`; omitted `identity_key` is warn-once `actor_config_unique_for_ignored` |
+| Observability | `enqueue_deduplicated` at `WARNING` on terminal targets, `INFO` otherwise, aggregate batch `WARNING`, `taskq.enqueue.dedups`, `JobHandle.deduplicated_onto_terminal`, `was_existing` | Same signals |
+
+The three sweep roles want different mechanisms:
+
+| Role | Mechanism | Why |
+| --- | --- | --- |
+| **Root** (recurring starter) | An enumeration-chain run guard keyed idempotently to the root job id. For client-started duplicate-root suppression only, `unique_for` plus `identity_key` with `unique_states=("pending", "scheduled", "running")`. No `idempotency_key` stable across runs. | A fresh key per tick never dedups anything; a stable key dedups the second tick onto the first until the row prunes. Default `unique_states` also suppresses a later client-started run while the previous root is `succeeded` and inside the window. Cron fires do not run `unique_for` preflight. |
+| **Successor** (self-continuation page) | `idempotency_key` carrying the run or chain identity and the advancing link ordinal, for example `refresh-page:{payload.link + 1}`. No chain-wide `identity_key` under `unique_for` on the chained actor. | A constant key stops the chain on the next enqueue, and a cursor-only key stops it as soon as the cursor repeats. The cursor is deliberately excluded from the key so a page retry that recomputes a cursor still deduplicates its successor. A successor that reuses its parent's `identity_key` under `unique_for` dedups against that still `running` parent. |
+| **Child** (per item) | `idempotency_key` (with `idempotency_scope`) identifying the run and the item, for example `refresh-item:{row.id}`. | A page retry re-enqueues the page; the key makes that a no-op per already-enqueued item. Bulk batch writes skip `unique_for`, so per-item idempotency keys are the mechanism there. |
+
+See [Sweep Patterns: Idempotency by role](sweeps.md#idempotency-by-role),
+[Single-flight the chain](sweeps.md#single-flight-the-chain), and
+[When a sweep legitimately cannot chain](sweeps.md#when-a-sweep-legitimately-cannot-chain).
 
 ### `unique_for` applies to single enqueue and one sub-job batch arm
 

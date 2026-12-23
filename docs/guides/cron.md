@@ -25,6 +25,29 @@ lock. An idle tick costs `BEGIN`, those two statements, and `COMMIT`; the due bo
 stays an index condition. A leader that loses the try-lock during a handover reads
 nothing and records `taskq.cron.lock_contention`.
 
+## Cadence starts work, it does not pace it
+
+A cron expression decides when work starts. It is not a throughput control for
+work that continues after the fire. When a schedule enqueues a job that fans out
+a page and continues the rest by self-enqueue, each full page enqueues its
+successor immediately; the cron cadence only starts the next sweep run. If a
+sweep moves one fixed page per period and stops, the period becomes the
+throughput ceiling while every pass still reports success. See
+[Sweep Patterns](sweeps.md) for page, fan-out, and recurse chains, and
+[when a sweep legitimately cannot chain](sweeps.md#when-a-sweep-legitimately-cannot-chain)
+for the cases where rows are only excluded after their leaves finish and the
+cadence genuinely paces the work.
+
+Cron has no cron-level overlap toggle. Overlap suppression comes from the
+actor's `singleton` and `max_pending` flags through cron's policy preflight
+(`singleton` checks for an active job of the actor; `max_pending` counts its
+pending and scheduled jobs). A fire blocked by either flag is suppressed:
+`next_fire_at` advances without writing `last_fired_at` or
+`last_fire_error` and without changing `consecutive_failures`. That means no
+strike and no auto-disable for a busy actor's healthy schedule. See
+[Singleton and `max_pending` interaction](#singleton-and-max_pending-interaction)
+for the full suppression semantics.
+
 ## The `cron()` function
 
 ```python
@@ -782,6 +805,8 @@ does not double-deliver it.
 
 - [Actors](actors.md): `@actor` decorator reference
 - [Workers](workers.md): maintenance leader, cron loop, sweep loops
+- [Sweep Patterns](sweeps.md): page, fan-out, and recurse chains, idempotency by
+  role, and when a sweep cannot chain
 - [Configuration](configuration.md): `TASKQ_CRON_CATCH_UP_WINDOW`,
   `TASKQ_CRON_AUTO_DISABLE_THRESHOLD`, and other settings
 - [Admin UI](admin-ui.md): the schedules page

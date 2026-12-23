@@ -195,12 +195,12 @@ collapse behind the cursor are never visited, and rows ahead of the shrinking
 region are visited repeatedly. Both errors happen at once, and the sweep looks
 busy while coverage is incomplete.
 
-Keyset pagination has no such failure because the cursor is a value in the
-data, not a count:
+Keyset pagination avoids that positional drift because the cursor is a value
+in the data, not a count:
 
 ```sql
--- The cursor is the last row seen. Rows vanishing from the middle are
--- irrelevant: the predicate still means "strictly after this value".
+-- The cursor is the last row seen. Rows already behind it can vanish
+-- without moving the predicate, which means "strictly after this value".
 SELECT id, created_at
 FROM candidates
 WHERE eligible
@@ -209,10 +209,10 @@ ORDER BY created_at, id
 LIMIT 500;
 ```
 
-Every row is visited at most once, a concurrent deletion does not skip rows,
-and the query uses an index range scan rather than counting discarded rows.
-Order by a tuple ending in a unique column so the ordering is total and the
-cursor is unambiguous.
+Rows behind the cursor can vanish without shifting later pages, and deleting
+one row does not skip its neighbours. The query can use an index range scan
+rather than counting discarded rows. Order by a tuple ending in a unique column so the
+ordering is total and the cursor is unambiguous.
 
 ### The cursor-column rule
 
@@ -295,12 +295,15 @@ The order of writes inside a page is part of the correctness contract:
    cursor; the successor row's payload carries the only advanced cursor.
    Idempotency on the item and successor keys absorbs a page retry.
 
-A crash after the items commit but before the successor commits is safe: the
-page retries, the item enqueues deduplicate, and the successor is enqueued
-once. A crash after the successor commits is also safe: the chain continues,
-and the retried page's successor key deduplicates against the existing
-successor even if the retry sees a changed eligible set and recomputes a
-different cursor.
+With retry budget remaining, a crash after the items commit but before the
+successor commits is recoverable: the page retries, the item enqueues
+deduplicate, and the successor is enqueued once. With no budget remaining, the
+page lands `crashed` and the chain stops, so failure alerting remains
+necessary. A crash after the successor commits lets the chain continue; if the
+page retries, its successor key deduplicates against the existing successor
+even if the retry sees a changed eligible set and recomputes a different
+cursor. See
+[Operations: How a worker death is recovered](ops.md#how-a-worker-death-is-recovered).
 
 ## Per-item fault isolation
 
@@ -424,8 +427,8 @@ The three sweep roles want different answers:
 
 | Role | Mechanism | Why |
 | --- | --- | --- |
-| **Root** (recurring starter) | A whole-chain run guard keyed idempotently to the root job id, or `unique_for` + `identity_key` with `unique_states=("pending", "scheduled", "running")` for duplicate-root suppression only. No stable `idempotency_key`. | A fresh key per tick never dedups anything; a stable key dedups the second-ever tick onto the first until the row prunes. `unique_for` with the default `unique_states` also suppresses the next run while the previous root is `succeeded` and inside the window. |
-| **Successor** (self-continuation page) | `idempotency_key` containing the run or chain identity and the advancing link ordinal, for example `refresh-page:{payload.link + 1}`. No `unique_for` + `identity_key` on the chained actor. | The link ordinal makes each link's key distinct even when a stalled cursor repeats, so the link ceiling can fire. A cursor-only key dedups a repeated cursor onto the previous link, the page returns green, and the ceiling never fires. The cursor is deliberately excluded from the key: a page retry can observe a changed eligible set and recompute a different cursor, so including it would enqueue a second successor for the same link. A successor enqueued with `identity_key` under `unique_for` would dedup against its own still-`running` parent (the default `unique_states` includes `running`) and end the chain at link one. |
+| **Root** (recurring starter) | An enumeration-chain run guard keyed idempotently to the root job id. For client-started duplicate-root suppression only, `unique_for` + `identity_key` with `unique_states=("pending", "scheduled", "running")`. No `idempotency_key` stable across runs. | A fresh key per tick never dedups anything; a stable key dedups the second-ever tick onto the first until the row prunes. `unique_for` with the default `unique_states` also suppresses a later client-started run while the previous root is `succeeded` and inside the window. Cron fires do not run `unique_for` preflight. |
+| **Successor** (self-continuation page) | `idempotency_key` containing the run or chain identity and the advancing link ordinal, for example `refresh-page:{payload.link + 1}`. No chain-wide `identity_key` under `unique_for` on the chained actor. | The link ordinal makes each link's key distinct even when a stalled cursor repeats, so the link ceiling can fire. A cursor-only key dedups a repeated cursor onto the previous link, the page returns green, and the ceiling never fires. The cursor is deliberately excluded from the key: a page retry can observe a changed eligible set and recompute a different cursor, so including it would enqueue a second successor for the same link. A successor that reuses its parent's `identity_key` under `unique_for` would dedup against that still-`running` parent (the default `unique_states` includes `running`) and end the chain at link one. |
 | **Child** (per item) | `idempotency_key` identifying the run and the item, for example `idempotency_scope=run_id, idempotency_key=f"refresh-item:{row.id}"`. | A page retry re-enqueues the whole page; the key makes that a no-op per already-enqueued item. Bulk batch writes skip `unique_for`, so per-item idempotency keys are the mechanism there. |
 
 !!! warning "Never give a successor a key its predecessor could have had"
@@ -495,7 +498,7 @@ Raise so the job lands `failed` and whatever watches failures tells you. Set
 the ceiling well above the largest legitimate chain (`ceil(population /
 page_size)` with generous headroom).
 
-`start_to_close` bounds one page's execution. An actor using
+`start_to_close` bounds one attempt of a page. An actor using
 `kind="indefinite"` with a `retry.time_budget` gets a per-job
 `schedule_to_close` anchored at that job's enqueue time, which bounds each
 link's lifetime rather than the whole chain's elapsed time across generations.
@@ -544,9 +547,9 @@ thin root outlives nothing.
 
 | Approach | Verdict |
 | --- | --- |
-| `unique_for` + `identity_key` on the root | Correct for suppressing a duplicate live root when `unique_states` is narrowed to `("pending", "scheduled", "running")`. It does not cover descendants: the root finishes in seconds and the window frees while the chain runs. With the default `unique_states`, it also suppresses a later root while the previous root is `succeeded` and inside the window. |
+| `unique_for` + `identity_key` on the root | Suppresses duplicate client enqueues of a live root when `unique_states` is narrowed to `("pending", "scheduled", "running")`. It does not suppress cron fires, whose bulk dispatch skips `unique_for` preflight, and it does not cover descendants: the root finishes in seconds and the window frees while the chain runs. With the default `unique_states`, it also suppresses a later client-started root while the previous root is `succeeded` and inside the window. See [Cron: on-demand dedup against cron fires](cron.md#identity_key-on-demand-dedup-against-cron-fires). |
 | `singleton=True` on the root | Blocks a second active root. Cron fires honor it through the preflight: a blocked slot advances `next_fire_at` and nothing else, with no `last_fired_at`, no `last_fire_error`, and no change to `consecutive_failures` in either direction, so there is no strike and no auto-disable. It still has the thin-root blind spot, and a singleton actor cannot enqueue its own successor (`SingletonCollisionError`), so never put `singleton` on the chained page actor. See [Cron: Singleton and max_pending interaction](cron.md#singleton-and-max_pending-interaction). |
-| `unique_for` + `identity_key` on the successor | Wrong and chain-fatal. A successor would dedup against its own `running` parent (the default `unique_states` includes `running`) and the chain would end at link one. |
+| A chain-wide `identity_key` under `unique_for` on the successor | Wrong and chain-fatal. A successor would dedup against its own `running` parent (the default `unique_states` includes `running`) and the chain would end at link one. |
 | An application-level run guard | The robust option. One row per sweep run with a status; the root refuses to start when a run is active, and a link marks it finished only after the short-page protocol confirms that no successor was committed. |
 
 The run guard single-flights the enumeration chain rather than the trigger:
@@ -565,6 +568,13 @@ async def refresh_sweep_root(payload: TriggerPayload, ctx: JobContext[TriggerPay
         idempotency_key="refresh-page:start",
     )
 ```
+
+This is not a leaf-completion barrier. A short page ends enumeration while
+earlier item jobs may still be pending or running, and a new run's scope means
+its per-item keys do not dedup against the previous run. If item execution must
+not overlap across runs, keep the run active until its descendants drain or use
+a per-item guard that outlives the run scope. Do not treat short-page completion
+as proof that the previous run's leaves have finished.
 
 Make `begin_run_if_idle()` one atomic insert or compare-and-set, and make it
 idempotent for every existing run owned by the same root job, whether that run
@@ -612,8 +622,12 @@ leave the run active. Otherwise the retry closes a live chain and lets another
 root overlap it.
 
 Give the run row a heartbeat or start timestamp and let the root force-close a
-run that has been active implausibly long. Otherwise a chain lost to an
-unrecoverable failure wedges the guard and the sweep never starts again.
+run that has been active implausibly long. When leaves must not overlap,
+force-close only after also confirming that no descendants remain live; a stale
+timestamp alone does not prove that. Run that check and force-close under the
+same per-run serialization as normal completion, so a late successor cannot
+appear between them. Otherwise a chain lost to an unrecoverable failure wedges
+the guard and the sweep never starts again.
 
 ## When a sweep legitimately cannot chain
 
@@ -722,12 +736,14 @@ Before a sweep goes near production:
       immutable snapshot
 - [ ] The page fans out its items first and enqueues the successor last; the
       cursor is never advanced before the page's work is durable
-- [ ] Root: a whole-chain run guard, or `unique_for` + `identity_key` with
-      `unique_states=("pending", "scheduled", "running")`; no stable
-      `idempotency_key`
+- [ ] Root: an enumeration-chain run guard; for client-started roots only,
+      `unique_for` + `identity_key` with
+      `unique_states=("pending", "scheduled", "running")`; no
+      `idempotency_key` stable across runs
 - [ ] Successor: `idempotency_key` containing the run or chain identity and
       the advancing link ordinal, never a value recomputed from the query such
-      as the cursor; no `unique_for` and no `singleton` on the chained actor
+      as the cursor; no chain-wide `identity_key` under `unique_for` and no
+      `singleton` on the chained actor
 - [ ] Child: `idempotency_key` (or scope plus key) identifying the run and the
       item; no key component that can repeat across two enqueues that must
       both produce a job
@@ -739,11 +755,15 @@ Before a sweep goes near production:
       concurrency or a reservation
 - [ ] Single-flight by an application run guard that is idempotent per root
       job id, with a staleness escape so a lost chain cannot wedge it
+- [ ] If leaves must not overlap across runs, the run stays active until its
+      descendants drain or a cross-run item guard prevents overlap; run-scoped
+      idempotency keys alone do not provide that barrier
 - [ ] Alerts on eligible-population depth and trend, not only on pass success
 - [ ] Application run completion fenced on current link, job id, attempt, claim
       epoch, and confirmation that no successor was committed
-- [ ] Cancelled or failed items are re-run only with a new key or scope, not
-      by re-enqueueing the same status-blind idempotency key
+- [ ] To enqueue a cancelled or failed item as a new row, use a new key or
+      scope; to re-run the same row, use `retry_job`. Never re-enqueue the
+      same status-blind idempotency key and expect a new row
 
 ## Related documentation
 

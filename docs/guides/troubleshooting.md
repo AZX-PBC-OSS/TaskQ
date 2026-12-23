@@ -506,6 +506,170 @@ whatever the logs say.
 - Alert on `max(clock_timestamp() - last_seen_at)` and completion throughput,
   not on log volume.
 
+## A job chain stops after one link
+
+**What you see.** A sweep or self-chaining job completes its first link and no
+successor row appears. The first page and its items are `succeeded`, the
+destination stops growing, and either no new job is created or
+`enqueue_deduplicated` appears for the successor key.
+
+**What to check.**
+
+List recent jobs for the chaining actor and inspect the root lineage and
+idempotency keys:
+
+```sql
+SELECT id, status, attempt, max_attempts, error_class,
+       idempotency_scope, idempotency_key, created_at, finished_at
+FROM {schema}.jobs
+WHERE actor = 'refresh_sweep'
+ORDER BY created_at DESC
+LIMIT 20;
+
+SELECT actor, status, parent_id, idempotency_key, error_class
+FROM {schema}.jobs
+WHERE metadata->>'root_job_id' = '<root-job-id>'
+ORDER BY created_at DESC
+LIMIT 200;
+```
+
+Also search logs for `enqueue_deduplicated` on the successor key and check
+`taskq_enqueue_dedups_total`; a terminal hit logs at `WARNING` and sets
+`deduplicated_onto_terminal` on the returned handle.
+
+Causes:
+
+| Cause | Signal |
+|---|---|
+| Successor key repeats the previous link (a constant key, or a cursor-only key when the cursor stalls) | `enqueue_deduplicated`, `was_existing=True`, no next link; key on run identity plus the advancing link ordinal, never the cursor |
+| A chain-wide `identity_key` under `unique_for` on the chained page actor | successor reuses its parent's identity and dedups against that still `running` parent because default `unique_states` includes `running`; the chain ends at link one |
+| `singleton=True` on the chained page actor | successor enqueue raises `SingletonCollisionError`; never put singleton on the chained page actor |
+| `max_pending` on the chained page actor | successor enqueue raises `MaxPendingExceededError` once the queue is full; cap the leaf actor instead |
+| Page logs `capped` or `truncated` and returns normally | job is `succeeded` because the body returned; a full page must enqueue its successor immediately |
+
+**Fix.**
+
+- Make a full page enqueue its successor immediately with a key that includes
+  the advancing link ordinal; make a short page the only terminator. See
+  [Sweep Patterns: Idempotency by role](sweeps.md#idempotency-by-role).
+- Keep `singleton` off the chained page actor, and do not reuse the parent's
+  `identity_key` for a successor under `unique_for`; use ordinal idempotency
+  keys instead. Use an application run guard. For client-started roots, a
+  root-only `unique_for` window can suppress duplicate client enqueues, but it does not
+  guard cron fires. See
+  [Single-flight the chain](sweeps.md#single-flight-the-chain).
+- Move `max_pending` from the chained actor to the leaf, with capacity set as
+  described in [Capacity ownership](ops.md#capacity-ownership).
+- Raise the link ceiling check instead of returning success when a cursor stops
+  advancing. See
+  [Runaway bounds and `max_pending`](sweeps.md#runaway-bounds-and-max_pending).
+
+## A sweep reports green but nothing moves
+
+**What you see.** Sweep pages and item jobs are all `succeeded`, failure counts
+stay at zero, and the eligible population or destination does not change.
+
+**What to check.**
+
+Compare progress, not job status: count the eligible population and the rows
+refreshed or emitted, and inspect recent page payloads for a repeating cursor:
+
+```sql
+SELECT id, status, payload->>'cursor' AS cursor,
+       payload->>'link' AS link, created_at, finished_at
+FROM {schema}.jobs
+WHERE actor = 'refresh_sweep'
+ORDER BY created_at DESC
+LIMIT 20;
+
+SELECT actor, status, count(*) AS jobs,
+       count(*) FILTER (WHERE finished_at > clock_timestamp() - interval '5 minutes') AS finished_5m
+FROM {schema}.jobs
+WHERE actor IN ('refresh_sweep', 'refresh_item')
+GROUP BY actor, status ORDER BY actor, status;
+```
+
+Causes:
+
+| Cause | Signal |
+|---|---|
+| Cursor column is written by the walk (for example ordering by `last_synced_at` that leaves update) | full page on every link, completed rows re-served or skipped, chain never reaches a short page |
+| Cursor predicate or ordering is wrong, so the same page repeats | `payload->>'cursor'` repeats while `link` advances; the link ceiling, if any, eventually raises |
+| Successor deduplicates onto a terminal row | `was_existing=True` and `deduplicated_onto_terminal=True`, terminal `enqueue_deduplicated` `WARNING`, `taskq.enqueue.dedups` rising |
+| Per-item enqueue faults are swallowed and the page returns success | no child rows and no failure rows for skipped items |
+| A page chains work its own leaves have not yet excluded | successor re-reads the unchanged head and fans out duplicates; this pass must be cron-paced |
+
+**Fix.**
+
+- Cursor on an immutable column such as `(created_at, id)` or a frozen run
+  snapshot, not on a column the walk writes. See
+  [Keyset paging over a column the walk does not write](sweeps.md#keyset-paging-over-a-column-the-walk-does-not-write).
+- Order the writes inside a page: fan out items first, enqueue the successor
+  last, and keep the successor enqueue outside per-item `try` blocks. See
+  [Cursor-advance ordering](sweeps.md#cursor-advance-ordering) and
+  [Per-item fault isolation](sweeps.md#per-item-fault-isolation).
+- Key each item and successor so a page retry deduplicates its own earlier
+  enqueues while a new run or link cannot collide with completed work. Inspect
+  `was_existing` and `deduplicated_onto_terminal` on enqueue results. See
+  [Version components that do not version](sweeps.md#version-components-that-do-not-version).
+- If the next pass's query returns the same rows until its leaves finish, do
+  not self-chain. Size the page to the period, exclude in-flight rows, and
+  alert on eligible depth. See
+  [When a sweep legitimately cannot chain](sweeps.md#when-a-sweep-legitimately-cannot-chain).
+
+## A cancelled job's work never reprocesses
+
+**What you see.** A cancelled job is retried by re-enqueueing the same business
+key, and the enqueue returns the old handle with `was_existing=True` and
+`deduplicated_onto_terminal=True`. No new job appears, or a new enqueue keeps
+landing on the cancelled row.
+
+**What to check.**
+
+Inspect the cancelled row and the key it holds:
+
+```sql
+SELECT id, actor, status, idempotency_scope, idempotency_key,
+       identity_key, attempt, max_attempts, error_class,
+       cancel_requested_at, finished_at
+FROM {schema}.jobs
+WHERE actor = 'extract'
+ORDER BY created_at DESC
+LIMIT 20;
+
+SELECT id, actor, status, idempotency_scope, idempotency_key, finished_at
+FROM {schema}.jobs
+WHERE idempotency_key = 'extract:file_123';
+```
+
+Look for a terminal `enqueue_deduplicated` `WARNING` naming the cancelled status
+and a rising `taskq_enqueue_dedups_total`. A cancelled job also records its
+cancellation in `job_events`.
+
+**Why.**
+
+`idempotency_key` has no status predicate: it collides with a row in any status,
+including `cancelled`, until the daily prune moves that row to `jobs_archive`
+(30 days by default for cancelled jobs). `unique_for` is different: its default
+`unique_states` does not include `cancelled`, so a cancelled row does not hold a
+`unique_for` window. A key that includes `updated_at` or another field the
+handler would advance has the same trap: a job cancelled before it ran never
+advanced the field, so every re-enqueue computes the same key.
+
+**Fix.**
+
+- To re-run the same row, use `TaskQ.retry_job(job_id)`, the admin Retry
+  button, or `taskq job retry`. Every terminal status, including `cancelled`,
+  is a valid source; the call returns `False` when the row already has a
+  redriven dead-letter episode. Workflow nodes go through the workflow retry
+  door, and a cancelled workflow run needs a new run instead.
+- To enqueue a new row, use a new scope, key, or generation that the cancelled
+  row cannot own (for example `idempotency_scope=f"{run_id}:retry-1"`), and do
+  not key on a field the handler writes. See
+  [Version components that do not version](sweeps.md#version-components-that-do-not-version).
+- Check `deduplicated_onto_terminal` or the terminal `enqueue_deduplicated`
+  `WARNING` at the call site so a reprocessing attempt cannot look successful.
+
 ## Worker refuses wire operations after a fork
 
 A forked child that touches a TaskQ pool, connection, or Redis client raises
@@ -576,6 +740,8 @@ Watch two warnings:
 
 ## Related documentation
 
+- [Sweep Patterns](sweeps.md): page, fan-out, and cursor-chain sweeps, their
+  idempotency rules, and progress checks.
 - [Operations](ops.md): sizing, timeouts, and the preventive footgun list.
 - [Runbooks](runbooks.md): alert response procedures.
 - [Configuration](configuration.md): every setting.
