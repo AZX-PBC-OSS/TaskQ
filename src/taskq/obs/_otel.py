@@ -3530,10 +3530,11 @@ def record_cron_skipped_slots(actor: str, count: int) -> None:
     unit the runaway predicate compares against the cron period. The
     count is emitted from the tick's commit-gated emission, so a rolled
     back tick (whose owed slots are re-attempted, not dropped) reports
-    nothing; it covers both committed successes and committed
-    suppressions (a budget-deferred fire of an overdue schedule durably
-    advances ``next_fire_at`` past the owed slots, so its skips count
-    too). The clearance comparison itself -- fires vs. job completion
+    nothing. It covers committed advances from both fires and suppressions
+    (a budget-deferred fire of an overdue schedule durably advances
+    ``next_fire_at`` past the owed slots, so its skips count too); a
+    phase-guard-preserved concurrent edit leaves those slots due and counts
+    nothing. The clearance comparison itself -- fires vs. job completion
     rate, the runaway PREDICATE -- lives in ``taskq.insights``; this
     counter is one of the producer-side facts it reads.
 

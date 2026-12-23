@@ -962,10 +962,8 @@ Run-now bypasses the schedule's `overlap="skip"` check for its own immediate fir
 because it is an explicit operator action. The job does carry the schedule's
 `cron_schedule_id`, the same key the tick stamps, so while it remains `pending`,
 `scheduled`, or `running` it blocks later scheduled ticks under `overlap="skip"` until
-it reaches a terminal state. The same stamp means an `allof` coverage walk counts a
-run-now fire inside a due overlap window as that occurrence's delivery and does not
-double-deliver it. Run-now never advances `next_fire_at` itself; the ordinary tick
-owns every later advance, including advancing past an occurrence run-now already delivered.
+it reaches a terminal state. Run-now never advances `next_fire_at` itself; the
+ordinary tick owns every later advance.
 
 !!! note "Run-now is an admin surface; the CLI has no schedule commands"
     The `taskq` CLI carries no schedule family (no list, no run-now). Schedules are

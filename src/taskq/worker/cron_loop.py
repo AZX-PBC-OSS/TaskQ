@@ -1917,7 +1917,7 @@ async def tick_cron(
             f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
             f"WHERE s.id = f.id "
             f"RETURNING s.id, s.next_fire_at, "
-            f"(s.next_fire_at IS NOT DISTINCT FROM f.next_fire) AS next_fire_advanced",
+            f"({_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE}) AS next_fire_advanced",
             [plan.schedule_id for plan in successes],
             [plan.next_fire_at for plan in successes],
             [str(plan.row["cron_expr"]) for plan in successes],
@@ -2059,7 +2059,10 @@ async def tick_cron(
                 if committed is not None and not committed[1]
                 else {}
             )
-            if plan.skipped_slots or plan.skipped_slots_partial:
+            success_advanced = committed is not None and committed[1]
+            if success_advanced and (plan.skipped_slots or plan.skipped_slots_partial):
+                # A preserved concurrent edit leaves the owed slots due; only
+                # the committed advance makes their planned count a durable drop.
                 log.warning(
                     "cron missed slots skipped",
                     kind="cron_fire",
@@ -2085,7 +2088,7 @@ async def tick_cron(
                 skipped_slots_partial=plan.skipped_slots_partial,
                 **preserved_fields,
             )
-            if plan.skipped_slots:
+            if success_advanced and plan.skipped_slots:
                 record_cron_skipped_slots(plan.actor, plan.skipped_slots)
             if plan.queue_paused:
                 # The fire was durable (this closure runs post-commit), so

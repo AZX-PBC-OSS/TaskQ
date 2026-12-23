@@ -86,7 +86,7 @@ _BACKPRESSURE_COUNTER = "taskq.backpressure.errors"
 _OVERLAP_FACTORY_CALLS: list[str] = []
 
 
-def _overlap_payload_factory() -> dict[str, object]:
+def _overlap_payload_factory() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime through the schedule's dotted payload-factory path.
     """Payload factory with a call log, reached via its dotted path."""
     _OVERLAP_FACTORY_CALLS.append("called")
     return {"fired": True}
@@ -757,6 +757,41 @@ class TestOverlapPreflight:
             )
             == 2
         )
+
+    async def test_allow_mode_fires_with_an_active_job_from_the_same_schedule(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """The default mode remains a strict no-op: even a running job stamped
+        with this schedule's id does not suppress an ``allow`` fire."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        await seed_actor_config(clean_pg_conn, schema, _OVERLAP_ACTOR)
+        due = ten_min_floor(await server_now(clean_pg_conn))
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_OVERLAP_ACTOR,
+            name="overlap-allow-active-job",
+            cron_expr=_TEN_MINUTELY,
+            next_fire_at=due,
+            overlap_policy="allow",
+        )
+        await seed_cron_job(
+            clean_pg_conn, schema, _OVERLAP_ACTOR, schedule_id=schedule_id, status="running"
+        )
+
+        async with clean_pg_conn.transaction():
+            fired = await tick_cron(
+                clean_pg_conn, settings, make_backend(settings), schema, new_uuid()
+            )
+
+        assert fired == 1
+        assert await count_jobs(clean_pg_conn, schema, _OVERLAP_ACTOR) == 2
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["last_fired_at"] is not None
+        assert row["next_fire_at"] > due
 
     async def test_overlap_preflight_is_one_batched_query_and_none_for_allow(
         self,
