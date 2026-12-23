@@ -253,6 +253,15 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_cron_skipped_slots_total` | counter | dropped fire slots |
 | `taskq_cron_slots_behind` | gauge | fire units behind |
 | `taskq_cron_fired_to_paused_queue_total` | counter | cron producers feeding a paused queue |
+| `taskq_cron_overlap_suppressions_total` | counter | fires suppressed while the same schedule had an active job, by actor |
+
+An `overlap="skip"` suppression is an intentional healthy skip, not a failure:
+a committed tick emits the `cron-overlap-suppressed` INFO event
+(with `schedule_id`, `blocking_job_id`, and skipped-slot accounting) and
+increments `taskq_cron_overlap_suppressions_total{actor}`. No default alert
+rule ships for it; a sustained rate means the schedule's work outlasts its
+period, and `last_fired_at` on the schedules page stops advancing. See
+[Cron overlap suppression](cron.md#cron-overlap-suppression).
 
 ### Rate limits and reservations
 

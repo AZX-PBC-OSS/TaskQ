@@ -68,6 +68,15 @@ typed result of `backpressure()` and `SubJobEnqueuer.backpressure()`.
 delegate to `JobInspector`. The [Job inspection API reference](inspection.md)
 renders the inspector contract and its return carriers.
 
+**Cron schedules.** `TaskQ` and `JobsClient` expose `create_schedule`,
+`converge_schedule`, `update_schedule`, and `list_schedules`, returning
+`ScheduleHandle` and `ScheduleRecord` values that carry the per-schedule
+`overlap` mode (`"allow"` default, or `"skip"`). `overlap` is
+a definition column: `converge_schedule` updates it without recomputing
+`next_fire_at`, `update_schedule(overlap=None)` leaves it unchanged, and an
+`overlap`-only change never moves timing. See the [Cron scheduling guide's
+overlap section](../guides/cron.md#cron-overlap-suppression).
+
 ::: taskq.client._protocol
 
 ::: taskq.client._taskq

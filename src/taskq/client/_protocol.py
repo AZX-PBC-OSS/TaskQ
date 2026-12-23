@@ -318,7 +318,14 @@ class TaskQClient(Protocol):
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
     ) -> ScheduleHandle:
-        """Create a cron schedule."""
+        """Create a cron schedule.
+
+        ``overlap`` is the schedule's active-job suppression mode: ``"allow"``
+        (default) enqueues every due fire, ``"skip"`` suppresses a due fire
+        while a job stamped with this schedule's id is ``pending``,
+        ``scheduled``, or ``running``. Raises :class:`ValueError` for invalid
+        schedule definition fields.
+        """
         ...
 
     @overload
@@ -431,7 +438,12 @@ class TaskQClient(Protocol):
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
     ) -> ScheduleConvergenceResult:
-        """Create a schedule or converge an existing one to this definition."""
+        """Create a schedule or converge an existing one to this definition.
+
+        On conflict updates the definition columns (including ``overlap``) and
+        recomputes ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
+        ``dst_strategy`` changed; changing ``overlap`` never recomputes timing.
+        """
         ...
 
     async def list_schedules(
@@ -464,7 +476,11 @@ class TaskQClient(Protocol):
         static_payload: BaseModel | dict[str, object] | None = None,
         clear_payload_factory: bool = False,
     ) -> ScheduleRecord:
-        """Update the supplied fields of a cron schedule."""
+        """Update the supplied fields of a cron schedule.
+
+        ``overlap=None`` leaves the stored suppression mode unchanged, and an
+        ``overlap``-only change never recomputes ``next_fire_at``.
+        """
         ...
 
     async def delete_schedule(self, schedule_id: UUID) -> None:

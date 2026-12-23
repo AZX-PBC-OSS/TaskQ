@@ -3305,7 +3305,9 @@ class TaskQ:
     ) -> ScheduleConvergenceResult:
         """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
 
-        Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
+        Converges the definition columns including ``overlap``; changing
+        ``overlap`` never recomputes ``next_fire_at``. Preserves ``enabled``,
+        ``disabled_by``, failure counters, and unrelated
         metadata on conflict. On a fresh insert with ``enabled=False``,
         ``owner="operator"`` (default) records ``disabled_by='operator'`` while
         ``owner="code"`` inserts an unowned disabled row (``disabled_by=None``)
@@ -3367,7 +3369,8 @@ class TaskQ:
 
         ``payload_factory`` accepts a dotted path or a module-level callable;
         ``static_payload`` accepts a ``BaseModel`` or a plain dict.
-        ``overlap=None`` leaves the stored suppression mode unchanged.
+        ``overlap=None`` leaves the stored suppression mode unchanged, and an
+        ``overlap``-only update never recomputes ``next_fire_at``.
         """
         return await self._require_open().update_schedule(
             schedule_id,

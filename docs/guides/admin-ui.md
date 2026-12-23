@@ -296,7 +296,11 @@ registration, optionally forcing it or purging its queue.
 ### Schedules
 
 `GET /admin/schedules` lists cron schedules with next fire time, failure count,
-and disabled state. Writes:
+disabled state, and each schedule's overlap mode (`allow` or `skip`, shown as
+visible `Allow` / `Skip` text in the Overlap column). The page has no editor for
+definition fields (`cron_expr`, `timezone`, `dst_strategy`, `overlap`): they
+change through `update_schedule`, code declarations, and convergence, not a form
+on this page. Writes:
 
 | Route | Effect |
 |---|---|
@@ -312,6 +316,13 @@ supplied, the fire also inherits the actor's declared `singleton`, the
 `max_pending` fallback, `start_to_close`, and `schedule_to_close_interval`. A
 registry-less backend-enabled router logs `admin-ui-no-actor-fire-policies` at
 startup.
+
+Run-now bypasses the schedule's `overlap="skip"` check for its own immediate
+fire because it is an explicit operator action, but the enqueued job carries
+the schedule's `cron_schedule_id` and therefore blocks later scheduled ticks
+under `overlap="skip"` while it remains pending, scheduled, or running. Once
+that job reaches a terminal state, the next due tick fires normally. Run-now
+never advances `next_fire_at`.
 
 ### Rate limits and reservations
 

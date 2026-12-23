@@ -2359,6 +2359,7 @@ class ScheduleCreateArgs:
     metadata: dict[str, object] = field(default_factory=dict[str, object])
     # Appended to preserve the positional constructor layout of existing callers.
     overlap: CronOverlap = "allow"
+    """Active-job suppression mode: ``"allow"`` or ``"skip"``."""
 
     def __post_init__(self) -> None:
         validate_schedule_definition_fields(
@@ -2405,12 +2406,11 @@ class ScheduleUpdateArgs:
     ``timezone``, or ``dst_strategy`` is provided, the backend locks the
     row, computes the effective ``(cron_expr, timezone, dst_strategy)``
     tuple, and recomputes ``next_fire_at`` from the backend's clock only
-    when that effective tuple actually changed. An ``overlap``-only change
-    never recomputes ``next_fire_at``. Supplying ``next_fire_at`` explicitly
-    writes that timestamp directly without recomputing.
+    when that effective tuple actually changed. Supplying ``next_fire_at``
+    explicitly writes that timestamp directly without recomputing.
 
     Supplying ``overlap`` changes the schedule's active-job suppression mode;
-    ``None`` leaves it unchanged. Changing ``overlap`` never recomputes
+    ``None`` leaves it unchanged. An ``overlap``-only change never recomputes
     ``next_fire_at``.
 
     To explicitly clear ``payload_factory`` (set the column to NULL),
@@ -2474,6 +2474,9 @@ class ScheduleUpdateArgs:
 class ScheduleRecord(BaseModel):
     """Read-only snapshot of a cron schedule row from the database.
 
+    ``overlap`` is the stored active-job suppression mode (``"allow"`` or
+    ``"skip"``): ``"skip"`` suppresses a due fire while a job stamped with
+    this schedule's id is ``pending``, ``scheduled``, or ``running``.
     ``model_config = ConfigDict(frozen=True)`` enforces immutability per
     public API discipline.
     """
@@ -2487,6 +2490,7 @@ class ScheduleRecord(BaseModel):
     timezone: str
     dst_strategy: DstStrategy = "skip"
     overlap: CronOverlap = "allow"
+    """Active-job suppression mode: ``"allow"`` or ``"skip"``."""
     payload_factory: str | None
     identity_key: IdentityKey | None = None
     enabled: bool

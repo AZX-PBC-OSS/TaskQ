@@ -2039,12 +2039,10 @@ async def tick_cron(
     # a rollback delivers nothing and the tick reports nothing.
 
     def _emit() -> None:
-        # The per-actor skip depths this tick committed, for the
-        # slots-behind gauge: successes and suppressions (both durably
-        # advance next_fire_at past whatever the plan skipped). Max per
-        # actor -- the depth of the actor's worst schedule; a clean fire
-        # contributes 0, so an actor that caught up decays on its next
-        # observation. Published after the loop, below.
+        # The per-actor most recent observed skip depths, for the slots-behind
+        # gauge. Max per actor -- the depth of the actor's worst schedule; a
+        # clean fire contributes 0, so an actor that caught up decays on its
+        # next observation. Published after the loop, below.
         slots_behind: dict[str, int] = {}
         for plan in successes:
             if plan.prev_consecutive > 0:
@@ -2195,16 +2193,18 @@ async def tick_cron(
             update_failure_disabled_schedules_count(disabled_counts_after.failure_disabled)
 
         for entry in suppressed:
-            if entry.skipped_slots:
-                # A committed suppression or deferral of an overdue schedule
-                # durably advances next_fire_at past the beyond-window state,
-                # so the later retry never re-walks those historical slots.
-                # Count them on the same series as any other skip so nothing
-                # vanishes silently from the metrics plane.
+            committed_sup = committed_suppressed_fire.get(entry.schedule_id)
+            suppression_advanced = committed_sup is not None and committed_sup[1]
+            if suppression_advanced and entry.skipped_slots:
+                # Only an advance that survived the phase guard drops the owed
+                # slots. A preserved concurrent edit leaves them due, so their
+                # planned count must not become durable-drop telemetry.
                 record_cron_skipped_slots(entry.actor, entry.skipped_slots)
-                if entry.skipped_slots > slots_behind.get(entry.actor, 0):
-                    slots_behind[entry.actor] = entry.skipped_slots
-            if entry.skipped_slots or entry.skipped_slots_partial:
+            if entry.skipped_slots > slots_behind.get(entry.actor, 0):
+                # Unlike the cumulative counter, the gauge reports the current
+                # depth even when a preserved edit leaves that depth outstanding.
+                slots_behind[entry.actor] = entry.skipped_slots
+            if suppression_advanced and (entry.skipped_slots or entry.skipped_slots_partial):
                 log.warning(
                     "cron missed slots skipped",
                     kind="cron_fire",
@@ -2237,7 +2237,6 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
-                committed_sup = committed_suppressed_fire.get(entry.schedule_id)
                 if committed_sup is not None:
                     sup_next_dt, sup_advanced = committed_sup
                     sup_next_iso: str | None = (
@@ -2270,7 +2269,6 @@ async def tick_cron(
                 )
                 record_cron_budget_deferral(entry.actor)
             elif entry.reason == "overlap_active":
-                committed_sup = committed_suppressed_fire.get(entry.schedule_id)
                 if committed_sup is not None:
                     sup_next_dt, sup_advanced = committed_sup
                     overlap_next_iso: str | None = (

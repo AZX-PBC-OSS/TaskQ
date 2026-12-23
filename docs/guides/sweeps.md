@@ -665,7 +665,9 @@ question:
   chain. Cron paces it, and the period sits above the expected leaf-completion
   time. This is the case where the cadence genuinely paces work rather than
   starting it; overlap suppression comes from the actor's `singleton` and
-  `max_pending` preflight, not from a cron-level overlap toggle. See
+  `max_pending` preflight, or from the schedule's own `overlap="skip"` mode
+  when a job from that schedule is still active. See
+  [Cron overlap suppression](cron.md#cron-overlap-suppression) and
   [Cron: Singleton and max_pending interaction](cron.md#singleton-and-max_pending-interaction).
 
 For the non-chaining case, make the pacing deliberate:

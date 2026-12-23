@@ -12,21 +12,23 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog.testing
 
 from taskq._ids import new_base62, new_uuid
 from taskq._json import dumps_str, loads
 from taskq.actor import actor
 from taskq.actor_config import actor_config_from_ref
-from taskq.backend._protocol import Backend
+from taskq.backend._protocol import Backend, JobId, ScheduleUpdateArgs
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
 from taskq.constants import cron_commit_gate_channel, schema_lock_name
-from taskq.cron import compute_next_fire_after
+from taskq.cron import compute_next_fire_after, cron
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import _create_worker
-from taskq.testing.otel import setup_tracer
+from taskq.testing.otel import counter_data_points, setup_meter, setup_tracer
+from taskq.worker._bootstrap import _register_cron_schedules
 from taskq.worker.cron_loop import ActorFirePolicy, _dispatch_commit_gate, tick_cron
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
@@ -53,6 +55,15 @@ _LOCK_LEASE = 1250.0
 
 
 _HOURLY = "0 * * * *"
+
+_OVERLAP_FLOW_FACTORY_CALLS: list[int] = []
+
+
+def _overlap_flow_payload_factory() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Payload factory whose invocation sequence makes call counts observable."""
+    invocation = len(_OVERLAP_FLOW_FACTORY_CALLS) + 1
+    _OVERLAP_FLOW_FACTORY_CALLS.append(invocation)
+    return {"invocation": invocation}
 
 
 def _build_cron_settings(pg_dsn: str, schema: str) -> WorkerSettings:
@@ -2010,6 +2021,203 @@ async def test_one_declaration_feeds_cron_allof_twin_and_admin_run_now_identical
             assert row["start_to_close"] == timedelta(minutes=3)
             assert _jsonb_to_dict(row["payload"]) == {"source": "parity"}
             assert _jsonb_to_dict(row["metadata"]) == {"cron_schedule_id": str(schedule_id)}
+
+
+@pytest.mark.asyncio
+async def test_assembled_overlap_skip_flow_from_declaration_through_admin_to_tick(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Assembled overlap="skip" flow on real Postgres: declared cron spec and
+    worker bootstrap registration, Admin schedules display, run-now bypass,
+    due-tick suppression with commit-gated observability, and post-terminal
+    firing through real production entry points."""
+    pytest.importorskip("fastapi")
+    import httpx
+    from fastapi import FastAPI
+
+    import taskq.scheduler as scheduler_mod
+    from taskq.web.admin import create_router, setup_admin_state
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    monkeypatch.setattr(scheduler_mod, "_CRON_REGISTRY", [])
+    _OVERLAP_FLOW_FACTORY_CALLS.clear()
+    reader = setup_meter(monkeypatch)
+
+    actor_name = "overlap_e2e_actor"
+    schedule_name = "assembled-overlap"
+    cron_expr = "* * * * *"
+    spec = cron(
+        cron_expr,
+        actor_name,
+        name=schedule_name,
+        overlap="skip",
+        payload_factory="tests.test_cron_integration._overlap_flow_payload_factory",
+    )
+    assert spec.overlap == "skip"
+    assert schedule_name in {s.name for s in scheduler_mod.get_registered_crons()}
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        await _register_cron_schedules(
+            backend, deps, deps.settings, scheduler_mod.get_registered_crons()
+        )
+        registered = await backend.get_schedule_by_name(actor_name, schedule_name)
+        assert registered is not None
+        assert registered.overlap == "skip"
+        schedule_id = registered.id
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(conn, schema, actor_name)
+
+        now = await _server_now(deps.dispatcher_pool)
+        due = now - timedelta(minutes=2)
+        updated = await backend.update_schedule(schedule_id, ScheduleUpdateArgs(next_fire_at=due))
+        assert updated.overlap == "skip"
+        assert updated.next_fire_at == due
+
+        bundle = create_router(
+            deps.dispatcher_pool,
+            schema=schema,
+            backend=backend,
+            base_path="/admin",
+        )
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            follow_redirects=False,
+        ) as client:
+            page = await client.get("/admin/schedules")
+            assert page.status_code == 200
+            actor_rows = [row for row in page.text.split("<tr") if actor_name in row]
+            assert len(actor_rows) == 1, "expected exactly one schedules row for the actor"
+            assert ">Skip</span>" in actor_rows[0]
+
+            # A real scheduled fire creates the first active job for this
+            # schedule, so the run-now below exercises the overlap bypass
+            # while an active stamped job already exists.
+            async with _tick_conn(deps.dispatcher_pool, schema) as tick_conn:
+                async with tick_conn.transaction():
+                    fired = await tick_cron(tick_conn, deps.settings, backend, schema, worker_id)
+            assert fired == 1
+            assert _OVERLAP_FLOW_FACTORY_CALLS == [1]
+
+            csrf_token = page.cookies.get("taskq_csrf_token", "")
+            run_resp = await client.post(
+                f"/admin/schedules/{schedule_id}/run",
+                data={"csrf_token": csrf_token},
+            )
+            assert run_resp.status_code == 303
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            jobs = await conn.fetch(
+                f'SELECT id, status, payload, metadata FROM "{schema}".jobs '  # Why: schema is fixture-generated; actor is bound below.
+                "WHERE actor = $1",
+                actor_name,
+            )
+        assert len(jobs) == 2, "the scheduled fire and the run-now fire both landed"
+        assert _OVERLAP_FLOW_FACTORY_CALLS == [1, 2]
+        by_invocation = {_jsonb_to_dict(job["payload"])["invocation"]: job for job in jobs}
+        assert sorted(by_invocation) == [1, 2]
+        for job in jobs:
+            assert job["status"] == "pending"
+            assert _jsonb_to_dict(job["metadata"])["cron_schedule_id"] == str(schedule_id)
+        scheduled_job_id = by_invocation[1]["id"]
+        run_now_job_id = by_invocation[2]["id"]
+
+        # Retire the earlier scheduled job so the run-now job is the active
+        # blocker the next due tick observes. A prior error and two strikes
+        # make any failure-accounting write visible to this assembled check.
+        assert await backend.write_cancel_request(
+            JobId(scheduled_job_id), "terminal setup for overlap flow"
+        )
+        await backend.update_schedule(
+            schedule_id,
+            ScheduleUpdateArgs(consecutive_failures=2, last_fire_error="prior failure"),
+        )
+
+        before_suppression = await backend.get_schedule_by_name(actor_name, schedule_name)
+        assert before_suppression is not None
+        assert before_suppression.consecutive_failures == 2
+        assert before_suppression.last_fire_error == "prior failure"
+        next_before = before_suppression.next_fire_at
+        last_fired_before = before_suppression.last_fired_at
+        assert last_fired_before is not None
+        expected_next = compute_next_fire_after(cron_expr, "UTC", next_before)[0]
+
+        with structlog.testing.capture_logs() as captured:
+            async with _tick_conn(deps.dispatcher_pool, schema) as tick_conn:
+                async with tick_conn.transaction():
+                    fired = await tick_cron(tick_conn, deps.settings, backend, schema, worker_id)
+        assert fired == 0
+        assert _OVERLAP_FLOW_FACTORY_CALLS == [1, 2], (
+            "a suppressed fire must not call its payload factory"
+        )
+        after_suppression = await backend.get_schedule_by_name(actor_name, schedule_name)
+        assert after_suppression is not None
+        assert after_suppression.next_fire_at == expected_next
+        assert after_suppression.next_fire_at > next_before
+        assert after_suppression.last_fired_at == last_fired_before
+        assert after_suppression.last_fire_error == "prior failure"
+        assert after_suppression.consecutive_failures == 2
+        assert after_suppression.enabled is True
+
+        events = [e for e in captured if e["event"] == "cron-overlap-suppressed"]
+        assert len(events) == 1, f"expected one suppression event; saw {captured}"
+        event = events[0]
+        assert event["log_level"] == "info"
+        assert event["kind"] == "cron_fire"
+        assert event["actor"] == actor_name
+        assert event["schedule_id"] == str(schedule_id)
+        assert event["worker_id"] == str(worker_id)
+        assert event["blocking_job_id"] == str(run_now_job_id)
+        assert datetime.fromisoformat(str(event["next_fire_at"])) == expected_next
+        assert event["skipped_slots"] == 0
+        assert event["skipped_slots_partial"] is False
+        assert not [e for e in captured if e["event"] in ("cron fired", "cron fire failed")]
+        counter_points = counter_data_points(reader, "taskq.cron.overlap_suppressions")
+        assert [(p.attributes["actor"], p.value) for p in counter_points if p.attributes] == [
+            (actor_name, 1)
+        ]
+
+        # The run-now job reaches a terminal state; the next due tick fires.
+        assert await backend.write_cancel_request(
+            JobId(run_now_job_id), "terminal transition for overlap flow"
+        )
+        with structlog.testing.capture_logs() as recovery_logs:
+            async with _tick_conn(deps.dispatcher_pool, schema) as tick_conn:
+                async with tick_conn.transaction():
+                    fired = await tick_cron(tick_conn, deps.settings, backend, schema, worker_id)
+        assert fired == 1
+        assert not [e for e in recovery_logs if e["event"] == "cron-overlap-suppressed"]
+        assert _OVERLAP_FLOW_FACTORY_CALLS == [1, 2, 3]
+        after_recovery = await backend.get_schedule_by_name(actor_name, schedule_name)
+        assert after_recovery is not None
+        assert after_recovery.next_fire_at > expected_next
+        assert after_recovery.last_fired_at is not None
+        assert after_recovery.last_fired_at > last_fired_before
+        assert after_recovery.consecutive_failures == 0
+        async with deps.dispatcher_pool.acquire() as conn:
+            all_jobs = await conn.fetch(
+                f'SELECT id, status, payload, metadata FROM "{schema}".jobs WHERE actor = $1',
+                actor_name,
+            )
+        assert len(all_jobs) == 3
+        fresh = [job for job in all_jobs if job["id"] not in {scheduled_job_id, run_now_job_id}]
+        assert len(fresh) == 1
+        assert fresh[0]["status"] == "pending"
+        assert _jsonb_to_dict(fresh[0]["metadata"])["cron_schedule_id"] == str(schedule_id)
+        assert _jsonb_to_dict(fresh[0]["payload"]) == {"invocation": 3}
 
 
 @pytest.mark.asyncio

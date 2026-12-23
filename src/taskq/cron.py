@@ -1258,6 +1258,7 @@ class CronScheduleSpec:
     definition_owner: CronDefinitionOwner = "operator"
     # Appended to preserve the positional constructor layout of existing callers.
     overlap: CronOverlap = "allow"
+    """Stored active-job suppression mode: ``"allow"`` or ``"skip"``."""
 
     def __post_init__(self) -> None:
         validate_cron_overlap(self.overlap)
@@ -1273,8 +1274,9 @@ class CronScheduleSpec:
 class ScheduleHandle:
     """Immutable handle for a cron schedule, returned by ``JobsClient`` methods.
 
-    The handle fields are a point-in-time snapshot of schedule state.
-    Async methods delegate to the ``Backend`` injected at construction time
+    The handle fields are a point-in-time snapshot of schedule state, including
+    ``overlap`` (the stored active-job suppression mode, ``"allow"`` or
+    ``"skip"``). Async methods delegate to the ``Backend`` injected at construction time
     (not part of the public ``__init__`` signature) via ``ScheduleUpdateArgs``.
     ``enable()`` passes ``ScheduleUpdateArgs(enabled=True)``; the backend
     resets ``consecutive_failures=0``, ``last_fire_error=NULL`` and
@@ -1296,6 +1298,7 @@ class ScheduleHandle:
     identity_key: IdentityKey | None = None
     # Appended to preserve the positional constructor layout of existing callers.
     overlap: CronOverlap = "allow"
+    """Stored active-job suppression mode: ``"allow"`` or ``"skip"``."""
 
     async def disable(self) -> None:
         """Disable this schedule.
