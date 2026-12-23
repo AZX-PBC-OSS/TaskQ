@@ -132,7 +132,7 @@ suppressed when at least one job row has
 - **Retries stay active.** A job in retry backoff remains `pending` or
   `scheduled`, so it keeps blocking until it reaches a terminal state.
 - **Terminal states do not block.** A job that is `succeeded`, `failed`,
-  `crashed`, `cancelled`, or `abandoned` — including a dead-lettered job —
+  `crashed`, `cancelled`, or `abandoned` (including a dead-lettered job)
   no longer blocks the next due fire.
 - **Recreate means a new id.** Delete a schedule and create one with the
   same `(actor, name)` and the new row has a new schedule id, so active jobs
@@ -155,7 +155,7 @@ A suppressed fire is a healthy skip, not a failure:
 
 - It advances `next_fire_at` to the next computed cron slot and is not
   counted in `tick_cron`'s fired count.
-- It does not resolve the payload — a `payload_factory` is never called for
+- It does not resolve the payload: a `payload_factory` is never called for
   a blocked fire.
 - It leaves `last_fired_at` and `last_fire_error` untouched and does not
   change `consecutive_failures` in either direction. There is no strike and
@@ -173,7 +173,7 @@ A suppressed fire is a healthy skip, not a failure:
 An `overlap="skip"` schedule never pre-schedules the repeated-hour twin in
 the same tick (mirroring a `singleton` actor): when unblocked it enqueues
 only the first occurrence, and the later occurrence is evaluated on its own
-due tick — suppressed if the first job is still active, fired normally once
+due tick: suppressed if the first job is still active, fired normally once
 it is terminal. A preflight-blocked fire reserves no twin. A singleton actor's
 deferral is logged as `singleton-dst-overlap-second-deferred` (that check runs
 before the overlap branch in `_plan_fire`), while a non-singleton
@@ -207,7 +207,7 @@ due tick.
 The `overlap_policy` column defaults to `'allow'`, so pre-existing rows and
 an old pod's inserts keep current behavior during a rolling deploy. A leader
 still running pre-upgrade code does not read `overlap_policy` and ignores
-`'skip'` — its schedules keep enqueuing on every due tick until leadership
+`'skip'`; its schedules keep enqueuing on every due tick until leadership
 moves to an upgraded worker, which then enforces `skip`. There is no
 readiness gate for this handover.
 
@@ -421,7 +421,7 @@ the `cron fired` line, and the fire span.
 |---|---|---|
 | `"skip"` (default) | A match inside the gap fires once at the gap's end | Use the first (earlier) occurrence |
 | `"firstof"` | Same as `skip` | Explicitly select the earlier wall-clock time |
-| `"allof"` | Same as `skip` (a gap has no fold pair) | Fire at both occurrences (two jobs; `singleton` actors and `overlap="skip"` schedules deliver the second occurrence on its own tick — see below) |
+| `"allof"` | Same as `skip` (a gap has no fold pair) | Fire at both occurrences (two jobs; `singleton` actors and `overlap="skip"` schedules deliver the second occurrence on its own tick; see below) |
 
 A gap match is delayed rather than skipped: a daily `30 2 * * *` schedule in a zone whose
 02:00 to 03:00 spring-forward removes 02:30 still fires that day at 03:00. Matches after
