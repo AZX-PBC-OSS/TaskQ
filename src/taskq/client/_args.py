@@ -38,6 +38,9 @@ from taskq.backend._protocol import (
     JobId,
     QueueName,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; redefining it here would let the enqueue and actor chokepoints drift.
+    validate_idempotency_pairing,
+    validate_unique_for,
+    validate_unique_states,
 )
 from taskq.constants import (
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -138,7 +141,13 @@ def validate_idempotency(
     INSERT.
 
     *where* is an optional " for item 3"-style suffix for batch callers.
+
+    A non-empty ``idempotency_scope`` with ``idempotency_key=None`` is
+    refused (via :func:`~taskq.backend._protocol.validate_idempotency_pairing`):
+    the composite partial unique index only fires when a key is present, so
+    that pair would silently disable idempotency while looking armed.
     """
+    validate_idempotency_pairing(idempotency_key, idempotency_scope, where=where)
     if idempotency_key is not None:
         if idempotency_key == "":
             raise ValueError(f"idempotency_key{where} must not be empty")
@@ -238,6 +247,16 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     docstring): ``scheduled_at`` passes through as ``None`` when the caller
     wants "immediate", and the backend's server stamps and decides it.
 
+    When both ``scheduled_at`` and ``schedule_to_close`` are supplied,
+    ``schedule_to_close`` must be strictly later than ``scheduled_at``
+    (dispatch requires ``scheduled_at <= now < schedule_to_close``); the two
+    are compared as instants via offset arithmetic, so same-``tzinfo`` DST
+    gaps and folds order correctly. An inverted or equal window is refused
+    with a ``ValueError`` naming both fields, before the deprecation warning
+    and before any backend write. The refusal lives here only: direct
+    ``EnqueueArgs`` construction stays permissive so backend and sweep tests
+    can build expired deadlines.
+
     ``parent_id`` and ``stamp_root_job_id`` are the fan-out lineage stamps:
     the caller reads the ambient parent context once per call and passes
     both in, so the root stamp lands in the same strip-then-stamp boundary
@@ -256,7 +275,12 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     ``unique_for`` and ``unique_states`` default to ``None`` so the
     caller can pass actor-declared values (``ref.unique_for``,
     ``ref.unique_states``) or per-call overrides. When ``None``,
-    the actor-declared values from ``ref`` are used.
+    the actor-declared values from ``ref`` are used. The resolved values are
+    validated here before any ``EnqueueArgs`` is built: ``unique_for`` must be
+    a positive ``timedelta`` and ``unique_states`` a non-empty tuple of known
+    job statuses, and an invalid value raises ``ValueError`` naming the field
+    so no enqueue path can write a job with disarmed dedup terms. A valid
+    window with no ``identity_key`` stays a warn-once no-op.
 
     ``default_priority`` and ``default_tags`` are the actor's *effective*
     defaults resolved from the capacity snapshot
@@ -365,6 +389,29 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
                 f"(e.g. datetime.now(UTC) + timedelta(...)); "
                 f"got a naive datetime {schedule_to_close.isoformat()!r}"
             )
+        # Client-only ordering rule; EnqueueArgs stays permissive for backend
+        # and sweep fixtures. Refuse before warning about the deprecated form.
+        if scheduled_at is not None:
+            # Compare instants via offset arithmetic rather than relying on
+            # aware-datetime comparison: Python compares aware datetimes by
+            # wall time whenever they share a tzinfo (ignoring fold), which
+            # misorders same-zone windows across a DST gap or fold. This also
+            # avoids converting to UTC, which can overflow at datetime bounds.
+            scheduled_offset = scheduled_at.utcoffset()
+            close_offset = schedule_to_close.utcoffset()
+            if scheduled_offset is None or close_offset is None:
+                raise ValueError(
+                    "scheduled_at and schedule_to_close must resolve a UTC offset "
+                    "when timezone-aware"
+                )
+            wall_delta = schedule_to_close.replace(tzinfo=None) - scheduled_at.replace(tzinfo=None)
+            if wall_delta <= close_offset - scheduled_offset:
+                raise ValueError(
+                    f"schedule_to_close must be later than scheduled_at: dispatch "
+                    f"requires scheduled_at <= now < schedule_to_close, but got "
+                    f"schedule_to_close={schedule_to_close.isoformat()} <= "
+                    f"scheduled_at={scheduled_at.isoformat()}; the job could never execute"
+                )
         warnings.warn(
             "schedule_to_close (absolute datetime) is deprecated; declare "
             "retry.time_budget on the actor (interval form) instead, absolute "
@@ -390,6 +437,9 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
 
     resolved_unique_for = unique_for if unique_for is not None else ref.unique_for
     resolved_unique_states = unique_states if unique_states is not None else ref.unique_states
+    if resolved_unique_for is not None:
+        resolved_unique_for = validate_unique_for(resolved_unique_for, what="unique_for")
+    validated_unique_states = validate_unique_states(resolved_unique_states, what="unique_states")
     resolved_max_pending = max_pending if max_pending is not None else ref.max_pending
     resolved_start_to_close = start_to_close if start_to_close is not None else ref.start_to_close
     resolved_queue = queue if queue is not None else ref.queue
@@ -426,7 +476,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         span_id=span_id,
         result_ttl=ref.result_ttl,
         unique_for=resolved_unique_for,
-        unique_states=resolved_unique_states,  # type: ignore[arg-type]  # Why: tuple[str, ...] from caller and tuple[JobStatus, ...] from ActorRef both satisfy the runtime contract; JobStatus is Literal[str, ...]
+        unique_states=validated_unique_states,
         metadata=metadata_dict,
         tags=merge_tags(
             ref.tags if default_tags is None else default_tags,

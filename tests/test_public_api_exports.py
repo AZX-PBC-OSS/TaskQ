@@ -612,6 +612,17 @@ def test_backend_reexports_event_poll_validation_helpers() -> None:
         assert getattr(taskq.backend, name) is getattr(_protocol, name)
 
 
+def test_dedup_validators_are_shared_between_core_and_workflows() -> None:
+    """Workflow validation delegates to the one neutral dedup implementation."""
+    from taskq.backend import _protocol
+    from taskq.workflows import _unique_for
+
+    assert "validate_unique_for" in _protocol.__all__
+    assert "validate_unique_states" in _protocol.__all__
+    assert _unique_for.validate_unique_for is _protocol.validate_unique_for
+    assert _unique_for.validate_unique_states is _protocol.validate_unique_states
+
+
 def test_actor_snapshot_is_reexported_from_backend_protocol() -> None:
     """Backend implementers and snapshot consumers share one carrier type."""
     from taskq.backend import _protocol

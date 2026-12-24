@@ -39,10 +39,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Final, cast
+from typing import Final
 
 from taskq._advisory import acquire_advisory_xact_lock_bounded
-from taskq.backend._protocol import JOB_STATUS_VALUES, ConnLike, JobId, JobStatus
+from taskq.backend._protocol import (
+    ConnLike,
+    JobId,
+    JobStatus,
+    validate_unique_for,
+    validate_unique_states,
+)
 from taskq.exceptions import UniqueForLockTimeoutError
 from taskq.obs import get_logger
 from taskq.workflows._sql import WorkflowSql
@@ -72,25 +78,6 @@ logger = get_logger(__name__)
 DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS: Final[float] = 5_000.0
 
 
-def validate_unique_for(value: object, *, what: str) -> timedelta:
-    """Validate a dedupe window: a positive ``timedelta``.
-
-    A non-timedelta is refused rather than coerced: ``unique_for`` is compared
-    against a server-side interval, so a bare number would silently mean
-    something other than what the caller wrote. A zero or negative window can
-    never match a row (``created_at`` is in the past), so it is a declaration
-    bug, not an "always dedupe" request.
-    """
-    if not isinstance(value, timedelta):
-        raise ValueError(f"{what} must be a datetime.timedelta; got {type(value).__name__}")
-    if value <= timedelta(0):
-        raise ValueError(
-            f"{what} must be a positive window (a run is matched when it was created "
-            f"less than this ago); got {value!r}"
-        )
-    return value
-
-
 def resolve_unique_for_window(
     declared: timedelta | None,
     override: timedelta | None,
@@ -112,28 +99,6 @@ def resolve_unique_for_window(
     if override is None:
         return declared
     return validate_unique_for(override, what=f"the run of {workflow!r}'s unique_for")
-
-
-def validate_unique_states(value: object, *, what: str) -> tuple[JobStatus, ...]:
-    """Validate a match-state set: a non-empty tuple of known job statuses.
-
-    Every member is checked against the canonical ``JobStatus`` members, so a
-    typo'd state is refused at the boundary instead of quietly matching
-    nothing (an empty match set would turn the window into a no-op while
-    looking armed).
-    """
-    if not isinstance(value, tuple) or not value:
-        raise ValueError(f"{what} must be a non-empty tuple of job statuses; got {value!r}")
-    members = cast("tuple[object, ...]", value)
-    invalid = [
-        state for state in members if not isinstance(state, str) or state not in JOB_STATUS_VALUES
-    ]
-    if invalid:
-        raise ValueError(
-            f"{what} names unknown job statuses {invalid!r}; the vocabulary is "
-            f"{sorted(JOB_STATUS_VALUES)!r}"
-        )
-    return cast("tuple[JobStatus, ...]", value)
 
 
 def resolve_unique_states(

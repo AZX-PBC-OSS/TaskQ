@@ -373,3 +373,58 @@ async def test_stored_mode_invalid_item_refuses_before_any_snapshot_read() -> No
 
     assert backend.snapshot_reads == 0
     assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: the batch must write nothing.
+
+
+async def test_scope_without_key_refuses_batch_and_finalizer_before_any_write() -> None:
+    """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
+    silently disable idempotency (the partial unique index only fires when a
+    key is present), so the materialized batch arm refuses it, naming the
+    failing item's coordinate, and so does the finalizer arm, both before
+    any write."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    with pytest.raises(
+        ValueError, match=r"idempotency_scope for item 1.*idempotency_key for item 1"
+    ):
+        await client.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=0)),
+                EnqueueItem(
+                    actor_ref=_test_actor,
+                    payload=_Payload(value=1),
+                    idempotency_scope="run-1",
+                ),
+            ]
+        )
+    with pytest.raises(ValueError, match=r"idempotency_scope.*idempotency_key"):
+        await client.enqueue_batch(
+            [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=0))],
+            finalizer=EnqueueItem(
+                actor_ref=_finalizer_actor,
+                payload=_FinalizerPayload(),
+                idempotency_scope="run-1",
+            ),
+        )
+
+    assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: the batch must write nothing.
+
+
+async def test_scope_with_key_is_accepted_on_the_batch_arm() -> None:
+    """The pairing refusal is not a blanket refusal: a scope with a key
+    still enqueues."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    handle = await client.enqueue_batch(
+        [
+            EnqueueItem(
+                actor_ref=_test_actor,
+                payload=_Payload(value=0),
+                idempotency_key="k",
+                idempotency_scope="run-1",
+            )
+        ]
+    )
+
+    assert len(handle.job_handles) == 1

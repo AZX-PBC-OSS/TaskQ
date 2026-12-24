@@ -330,6 +330,37 @@ def test_unique_states_custom_round_trip() -> None:
     assert my_actor.unique_states == ("pending",)
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"unique_for": timedelta(0)}, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, "unique_for"),
+        ({"unique_for": 15}, "unique_for"),
+        ({"unique_states": ()}, "unique_states"),
+        ({"unique_states": "pending"}, "unique_states"),
+        ({"unique_states": ["pending"]}, "unique_states"),
+        ({"unique_states": ("bogus",)}, "unique_states"),
+    ],
+    ids=[
+        "zero-window",
+        "negative-window",
+        "non-timedelta-window",
+        "empty-states",
+        "bare-string-states",
+        "list-states",
+        "unknown-state",
+    ],
+)
+def test_actor_refuses_invalid_dedup_terms_at_decoration(
+    options: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+
+        @actor(**options)  # type: ignore[arg-type]  # Why: the parameter is a heterogeneous invalid-value table.
+        async def invalid_dedup(payload: SimplePayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+
 # ── Registration warnings ───────────────────────────────────────────
 
 
@@ -967,6 +998,18 @@ def test_with_options_none_clears_nullable_options_and_resets_defaults() -> None
     assert clone.on_cancel is None
 
 
+def test_with_options_can_clear_unique_for_while_keeping_unique_states() -> None:
+    """Clearing the window on a clone keeps ``unique_states`` valid."""
+    clone = _clone_source_actor.with_options(unique_for=None)
+
+    assert clone.unique_for is None
+    assert clone.unique_states == _clone_source_actor.unique_states
+
+    states_only = clone.with_options(unique_states=("pending",))
+    assert states_only.unique_for is None
+    assert states_only.unique_states == ("pending",)
+
+
 def test_with_options_max_pending_is_tri_state() -> None:
     """Omitted preserves the declaration, ``UNSET`` omits it, ``None`` clears it."""
     preserved = _clone_source_actor.with_options(queue="other")
@@ -1131,6 +1174,13 @@ def test_bool_max_pending_is_refused_at_decoration() -> None:
         ({"priority": True}, ValueError, "priority"),
         ({"priority": 32_768}, ValueError, "priority"),
         ({"start_to_close": timedelta(0)}, ValueError, "start_to_close"),
+        ({"unique_for": timedelta(0)}, ValueError, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, ValueError, "unique_for"),
+        ({"unique_for": 15}, ValueError, "unique_for"),
+        ({"unique_states": ()}, ValueError, "unique_states"),
+        ({"unique_states": "pending"}, ValueError, "unique_states"),
+        ({"unique_states": ["pending"]}, ValueError, "unique_states"),
+        ({"unique_states": ("bogus",)}, ValueError, "unique_states"),
         ({"singleton": "yes"}, TypeError, "singleton"),
         ({"metadata": "not a dict"}, TypeError, "metadata"),
         ({"queue": "bad queue"}, ValueError, "invalid queue name"),

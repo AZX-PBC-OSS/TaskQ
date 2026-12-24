@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, JobId, JobRow
+from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, IdentityKey, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._capacity import ActorCapacityCache
@@ -1779,6 +1779,67 @@ async def test_plain_batch_autonomous_arm_still_evaluates_unique_for() -> None:
     assert batch.item_handles[1].was_existing is True
 
 
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"unique_for": timedelta(0)}, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, "unique_for"),
+        ({"unique_for": 5.0}, "unique_for"),
+        ({"unique_states": ()}, "unique_states"),
+        ({"unique_states": "pending"}, "unique_states"),
+        ({"unique_states": ["pending"]}, "unique_states"),
+        ({"unique_states": ("bogus",)}, "unique_states"),
+    ],
+    ids=[
+        "zero-window",
+        "negative-window",
+        "non-timedelta-window",
+        "empty-states",
+        "bare-string-states",
+        "list-states",
+        "unknown-state",
+    ],
+)
+async def test_per_call_dedup_overrides_are_refused_before_any_write(
+    overrides: dict[str, object], match: str
+) -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with pytest.raises(ValueError, match=match):
+        await enqueuer.enqueue(ref, _Payload(), **overrides)  # type: ignore[arg-type]  # Why: the invalid runtime value is the boundary contract under test.
+
+    assert backend._jobs == {}
+
+
+async def test_actor_declared_invalid_unique_for_is_refused_before_any_write() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref(unique_for=timedelta(0))
+
+    with pytest.raises(ValueError, match="unique_for"):
+        await enqueuer.enqueue(ref, _Payload())
+
+    assert backend._jobs == {}
+
+
+async def test_valid_per_call_dedup_overrides_are_accepted() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    handle = await enqueuer.enqueue(
+        ref,
+        _Payload(),
+        identity_key=IdentityKey("valid-dedup"),
+        unique_for=timedelta(minutes=1),
+        unique_states=("pending", "running"),
+    )
+
+    assert handle.job_id in backend._jobs
+
+
 async def test_pending_views_flatten_every_operation_kind_in_call_order() -> None:
     """``pending_count`` and ``pending_items`` expose every buffered job in
     call order: scalars, a plain sub-batch's members, and a managed batch's
@@ -2392,6 +2453,77 @@ async def test_sub_job_enqueuer_enforces_configured_idempotency_max_bytes(
                     ),
                 ]
             )
+
+
+# ── Idempotency scope/key pairing and deadline ordering refusals ─────
+
+
+async def test_sub_job_enqueuer_refuses_scope_without_key_before_write() -> None:
+    """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
+    silently disable idempotency (the partial unique index only fires when a
+    key is present), so the scalar arm refuses it, naming both fields, and
+    the batch arm names the failing item's coordinate, both before any
+    write."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(backend=backend, worker_pool=object())
+    ref = _make_actor_ref()
+
+    with pytest.raises(ValueError, match=r"idempotency_scope.*idempotency_key"):
+        await enqueuer.enqueue(ref, _Payload(), idempotency_scope="run-1")
+    with pytest.raises(
+        ValueError, match=r"idempotency_scope for item 1.*idempotency_key for item 1"
+    ):
+        await enqueuer.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=ref, payload=_Payload()),
+                EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_scope="run-1"),
+            ]
+        )
+
+    assert len(backend._jobs) == 0  # pyright: ignore[reportPrivateUsage]  # Why: the refusals are the enqueue boundary's, observable as zero rows.
+
+
+@pytest.mark.parametrize(
+    ("scheduled_at", "schedule_to_close"),
+    [
+        (datetime(2025, 1, 1, tzinfo=UTC), datetime(2024, 12, 31, 23, 59, tzinfo=UTC)),
+        (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 1, tzinfo=UTC)),
+    ],
+    ids=["before", "equal"],
+)
+async def test_sub_job_enqueuer_refuses_inverted_deadline_window(
+    scheduled_at: datetime, schedule_to_close: datetime
+) -> None:
+    """A sub-job whose window ends at or before its schedule time can never
+    execute; the shared builder refuses it before any write."""
+    enqueuer = _make_enqueuer()
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await enqueuer.enqueue(
+            _make_actor_ref(),
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+
+async def test_sub_job_enqueuer_accepts_valid_deadline_window_and_scope_pair() -> None:
+    """The refusals above are not a blanket refusal: a window strictly after
+    the schedule time (with the deprecation warning) and a scope with a key
+    both enqueue."""
+    enqueuer = _make_enqueuer(worker_pool=object())
+    ref = _make_actor_ref()
+
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await enqueuer.enqueue(
+            ref,
+            _Payload(),
+            scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
+            schedule_to_close=datetime(2025, 1, 1, 0, 1, tzinfo=UTC),
+        )
+    assert handle.job_id is not None
+
+    scoped = await enqueuer.enqueue(ref, _Payload(), idempotency_key="k", idempotency_scope="run-1")
+    assert scoped.job_id is not None
 
 
 async def test_in_memory_runner_propagates_idempotency_max_bytes_to_ctx_jobs() -> None:

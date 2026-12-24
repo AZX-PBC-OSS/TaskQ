@@ -78,6 +78,8 @@ from taskq.backend._protocol import (
     DEFAULT_UNIQUE_STATES,
     JobStatus,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; the enqueue path (client._args) runs the same one, so the charset cannot drift between the two chokepoints.
+    validate_unique_for,
+    validate_unique_states,
 )
 from taskq.constants import check_payload_float_constraints, check_priority_domain
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
@@ -418,7 +420,10 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         :class:`RetryPolicy`, ``name`` re-derives ``fn.__qualname__``,
         ``metadata`` becomes ``{}``, ``rate_limits``/``reservations`` become
         ``[]``, and the TTLs, hooks, ``retry_classifier``, ``unique_for`` and
-        ``start_to_close`` clear. ``tags`` keeps the declaration on ``KEEP``,
+        ``start_to_close`` clear. ``unique_for`` must be a positive
+        ``timedelta`` and ``unique_states`` a non-empty tuple of known job
+        statuses; an invalid effective dedup term is refused here with
+        ``ValueError``. ``tags`` keeps the declaration on ``KEEP``,
         clears to ``()`` on ``None``, ``()`` or ``[]``, and otherwise replaces
         it after validating and deduplicating the sequence. ``max_concurrent``
         and ``max_pending`` are tri-state: omitted (:data:`KEEP`) preserves
@@ -507,6 +512,8 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
             capacity_owner=effective_capacity_owner,
             priority=effective_priority,
             singleton=effective_singleton,
+            unique_for=effective_unique_for,
+            unique_states=effective_unique_states,
             start_to_close=effective_start_to_close,
         )
 
@@ -845,7 +852,16 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             the rest of the window. To block only concurrent execution,
             pass ``unique_states=("pending", "scheduled", "running")``;
             adding a failure state suppresses re-enqueue after a failure,
-            which is rarely intended.
+            which is rarely intended. Must be a non-empty tuple of known job
+            statuses; an empty tuple, bare string, non-tuple, or unknown
+            status raises ``ValueError`` at decoration time. Valid even
+            without ``unique_for``.
+
+        unique_for: Deduplication window: a positive ``timedelta`` or
+            ``None`` (the default, no window). Zero, negative, and
+            non-``timedelta`` values raise ``ValueError`` at decoration time.
+            A valid window with no ``identity_key`` at enqueue remains a
+            warn-once no-op, never an error.
 
         isolate: Execute this synchronous (``def``) actor inside the worker's
             pre-warmed ``spawn`` child process pool instead of
@@ -926,6 +942,8 @@ def _validate_actor_options(
     capacity_owner: CapacityOwner,
     priority: int,
     singleton: bool,
+    unique_for: timedelta | None,
+    unique_states: tuple[JobStatus, ...],
     start_to_close: timedelta | None,
 ) -> None:
     """Refuse an invalid actor option declaration.
@@ -990,6 +1008,10 @@ def _validate_actor_options(
 
     if start_to_close is not None and start_to_close <= timedelta(0):
         raise ValueError(f"{what} start_to_close must be > 0; got {start_to_close!r}.")
+
+    if unique_for is not None:
+        validate_unique_for(unique_for, what=f"{what} unique_for")
+    validate_unique_states(unique_states, what=f"{what} unique_states")
 
     if not isinstance(singleton, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
         raise TypeError(f"{what} singleton must be a bool; got {singleton!r}.")
@@ -1093,6 +1115,8 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         capacity_owner=capacity_owner,
         priority=priority,
         singleton=singleton,
+        unique_for=unique_for,
+        unique_states=unique_states,
         start_to_close=start_to_close,
     )
 

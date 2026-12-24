@@ -36,15 +36,24 @@ import math
 import sys
 import time
 import warnings
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
-from taskq.actor import actor
-from taskq.backend._protocol import ActorSnapshot, EnqueueArgs, JobRow
+from taskq.actor import ActorRef, actor
+from taskq.backend._protocol import (
+    DEFAULT_UNIQUE_STATES,
+    ActorSnapshot,
+    EnqueueArgs,
+    JobFilter,
+    JobRow,
+    JobStatus,
+)
 from taskq.backend.clock import SystemClock
+from taskq.batch import EnqueueItem
 from taskq.client._jobs import JobsClient
 from taskq.exceptions import IdempotencyKeyActorMismatchError, UnknownQueueError
 from taskq.retry import RetryPolicy
@@ -81,6 +90,33 @@ async def _neg_budget_actor(_payload: _Payload) -> None:
 
 def _make_client() -> JobsClient:
     return JobsClient(backend=InMemoryBackend(FakeClock(_START)), clock=SystemClock())
+
+
+def _dedup_ref(
+    *,
+    name: str = "client_boundary_dedup_actor",
+    unique_for: timedelta | None = None,
+    unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+) -> ActorRef[_Payload, _Payload]:
+    """Build a ref directly so enqueue-time resolution is tested independently
+    of declaration-time validation."""
+
+    async def _handler(payload: _Payload) -> _Payload:
+        return payload
+
+    return ActorRef(
+        name=name,
+        queue="default",
+        fn=_handler,
+        wants_ctx=False,
+        dependencies={},
+        payload_type=_Payload,
+        result_adapter=TypeAdapter(_Payload),
+        retry=RetryPolicy(),
+        result_ttl=None,
+        unique_for=unique_for,
+        unique_states=unique_states,
+    )
 
 
 def _stored_defaults_client(backend: InMemoryBackend) -> JobsClient:
@@ -189,6 +225,245 @@ async def test_negative_schedule_to_close_interval_rejected() -> None:
         await client.enqueue(_neg_budget_actor, _Payload())
 
 
+# ── schedule_to_close must be strictly later than scheduled_at ──────────
+
+
+def _recording_client() -> tuple[JobsClient, list[bool]]:
+    """A client whose backend raises the moment enqueue is reached, and the
+    ``reached`` flag it flips - the refusal-before-write witness."""
+    backend = InMemoryBackend(FakeClock(_START))
+    reached: list[bool] = [False]
+
+    async def raise_immediately(_args: EnqueueArgs):
+        reached[0] = True
+        raise RuntimeError("backend should not be reached")
+
+    object.__setattr__(backend, "enqueue", raise_immediately)
+    return JobsClient(backend, clock=SystemClock()), reached
+
+
+@pytest.mark.parametrize(
+    ("scheduled_at", "schedule_to_close"),
+    [
+        (_START, _START - timedelta(minutes=1)),
+        (_START, _START),
+    ],
+    ids=["before", "equal"],
+)
+async def test_inverted_deadline_window_rejected_before_backend_write(
+    scheduled_at: datetime, schedule_to_close: datetime
+) -> None:
+    """Dispatch requires ``scheduled_at <= now < schedule_to_close``, so a
+    window that ends at or before the schedule time is a job that can never
+    execute. The client boundary refuses it, naming both fields, before any
+    backend write."""
+    client, reached = _recording_client()
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+    assert not reached[0], "backend was reached before validation fired"
+
+
+async def test_inverted_deadline_refused_across_timezones_at_the_same_instant() -> None:
+    """Aware datetimes compare by instant regardless of offset: a window
+    equal to the schedule time in a different zone (00:00Z == 05:00+05:00)
+    is the same dead-on-arrival job and is refused."""
+    client, _ = _recording_client()
+    same_instant_other_zone = datetime(2025, 1, 1, 5, 0, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=same_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+
+
+async def test_inverted_deadline_refused_across_timezones_at_an_earlier_instant() -> None:
+    """A window ending before the schedule time in another zone
+    (23:00+05:00 == 18:00Z the day before, earlier than 00:00Z) is refused
+    too."""
+    client, _ = _recording_client()
+    earlier_instant_other_zone = datetime(2024, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=earlier_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+    ],
+    ids=["minimum-with-positive-offset", "maximum-with-negative-offset"],
+)
+async def test_equal_deadline_instants_are_refused_at_datetime_bounds(boundary: datetime) -> None:
+    """UTC normalization must not turn an equal-instant refusal into an
+    overflow at the edges of the datetime domain."""
+    client, reached = _recording_client()
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=boundary,
+            schedule_to_close=boundary,
+        )
+
+    assert not reached[0]
+
+
+async def test_valid_later_deadline_is_accepted_and_still_warns() -> None:
+    """A window strictly after the schedule time (in another zone, past the
+    instant check) enqueues with the existing DeprecationWarning intact."""
+    client = _make_client()
+    later_instant_other_zone = datetime(2025, 1, 1, 17, 30, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=later_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+    assert handle.job_id is not None
+
+
+async def test_deadline_window_compares_dst_fold_instants_not_wall_times() -> None:
+    """A later wall-clock reading in the first DST fold can be the earlier
+    instant; ordering by wall time would admit a job whose deadline has
+    already passed relative to its schedule time."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 11, 3, 1, 30, tzinfo=zone, fold=1)
+    schedule_to_close = datetime(2024, 11, 3, 1, 45, tzinfo=zone, fold=0)
+    assert schedule_to_close.astimezone(UTC) < scheduled_at.astimezone(UTC)
+    client, reached = _recording_client()
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert not reached[0]
+
+
+async def test_later_deadline_in_second_dst_fold_is_accepted() -> None:
+    """An earlier wall-clock reading in the second DST fold can be the later
+    instant and must not be refused as an inverted window."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 11, 3, 1, 30, tzinfo=zone, fold=0)
+    schedule_to_close = datetime(2024, 11, 3, 1, 15, tzinfo=zone, fold=1)
+    assert schedule_to_close.astimezone(UTC) > scheduled_at.astimezone(UTC)
+    client = _make_client()
+
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert handle.job_id is not None
+
+
+async def test_inverted_deadline_refused_across_spring_forward_gap() -> None:
+    """Ordinary ``datetime + timedelta`` arithmetic across the spring-forward
+    transition can yield ``scheduled_at=02:30-05:00`` (07:30Z) and
+    ``schedule_to_close=03:15-04:00`` (07:15Z): same ZoneInfo, both fold=0,
+    but an instant 15 minutes earlier. Comparison must use instants, refuse
+    before the deprecation warning, and never reach the backend."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 3, 10, 1, 30, tzinfo=zone) + timedelta(hours=1)
+    schedule_to_close = scheduled_at + timedelta(minutes=45)
+    assert schedule_to_close.astimezone(UTC) < scheduled_at.astimezone(UTC)
+    client, reached = _recording_client()
+
+    with (
+        pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error")  # Why: refusal must precede any DeprecationWarning.
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert not reached[0], "backend was reached before validation fired"
+
+
+async def test_later_deadline_in_spring_forward_gap_is_accepted() -> None:
+    """A deadline whose wall reading falls in the spring-forward gap can still
+    be the strictly later instant (``02:40-05:00`` == 07:40Z is later than
+    ``03:20-04:00`` == 07:20Z). It must be accepted, with the deprecation
+    warning contract intact."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 3, 10, 3, 20, tzinfo=zone, fold=0)
+    schedule_to_close = datetime(2024, 3, 10, 2, 40, tzinfo=zone, fold=0)
+    assert schedule_to_close.astimezone(UTC) > scheduled_at.astimezone(UTC)
+    client = _make_client()
+
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert handle.job_id is not None
+
+
+async def test_inverted_deadline_refusal_emits_no_deprecation_warning() -> None:
+    """The ordering refusal fires before the deprecation warning, so an
+    invalid call is refused without also blaming the caller for the
+    deprecated absolute form they are about to fix anyway."""
+    client, _ = _recording_client()
+    with (
+        pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter(
+            "error"
+        )  # Why: any DeprecationWarning would raise and mask the refusal.
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=_START,
+        )
+
+
+async def test_facade_refuses_inverted_deadline_window() -> None:
+    """The TaskQ facade forwards to JobsClient.enqueue, so it inherits the
+    same ordering refusal."""
+    from taskq.client._taskq import TaskQ
+
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = _make_client()  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await tq.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=_START,
+        )
+
+
 # ── Transactional connection routing and facade forwarding ───────────────
 
 
@@ -233,6 +508,73 @@ class _RecordingBackend(InMemoryBackend):
     async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:
         self.enqueue_with_conn_calls.append((conn, args))
         return await super().enqueue_with_conn(conn, args)
+
+
+# ── Dedup term validation at the client boundary ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("ref_kwargs", "match"),
+    [
+        ({"unique_for": timedelta(0)}, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, "unique_for"),
+        ({"unique_for": 15.0}, "unique_for"),
+        ({"unique_states": ()}, "unique_states"),
+        ({"unique_states": "pending"}, "unique_states"),
+        ({"unique_states": ["pending"]}, "unique_states"),
+        ({"unique_states": ("bogus",)}, "unique_states"),
+    ],
+    ids=[
+        "zero-window",
+        "negative-window",
+        "non-timedelta-window",
+        "empty-states",
+        "bare-string-states",
+        "list-states",
+        "unknown-state",
+    ],
+)
+async def test_jobs_client_and_taskq_refuse_invalid_resolved_dedup_terms_before_write(
+    ref_kwargs: dict[str, object], match: str
+) -> None:
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+    ref = _dedup_ref(**ref_kwargs)  # type: ignore[arg-type]  # Why: the invalid runtime value is the boundary contract under test.
+
+    with pytest.raises(ValueError, match=match):
+        await client.enqueue(ref, _Payload())
+
+    with pytest.raises(ValueError, match=match):
+        await tq.enqueue(ref, _Payload())
+
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+    assert await backend.list_jobs(JobFilter(limit=50)) == []
+
+
+async def test_batch_enqueue_refuses_invalid_resolved_dedup_terms_before_any_write() -> None:
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    valid_ref = _dedup_ref(
+        name="client_boundary_valid_dedup_actor", unique_for=timedelta(minutes=1)
+    )
+    invalid_ref = _dedup_ref(name="client_boundary_invalid_dedup_actor", unique_states=())
+
+    with pytest.raises(ValueError, match="unique_states"):
+        await client.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=valid_ref, payload=_Payload(value=1)),
+                EnqueueItem(actor_ref=invalid_ref, payload=_Payload(value=2)),
+            ]
+        )
+
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+    assert await backend.list_jobs(JobFilter(limit=50)) == []
 
 
 async def test_jobs_client_enqueue_with_connection_routes_to_enqueue_with_conn() -> None:

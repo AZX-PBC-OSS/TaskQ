@@ -7,6 +7,27 @@ breaking change can land in a minor version bump.
 
 ## Unreleased
 
+### Incoherent enqueue and dedup options are refused
+
+Several option combinations that previously looked armed but could never take effect
+now raise `ValueError` before the invalid job row is written:
+
+- A non-empty `idempotency_scope` requires an `idempotency_key`. Pass a key, or
+  drop the scope (or use `""`) to keep the global/default scope.
+- `unique_for` must be a positive `timedelta`, and `unique_states` must be a
+  non-empty tuple of known job statuses. This applies to actor declarations and
+  clones, resolved enqueue values, and direct `EnqueueArgs` construction. Valid
+  `unique_states` without `unique_for` remain accepted, and scalar enqueue with
+  a valid `unique_for` but no `identity_key` remains a warn-once no-op rather than
+  an error.
+- On client enqueue, when both absolute datetimes are supplied,
+  `schedule_to_close` must be strictly later than `scheduled_at`. Correct the
+  window, or declare `retry.time_budget` on the actor instead of using the
+  deprecated absolute form. Direct `EnqueueArgs` construction remains permissive
+  on this relation for backend and sweep use cases that need expired deadlines.
+
+Update declarations and call sites that relied on those values being accepted.
+
 ### `example_host` and `example_port` settings are removed (0.4.0)
 
 Breaking for code that reads `TaskQSettings.example_host`,

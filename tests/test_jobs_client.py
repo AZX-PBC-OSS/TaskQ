@@ -873,6 +873,63 @@ class TestIdempotencyScopeValidation:
         assert not reached[0], "backend was reached before validation fired"
 
 
+# ── idempotency scope/key pairing ────────────────────────────────────
+
+
+class TestIdempotencyScopeRequiresKey:
+    """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` is
+    refused: the composite partial unique index only fires when a key is
+    present, so that pair silently disables idempotency while looking
+    armed. ``None`` and ``""`` scopes stay valid as the global/default
+    scope, with or without a key."""
+
+    @staticmethod
+    def _make_client() -> tuple[InMemoryBackend, JobsClient]:
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        client = JobsClient(backend)
+        return backend, client
+
+    async def test_scope_without_key_is_refused_before_backend_write(self) -> None:
+        backend, client = self._make_client()
+
+        with pytest.raises(ValueError, match=r"idempotency_scope.*idempotency_key"):
+            await client.enqueue(
+                _singleton_actor,
+                _SingletonPayload(value=1),
+                idempotency_scope="run-1",
+            )
+
+        assert len(backend._jobs) == 0  # pyright: ignore[reportPrivateUsage]  # Why: the refusal is the client boundary's, observable as zero rows.
+
+    @pytest.mark.parametrize("scope", ["   ", "\t", "run-1"])
+    async def test_non_empty_scope_is_refused_without_a_key(self, scope: str) -> None:
+        """Any non-empty scope string arms the same silent-no-op trap and is
+        refused identically, whitespace-only values included."""
+        _, client = self._make_client()
+        with pytest.raises(ValueError, match=r"idempotency_scope.*idempotency_key"):
+            await client.enqueue(
+                _singleton_actor, _SingletonPayload(value=1), idempotency_scope=scope
+            )
+
+    @pytest.mark.parametrize("scope", [None, ""])
+    async def test_default_scope_without_a_key_is_still_accepted(self, scope: str | None) -> None:
+        _, client = self._make_client()
+        handle = await client.enqueue(
+            _singleton_actor, _SingletonPayload(value=1), idempotency_scope=scope
+        )
+        assert handle.job_id is not None
+
+    async def test_scope_with_a_key_is_still_accepted(self) -> None:
+        _, client = self._make_client()
+        handle = await client.enqueue(
+            _singleton_actor,
+            _SingletonPayload(value=1),
+            idempotency_key="k",
+            idempotency_scope="run-1",
+        )
+        assert handle.job_id is not None
+
+
 # ── was_existing in JobsClient.enqueue ─────────────────────────────────
 
 
