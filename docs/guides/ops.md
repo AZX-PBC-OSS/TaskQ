@@ -104,6 +104,10 @@ Things that surprise people:
 - **`schedule_to_close` never kills a running attempt.** It blocks future
   dispatches. A running attempt that finishes after the deadline still
   succeeds.
+- **`schedule_to_close` must end after `scheduled_at`.** Passing both absolute
+  datetimes to `enqueue` with a window ending at or before the schedule time
+  raises `ValueError`: dispatch requires `scheduled_at <= now <
+  schedule_to_close`, so the job could never execute.
 - **`heartbeat_timeout` reclaims silent holders.** A running job whose holder
   stops heartbeating past its per-job timeout is reclaimed even while its
   global lease is valid. Size it at least `2 * TASKQ_HEARTBEAT_INTERVAL` and
@@ -643,6 +647,9 @@ to fix a fleet-wide condition is the mistake these sections exist to prevent.
   tuple of known job statuses. Invalid values are refused at actor declaration,
   enqueue, and direct `EnqueueArgs` construction instead of silently disarming
   deduplication.
+- A non-empty `idempotency_scope` without `idempotency_key` is refused at
+  enqueue: the uniqueness index only fires when a key is present, so the pair
+  would silently disable idempotency while looking armed.
 - Everything through transaction-mode PgBouncer breaks listeners and advisory
   locks. Pool only `worker_pool`.
 - A TaskQ client sharing the request-handler pool can deadlock the process.

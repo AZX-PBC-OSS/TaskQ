@@ -272,6 +272,52 @@ class TestTU8PayloadValidationFailure:
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]
 
 
+async def test_batch_fast_refuses_scope_without_key_before_any_write() -> None:
+    """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
+    silently disable idempotency (the partial unique index only fires when a
+    key is present), so the fast tier refuses it — naming the failing item's
+    coordinate — before the COPY runs."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    with pytest.raises(
+        ValueError, match=r"idempotency_scope for item 1.*idempotency_key for item 1"
+    ):
+        await client.enqueue_batch_fast(
+            [
+                _make_item(0),
+                EnqueueItem(
+                    actor_ref=_test_actor,
+                    payload=_Payload(value=1),
+                    idempotency_scope="run-1",
+                ),
+                _make_item(2),
+            ]
+        )
+
+    assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]
+
+
+async def test_batch_fast_accepts_scope_with_key() -> None:
+    """The pairing refusal is not a blanket refusal: a scope with a key
+    still enqueues."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    count = await client.enqueue_batch_fast(
+        [
+            EnqueueItem(
+                actor_ref=_test_actor,
+                payload=_Payload(value=1),
+                idempotency_key="k",
+                idempotency_scope="run-1",
+            )
+        ]
+    )
+
+    assert count == 1
+
+
 class TestTU9SingleItem:
     """Single item batch_fast."""
 

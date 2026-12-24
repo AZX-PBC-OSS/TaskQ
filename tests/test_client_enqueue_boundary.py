@@ -36,7 +36,8 @@ import math
 import sys
 import time
 import warnings
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 import structlog
@@ -222,6 +223,172 @@ async def test_negative_schedule_to_close_interval_rejected() -> None:
     client = _make_client()
     with pytest.raises(ValueError, match=r"schedule_to_close_interval.*non-negative"):
         await client.enqueue(_neg_budget_actor, _Payload())
+
+
+# ── schedule_to_close must be strictly later than scheduled_at ──────────
+
+
+def _recording_client() -> tuple[JobsClient, list[bool]]:
+    """A client whose backend raises the moment enqueue is reached, and the
+    ``reached`` flag it flips - the refusal-before-write witness."""
+    backend = InMemoryBackend(FakeClock(_START))
+    reached: list[bool] = [False]
+
+    async def raise_immediately(_args: EnqueueArgs):
+        reached[0] = True
+        raise RuntimeError("backend should not be reached")
+
+    object.__setattr__(backend, "enqueue", raise_immediately)
+    return JobsClient(backend, clock=SystemClock()), reached
+
+
+@pytest.mark.parametrize(
+    ("scheduled_at", "schedule_to_close"),
+    [
+        (_START, _START - timedelta(minutes=1)),
+        (_START, _START),
+    ],
+    ids=["before", "equal"],
+)
+async def test_inverted_deadline_window_rejected_before_backend_write(
+    scheduled_at: datetime, schedule_to_close: datetime
+) -> None:
+    """Dispatch requires ``scheduled_at <= now < schedule_to_close``, so a
+    window that ends at or before the schedule time is a job that can never
+    execute. The client boundary refuses it, naming both fields, before any
+    backend write."""
+    client, reached = _recording_client()
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+    assert not reached[0], "backend was reached before validation fired"
+
+
+async def test_inverted_deadline_refused_across_timezones_at_the_same_instant() -> None:
+    """Aware datetimes compare by instant regardless of offset: a window
+    equal to the schedule time in a different zone (00:00Z == 05:00+05:00)
+    is the same dead-on-arrival job and is refused."""
+    client, _ = _recording_client()
+    same_instant_other_zone = datetime(2025, 1, 1, 5, 0, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=same_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+
+
+async def test_inverted_deadline_refused_across_timezones_at_an_earlier_instant() -> None:
+    """A window ending before the schedule time in another zone
+    (23:00+05:00 == 18:00Z the day before, earlier than 00:00Z) is refused
+    too."""
+    client, _ = _recording_client()
+    earlier_instant_other_zone = datetime(2024, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=earlier_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+
+
+async def test_valid_later_deadline_is_accepted_and_still_warns() -> None:
+    """A window strictly after the schedule time (in another zone, past the
+    instant check) enqueues with the existing DeprecationWarning intact."""
+    client = _make_client()
+    later_instant_other_zone = datetime(2025, 1, 1, 17, 30, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=later_instant_other_zone,  # Why: the fixed offset IS the cross-timezone contract under test.
+        )
+    assert handle.job_id is not None
+
+
+async def test_deadline_window_compares_dst_fold_instants_not_wall_times() -> None:
+    """A later wall-clock reading in the first DST fold can be the earlier
+    instant; ordering by wall time would admit a job whose deadline has
+    already passed relative to its schedule time."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 11, 3, 1, 30, tzinfo=zone, fold=1)
+    schedule_to_close = datetime(2024, 11, 3, 1, 45, tzinfo=zone, fold=0)
+    assert schedule_to_close.astimezone(UTC) < scheduled_at.astimezone(UTC)
+    client, reached = _recording_client()
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert not reached[0]
+
+
+async def test_later_deadline_in_second_dst_fold_is_accepted() -> None:
+    """An earlier wall-clock reading in the second DST fold can be the later
+    instant and must not be refused as an inverted window."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 11, 3, 1, 30, tzinfo=zone, fold=0)
+    schedule_to_close = datetime(2024, 11, 3, 1, 15, tzinfo=zone, fold=1)
+    assert schedule_to_close.astimezone(UTC) > scheduled_at.astimezone(UTC)
+    client = _make_client()
+
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert handle.job_id is not None
+
+
+async def test_inverted_deadline_refusal_emits_no_deprecation_warning() -> None:
+    """The ordering refusal fires before the deprecation warning, so an
+    invalid call is refused without also blaming the caller for the
+    deprecated absolute form they are about to fix anyway."""
+    client, _ = _recording_client()
+    with (
+        pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter(
+            "error"
+        )  # Why: any DeprecationWarning would raise and mask the refusal.
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=_START,
+        )
+
+
+async def test_facade_refuses_inverted_deadline_window() -> None:
+    """The TaskQ facade forwards to JobsClient.enqueue, so it inherits the
+    same ordering refusal."""
+    from taskq.client._taskq import TaskQ
+
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = _make_client()  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await tq.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=_START,
+            schedule_to_close=_START,
+        )
 
 
 # ── Transactional connection routing and facade forwarding ───────────────

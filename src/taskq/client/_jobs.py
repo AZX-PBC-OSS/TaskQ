@@ -722,12 +722,18 @@ class JobsClient:
           in different scopes both succeed, decoupling the dedupe horizon
           from ``prune_retention_*``.
 
+        - A non-empty ``idempotency_scope`` with no ``idempotency_key``
+          raises :class:`ValueError` before any backend write: the composite
+          unique index only fires when a key is present, so the pair would
+          look armed while silently disabling idempotency. ``None`` and
+          ``""`` scopes remain the global/default scope.
+
         - Key length is bounded at ``idempotency_key_max_bytes``
           (``TASKQ_IDEMPOTENCY_KEY_MAX_BYTES``, default 1024 UTF-8 bytes) ,
           the bound is the composite unique index's btree entry size, not a
           round number. Empty and whitespace-only keys raise
           :class:`ValueError` at the client boundary before any backend
-          call. The same bound applies to ``idempotency_scope``; an empty
+          write. The same bound applies to ``idempotency_scope``; an empty
           scope (``""``) is valid and equivalent to ``None`` (the
           default/global scope).
 

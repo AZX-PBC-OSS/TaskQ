@@ -145,6 +145,12 @@ def _args(**overrides: object) -> EnqueueArgs:
             (1,),
             "a non-string status is not a known JobStatus member",
         ),
+        (
+            "idempotency_scope",
+            "run-1",
+            "without a key the composite partial unique index never fires, so "
+            "idempotency is silently inert while looking armed",
+        ),
     ],
 )
 def test_out_of_domain_enqueue_value_is_refused_where_it_is_created(
@@ -194,6 +200,18 @@ def test_boundary_values_inside_the_domain_are_accepted() -> None:
         "pending",
         "running",
     )
+    # The idempotency pairing rule is equally not a narrowing: the ""
+    # scope stays valid as the global/default scope, with or without a key
+    # (the client normalizes a None scope to "" before the struct).
+    assert _args(idempotency_scope="").idempotency_scope == ""
+    assert _args(idempotency_scope="run-1", idempotency_key="k").idempotency_scope == "run-1"
+    # The schedule_to_close/scheduled_at ordering rule is a client-builder
+    # refusal only (dispatch needs scheduled_at <= now < schedule_to_close,
+    # and backend and sweep tests legitimately construct expired deadlines);
+    # the struct stays permissive, equal and inverted windows included.
+    assert _args(scheduled_at=_START, schedule_to_close=_START).schedule_to_close == _START
+    expired = _args(scheduled_at=_START, schedule_to_close=_START - timedelta(minutes=1))
+    assert expired.schedule_to_close == _START - timedelta(minutes=1)
 
 
 # ── Parity: both backends refuse, neither writes ───────────────────────

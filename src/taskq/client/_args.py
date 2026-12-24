@@ -16,7 +16,7 @@ import inspect
 import warnings
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -38,6 +38,7 @@ from taskq.backend._protocol import (
     JobId,
     QueueName,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; redefining it here would let the enqueue and actor chokepoints drift.
+    validate_idempotency_pairing,
     validate_unique_for,
     validate_unique_states,
 )
@@ -140,7 +141,13 @@ def validate_idempotency(
     INSERT.
 
     *where* is an optional " for item 3"-style suffix for batch callers.
+
+    A non-empty ``idempotency_scope`` with ``idempotency_key=None`` is
+    refused (via :func:`~taskq.backend._protocol.validate_idempotency_pairing`):
+    the composite partial unique index only fires when a key is present, so
+    that pair would silently disable idempotency while looking armed.
     """
+    validate_idempotency_pairing(idempotency_key, idempotency_scope, where=where)
     if idempotency_key is not None:
         if idempotency_key == "":
             raise ValueError(f"idempotency_key{where} must not be empty")
@@ -239,6 +246,14 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     Pure function, no I/O, no global state and no clock (see the module
     docstring): ``scheduled_at`` passes through as ``None`` when the caller
     wants "immediate", and the backend's server stamps and decides it.
+
+    When both ``scheduled_at`` and ``schedule_to_close`` are supplied,
+    ``schedule_to_close`` must be strictly later than ``scheduled_at``
+    (dispatch requires ``scheduled_at <= now < schedule_to_close``); an
+    inverted or equal window is refused with a ``ValueError`` naming both
+    fields, before the deprecation warning and before any backend write.
+    The refusal lives here only: direct ``EnqueueArgs`` construction stays
+    permissive so backend and sweep tests can build expired deadlines.
 
     ``parent_id`` and ``stamp_root_job_id`` are the fan-out lineage stamps:
     the caller reads the ambient parent context once per call and passes
@@ -372,6 +387,20 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
                 f"(e.g. datetime.now(UTC) + timedelta(...)); "
                 f"got a naive datetime {schedule_to_close.isoformat()!r}"
             )
+        # Client-only ordering rule; EnqueueArgs stays permissive for backend
+        # and sweep fixtures. Compare UTC instants: same-zone datetimes order
+        # by wall time across DST folds, which can invert their real order.
+        # Refuse before warning about the deprecated absolute form.
+        if scheduled_at is not None:
+            close_utc = schedule_to_close.astimezone(UTC)
+            scheduled_utc = scheduled_at.astimezone(UTC)
+            if close_utc <= scheduled_utc:
+                raise ValueError(
+                    f"schedule_to_close must be later than scheduled_at: dispatch "
+                    f"requires scheduled_at <= now < schedule_to_close, but got "
+                    f"schedule_to_close={close_utc.isoformat()} <= "
+                    f"scheduled_at={scheduled_utc.isoformat()}; the job could never execute"
+                )
         warnings.warn(
             "schedule_to_close (absolute datetime) is deprecated; declare "
             "retry.time_budget on the actor (interval form) instead, absolute "

@@ -655,13 +655,13 @@ typed `JobHandle[R]`.
 | `allow_unregistered` | `bool` | `False` | Per-call escape from `TASKQ_QUEUES_STRICT` for dynamic queue names no registered actor predicts. The unserved-queue warning still logs. Inert when strict mode is off. |
 | `scheduled_at` | `datetime \| None` | `None` | When the job becomes eligible. `None` means now, and the backend's server stamps `scheduled_at` and picks `pending` or `scheduled`. A future value must be timezone-aware; naive datetimes raise `ValueError`. |
 | `priority` | `int \| None` | `None` | Dispatch priority inside the queue. Higher runs first. An explicit value always wins; otherwise the actor's effective default applies. See [Actor defaults](#actor-defaults-priority-and-tags). |
-| `schedule_to_close` | `datetime \| None` | derived from `retry.time_budget` | **Deprecated**, and it emits a `DeprecationWarning`: an absolute datetime crosses clock domains. Declare `retry.time_budget` on the actor instead, which anchors to the database clock. When supplied, a timezone-aware value overrides the derived interval, and a job not terminal by then fails with `error_class='DeadlineExceeded'`. |
+| `schedule_to_close` | `datetime \| None` | derived from `retry.time_budget` | **Deprecated**, and it emits a `DeprecationWarning`: an absolute datetime crosses clock domains. Declare `retry.time_budget` on the actor instead, which anchors to the database clock. When supplied, a timezone-aware value overrides the derived interval, and a job not terminal by then fails with `error_class='DeadlineExceeded'`. Must be strictly later than `scheduled_at` when both are supplied; an inverted or equal window raises `ValueError` (dispatch requires `scheduled_at <= now < schedule_to_close`, so the job could never execute). |
 | `start_to_close` | `timedelta \| None` | `None` | Per-attempt timeout measured from when a worker locks the job, enforced with `asyncio.wait_for` around the actor call |
 | `heartbeat_timeout` | `timedelta \| None` | `None` | Per-job holder-liveness promise, enforced by the leader's reclaim sweep. A running job whose holder has been silent past this is crash-reclaimed even while `TASKQ_LOCK_LEASE` is still valid. Must be greater than zero, and at least twice the fleet's `TASKQ_HEARTBEAT_INTERVAL`. |
 | `identity_key` | `IdentityKey \| None` | `None` | Opaque identifier for the logical entity, for example `"account:42"`. Required for `unique_for` to take effect, and used by fairness scheduling. |
 | `fairness_key` | `str \| None` | `None` | Partitions dispatch order so one key cannot monopolise the queue. Requires the queue in `round_robin` mode; on the default `strict_fifo` it is stored and ignored. See [Workers](workers.md#queue-dispatch-modes). |
 | `idempotency_key` | `IdempotencyKey \| None` | `None` | Prevents duplicate insertion, unique within its scope. See [`idempotency_key`](#idempotency_key). |
-| `idempotency_scope` | `str \| None` | `None` | Namespace for `idempotency_key`. `None` or `""` is the global scope. At most `idempotency_key_max_bytes` (1024 by default). |
+| `idempotency_scope` | `str \| None` | `None` | Namespace for `idempotency_key`. `None` or `""` is the global scope. At most `idempotency_key_max_bytes` (1024 by default). A non-empty scope requires `idempotency_key`; without a key the uniqueness index never fires, so the pair is refused with `ValueError`. |
 | `trace_id` | `str \| None` | active OTel span | Trace ID for distributed tracing |
 | `span_id` | `str \| None` | active OTel span | Span ID for distributed tracing |
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata in the `jobs.metadata` JSONB column. The `singleton` key is merged in when applicable, and your dict is never mutated. The reserved keys `batch_id`, `cron_schedule_id`, and `root_job_id` are stripped rather than rejected, so a caller cannot self-assert batch membership, cron provenance, or fan-out ancestry. |
@@ -750,6 +750,10 @@ in-process count and no lock, so tests on it cannot catch a regression here.
   default scope (`None` or `""`) is global. Pass an explicit scope, such as a run
   or batch id, to let the same business key succeed in different scopes.
   Namespace the key per actor: `"send_receipt:order_123"`, not `"order_123"`.
+- **A scope needs a key.** A non-empty `idempotency_scope` with no
+  `idempotency_key` raises `ValueError` before any write: the uniqueness index
+  only fires when a key is present, so the pair would look armed while silently
+  disabling idempotency. `None` and `""` scopes remain the global/default scope.
 - **A hit on another actor's job is refused.** Uniqueness is per scope across all
   actors, so `enqueue(send_receipt, key="order-1")` after
   `enqueue(refund, key="order-1")` finds the refund's row. Returning that handle
@@ -760,7 +764,7 @@ in-process count and no lock, so tests on it cannot catch a regression here.
 - **Length.** At most 1024 UTF-8 bytes (`TASKQ_IDEMPOTENCY_KEY_MAX_BYTES`,
   raisable to 1300). The bound comes from the composite unique index, whose
   Postgres btree entry cannot exceed 2704 bytes. Empty and whitespace-only keys
-  raise `ValueError` before any backend call.
+  raise `ValueError` before any backend write.
 - **No TTL, and no status predicate.** There is no `idempotency_ttl`. The
   insert conflict clause is
   `ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL`:

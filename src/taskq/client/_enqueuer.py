@@ -732,6 +732,14 @@ class SubJobEnqueuer:
         known job statuses. An invalid value raises ``ValueError`` naming the
         field before any job is written. A valid window with no
         ``identity_key`` stays a warn-once no-op.
+
+        Two more coherence refusals fire before any write: a non-empty
+        ``idempotency_scope`` without ``idempotency_key`` raises
+        ``ValueError`` (the idempotency unique index only fires when a key is
+        present, so the pair would silently disable idempotency), and when
+        both ``scheduled_at`` and ``schedule_to_close`` are supplied the
+        window must end strictly after the schedule time (dispatch requires
+        ``scheduled_at <= now < schedule_to_close``).
         """
         resolved_queue = actor_ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""

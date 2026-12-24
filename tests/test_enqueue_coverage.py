@@ -334,9 +334,17 @@ async def test_enqueue_batch_fast_empty_raises_value_error() -> None:
 )
 def test_enqueue_args_rejects_nul_in_any_text_field(field_name: str, value: str) -> None:
     """Every caller-supplied field bound as ``text`` is guarded, not just
-    ``tags`` -- they all reach the same 22021 misclassification trap."""
+    ``tags`` -- they all reach the same 22021 misclassification trap.
+
+    The ``idempotency_scope`` override rides a key so the pairing refusal
+    (a scope without a key is refused first, naming the pair) does not
+    shadow the NUL guard under test.
+    """
+    overrides: dict[str, object] = {field_name: value}
+    if field_name == "idempotency_scope":
+        overrides["idempotency_key"] = "k"
     with pytest.raises(ValueError, match="NUL"):
-        replace(_make_args(), **{field_name: value})
+        replace(_make_args(), **overrides)
 
 
 def test_enqueue_args_rejects_nul_in_tags() -> None:
