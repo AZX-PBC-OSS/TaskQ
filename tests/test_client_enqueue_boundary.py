@@ -298,6 +298,30 @@ async def test_inverted_deadline_refused_across_timezones_at_an_earlier_instant(
         )
 
 
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+    ],
+    ids=["minimum-with-positive-offset", "maximum-with-negative-offset"],
+)
+async def test_equal_deadline_instants_are_refused_at_datetime_bounds(boundary: datetime) -> None:
+    """UTC normalization must not turn an equal-instant refusal into an
+    overflow at the edges of the datetime domain."""
+    client, reached = _recording_client()
+
+    with pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"):
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=boundary,
+            schedule_to_close=boundary,
+        )
+
+    assert not reached[0]
+
+
 async def test_valid_later_deadline_is_accepted_and_still_warns() -> None:
     """A window strictly after the schedule time (in another zone, past the
     instant check) enqueues with the existing DeprecationWarning intact."""

@@ -388,18 +388,25 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
                 f"got a naive datetime {schedule_to_close.isoformat()!r}"
             )
         # Client-only ordering rule; EnqueueArgs stays permissive for backend
-        # and sweep fixtures. Compare UTC instants: same-zone datetimes order
-        # by wall time across DST folds, which can invert their real order.
-        # Refuse before warning about the deprecated absolute form.
+        # and sweep fixtures. Refuse before warning about the deprecated form.
         if scheduled_at is not None:
-            close_utc = schedule_to_close.astimezone(UTC)
-            scheduled_utc = scheduled_at.astimezone(UTC)
-            if close_utc <= scheduled_utc:
+            close_instant = schedule_to_close
+            scheduled_instant = scheduled_at
+            # Python compares aware datetimes by instant except when they share
+            # a tzinfo; that case uses wall time and ignores fold. Normalize only
+            # differing folds: needless conversion can overflow at datetime bounds.
+            if (
+                schedule_to_close.tzinfo is scheduled_at.tzinfo
+                and schedule_to_close.fold != scheduled_at.fold
+            ):
+                close_instant = schedule_to_close.astimezone(UTC)
+                scheduled_instant = scheduled_at.astimezone(UTC)
+            if close_instant <= scheduled_instant:
                 raise ValueError(
                     f"schedule_to_close must be later than scheduled_at: dispatch "
                     f"requires scheduled_at <= now < schedule_to_close, but got "
-                    f"schedule_to_close={close_utc.isoformat()} <= "
-                    f"scheduled_at={scheduled_utc.isoformat()}; the job could never execute"
+                    f"schedule_to_close={close_instant.isoformat()} <= "
+                    f"scheduled_at={scheduled_instant.isoformat()}; the job could never execute"
                 )
         warnings.warn(
             "schedule_to_close (absolute datetime) is deprecated; declare "
