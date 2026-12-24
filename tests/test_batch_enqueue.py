@@ -378,8 +378,8 @@ async def test_stored_mode_invalid_item_refuses_before_any_snapshot_read() -> No
 async def test_scope_without_key_refuses_batch_and_finalizer_before_any_write() -> None:
     """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
     silently disable idempotency (the partial unique index only fires when a
-    key is present), so the materialized batch arm refuses it — naming the
-    failing item's coordinate — and so does the finalizer arm, both before
+    key is present), so the materialized batch arm refuses it, naming the
+    failing item's coordinate, and so does the finalizer arm, both before
     any write."""
     backend = _make_backend()
     client = _make_client(backend)

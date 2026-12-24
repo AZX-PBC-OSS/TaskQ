@@ -378,6 +378,55 @@ async def test_later_deadline_in_second_dst_fold_is_accepted() -> None:
     assert handle.job_id is not None
 
 
+async def test_inverted_deadline_refused_across_spring_forward_gap() -> None:
+    """Ordinary ``datetime + timedelta`` arithmetic across the spring-forward
+    transition can yield ``scheduled_at=02:30-05:00`` (07:30Z) and
+    ``schedule_to_close=03:15-04:00`` (07:15Z): same ZoneInfo, both fold=0,
+    but an instant 15 minutes earlier. Comparison must use instants, refuse
+    before the deprecation warning, and never reach the backend."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 3, 10, 1, 30, tzinfo=zone) + timedelta(hours=1)
+    schedule_to_close = scheduled_at + timedelta(minutes=45)
+    assert schedule_to_close.astimezone(UTC) < scheduled_at.astimezone(UTC)
+    client, reached = _recording_client()
+
+    with (
+        pytest.raises(ValueError, match=r"schedule_to_close.*scheduled_at"),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error")  # Why: refusal must precede any DeprecationWarning.
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert not reached[0], "backend was reached before validation fired"
+
+
+async def test_later_deadline_in_spring_forward_gap_is_accepted() -> None:
+    """A deadline whose wall reading falls in the spring-forward gap can still
+    be the strictly later instant (``02:40-05:00`` == 07:40Z is later than
+    ``03:20-04:00`` == 07:20Z). It must be accepted, with the deprecation
+    warning contract intact."""
+    zone = ZoneInfo("America/New_York")
+    scheduled_at = datetime(2024, 3, 10, 3, 20, tzinfo=zone, fold=0)
+    schedule_to_close = datetime(2024, 3, 10, 2, 40, tzinfo=zone, fold=0)
+    assert schedule_to_close.astimezone(UTC) > scheduled_at.astimezone(UTC)
+    client = _make_client()
+
+    with pytest.warns(DeprecationWarning, match=r"schedule_to_close \(absolute datetime\)"):
+        handle = await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=scheduled_at,
+            schedule_to_close=schedule_to_close,
+        )
+
+    assert handle.job_id is not None
+
+
 async def test_inverted_deadline_refusal_emits_no_deprecation_warning() -> None:
     """The ordering refusal fires before the deprecation warning, so an
     invalid call is refused without also blaming the caller for the

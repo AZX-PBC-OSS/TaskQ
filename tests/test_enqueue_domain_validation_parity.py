@@ -1,11 +1,15 @@
-"""Out-of-domain enqueue values are refused at the backend boundary, identically
-on Postgres and in memory.
+"""Out-of-domain enqueue values are refused where the row is created, identically
+across every enqueue path and backend.
 
 ``EnqueueArgs`` is the single struct every enqueue path funnels through --
 single, batch, the COPY-based fast batch, the atomic batch, and the in-memory
 mirror.  It is therefore the boundary where a value is *created* as a row, and
 the rule is that a value is validated once at that boundary so it
-cannot be wrong anywhere downstream.
+cannot be wrong anywhere downstream. Because the constructor refuses an
+out-of-domain value before either backend runs, construction is the parity
+mechanism: the non-integration tests below pin the refusal, and the
+integration control pins that a valid in-domain enqueue still lands on both
+Postgres and in memory.
 
 The failure modes include:
 
@@ -32,7 +36,11 @@ The failure modes include:
 
 The parity half matters as much as the refusal: a divergence here is the false
 confidence the project's backend-equivalence rule exists to prevent -- the
-in-memory twin certifying an enqueue that Postgres would refuse.
+in-memory twin certifying an enqueue that Postgres would refuse. Since the
+shared struct refuses invalid values before either backend is invoked, those
+parity checks live at construction in the non-integration lane; the
+integration control confirms the shared struct did not narrow what both
+backends accept.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -40,7 +48,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from taskq._ids import new_job_id
-from taskq.backend import Backend, EnqueueArgs, JobFilter
+from taskq.backend import Backend, EnqueueArgs
 from taskq.retry import MAX_ENQUEUABLE_MAX_ATTEMPTS
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -214,41 +222,12 @@ def test_boundary_values_inside_the_domain_are_accepted() -> None:
     assert expired.schedule_to_close == _START - timedelta(minutes=1)
 
 
-# ── Parity: both backends refuse, neither writes ───────────────────────
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("max_attempts", 0),
-        ("max_attempts", MAX_ENQUEUABLE_MAX_ATTEMPTS + 1),
-        ("priority", _SMALLINT_MAX + 1),
-        ("heartbeat_timeout", timedelta(seconds=-5)),
-    ],
-)
-async def test_both_backends_refuse_the_same_out_of_domain_enqueue(
-    backend_pair: Backend, field: str, value: object
-) -> None:
-    """Postgres and the in-memory twin reject the same out-of-domain enqueue
-    with the same typed error, and neither writes a row.
-
-    Divergence here is the false-confidence failure the backend-equivalence
-    rule exists to prevent: an in-memory suite going green over an enqueue
-    Postgres would refuse at runtime with a bare driver error.
-    """
-    with pytest.raises(ValueError):
-        await backend_pair.enqueue(_args(**{field: value}))
-
-    remaining = await backend_pair.list_jobs(JobFilter(actor="actor_a", limit=50))
-    assert remaining == [], (
-        f"a refused enqueue ({field}={value!r}) must write nothing; found {len(remaining)} row(s)"
-    )
+# ── Integration control: a valid enqueue still lands on both backends ──
 
 
 @pytest.mark.integration
 async def test_a_valid_enqueue_still_lands_on_both_backends(backend_pair: Backend) -> None:
-    """The parity refusals above are not a blanket refusal: an in-domain
+    """The construction-time guards are not a blanket refusal: an in-domain
     enqueue still writes exactly one pending row on both backends, so the
     guard cannot be satisfied by refusing everything."""
     args = _args(max_attempts=MAX_ENQUEUABLE_MAX_ATTEMPTS, priority=_SMALLINT_MAX)
@@ -257,34 +236,3 @@ async def test_a_valid_enqueue_still_lands_on_both_backends(backend_pair: Backen
     assert row.max_attempts == MAX_ENQUEUABLE_MAX_ATTEMPTS
     assert row.priority == _SMALLINT_MAX
     assert row.status == "pending"
-
-
-@pytest.mark.integration
-async def test_batch_enqueue_inherits_the_same_domain_refusal(backend_pair: Backend) -> None:
-    """The batch paths take the same struct, so they inherit the same refusal
-    and no batch lands partially.
-
-    This is the "unrepresentable" half of the property: a caller cannot reach
-    a wrong stored value by choosing a different enqueue entry point.  Without
-    it the refusal is per-path and the next path added reopens the class --
-    which is how every previous occurrence of a boundary gap in this struct
-    escaped.
-
-    The refusal may land at struct construction or inside the batch call; the
-    contract is only that the batch as a whole is refused with a typed error
-    and that no sibling item is written.
-    """
-
-    async def submit_batch_with_one_bad_item() -> None:
-        await backend_pair.enqueue_batch(
-            [_args(), _args(), _args(max_attempts=0)],
-        )
-
-    with pytest.raises(ValueError):
-        await submit_batch_with_one_bad_item()
-
-    remaining = await backend_pair.list_jobs(JobFilter(actor="actor_a", limit=50))
-    assert remaining == [], (
-        "a batch whose items include an out-of-domain value must write "
-        f"nothing; found {len(remaining)} row(s)"
-    )

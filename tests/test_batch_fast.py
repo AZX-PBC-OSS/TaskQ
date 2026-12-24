@@ -275,8 +275,8 @@ class TestTU8PayloadValidationFailure:
 async def test_batch_fast_refuses_scope_without_key_before_any_write() -> None:
     """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
     silently disable idempotency (the partial unique index only fires when a
-    key is present), so the fast tier refuses it — naming the failing item's
-    coordinate — before the COPY runs."""
+    key is present), so the fast tier refuses it, naming the failing item's
+    coordinate, before the COPY runs."""
     backend = _make_backend()
     client = _make_client(backend)
 

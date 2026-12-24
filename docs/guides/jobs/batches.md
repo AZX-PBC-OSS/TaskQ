@@ -122,7 +122,7 @@ EnqueueItem(
 | `priority` | `int \| None` | `None` | Dispatch priority inside the queue. An explicit value wins over the actor's effective default. See [Actor defaults](../jobs-clients.md#actor-defaults-priority-and-tags). |
 | `fairness_key` | `str \| None` | `None` | Fairness grouping key; only affects a `round_robin` queue |
 | `idempotency_key` | `IdempotencyKey \| str \| None` | `None` | Per-item idempotency token |
-| `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope |
+| `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope. A non-empty scope requires `idempotency_key`. |
 | `identity_key` | `IdentityKey \| None` | `None` | Identity string, used by fairness scheduling. A bulk batch does not evaluate `unique_for` with it; a single scalar enqueue does. See [`unique_for` does not apply to bulk batch enqueue](#unique_for-does-not-apply-to-bulk-batch-enqueue). |
 | `metadata` | `dict[str, object]` | `{}` | Per-job metadata. Do not set `batch_id`; the library overwrites it. |
 | `tags` | `list[str] \| None` | `None` | Per-job tags, unioned after the actor's default tags. See [Tags](../jobs-clients.md#tags). |

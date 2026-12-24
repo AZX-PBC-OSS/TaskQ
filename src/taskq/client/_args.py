@@ -16,7 +16,7 @@ import inspect
 import warnings
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -249,11 +249,13 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
 
     When both ``scheduled_at`` and ``schedule_to_close`` are supplied,
     ``schedule_to_close`` must be strictly later than ``scheduled_at``
-    (dispatch requires ``scheduled_at <= now < schedule_to_close``); an
-    inverted or equal window is refused with a ``ValueError`` naming both
-    fields, before the deprecation warning and before any backend write.
-    The refusal lives here only: direct ``EnqueueArgs`` construction stays
-    permissive so backend and sweep tests can build expired deadlines.
+    (dispatch requires ``scheduled_at <= now < schedule_to_close``); the two
+    are compared as instants via offset arithmetic, so same-``tzinfo`` DST
+    gaps and folds order correctly. An inverted or equal window is refused
+    with a ``ValueError`` naming both fields, before the deprecation warning
+    and before any backend write. The refusal lives here only: direct
+    ``EnqueueArgs`` construction stays permissive so backend and sweep tests
+    can build expired deadlines.
 
     ``parent_id`` and ``stamp_root_job_id`` are the fan-out lineage stamps:
     the caller reads the ambient parent context once per call and passes
@@ -390,23 +392,25 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         # Client-only ordering rule; EnqueueArgs stays permissive for backend
         # and sweep fixtures. Refuse before warning about the deprecated form.
         if scheduled_at is not None:
-            close_instant = schedule_to_close
-            scheduled_instant = scheduled_at
-            # Python compares aware datetimes by instant except when they share
-            # a tzinfo; that case uses wall time and ignores fold. Normalize only
-            # differing folds: needless conversion can overflow at datetime bounds.
-            if (
-                schedule_to_close.tzinfo is scheduled_at.tzinfo
-                and schedule_to_close.fold != scheduled_at.fold
-            ):
-                close_instant = schedule_to_close.astimezone(UTC)
-                scheduled_instant = scheduled_at.astimezone(UTC)
-            if close_instant <= scheduled_instant:
+            # Compare instants via offset arithmetic rather than relying on
+            # aware-datetime comparison: Python compares aware datetimes by
+            # wall time whenever they share a tzinfo (ignoring fold), which
+            # misorders same-zone windows across a DST gap or fold. This also
+            # avoids converting to UTC, which can overflow at datetime bounds.
+            scheduled_offset = scheduled_at.utcoffset()
+            close_offset = schedule_to_close.utcoffset()
+            if scheduled_offset is None or close_offset is None:
+                raise ValueError(
+                    "scheduled_at and schedule_to_close must resolve a UTC offset "
+                    "when timezone-aware"
+                )
+            wall_delta = schedule_to_close.replace(tzinfo=None) - scheduled_at.replace(tzinfo=None)
+            if wall_delta <= close_offset - scheduled_offset:
                 raise ValueError(
                     f"schedule_to_close must be later than scheduled_at: dispatch "
                     f"requires scheduled_at <= now < schedule_to_close, but got "
-                    f"schedule_to_close={close_instant.isoformat()} <= "
-                    f"scheduled_at={scheduled_instant.isoformat()}; the job could never execute"
+                    f"schedule_to_close={schedule_to_close.isoformat()} <= "
+                    f"scheduled_at={scheduled_at.isoformat()}; the job could never execute"
                 )
         warnings.warn(
             "schedule_to_close (absolute datetime) is deprecated; declare "

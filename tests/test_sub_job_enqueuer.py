@@ -2462,7 +2462,7 @@ async def test_sub_job_enqueuer_refuses_scope_without_key_before_write() -> None
     """A non-empty ``idempotency_scope`` with ``idempotency_key=None`` would
     silently disable idempotency (the partial unique index only fires when a
     key is present), so the scalar arm refuses it, naming both fields, and
-    the batch arm names the failing item's coordinate — both before any
+    the batch arm names the failing item's coordinate, both before any
     write."""
     backend = _make_backend()
     enqueuer = _make_enqueuer(backend=backend, worker_pool=object())

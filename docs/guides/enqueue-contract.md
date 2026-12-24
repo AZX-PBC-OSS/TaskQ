@@ -94,7 +94,7 @@ are refused.
 | `identity_key` | string | Logical entity key; required for the actor's `unique_for` dedup to apply, and used by fairness scheduling. |
 | `fairness_key` | string | Fairness scheduling key. |
 | `idempotency_key` | string | Dedup key; see [Idempotency](#idempotency). |
-| `idempotency_scope` | string | Namespace for the idempotency key; defaults to the empty scope. |
+| `idempotency_scope` | string | Namespace for the idempotency key; defaults to the empty scope. A non-empty scope requires `idempotency_key`. |
 | `start_to_close_seconds` | number | Whole-job execution budget, greater than 0 and at most 31,536,000. |
 | `heartbeat_timeout_seconds` | number | Execution heartbeat budget, same bounds. |
 | `tags` | array of strings | Added to the actor's configured tags; union preserves order and deduplicates. |

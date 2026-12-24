@@ -76,17 +76,20 @@ def test_every_workflow_file_is_a_pre_file() -> None:
 # ── Pin 3: lazy workflows import discipline (fresh interpreters) ─────────
 
 
-#: Boot surfaces that must keep taskq.workflows unloaded: every process entry the
-#: package ships — the library root, the worker's boot entry (the
-#: intercept seam), the CLI, the web assembly, and the admin's workflow
-#: pages module. The pin's old probe checked only ``taskq/__init__``, so
-#: the stated law and its enforcement didn't match the shipped tree:
-#: ``web/admin/_wf_rows.py`` imported the package at module scope (and
-#: ``web/admin/workflows.py`` imported _wf_rows) with every pin green.
-#: Each surface is probed in a fresh interpreter — the runtime truth
+#: Boot surfaces that must keep taskq.workflows unloaded: the core library
+#: import surfaces (actor, backend, client) plus every process entry the package
+#: ships, the library root, the worker's boot entry (the intercept seam), the
+#: CLI, the web assembly, and the admin's workflow pages module. The pin's old
+#: probe checked only ``taskq/__init__``, so the stated law and its enforcement
+#: didn't match the shipped tree: ``web/admin/_wf_rows.py`` imported the package
+#: at module scope (and ``web/admin/workflows.py`` imported _wf_rows) with every
+#: pin green. Each surface is probed in a fresh interpreter, checking the runtime truth
 #: (``taskq.workflows`` absent from ``sys.modules``), not a grep.
 _IMPORT_LAW_SURFACES = (
     "import taskq",
+    "import taskq.actor",
+    "import taskq.backend",
+    "import taskq.client",
     "import taskq.worker.run",
     "import taskq.cli",
     "import taskq.web",
@@ -97,11 +100,11 @@ _IMPORT_LAW_SURFACES = (
 
 @pytest.mark.parametrize("surface", _IMPORT_LAW_SURFACES)
 def test_import_law_every_boot_surface_never_imports_workflows(surface: str) -> None:
-    """Importing any core boot surface must leave ``taskq.workflows`` unloaded —
-    a module-scope workflows import anywhere in the surface's transitive tree
-    is rejected. The admin's page modules are the proven violator
-    (lazy-discovery loads them only when the pages render; their seams import
-    lazily — the ``_wf_actions`` pattern)."""
+    """Importing any core or boot surface must leave ``taskq.workflows``
+    unloaded: a module-scope workflows import anywhere in the surface's
+    transitive tree is rejected. The admin's page modules are the proven
+    violator (lazy-discovery loads them only when the pages render; their seams
+    import lazily, the ``_wf_actions`` pattern)."""
     out = subprocess.run(  # noqa: S603 # Why: the fresh-interpreter probe runs the same venv's interpreter with a fixed argv; the surface strings are the pin module's own constant tuple, never user input.
         [
             sys.executable,
@@ -114,6 +117,9 @@ def test_import_law_every_boot_surface_never_imports_workflows(surface: str) -> 
         capture_output=True,
         text=True,
         timeout=60,
+        # ``python -c`` puts the cwd first on sys.path. Run from this tree's
+        # source root so a shared editable install cannot test another checkout.
+        cwd=Path(__file__).resolve().parents[1] / "src",
     ).stdout
     assert '"violates": false' in out, out
 

@@ -623,32 +623,6 @@ def test_dedup_validators_are_shared_between_core_and_workflows() -> None:
     assert _unique_for.validate_unique_states is _protocol.validate_unique_states
 
 
-def test_core_import_surfaces_do_not_load_workflows() -> None:
-    """Core actor, client, and backend imports never pull the workflow stack."""
-    script = textwrap.dedent(
-        """
-        import sys
-
-        import taskq
-        import taskq.actor
-        import taskq.backend
-        import taskq.client
-
-        print("violates" if "taskq.workflows" in sys.modules else "clean")
-        """
-    )
-    completed = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell - this file's own literal import script on the current interpreter; no untrusted input.
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=Path(__file__).resolve().parents[1] / "src",
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == "clean", completed.stdout
-
-
 def test_actor_snapshot_is_reexported_from_backend_protocol() -> None:
     """Backend implementers and snapshot consumers share one carrier type."""
     from taskq.backend import _protocol
