@@ -104,7 +104,7 @@ from taskq.worker._leader_sweeps import (
     _QUERY_OLDEST_DUE_AGE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
     _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: same - the zombie-running gauge's exact statement.
 )
-from taskq.worker.cron_loop import cron_due_sql
+from taskq.worker.cron_loop import cron_due_sql, cron_overlap_preflight_sql
 from tests._pg_visibility import vacuum_until_all_visible
 
 pytestmark = pytest.mark.integration
@@ -119,6 +119,7 @@ _AUDIT_INDEXES = (
     "jobs_archive_error_class_seam_idx",
     "jobs_archive_status_finished_at_idx",
     "batches_completed_at_idx",
+    "jobs_active_cron_schedule_idx",
 )
 
 #: Indexes a shipped migration deliberately retires. The migration pins assert
@@ -1205,6 +1206,34 @@ async def test_cron_due_tick_is_index_bounded_without_sort(audit_schema: Any, pg
             "bounded Incremental Sort over the tie prefix - a plain Sort "
             "sorts the whole scan output and the every-second tick's cost "
             f"regresses:\n{plan}"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_cron_overlap_preflight_is_index_bounded_without_sort(
+    audit_schema: Any, pg_dsn: str
+) -> None:
+    """The overlap preflight's batched LATERAL probe seeks
+    jobs_active_cron_schedule_idx by schedule id and consumes the index's
+    id order under LIMIT 1: no sequential scan of jobs and no Sort node."""
+    schema, _ = audit_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain(
+            conn,
+            cron_overlap_preflight_sql(schema),
+            [0, 1],
+            [str(new_uuid()), str(new_uuid())],
+        )
+        _assert_index_cond(plan, "jobs_active_cron_schedule_idx", "metadata ->> 'cron_schedule_id'")
+        assert "Seq Scan on jobs" not in plan, (
+            "the overlap preflight fell back to a sequential scan of jobs:\n" + plan
+        )
+        sort_node = re.search(r"(?m)^\s*(?:->\s*)?Sort(?! Key)", plan)
+        assert sort_node is None, (
+            "the LATERAL ORDER BY id LIMIT 1 must be served by the index's "
+            "(cron_schedule_id, id) order with no Sort node:\n" + plan
         )
     finally:
         await conn.close()

@@ -973,6 +973,7 @@ def _schedule_record() -> _Record:
             "cron_expr": "0 3 * * *",
             "timezone": "UTC",
             "dst_strategy": "skip",
+            "overlap_policy": "allow",
             "payload_factory": None,
             "identity_key": None,
             "enabled": True,

@@ -37,7 +37,10 @@ Five facts explain most confusion:
    such as the DST `allof` occurrence. The DST double fire is by design. A
    budget-deferred fire enqueues no row at all; its record is the
    `taskq_cron_budget_deferrals_total` counter and the
-   `cron-fire-budget-deferred` log event.
+   `cron-fire-budget-deferred` log event. An overlap-suppressed fire under
+   `overlap="skip"` likewise enqueues no row; its record is the
+   `taskq_cron_overlap_suppressions_total` counter and the
+   `cron-overlap-suppressed` log event.
 
 The layer is Postgres-only. Redis carries live signals only, with nothing
 durable to aggregate. The SQL runs on plain Postgres and TimescaleDB
@@ -210,7 +213,9 @@ an instant. One window is a burst; two consecutive windows is a runaway.
 
 An `allof` schedule legitimately doubles a fire in the DST overlap hour. A
 budget-deferred fire enqueues no row, so a deferral reads as zero fires here;
-the `taskq_cron_budget_deferrals_total` counter records it.
+the `taskq_cron_budget_deferrals_total` counter records it. An overlap-suppressed
+fire likewise enqueues no row; `taskq_cron_overlap_suppressions_total` and the
+`cron-overlap-suppressed` log event record it.
 
 ## Stranded work
 

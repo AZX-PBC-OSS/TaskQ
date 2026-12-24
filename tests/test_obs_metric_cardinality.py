@@ -132,6 +132,59 @@ def test_distinct_identities_do_not_mint_new_time_series(
     )
 
 
+def test_cron_overlap_suppression_counter_labels_only_a_bounded_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-actor overlap counter carries only the bounded actor label
+    (schedule_id and blocking_job_id stay on logs/spans), collapsing past
+    the actor cap onto the fixed overflow label."""
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-overlap-cardinality")
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(obs_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(otel_mod, "_cron_actor_label_values", set())
+
+    overflow_extra = 5
+    actors = [
+        f"overlap_actor_{index}"
+        for index in range(otel_mod._MAX_ACTOR_LABEL_VALUES + overflow_extra)
+    ]
+    for actor in actors:
+        obs_mod.record_cron_overlap_suppression(actor)
+
+    points = _data_points(reader, "taskq.cron.overlap_suppressions")
+    assert len(points) == otel_mod._MAX_ACTOR_LABEL_VALUES + 1, (
+        f"the counter minted {len(points)} series for {len(actors)} actors"
+    )
+    attributes = [dict(getattr(point, "attributes", None) or {}) for point in points]
+    assert all(set(attrs) == {"actor"} for attrs in attributes), (
+        f"identity-like values leaked into the counter labels: {attributes[:3]}"
+    )
+    overflow = [
+        int(getattr(point, "value", 0))
+        for point, attrs in zip(points, attributes, strict=True)
+        if attrs["actor"] == otel_mod._ACTOR_LABEL_OVERFLOW
+    ]
+    assert overflow == [overflow_extra]
+
+
+def test_cron_overlap_suppression_counter_honors_otel_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-overlap-disabled")
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(obs_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", False)
+
+    obs_mod.record_cron_overlap_suppression("overlap_actor")
+
+    assert reader.get_metrics_data() is None, (
+        "the overlap counter must not be emitted while OTel is disabled"
+    )
+
+
 def test_heartbeat_consecutive_failures_gauge_has_one_series_per_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

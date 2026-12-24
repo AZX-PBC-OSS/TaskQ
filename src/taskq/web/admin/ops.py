@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 import structlog
-from asyncpg.exceptions import UndefinedTableError
+from asyncpg.exceptions import UndefinedColumnError, UndefinedTableError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
@@ -89,7 +89,8 @@ _HELD_SLOTS_PAGE_SIZE = 200
 
 _SCHEDULES_SQL = (
     "SELECT id, actor, cron_expr, timezone, enabled, next_fire_at, "
-    "last_fired_at, last_fire_error, consecutive_failures, metadata "
+    "last_fired_at, last_fire_error, consecutive_failures, metadata, "
+    "overlap_policy "
     'FROM "{schema}".cron_schedules ORDER BY next_fire_at '
     f"LIMIT {_SCHEDULES_PAGE_SIZE}"
 )
@@ -328,7 +329,7 @@ def register(router: APIRouter) -> None:
         async with pool.acquire() as conn:
             try:
                 rows = await conn.fetch(schedules_sql)
-            except UndefinedTableError:
+            except (UndefinedTableError, UndefinedColumnError):
                 logger.debug("cron-schedules-table-missing")
                 cron_installed = False
 

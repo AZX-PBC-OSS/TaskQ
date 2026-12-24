@@ -37,8 +37,10 @@ _NEW_EXPORTS = [
     "ActorQueueResolutionUnavailableError",
     "Backend",
     "BoundedValueView",
+    "CRON_OVERLAPS",
     "Clock",
     "CronDefinitionOwner",
+    "CronOverlap",
     "CronScheduleOwner",
     "DeadLetterEntry",
     "DeadLetterFilter",
@@ -87,6 +89,7 @@ _NEW_EXPORTS = [
     "WorkerSettings",
     "project_actor_fire_policy",
     "retention_policy_floor",
+    "validate_cron_overlap",
     "verify_reservation_slots",
 ]
 
@@ -180,6 +183,26 @@ def test_libpq_postgres_dsn_is_public_on_settings_only() -> None:
     assert issubclass(settings_mod.LibpqPostgresDsn, PostgresDsn)
     assert not hasattr(taskq, "LibpqPostgresDsn")
     assert "LibpqPostgresDsn" not in taskq.__all__
+
+
+def test_cron_overlap_surface_is_one_public_object() -> None:
+    """``CronOverlap``, ``CRON_OVERLAPS``, and ``validate_cron_overlap`` resolve
+    to the same objects from every documented import path and reject any value
+    outside the public literal with a message naming the value and valid set."""
+    import taskq.backend as backend_mod
+
+    cron_mod = importlib.import_module("taskq.cron")
+
+    for name in ("CronOverlap", "CRON_OVERLAPS", "validate_cron_overlap"):
+        expected = getattr(taskq, name)
+        assert getattr(backend_mod, name) is expected
+        assert getattr(cron_mod, name) is expected
+        assert name in backend_mod.__all__
+        assert name in cron_mod.__all__
+
+    assert frozenset({"allow", "skip"}) == taskq.CRON_OVERLAPS
+    with pytest.raises(ValueError, match=r"'bogus'.*'allow'.*'skip'"):
+        taskq.validate_cron_overlap("bogus")
 
 
 def test_reload_schedule_is_one_public_surface() -> None:

@@ -40,6 +40,7 @@ from taskq.backend._protocol import (
     BatchFilter,
     BatchRow,
     ConnLike,
+    CronOverlap,
     CronScheduleOwner,
     DstStrategy,
     EnqueueArgs,
@@ -2569,6 +2570,7 @@ class JobsClient:
         *,
         timezone: str,
         dst_strategy: DstStrategy,
+        overlap: CronOverlap,
         payload_factory: str | PayloadFactoryCallable | None,
         static_payload: BaseModel | dict[str, object] | None,
         name: str,
@@ -2583,6 +2585,7 @@ class JobsClient:
             cron_expr=cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             owner=owner,
         )
         if payload_factory is not None and static_payload is not None:
@@ -2612,6 +2615,7 @@ class JobsClient:
             timezone=timezone,
             next_fire_at=next_fire,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=factory_path,
             enabled=enabled,
             owner=owner,
@@ -2628,6 +2632,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: P | dict[str, object],
         name: str = "",
@@ -2644,6 +2649,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | Callable[[], P | Awaitable[P]],
         static_payload: None = None,
         name: str = "",
@@ -2660,6 +2666,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: None = None,
         name: str = "",
@@ -2676,6 +2683,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
         name: str = "",
@@ -2692,6 +2700,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -2707,6 +2716,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -2716,7 +2726,8 @@ class JobsClient:
     ) -> "ScheduleHandle":
         """Create a cron schedule.  Raises :class:`ValueError` if both
         *payload_factory* and *static_payload* are provided, or if
-        *cron_expr*, *timezone*, *dst_strategy*, or *owner* is invalid.
+        *cron_expr*, *timezone*, *dst_strategy*, *overlap*, or *owner* is
+        invalid.
 
         *actor* is an :class:`~taskq.actor.ActorRef` symbol or a registered
         actor name. With a typed ref, *static_payload* takes that actor's
@@ -2771,12 +2782,18 @@ class JobsClient:
                 occurrence in overlaps. ``firstof`` explicitly selects
                 the earlier wall-clock time in overlaps. ``allof`` fires at
                 both occurrences in overlaps.
+            overlap: Whether a due fire is suppressed while a job from the
+                same schedule is active. ``allow`` (default) enqueues every
+                due fire; ``skip`` suppresses the fire while a job stamped
+                with this schedule's id is ``pending``, ``scheduled``, or
+                ``running``, advancing ``next_fire_at`` without a strike.
         """
         return await self._create_schedule(
             actor,
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -2792,6 +2809,7 @@ class JobsClient:
         *,
         timezone: str,
         dst_strategy: DstStrategy,
+        overlap: CronOverlap,
         payload_factory: str | PayloadFactoryCallable | None,
         static_payload: BaseModel | dict[str, object] | None,
         name: str,
@@ -2812,6 +2830,7 @@ class JobsClient:
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -2826,6 +2845,7 @@ class JobsClient:
             cron_expr=record.cron_expr,
             timezone=record.timezone,
             dst_strategy=record.dst_strategy,
+            overlap=record.overlap,
             enabled=record.enabled,
             next_fire_at=record.next_fire_at,
             name=record.name,
@@ -2841,6 +2861,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: P | dict[str, object],
         name: str = "",
@@ -2857,6 +2878,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | Callable[[], P | Awaitable[P]],
         static_payload: None = None,
         name: str = "",
@@ -2873,6 +2895,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: None = None,
         name: str = "",
@@ -2889,6 +2912,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
         name: str = "",
@@ -2905,6 +2929,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -2920,6 +2945,7 @@ class JobsClient:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -2930,11 +2956,12 @@ class JobsClient:
         """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
 
         Strictly definition-only on conflict: updates ``cron_expr``,
-        ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``,
-        and ``metadata["static_payload"]`` while preserving ``enabled``,
-        ``disabled_by``, failure counters, and unrelated metadata keys.
-        Recomputes ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
-        ``dst_strategy`` actually changed.
+        ``timezone``, ``dst_strategy``, ``overlap``, ``payload_factory``,
+        ``identity_key``, and ``metadata["static_payload"]`` while preserving
+        ``enabled``, ``disabled_by``, failure counters, and unrelated metadata
+        keys. Recomputes ``next_fire_at`` only when ``cron_expr``,
+        ``timezone``, or ``dst_strategy`` actually changed; changing
+        ``overlap`` never recomputes timing.
 
         Actor, payload, and factory ergonomics are :meth:`create_schedule`'s:
         a typed ``ActorRef`` is stored as its name, its payload model is
@@ -2959,6 +2986,7 @@ class JobsClient:
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -2974,6 +3002,7 @@ class JobsClient:
         *,
         timezone: str,
         dst_strategy: DstStrategy,
+        overlap: CronOverlap,
         payload_factory: str | PayloadFactoryCallable | None,
         static_payload: BaseModel | dict[str, object] | None,
         name: str,
@@ -2987,6 +3016,7 @@ class JobsClient:
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -3031,6 +3061,7 @@ class JobsClient:
         cron_expr: str | None = None,
         timezone: str | None = None,
         dst_strategy: DstStrategy | None = None,
+        overlap: CronOverlap | None = None,
         enabled: bool | None = None,
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
@@ -3040,10 +3071,12 @@ class JobsClient:
         ``last_fire_error``, resets ``consecutive_failures`` to 0, and clears
         ``disabled_by``.
 
+        ``overlap=None`` leaves the stored suppression mode unchanged.
+
         Raises :class:`ValueError` if both *payload_factory* and
         *static_payload* are provided, if a callable *payload_factory* is not
         a module-level function the worker can import by name, or if
-        *cron_expr*, *timezone*, or *dst_strategy* is invalid.
+        *cron_expr*, *timezone*, *dst_strategy*, or *overlap* is invalid.
 
         *payload_factory* accepts a dotted path or a module-level callable,
         stored as the resolved dotted path. *static_payload* accepts a
@@ -3062,7 +3095,8 @@ class JobsClient:
         the backend locks the schedule row atomically and recomputes
         ``next_fire_at`` from its authoritative clock (PG ``clock_timestamp()``
         or the in-memory ``Clock``) only when the effective
-        ``(cron_expr, timezone, dst_strategy)`` tuple actually changed.
+        ``(cron_expr, timezone, dst_strategy)`` tuple actually changed. An
+        *overlap*-only update never recomputes ``next_fire_at``.
         """
         if payload_factory is not None and static_payload is not None:
             raise ValueError(
@@ -3080,6 +3114,7 @@ class JobsClient:
             cron_expr=cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             next_fire_at=None,
             enabled=enabled,
             payload_factory=_resolve_payload_factory_path(payload_factory),

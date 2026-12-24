@@ -1555,9 +1555,9 @@ after release, the generated changelog takes over.
   the backend protocol gained ten batch methods.
 - Operational reads: `queue_summary()`, `list_workers()`, and
   `dead_letter_summary()`, each a bounded, internally consistent snapshot with
-  frozen DTOs exported from `taskq`. No migration is required and
-  `BACKEND_PROTOCOL_VERSION` stays 3, so a third-party backend written against v2
-  fails loudly with `AttributeError` on the first call rather than answering a
+  frozen DTOs exported from `taskq`. No migration or protocol-version bump of
+  their own is required, so a third-party backend that predates them fails
+  loudly with `AttributeError` on the first call rather than answering a
   fabricated empty snapshot. `list_workers()` raises `NotImplementedError` on the
   in-memory backend, and `dead_letter_summary()` answers `installed=False` on a
   schema that predates `01.00.48`.

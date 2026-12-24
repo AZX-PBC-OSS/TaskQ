@@ -178,8 +178,8 @@ Behavior worth knowing at this layer:
   the ids the write would act on, read from the same backend the write runs
   through, so a review-then-confirm flow binds the exact eligible set.
 - **`get_actor_snapshots` folds the actor-config reads into one round trip.**
-  It is deliberately not a `Backend` member, which is why
-  `BACKEND_PROTOCOL_VERSION` stays 3: the client capability-detects it and
+  It is deliberately not a `Backend` member and needs no protocol bump:
+  the client capability-detects it and
   falls back to `get_actor_max_pending` (plus `get_actor_queues` when the
   backend has it) when it is absent. Each returned `ActorSnapshot` carries the
   actor's `queue`, `max_pending`, `default_priority`, and `actor_tags`, so one
@@ -223,7 +223,7 @@ rollback.
 
 ### When the protocol version bumps
 
-`BACKEND_PROTOCOL_VERSION` is a `ClassVar[int]`, currently `3`. Both backends
+`BACKEND_PROTOCOL_VERSION` is a `ClassVar[int]`, currently `4`. Both backends
 assert the constant at import time, which prevents silent drift.
 
 The version bumps whenever a change alters an existing member's observable
@@ -232,7 +232,17 @@ silently misbehave, returning wrong rows or ignoring inputs, instead of failing
 loudly. Purely additive changes that an old implementation can ignore without
 producing incorrect behavior do not require a bump.
 
-Version 3 folds in every protocol change since the last shipped release:
+Version 4 adds the per-schedule overlap setting:
+
+- `ScheduleCreateArgs`, `ScheduleUpdateArgs`, and `ScheduleRecord` gained
+  `overlap` (`"allow"` or `"skip"`), and `create_schedule`,
+  `converge_schedule`, and `update_schedule` persist and return it, with
+  `update_schedule` accepting `None` to leave the stored value unchanged. A v3
+  implementation accepts the same args object without error but ignores
+  `overlap`, so a caller opting into `"skip"` reports success while every fire
+  keeps enqueuing.
+
+Version 3 (shipped) folded in every protocol change since v2:
 
 - `list_jobs`, and `JobFilter.status` widened to accept a sequence. A v2
   implementation returns zero rows for a status list.
@@ -302,7 +312,7 @@ schema, and nothing is in `public`.
 | `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election. | The leader connection's claim, renew, and resign |
 | `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural metadata, and the worker-synced `default_priority` / `actor_tags`. Under `capacity_owner="operator"`, stored capacity values win over decorator literals; the retry contract and the two enqueue defaults are code-owned and converge on every boot. | `sync_actor_config`, `taskq actor-config` |
 | `queues` | Registered queue names and their `mode` (`strict_fifo` or `round_robin`), `max_concurrent`, `max_concurrent_per_key`, and `paused_at`. | Dispatch registration, `taskq queues`, Admin UI |
-| `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, `next_fire_at`, enable state, and failure strikes. | Worker registration and tick, client schedule CRUD, Admin UI |
+| `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, overlap policy, `next_fire_at`, enable state, and failure strikes. | Worker registration and tick, client schedule CRUD, Admin UI |
 | `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder job id, worker id, lease, and the `keyed` and `draining` markers. This table is the cap's authority, never an in-process counter. | Slot sync, acquire and release, lease sweeps |
 | `rate_limit_buckets`, `rate_limit_window_entries` | Postgres-backed token-bucket and sliding-window state, whether Postgres is the declared backend or the Redis fallback. | Limiter backends, keyed-bucket publication, admin reset |
 | `batches` | Batch lifecycle for `enqueue_batch` and `wait_for_batch`: expected size, failure policy, terminal state. | Client and in-actor batch enqueue, consumer terminal outcomes, `complete_stale_batches` |

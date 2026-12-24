@@ -4738,6 +4738,8 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
             "01.00.56_01:pre",
             "01.00.57_01:pre",
             "01.00.58_01:pre",
+            "01.00.59_01:pre",
+            "01.00.59_02:pre",
         ]
         assert any(
             entry.get("event") == "migration-concurrently-downgraded"

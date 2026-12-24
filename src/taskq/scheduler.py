@@ -61,13 +61,14 @@ def _validate_spec(schedule: CronScheduleSpec) -> None:
     """Validate a CronScheduleSpec before registration.
 
     Raises :class:`ValueError` on invalid cron expression, invalid timezone,
-    DST strategy, or owner, expressions no calendar date can ever satisfy, or
-    mutually exclusive payload fields.
+    DST strategy, overlap mode, or owner, expressions no calendar date can
+    ever satisfy, or mutually exclusive payload fields.
     """
     validate_schedule_definition_fields(
         cron_expr=schedule.cron_expr,
         timezone=schedule.timezone,
         dst_strategy=schedule.dst_strategy,
+        overlap=schedule.overlap,
         owner=schedule.owner,
     )
     _require_landable(schedule.cron_expr)

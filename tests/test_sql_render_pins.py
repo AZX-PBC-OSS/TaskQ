@@ -34,8 +34,10 @@ from taskq.progress._flush import _FLUSH_UPDATE_SQL, _flush_update_sql
 from taskq.worker.cron_loop import (
     CRON_DUE_SQL_TEMPLATE,
     CRON_LOCK_SQL_TEMPLATE,
+    CRON_OVERLAP_PREFLIGHT_SQL_TEMPLATE,
     cron_due_sql,
     cron_lock_sql,
+    cron_overlap_preflight_sql,
 )
 from taskq.workflows._sql import TERMINAL_SQL_SET, WorkflowSql
 from taskq.workflows._sql_ledger import LEDGER_TERMINAL_BY_ID_SQL
@@ -140,6 +142,9 @@ def test_cron_renders_are_the_direct_substitution() -> None:
     for schema in SCHEMAS:
         assert cron_lock_sql(schema) == CRON_LOCK_SQL_TEMPLATE.replace("{schema}", schema)
         assert cron_due_sql(schema) == CRON_DUE_SQL_TEMPLATE.replace("{schema}", schema)
+        assert cron_overlap_preflight_sql(schema) == CRON_OVERLAP_PREFLIGHT_SQL_TEMPLATE.replace(
+            "{schema}", schema
+        )
 
 
 def test_flush_render_is_the_direct_substitution() -> None:

@@ -1094,10 +1094,15 @@ async def test_reload_credentials_rebuilds_leader_monitor_and_cron_conns(
     deps.leader_conn = None
 
     # The rebuilt conns are plain attributes the election loop assigns -
-    # no event to wait on, so a bounded, deadline-based poll.
+    # no event to wait on, so a bounded, deadline-based poll. None is not a
+    # rebuilt connection: _step_down transiently detaches both attrs and
+    # sets them to None before re-election reopens them, so require the new
+    # values to be non-None and distinct from the old ones.
     await wait_for_condition(
         lambda: (
-            leader._leader_monitor_conn is not old_monitor_conn
+            leader._leader_monitor_conn is not None
+            and leader._leader_monitor_conn is not old_monitor_conn
+            and leader._cron_conn is not None
             and leader._cron_conn is not old_cron_conn
         ),
         description="the re-election cascade must rebuild leader_monitor_conn and cron_conn",

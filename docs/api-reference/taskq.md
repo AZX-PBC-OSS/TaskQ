@@ -28,6 +28,15 @@ guide](../guides/cron.md) covers usage.
 
 ::: taskq.cron.cron
 
+Schedules carry a per-schedule overlap mode, `CronOverlap = Literal["allow", "skip"]`
+(default `"allow"`). `cron()` accepts `overlap=`, and the stored value is exposed on
+`CronScheduleSpec.overlap`, `ScheduleHandle.overlap`, and `ScheduleRecord.overlap`.
+`TaskQ` and `JobsClient` `create_schedule` / `converge_schedule` accept `overlap`;
+`update_schedule(..., overlap=None)` leaves it unchanged and changing it never
+recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
+`validate_cron_overlap` are exported on `taskq` and `taskq.cron`. See the
+[Cron scheduling guide](../guides/cron.md#cron-overlap-suppression).
+
 ## Error contracts at a glance
 
 The client answers "is this job there?" in four different ways. Mixing them up

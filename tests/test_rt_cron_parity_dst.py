@@ -64,6 +64,7 @@ from .test_rt_cron_harness import (
     make_backend,
     schedule_row,
     seed_actor_config,
+    seed_cron_job,
     seed_schedule,
 )
 
@@ -159,6 +160,7 @@ async def _seed_overlap_schedule(
     name: str,
     next_fire_at: datetime,
     identity_key: str,
+    overlap_policy: str = "allow",
 ) -> UUID:
     return await seed_schedule(
         conn,
@@ -170,6 +172,7 @@ async def _seed_overlap_schedule(
         dst_strategy="allof",
         next_fire_at=next_fire_at,
         identity_key=identity_key,
+        overlap_policy=overlap_policy,
     )
 
 
@@ -453,6 +456,273 @@ class TestSingletonDstOverlap:
         assert await count_jobs(clean_pg_conn, schema, _SINGLETON_ACTOR) == 1, (
             "the blocker is the only job - no occurrence fired while it was active"
         )
+
+
+class TestOverlapSkipDstOverlap:
+    """DST allof under overlap='skip' delivers sequentially: no pre-scheduled
+    twin, each occurrence evaluated on its own due tick."""
+
+    async def test_pre_overlap_fires_first_and_defers_second_without_twin(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "rt_parity_dst_overlap_skip"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due_slot = _SCENARIO_NOW_UTC - timedelta(minutes=5)
+        schedule_id = await _seed_overlap_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="overlap-skip-dst",
+            next_fire_at=due_slot,
+            identity_key="overlap-skip-dst",
+            overlap_policy="skip",
+        )
+        policies = {actor: ActorFirePolicy()}
+
+        with structlog.testing.capture_logs() as captured:
+            first = await _tick(
+                clean_pg_conn, settings, schema, policies, due_as_of=_SCENARIO_NOW_UTC
+            )
+        assert first == 1
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1, (
+            "overlap='skip' must not pre-schedule the repeated-hour twin"
+        )
+        scheduled_jobs = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; actor is $-bound.
+            "WHERE actor = $1 AND status = 'scheduled'",
+            actor,
+        )
+        assert int(scheduled_jobs) == 0
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _OVERLAP_FIRST_UTC, (
+            "the next fire is the first occurrence, not its pre-scheduled twin"
+        )
+        deferred = [e for e in captured if e["event"] == "cron-dst-overlap-second-deferred"]
+        assert len(deferred) == 1 and deferred[0]["reason"] == "overlap_skip"
+        assert datetime.fromisoformat(str(deferred[0]["deferred_at"])) == _OVERLAP_SECOND_UTC
+
+        await _settle_active_jobs(clean_pg_conn, schema, actor)
+        second = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_FIRST_UTC + timedelta(minutes=1),
+        )
+        assert second == 1
+        assert await count_jobs(clean_pg_conn, schema, actor) == 2
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _OVERLAP_SECOND_UTC
+
+        await _settle_active_jobs(clean_pg_conn, schema, actor)
+        third = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_SECOND_UTC + timedelta(minutes=1),
+        )
+        assert third == 1, "the second occurrence fires on its own tick once the first is terminal"
+        assert await count_jobs(clean_pg_conn, schema, actor) == 3
+        final = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert final["next_fire_at"] == _NEXT_YEAR_UTC
+        assert final["consecutive_failures"] == 0
+        assert final["enabled"] is True
+
+    async def test_terminal_legacy_twin_is_not_delivered_again_after_policy_flip(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """A twin queued under ``allow`` and completed before the policy
+        flips to ``skip`` still covers its occurrence: the first occurrence
+        fires once, the completed twin is not enqueued a second time, and the
+        schedule advances beyond the repeated range."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "rt_parity_dst_overlap_legacy_twin"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        schedule_id = await _seed_overlap_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="overlap-skip-legacy-twin",
+            next_fire_at=_OVERLAP_FIRST_UTC,
+            identity_key="overlap-skip-legacy-twin",
+        )
+        await _seed_scheduled_twin(clean_pg_conn, schema, actor, _OVERLAP_SECOND_UTC, schedule_id)
+        await _settle_active_jobs(clean_pg_conn, schema, actor)
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".cron_schedules SET overlap_policy = $1 WHERE id = $2',  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+            "skip",
+            schedule_id,
+        )
+        policies = {actor: ActorFirePolicy()}
+
+        first = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_FIRST_UTC + timedelta(minutes=1),
+        )
+
+        assert first == 1
+        assert await _count_schedule_jobs(clean_pg_conn, schema, actor, schedule_id) == 2
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _NEXT_YEAR_UTC
+
+        await _settle_active_jobs(clean_pg_conn, schema, actor)
+        second = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_SECOND_UTC + timedelta(minutes=1),
+        )
+        assert second == 0, "the completed legacy twin already owns the second occurrence"
+        assert await _count_schedule_jobs(clean_pg_conn, schema, actor, schedule_id) == 2
+
+    @pytest.mark.parametrize(
+        "owed",
+        [
+            datetime(2026, 11, 1, 5, 4, tzinfo=UTC),
+            datetime(2026, 11, 1, 6, 4, tzinfo=UTC),
+        ],
+        ids=["earlier-pass", "later-pass"],
+    )
+    async def test_immediate_catch_up_job_does_not_cover_a_later_occurrence(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        owed: datetime,
+    ) -> None:
+        """An immediate catch-up job is stamped with its actual enqueue instant,
+        not the owed cron instant. That timestamp must not masquerade as a
+        pre-scheduled twin and advance the schedule past a different occurrence."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "rt_parity_dst_overlap_catch_up"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="overlap-skip-catch-up-coverage",
+            cron_expr=_MINUTELY,
+            timezone=_OVERLAP_TZ,
+            dst_strategy="allof",
+            next_fire_at=owed,
+            identity_key="overlap-skip-catch-up-coverage",
+            overlap_policy="skip",
+        )
+        previous_job = await seed_cron_job(
+            clean_pg_conn,
+            schema,
+            actor,
+            schedule_id=schedule_id,
+            status="succeeded",
+        )
+        previous_enqueue = owed + timedelta(minutes=1)
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".jobs SET scheduled_at = $1, created_at = $2, '  # noqa: S608  # Why: schema is a fixture identifier; values are $-bound.
+            "metadata = metadata || jsonb_build_object('cron_occurrence_at', $3::text) "
+            "WHERE id = $4",
+            previous_enqueue,
+            previous_enqueue - timedelta(microseconds=1),
+            (owed - timedelta(minutes=1)).isoformat(),
+            previous_job,
+        )
+
+        fired = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            {actor: ActorFirePolicy()},
+            due_as_of=owed + timedelta(minutes=2),
+        )
+
+        assert fired == 1
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == previous_enqueue, (
+            "the previous immediate job belonged to an earlier owed slot; its "
+            "enqueue timestamp does not deliver the next cron occurrence"
+        )
+        occurrence = await clean_pg_conn.fetchval(
+            f"SELECT metadata->>'cron_occurrence_at' FROM \"{schema}\".jobs "  # noqa: S608  # Why: schema is a fixture identifier; values are $-bound.
+            "WHERE metadata->>'cron_schedule_id' = $1 AND id != $2",
+            str(schedule_id),
+            previous_job,
+        )
+        assert occurrence == owed.isoformat()
+
+    async def test_active_blocker_suppresses_both_occurrences_without_twin(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "rt_parity_dst_overlap_blocked"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due_slot = _SCENARIO_NOW_UTC - timedelta(minutes=5)
+        schedule_id = await _seed_overlap_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="overlap-skip-dst-blocked",
+            next_fire_at=due_slot,
+            identity_key="overlap-skip-dst-blocked",
+            overlap_policy="skip",
+        )
+        await seed_cron_job(clean_pg_conn, schema, actor, schedule_id=schedule_id, status="running")
+        policies = {actor: ActorFirePolicy()}
+
+        with structlog.testing.capture_logs() as captured:
+            first = await _tick(
+                clean_pg_conn, settings, schema, policies, due_as_of=_SCENARIO_NOW_UTC
+            )
+        assert first == 0
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1, (
+            "the blocker is the only job - no twin was pre-scheduled"
+        )
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _OVERLAP_FIRST_UTC
+        assert row["consecutive_failures"] == 0
+        assert row["last_fired_at"] is None
+
+        second = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_FIRST_UTC + timedelta(minutes=1),
+        )
+        assert second == 0
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _OVERLAP_SECOND_UTC
+        assert row["consecutive_failures"] == 0
+
+        third = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
+            due_as_of=_OVERLAP_SECOND_UTC + timedelta(minutes=1),
+        )
+        assert third == 0
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _NEXT_YEAR_UTC
+        assert row["consecutive_failures"] == 0
+        assert row["enabled"] is True
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1, (
+            "no occurrence fired while the blocker stayed active"
+        )
+        assert len([e for e in captured if e["event"] == "cron-overlap-suppressed"]) == 1
 
 
 class TestCappedDstOverlap:

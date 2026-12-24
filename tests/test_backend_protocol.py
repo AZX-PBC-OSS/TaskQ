@@ -2,7 +2,7 @@
 
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
-- BACKEND_PROTOCOL_VERSION == 3
+- BACKEND_PROTOCOL_VERSION == 4
 - All 77 public members present (70 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
@@ -132,20 +132,16 @@ def _make_attempt_row(**overrides: object) -> AttemptRow:
 
 
 class TestProtocolVersion:
-    def test_version_is_three(self) -> None:
+    def test_version_is_four(self) -> None:
         """Pins the current protocol version and the bump rule.
 
-        v3: ``list_jobs`` - ``JobFilter.status`` widened to accept a
-        sequence of statuses and the ``active`` meta-filter was added.  A
-        backend written against v2 silently returns wrong rows for both
-        shapes (0 rows for ``status=[...]``; ``active`` ignored), which is
-        exactly the silent drift this constant exists to prevent.
-        The dead-letter methods (``list_dead_letters``, ``get_dead_letter``,
-        ``redrive_dead_letter``, ``redrive_dead_letters``,
-        ``discard_dead_letters``, ``prune_closed_dead_letters``) are new
-        members, not changes to an existing contract; an implementation that
-        lacks them fails loudly with ``AttributeError`` when used, so they
-        fold into the same unreleased v3 without a bump.
+        v4: ``ScheduleCreateArgs``, ``ScheduleUpdateArgs``, and
+        ``ScheduleRecord`` gained ``overlap``, and the schedule write
+        methods persist and return it. A backend written against v3 accepts
+        the same args object but ignores ``overlap``, so a caller opting
+        into ``overlap="skip"`` gets success while every fire keeps
+        enqueuing - exactly the silent drift this constant exists to
+        prevent.
 
         Bump this constant whenever a change alters an existing protocol
         member's observable contract such that an implementation written
@@ -153,7 +149,7 @@ class TestProtocolVersion:
         failing loudly; purely additive, ignorably-compatible changes do
         not require a bump (see docs/architecture.md).
         """
-        assert BACKEND_PROTOCOL_VERSION == 3
+        assert BACKEND_PROTOCOL_VERSION == 4
 
     def test_version_is_int(self) -> None:
         assert isinstance(BACKEND_PROTOCOL_VERSION, int)
@@ -164,24 +160,24 @@ class TestProtocolVersion:
 
 class TestProtocolVersionConsistency:
     """B-TG-10: all three protocol-implementing modules must declare
-    BACKEND_PROTOCOL_VERSION == 3. Importing from each module's namespace
+    BACKEND_PROTOCOL_VERSION == 4. Importing from each module's namespace
     guards against accidental shadowing or divergence on future bumps.
     """
 
-    def test_protocol_module_version_is_three(self) -> None:
+    def test_protocol_module_version_is_four(self) -> None:
         import taskq.backend._protocol as proto_mod
 
-        assert proto_mod.BACKEND_PROTOCOL_VERSION == 3
+        assert proto_mod.BACKEND_PROTOCOL_VERSION == 4
 
-    def test_postgres_module_version_is_three(self) -> None:
+    def test_postgres_module_version_is_four(self) -> None:
         import taskq.backend.postgres as pg_mod
 
-        assert pg_mod.BACKEND_PROTOCOL_VERSION == 3
+        assert pg_mod.BACKEND_PROTOCOL_VERSION == 4
 
-    def test_in_memory_module_version_is_three(self) -> None:
+    def test_in_memory_module_version_is_four(self) -> None:
         import taskq.testing.in_memory as mem_mod
 
-        assert mem_mod.BACKEND_PROTOCOL_VERSION == 3
+        assert mem_mod.BACKEND_PROTOCOL_VERSION == 4
 
     def test_all_three_versions_equal(self) -> None:
         import taskq.backend._protocol as proto_mod

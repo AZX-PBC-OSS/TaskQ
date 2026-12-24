@@ -96,6 +96,7 @@ from taskq.backend._protocol import (
     Backend,
     BatchFilter,
     BatchRow,
+    CronOverlap,
     CronScheduleOwner,
     DstStrategy,
     EventRow,
@@ -3087,6 +3088,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: P | dict[str, object],
         name: str = "",
@@ -3103,6 +3105,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | Callable[[], P | Awaitable[P]],
         static_payload: None = None,
         name: str = "",
@@ -3119,6 +3122,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: None = None,
         name: str = "",
@@ -3135,6 +3139,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
         name: str = "",
@@ -3151,6 +3156,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -3166,6 +3172,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -3178,14 +3185,16 @@ class TaskQ:
         ``ActorRef`` symbols, typed ``BaseModel`` static payloads, and
         module-level ``payload_factory`` callables are accepted exactly as on
         :meth:`JobsClient.create_schedule`; ``dst_strategy`` controls how DST
-        gaps/overlaps are handled and ``owner`` declares lifecycle ownership.
-        See that method for the full semantics.
+        gaps/overlaps are handled, ``overlap`` controls active-job suppression,
+        and ``owner`` declares lifecycle ownership. See that method for the
+        full semantics.
         """
         return await self._require_open()._create_schedule(  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ's overloads forward their widened arguments to the unoverloaded body; calling the overloaded public method with a union cannot satisfy an overload set.
             actor,
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -3202,6 +3211,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: P | dict[str, object],
         name: str = "",
@@ -3218,6 +3228,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | Callable[[], P | Awaitable[P]],
         static_payload: None = None,
         name: str = "",
@@ -3234,6 +3245,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: None = None,
         static_payload: None = None,
         name: str = "",
@@ -3250,6 +3262,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
         name: str = "",
@@ -3266,6 +3279,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -3281,6 +3295,7 @@ class TaskQ:
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
+        overlap: CronOverlap = "allow",
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
@@ -3290,7 +3305,9 @@ class TaskQ:
     ) -> ScheduleConvergenceResult:
         """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
 
-        Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
+        Converges the definition columns including ``overlap``; changing
+        ``overlap`` never recomputes ``next_fire_at``. Preserves ``enabled``,
+        ``disabled_by``, failure counters, and unrelated
         metadata on conflict. On a fresh insert with ``enabled=False``,
         ``owner="operator"`` (default) records ``disabled_by='operator'`` while
         ``owner="code"`` inserts an unowned disabled row (``disabled_by=None``)
@@ -3304,6 +3321,7 @@ class TaskQ:
             cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             payload_factory=payload_factory,
             static_payload=static_payload,
             name=name,
@@ -3341,6 +3359,7 @@ class TaskQ:
         cron_expr: str | None = None,
         timezone: str | None = None,
         dst_strategy: DstStrategy | None = None,
+        overlap: CronOverlap | None = None,
         enabled: bool | None = None,
         payload_factory: str | PayloadFactoryCallable | None = None,
         static_payload: BaseModel | dict[str, object] | None = None,
@@ -3350,12 +3369,15 @@ class TaskQ:
 
         ``payload_factory`` accepts a dotted path or a module-level callable;
         ``static_payload`` accepts a ``BaseModel`` or a plain dict.
+        ``overlap=None`` leaves the stored suppression mode unchanged, and an
+        ``overlap``-only update never recomputes ``next_fire_at``.
         """
         return await self._require_open().update_schedule(
             schedule_id,
             cron_expr=cron_expr,
             timezone=timezone,
             dst_strategy=dst_strategy,
+            overlap=overlap,
             enabled=enabled,
             payload_factory=payload_factory,
             static_payload=static_payload,

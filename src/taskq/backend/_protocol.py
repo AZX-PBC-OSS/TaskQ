@@ -76,6 +76,7 @@ from taskq.queue_capacity import BudgetedDispatchState, QueueCapacityBudgets
 
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
+    "CRON_OVERLAPS",
     "CRON_SCHEDULE_OWNERS",
     "DEFAULT_QUEUE_MODE",
     "DEFAULT_UNIQUE_STATES",
@@ -101,6 +102,7 @@ __all__ = [
     "BulkCancelResult",
     "CancelFlag",
     "CancelPhase",
+    "CronOverlap",
     "CronScheduleOwner",
     "DenialReason",
     "DstStrategy",
@@ -146,6 +148,7 @@ __all__ = [
     "parse_outcome_branch",
     "parse_retry_kind",
     "validate_cron_expr",
+    "validate_cron_overlap",
     "validate_cron_owner",
     "validate_dead_letter_summary_bounds",
     "validate_denial_reason",
@@ -169,8 +172,15 @@ __all__ = [
 # inputs) instead of failing loudly.  Purely additive changes an old
 # implementation can ignore without producing incorrect behaviour do not
 # require a bump.  See docs/architecture.md §Backend protocol.
-# v3 (unreleased; folds in every protocol change since the last shipped
-#     release): list_jobs, JobFilter.status widened to accept a sequence
+# v4 (unreleased): ScheduleCreateArgs, ScheduleUpdateArgs, and
+#     ScheduleRecord gained `overlap`; create_schedule, converge_schedule,
+#     and update_schedule persist and return it, with update's `overlap`
+#     nullable to leave it unchanged. A v3 implementation accepts the same
+#     args object without error but never reads `overlap`, so a caller
+#     opting into "skip" reports success while every fire keeps enqueuing
+#     - silent misbehaviour, so the version bumps to 4.
+# v3 (shipped; "unreleased" below refers to its pre-release assembly): list_jobs,
+#     JobFilter.status widened to accept a sequence
 #     and the `active` meta-filter was added; a v2 implementation returns
 #     wrong rows for both shapes without erroring. get_actor_max_pending
 #     added (required), a v2 implementation lacks the method, and the
@@ -342,7 +352,7 @@ __all__ = [
 #     it empty too, which a deferred replay reads as a backend contract
 #     violation and fails loudly rather than reconciling handles against
 #     stale synthetic ids.
-BACKEND_PROTOCOL_VERSION: Final[int] = 3
+BACKEND_PROTOCOL_VERSION: Final[int] = 4
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
 
@@ -700,6 +710,20 @@ type DstStrategy = Literal["skip", "firstof", "allof"]
 #: the parameterised element type, which is what lets the coercion sites
 #: assign the checked value without a cast.
 DST_STRATEGIES: Final[frozenset[DstStrategy]] = frozenset(get_args(DstStrategy.__value__))
+
+type CronOverlap = Literal["allow", "skip"]
+"""How a cron fire behaves while a job from the same schedule is still active.
+
+``"allow"`` (default) enqueues every due fire. ``"skip"`` suppresses a due
+fire while at least one job stamped with the same ``cron_schedule_id`` is in
+``pending``, ``scheduled``, or ``running``; the fire still advances
+``next_fire_at`` without recording a strike or touching failure accounting.
+"""
+
+#: Runtime membership set of every :data:`CronOverlap` literal value, the
+#: single source of truth the schedule-write validation and storage-row
+#: coercions all consult so none can drift from the Literal.
+CRON_OVERLAPS: Final[frozenset[CronOverlap]] = frozenset(get_args(CronOverlap.__value__))
 
 type BatchStatus = Literal["active", "complete", "aborted"]
 """Lifecycle status of a batch row in the ``batches`` table."""
@@ -2031,6 +2055,14 @@ def validate_dst_strategy(dst_strategy: str) -> None:
         )
 
 
+def validate_cron_overlap(overlap: str) -> None:
+    """Validate that *overlap* is a member of :data:`CRON_OVERLAPS`."""
+    if overlap not in CRON_OVERLAPS:
+        raise ValueError(
+            f"Invalid overlap: {overlap!r}; valid overlap modes are {sorted(CRON_OVERLAPS)}"
+        )
+
+
 def validate_cron_owner(owner: str) -> None:
     """Validate that *owner* is a member of :data:`CRON_SCHEDULE_OWNERS`."""
     if owner not in CRON_SCHEDULE_OWNERS:
@@ -2061,12 +2093,14 @@ def validate_schedule_definition_fields(
     cron_expr: str,
     timezone: str,
     dst_strategy: str,
+    overlap: str,
     owner: str,
 ) -> None:
-    """Validate the four shared cron schedule definition fields at the boundary."""
+    """Validate the five shared cron schedule definition fields at the boundary."""
     validate_cron_expr(cron_expr)
     validate_timezone(timezone)
     validate_dst_strategy(dst_strategy)
+    validate_cron_overlap(overlap)
     validate_cron_owner(owner)
 
 
@@ -2323,12 +2357,16 @@ class ScheduleCreateArgs:
     name: str = ""
     identity_key: IdentityKey | None = None
     metadata: dict[str, object] = field(default_factory=dict[str, object])
+    # Appended to preserve the positional constructor layout of existing callers.
+    overlap: CronOverlap = "allow"
+    """Active-job suppression mode: ``"allow"`` or ``"skip"``."""
 
     def __post_init__(self) -> None:
         validate_schedule_definition_fields(
             cron_expr=self.cron_expr,
             timezone=self.timezone,
             dst_strategy=self.dst_strategy,
+            overlap=self.overlap,
             owner=self.owner,
         )
         self._check_no_nul_text()
@@ -2371,6 +2409,10 @@ class ScheduleUpdateArgs:
     when that effective tuple actually changed. Supplying ``next_fire_at``
     explicitly writes that timestamp directly without recomputing.
 
+    Supplying ``overlap`` changes the schedule's active-job suppression mode;
+    ``None`` leaves it unchanged. An ``overlap``-only change never recomputes
+    ``next_fire_at``.
+
     To explicitly clear ``payload_factory`` (set the column to NULL),
     set ``clear_payload_factory=True``; ``None`` for ``payload_factory``
     means "don't change this field."
@@ -2386,6 +2428,8 @@ class ScheduleUpdateArgs:
     metadata: dict[str, object] | None = None
     consecutive_failures: int | None = None
     last_fire_error: str | None = None
+    # Appended to preserve the positional constructor layout of existing callers.
+    overlap: CronOverlap | None = None
 
     def __post_init__(self) -> None:
         self._check_no_nul_text()
@@ -2395,6 +2439,8 @@ class ScheduleUpdateArgs:
             validate_timezone(self.timezone)
         if self.dst_strategy is not None:
             validate_dst_strategy(self.dst_strategy)
+        if self.overlap is not None:
+            validate_cron_overlap(self.overlap)
         if self.clear_payload_factory and self.payload_factory is not None:
             raise ValueError(
                 "clear_payload_factory and payload_factory are mutually exclusive; "
@@ -2428,6 +2474,9 @@ class ScheduleUpdateArgs:
 class ScheduleRecord(BaseModel):
     """Read-only snapshot of a cron schedule row from the database.
 
+    ``overlap`` is the stored active-job suppression mode (``"allow"`` or
+    ``"skip"``): ``"skip"`` suppresses a due fire while a job stamped with
+    this schedule's id is ``pending``, ``scheduled``, or ``running``.
     ``model_config = ConfigDict(frozen=True)`` enforces immutability per
     public API discipline.
     """
@@ -2440,6 +2489,8 @@ class ScheduleRecord(BaseModel):
     cron_expr: str
     timezone: str
     dst_strategy: DstStrategy = "skip"
+    overlap: CronOverlap = "allow"
+    """Active-job suppression mode: ``"allow"`` or ``"skip"``."""
     payload_factory: str | None
     identity_key: IdentityKey | None = None
     enabled: bool
@@ -4249,12 +4300,12 @@ class Backend(Protocol):
 
         On conflict with an existing ``(actor, name)`` row, updates only the
         definition columns (``cron_expr``, ``timezone``, ``dst_strategy``,
-        ``payload_factory``, ``identity_key``, and ``metadata['static_payload']``),
-        preserves lifecycle and failure state (``enabled``, ``disabled_by``,
-        ``last_fired_at``, ``last_fire_error``, ``consecutive_failures``) and
-        unrelated ``metadata`` keys, updates ``next_fire_at`` to
-        ``args.next_fire_at`` only when the effective ``(cron_expr, timezone,
-        dst_strategy)`` tuple changed, and returns
+        ``overlap``, ``payload_factory``, ``identity_key``, and
+        ``metadata['static_payload']``), preserves lifecycle and failure state
+        (``enabled``, ``disabled_by``, ``last_fired_at``, ``last_fire_error``,
+        ``consecutive_failures``) and unrelated ``metadata`` keys, updates
+        ``next_fire_at`` to ``args.next_fire_at`` only when the effective
+        ``(cron_expr, timezone, dst_strategy)`` tuple changed, and returns
         ``ScheduleConvergenceResult(schedule=..., created=False)``.
         """
         ...

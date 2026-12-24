@@ -15,8 +15,10 @@ must happen on a clock: nightly reports, hourly syncs, per-tenant refreshes.
    skips on conflict, and warns on drift. Specs that opt into `definition_owner="code"`
    call `converge_schedule()` to update their definition columns on conflict.
 4. The elected maintenance leader's cron loop checks `cron_schedules.next_fire_at` and
-   enqueues a job for each due schedule.
-5. After firing, the leader computes the next fire time and updates `next_fire_at`.
+   enqueues a job for each due schedule, honouring the schedule's `overlap` mode and
+   the actor's `singleton` / `max_pending` policy preflight.
+5. After firing (or suppressing) a due slot, the leader computes the next fire time
+   and updates `next_fire_at`.
 
 The loop ticks once a second inside a short transaction. A tick first probes the
 schema's cron advisory try-lock, then reads the planning clock and due schedules in a
@@ -38,15 +40,19 @@ throughput ceiling while every pass still reports success. See
 for the cases where rows are only excluded after their leaves finish and the
 cadence genuinely paces the work.
 
-Cron has no cron-level overlap toggle. Overlap suppression comes from the
-actor's `singleton` and `max_pending` flags through cron's policy preflight
-(`singleton` checks for an active job of the actor; `max_pending` counts its
-pending and scheduled jobs). A fire blocked by either flag is suppressed:
-`next_fire_at` advances without writing `last_fired_at` or
-`last_fire_error` and without changing `consecutive_failures`. That means no
-strike and no auto-disable for a busy actor's healthy schedule. See
-[Singleton and `max_pending` interaction](#singleton-and-max_pending-interaction)
-for the full suppression semantics.
+Cron overlap behavior has two independent layers:
+
+- **Per-schedule `overlap`** (the cron-level control; default `"allow"`).
+  `overlap="skip"` suppresses a due fire while a job from that same schedule
+  is still active. See [Cron overlap suppression](#cron-overlap-suppression).
+- **Actor-wide `singleton` and `max_pending`** flags through cron's policy
+  preflight (`singleton` checks for an active job of the actor; `max_pending`
+  counts its pending and scheduled jobs). A fire blocked by either flag is
+  suppressed: `next_fire_at` advances without writing `last_fired_at` or
+  `last_fire_error` and without changing `consecutive_failures`. That means
+  no strike and no auto-disable for a busy actor's healthy schedule. See
+  [Singleton and `max_pending` interaction](#singleton-and-max_pending-interaction)
+  for the full suppression semantics.
 
 ## The `cron()` function
 
@@ -81,6 +87,9 @@ cron("0 9 * * 1", "weekly_summary", timezone="America/New_York")
 # the standard 5-field expression, so */30 must be placed last for sub-minute
 # intervals.
 cron("* * * * * */30", "ticker")
+
+# Skip a due fire while this schedule's previous job is still active.
+cron("*/5 * * * *", "sync_inventory", overlap="skip")
 ```
 
 ### Parameters
@@ -95,11 +104,147 @@ cron("* * * * * */30", "ticker")
 | `identity_key` | `str \| None` | `None` | Opaque key passed to `enqueue()` on every fire, enabling an on-demand `enqueue()` with the same key to dedup against a recent fire through the actor's `unique_for`. |
 | `timezone` | `str` | `"UTC"` | IANA timezone controlling when the expression fires. |
 | `dst_strategy` | `"skip" \| "firstof" \| "allof"` | `"skip"` | Handling for DST gaps and overlaps; see [DST strategies](#dst-strategies). |
+| `overlap` | `"allow" \| "skip"` | `"allow"` | Per-schedule active-job suppression; see [Cron overlap suppression](#cron-overlap-suppression). `"skip"` suppresses a due fire while a job from this schedule is `pending`, `scheduled`, or `running`, advancing `next_fire_at` without a strike. |
 | `enabled` | `bool` | `True` | Whether the schedule is active at registration time. |
 | `definition_owner` | `"operator" \| "code"` | `"operator"` | Whether startup leaves existing definitions untouched (create-only) or converges them to match code. Orthogonal to lifecycle `owner`. |
 
-`cron()` raises `ValueError` for an invalid expression, timezone, DST strategy, or
-`definition_owner`, or when both payload options are given.
+`cron()` raises `ValueError` for an invalid expression, timezone, DST strategy,
+`overlap`, or `definition_owner`, or when both payload options are given.
+
+## Cron overlap suppression
+
+Every schedule carries `overlap`, defaulting to `"allow"`:
+
+| Value | Behavior |
+|---|---|
+| `"allow"` | Every due fire enqueues a job (the default, unchanged behavior). |
+| `"skip"` | A due fire is suppressed while a job stamped with this schedule's id is still active. |
+
+The suppression predicate is strictly schedule-scoped. A due fire is
+suppressed when at least one job row has
+`metadata->>'cron_schedule_id' = schedule.id` and status `pending`,
+`scheduled`, or `running`:
+
+- **Only this schedule blocks itself.** Another schedule on the same actor
+  does not block this one, and an on-demand job sharing the schedule's
+  `identity_key` does not block it. A schedule does not need an
+  `identity_key` for overlap suppression to work.
+- **Retries stay active.** A job in retry backoff remains `pending` or
+  `scheduled`, so it keeps blocking until it reaches a terminal state.
+- **Terminal states do not block.** A job that is `succeeded`, `failed`,
+  `crashed`, `cancelled`, or `abandoned` (including a dead-lettered job)
+  no longer blocks the next due fire.
+- **Recreate means a new id.** Delete a schedule and create one with the
+  same `(actor, name)` and the new row has a new schedule id, so active jobs
+  from the deleted row do not block the recreated schedule.
+- **Admin run-now bypasses the check for its own fire.** `POST
+  /admin/schedules/{id}/run` enqueues an immediate job even under
+  `overlap="skip"` (it honors the stored `max_pending` cap and, when the
+  actor's fire policy is configured, `singleton`). That job carries the schedule id
+  like any other fire,
+  so while it remains active it blocks later scheduled ticks under `skip`;
+  once terminal, the next due tick fires normally. Run-now never advances
+  `next_fire_at`.
+- **Paused queues still receive the first fire.** Queue pause holds claims,
+  not production: a cron fire onto a paused queue enqueues one job (and
+  reports `cron fired to paused queue`), which then stays `pending` (or
+  `scheduled`) and suppresses later slots under `skip` until the queue
+  resumes and the job reaches a terminal state or is cancelled.
+
+A suppressed fire is a healthy skip, not a failure:
+
+- It advances `next_fire_at` to the next computed cron slot and is not
+  counted in `tick_cron`'s fired count.
+- It does not resolve the payload: a `payload_factory` is never called for
+  a blocked fire.
+- It leaves `last_fired_at` and `last_fire_error` untouched and does not
+  change `consecutive_failures` in either direction. There is no strike and
+  no auto-disable.
+- Overdue suppressed schedules run the same catch-up handling as ordinary
+  fires, including `skipped_slots` / `skipped_slots_partial` accounting
+  against `TASKQ_CRON_CATCH_UP_WINDOW`.
+- When a row is blocked both by its own active job and by an actor policy,
+  the overlap check runs first before payload resolution and records the
+  suppression as `overlap_active`; the policy preflight is not reached for
+  that row in that tick.
+
+### DST `allof` under `overlap="skip"`
+
+An `overlap="skip"` schedule never pre-schedules the repeated-hour twin in
+the same tick (mirroring a `singleton` actor): when unblocked it enqueues
+only the first occurrence, and the later occurrence is evaluated on its own
+due tick: suppressed if the first job is still active, fired normally once
+it is terminal. A preflight-blocked fire reserves no twin. A singleton actor's
+deferral is logged as `singleton-dst-overlap-second-deferred` (that check runs
+before the overlap branch in `_plan_fire`), while a non-singleton
+`overlap="skip"` schedule logs `cron-dst-overlap-second-deferred` with
+`reason="overlap_skip"`; both paths defer the repeated-hour twin to its own
+due tick.
+
+### Changing the mode, convergence, and drift
+
+`overlap` is a definition field:
+
+- `cron(...)`, `create_schedule(...)`, and `converge_schedule(...)` accept
+  `overlap`. `update_schedule(schedule_id, overlap=...)` changes it;
+  `overlap=None` leaves the stored value unchanged.
+- Changing `overlap` **never recomputes** `next_fire_at`. Only a change to
+  `(cron_expr, timezone, dst_strategy)` does.
+- Under `definition_owner="code"`, worker bootstrap convergence updates the
+  stored `overlap` along with the other definition columns. Under
+  `definition_owner="operator"` (the default, create-only), worker startup
+  compares the stored value and warns `cron-schedule-drift` on an `overlap`
+  mismatch; apply the change explicitly with `update_schedule` or opt into
+  convergence.
+- A concurrent `overlap` change between the tick's due read and its
+  suppression UPDATE is a snapshot edge: the current tick uses the value it
+  read, and the next tick uses the new value. The suppression UPDATE keeps
+  its existing timing identity guard on `cron_expr`, `timezone`,
+  `dst_strategy`, and the original `next_fire_at`.
+
+### Rolling deploys and the preflight race
+
+The `overlap_policy` column defaults to `'allow'`, so pre-existing rows and
+an old pod's inserts keep current behavior during a rolling deploy. A leader
+still running pre-upgrade code does not read `overlap_policy` and ignores
+`'skip'`; its schedules keep enqueuing on every due tick until leadership
+moves to an upgraded worker, which then enforces `skip`. There is no
+readiness gate for this handover.
+
+The overlap preflight is best-effort, matching the existing `singleton` /
+`max_pending` advisory preflight. The cron advisory lock serializes ticks,
+but an admin run-now or concurrent manual enqueue can land between the
+preflight and the batched insert and add one active job during that tick.
+The next tick observes it and suppresses; the window is bounded and
+transient.
+
+### Operator signals
+
+The `cron-overlap-suppressed` log event and the per-actor counter are emitted
+only after the tick's transaction commits (`_emit_on_commit`); a rolled-back
+tick emits neither. The planning `cron fire` span is emitted before commit and
+records the attempt, including its `blocking_job_id` and skipped-slot
+attributes, even when the transaction rolls back.
+
+- **Log:** INFO event `cron-overlap-suppressed` with `kind="cron_fire"`,
+  `actor`, `schedule_id`, `worker_id`, `blocking_job_id` (the oldest active
+  blocker, chosen deterministically by job id), the committed
+  `next_fire_at`, `skipped_slots`, and `skipped_slots_partial`. When a
+  concurrent timing edit preserved the schedule's own row, the event carries
+  `next_fire_at_preserved=true` with the preserved timestamp.
+- **Metric:** per-actor counter `taskq.cron.overlap_suppressions{actor}`
+  (bounded actor label, same cap as `taskq.cron.consecutive_failures`).
+  `schedule_id` and `blocking_job_id` stay on the log line and cron-fire
+  span, never on metric labels.
+- **Other signals:** the Admin schedules page shows the schedule's mode,
+  `last_fired_at` stops advancing while suppression continues, and the
+  existing skipped-slots / slots-behind telemetry covers overdue dropping.
+
+An overlap skip is not failure telemetry: it emits no error span status, no
+failure log event, and no backpressure error. No default alert threshold
+ships for this counter; use the log event and counter to spot sustained
+skipping (work outlasting its period) and the schedules page to confirm the
+mode.
 
 ## Payload resolution
 
@@ -276,11 +421,14 @@ the `cron fired` line, and the fire span.
 |---|---|---|
 | `"skip"` (default) | A match inside the gap fires once at the gap's end | Use the first (earlier) occurrence |
 | `"firstof"` | Same as `skip` | Explicitly select the earlier wall-clock time |
-| `"allof"` | Same as `skip` (a gap has no fold pair) | Fire at both occurrences (two jobs) |
+| `"allof"` | Same as `skip` (a gap has no fold pair) | Fire at both occurrences (two jobs; `singleton` actors and `overlap="skip"` schedules deliver the second occurrence on its own tick; see below) |
 
 A gap match is delayed rather than skipped: a daily `30 2 * * *` schedule in a zone whose
 02:00 to 03:00 spring-forward removes 02:30 still fires that day at 03:00. Matches after
-the gap are unaffected. UTC schedules ignore DST and always behave as `"skip"`.
+the gap are unaffected. UTC schedules ignore DST and always behave as `"skip"`. The
+`"allof"` two-job overlap row is the default `overlap="allow"` behavior for a
+non-singleton actor; a `singleton` actor or an `overlap="skip"` schedule is
+sequential, as described next.
 
 ### When a fire lands inside a repeated hour
 
@@ -295,8 +443,12 @@ after a leader outage spanning the fall-back.
   occurrence that already has a queued job is skipped past, so every occurrence of the
   repeated range is delivered exactly once.
 
-Singleton-flagged actors are the sequential case: nothing is pre-scheduled for them, so
-the schedule's own ticks deliver the later pass one occurrence at a time.
+Singleton-flagged actors and `overlap="skip"` schedules are the sequential cases:
+nothing is pre-scheduled for them, so the schedule's own ticks deliver the later pass
+one occurrence at a time. Under `overlap="skip"` the later occurrence is suppressed if
+the earlier job is still active and fires once that job reaches a terminal state; a
+fire blocked at preflight schedules no twin. See
+[Cron overlap suppression](#cron-overlap-suppression).
 
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 # Fire at 02:30 every day in a timezone with DST transitions.
@@ -368,6 +520,12 @@ is always the on-demand enqueue that dedups against the recent cron row. See
 [`unique_for` deduplication](actors.md#unique_for-deduplication) and
 [enqueue evaluation order](jobs-clients.md#enqueue-evaluation-order).
 
+`overlap="skip"` is a separate per-schedule mechanism and does not change this. It
+suppresses a due fire based on an active job stamped with the same schedule id, not based
+on `identity_key` or the actor's `unique_for` / `unique_states` settings: an on-demand
+job sharing the schedule's `identity_key` does not block the schedule, and a cron fire
+still does not run the actor `unique_for` preflight.
+
 ### Full per-property example
 
 ```python
@@ -413,20 +571,24 @@ spec = CronScheduleSpec(
     actor="daily_report",
     cron_expr="0 3 * * *",
     timezone="UTC",
+    overlap="skip",
     enabled=True,
 )
 ```
 
-Its fields mirror the `cron()` parameters, including `name` and `identity_key`.
+Its fields mirror the `cron()` parameters, including `name`, `identity_key`, and
+`overlap`. `ScheduleRecord` carries the same `overlap` value as a read-only snapshot.
 
 ### `ScheduleHandle`
 
-`JobsClient` methods return a `ScheduleHandle` with async runtime management:
+`JobsClient` methods return a `ScheduleHandle` with async runtime management. The handle
+exposes the stored `overlap` mode alongside the schedule's timing fields:
 
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 schedules = await client.list_schedules()
 # Find the schedule by actor name or inspect schedule_id
 handle = await client.create_schedule("daily_report", "0 3 * * *")
+# handle.overlap is the stored overlap mode: "allow" or "skip"
 
 await handle.disable()  # enabled=False, disabled_by='operator'; a restart never reverts it
 # set enabled=True (resets consecutive_failures, clears last_fire_error and disabled_by)
@@ -484,12 +646,17 @@ With `definition_owner="code"`:
 
 - Fresh inserts emit `cron-schedule-registered`; updates emit `cron-schedule-converged`
   and skip drift warnings.
-- Only definition columns change (`cron_expr`, `timezone`, `dst_strategy`,
+- Only definition columns change (`cron_expr`, `timezone`, `dst_strategy`, `overlap`,
   `payload_factory`, `identity_key`, and the `static_payload` key inside `metadata`).
   Unrelated metadata is preserved; switching from `static_payload` to `payload_factory`
   strips only that key.
 - `next_fire_at` is recomputed only when `cron_expr`, `timezone`, or `dst_strategy`
-  changed, so unchanged restarts and payload-only edits keep the stored value.
+  changed, so unchanged restarts, payload-only edits, and `overlap`-only edits keep the
+  stored value.
+- Create-only (`definition_owner="operator"`) drift warnings compare `cron_expr`,
+  `timezone`, `dst_strategy`, and `overlap`; an `overlap` mismatch logs
+  `cron-schedule-drift` with `drift.overlap`. Apply the change with
+  `update_schedule(schedule_id, overlap=...)`, or opt into convergence.
 - `enabled`, `disabled_by`, `last_fired_at`, `last_fire_error`, and
   `consecutive_failures` are never touched by convergence. A `code` declaration with
   `enabled=False` that converges an already-enabled row leaves it enabled and warns
@@ -497,31 +664,36 @@ With `definition_owner="code"`:
 - **Mixed-version rolling deploys:** convergence runs at worker boot only (leader
   takeover runs auto-disable recovery only), so old and new pods with different `code`
   declarations for one `(actor, name)` mean the last booting declaration wins until the
-  roll finishes.
+  roll finishes. An old leader that does not read the `overlap` column ignores `skip`
+  until leadership moves; see [Rolling deploys and the preflight race](#rolling-deploys-and-the-preflight-race).
 
 ### Client schedule CRUD and bulk lifecycle operations
 
 The `TaskQ` and `JobsClient` surfaces cover dynamic and operator schedules:
 
 - **`create_schedule(..., owner="operator")`** accepts `owner` (`"operator"` by default,
-  or `"code"`). The actor is an `ActorRef` symbol or its name. With a ref, a
+  or `"code"`) and `overlap` (`"allow"` by default, or `"skip"`). The actor is an
+  `ActorRef` symbol or its name. With a ref, a
   `BaseModel` `static_payload` must match that actor's model (a raw dict is still
   accepted for legacy callers and validated the same way), a `payload_factory` may be a
   module-level callable as well as a dotted path, and both are stored the way `cron()`
-  stores them. `converge_schedule` accepts the same shapes.
-- **`update_schedule(schedule_id, *, cron_expr=..., timezone=..., dst_strategy=..., ...)`**
-  updates any subset of `cron_expr`, `timezone`, `dst_strategy`, `enabled`,
-  `payload_factory`, `static_payload`, or `clear_payload_factory`. `payload_factory`
+  stores them. `converge_schedule` accepts the same shapes, including `overlap`.
+- **`update_schedule(schedule_id, *, cron_expr=..., timezone=..., dst_strategy=..., overlap=..., ...)`**
+  updates any subset of `cron_expr`, `timezone`, `dst_strategy`, `overlap`, `enabled`,
+  `payload_factory`, `static_payload`, or `clear_payload_factory`. `overlap=None` leaves
+  the stored mode unchanged. `payload_factory`
   takes a dotted path or a module-level callable; `static_payload` takes a `BaseModel`
   (stored in JSON mode) or a plain dict (stored unchanged). The call is keyed by
   schedule id, so there is no actor model to validate a payload against here;
   `create_schedule` and `converge_schedule` do that validation. When a timing column
   is passed, the backend locks the row, reads its own clock, and recomputes
   `next_fire_at` only when the effective `(cron_expr, timezone, dst_strategy)` tuple
-  changed.
+  changed; changing `overlap` never recomputes `next_fire_at`.
 - **`converge_schedule(...) -> ScheduleConvergenceResult`** is a definition-only atomic
-  insert-or-update by `(actor, name)`, returning `(schedule, created)`. It never flips
-  `enabled` or `disabled_by` on an existing row.
+  insert-or-update by `(actor, name)`, returning `(schedule, created)`. It converges
+  `overlap` along with the other definition columns and never recomputes `next_fire_at`
+  for an `overlap`-only change, and it never flips `enabled` or `disabled_by` on an
+  existing row.
 - **`get_schedule_by_name(actor, name="")`** and **`delete_schedule_by_name(actor,
   name="")`** are the by-key pair: one indexed statement instead of a filtered list.
   `get` returns the row or `None`; `delete` returns whether a row went, so a re-run is a
@@ -771,14 +943,17 @@ the singleton flag.
 ## Admin UI
 
 The admin UI serves `/admin/schedules`, listing schedules ordered by `next_fire_at` with
-actor, expression, timezone, enabled state, and next fire time. If the cron migration is
-missing, the page shows a notice pointing at `taskq migrate up`.
+actor, expression, timezone, enabled state, overlap mode (`Allow` or `Skip` badge),
+and next fire time. The page has no editor for definition fields (`cron_expr`,
+`timezone`, `dst_strategy`, `overlap`): they change through `update_schedule`,
+code declarations, and convergence, not a form on this page. If the cron migration
+is missing, the page shows a notice pointing at `taskq migrate up`.
 
 Run-now (`POST /schedules/{id}/run`, the "Run now" button) resolves the payload and
 enqueues one immediate job. It builds that fire from the same projection the tick uses,
 so the operator-stored `actor_config.max_pending` cap is honored exactly: a fire refused
 by the cap redirects back with the reason instead of landing a job past the operator's
-drain, and there is no run-now bypass. The stored `default_priority` and `actor_tags`
+drain, and there is no bypass of that cap. The stored `default_priority` and `actor_tags`
 apply to every run-now fire, registry or not; the declaration supplies them only while
 those columns are NULL. When the admin process is wired with the actor registry
 (`create_router(..., actor_fire_policies=...)`), the fire also carries the
@@ -790,10 +965,12 @@ declared timeouts and no singleton stamp. A backend-enabled router without
 (`admin-ui-no-actor-fire-policies`); a supplied mapping that omits the actor, or legacy
 manual wiring the factory could not inspect, discloses it on the actor's first run-now.
 
-Run-now never advances `next_fire_at`; the regular fire still happens. The job does carry
-the schedule's `cron_schedule_id`, the same key the tick stamps, so an `allof` coverage
-walk counts a run-now fire inside a due overlap window as that occurrence's delivery and
-does not double-deliver it.
+Run-now bypasses the schedule's `overlap="skip"` check for its own immediate fire
+because it is an explicit operator action. The job does carry the schedule's
+`cron_schedule_id`, the same key the tick stamps, so while it remains `pending`,
+`scheduled`, or `running` it blocks later scheduled ticks under `overlap="skip"` until
+it reaches a terminal state. Run-now never advances `next_fire_at` itself; the
+ordinary tick owns every later advance.
 
 !!! note "Run-now is an admin surface; the CLI has no schedule commands"
     The `taskq` CLI carries no schedule family (no list, no run-now). Schedules are

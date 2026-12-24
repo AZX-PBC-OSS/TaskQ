@@ -97,9 +97,9 @@ def _update_timeout_bounds_ms(acquire_timeout: float) -> tuple[int, int]:
 # keeps the surface free of f-string S608 noise.
 _SCHEDULE_CREATE_SQL = """\
 INSERT INTO "{schema}".cron_schedules
-(id, actor, name, cron_expr, timezone, dst_strategy, payload_factory, enabled,
+(id, actor, name, cron_expr, timezone, dst_strategy, overlap_policy, payload_factory, enabled,
  next_fire_at, identity_key, metadata, disabled_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
 RETURNING *"""
 
 _SCHEDULE_CONVERGE_SQL = """\
@@ -110,6 +110,7 @@ INSERT INTO "{schema}".cron_schedules AS existing (
     cron_expr,
     timezone,
     dst_strategy,
+    overlap_policy,
     payload_factory,
     enabled,
     next_fire_at,
@@ -118,12 +119,13 @@ INSERT INTO "{schema}".cron_schedules AS existing (
     disabled_by
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13
 )
 ON CONFLICT (actor, name) DO UPDATE SET
     cron_expr = EXCLUDED.cron_expr,
     timezone = EXCLUDED.timezone,
     dst_strategy = EXCLUDED.dst_strategy,
+    overlap_policy = EXCLUDED.overlap_policy,
     payload_factory = EXCLUDED.payload_factory,
     identity_key = EXCLUDED.identity_key,
     metadata = CASE
@@ -150,6 +152,7 @@ RETURNING
     NEW.cron_expr,
     NEW.timezone,
     NEW.dst_strategy,
+    NEW.overlap_policy,
     NEW.payload_factory,
     NEW.identity_key,
     NEW.enabled,
@@ -333,6 +336,9 @@ def schedule_record_from_record(rec: "asyncpg.Record") -> ScheduleRecord:
     # converge_schedule projects ``(OLD.id IS NULL) AS created`` alongside the
     # table columns; drop it explicitly rather than relying on extra="ignore".
     d.pop("created", None)
+    # The stored column is ``overlap_policy`` (the SQL vocabulary); the public
+    # record field is ``overlap``.
+    d["overlap"] = d.pop("overlap_policy")
     raw_meta: object = d.get("metadata")
     if raw_meta is not None and not isinstance(raw_meta, dict):
         d["metadata"] = loads(str(raw_meta))
@@ -373,6 +379,7 @@ async def create_schedule(
             args.cron_expr,
             args.timezone,
             args.dst_strategy,
+            args.overlap,
             args.payload_factory,
             args.enabled,
             args.next_fire_at,
@@ -394,11 +401,11 @@ async def converge_schedule(
     """Atomically insert or converge a ``cron_schedules`` definition by ``(actor, name)``.
 
     On conflict, updates only the definition columns (``cron_expr``,
-    ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``,
-    and ``metadata['static_payload']``) and recomputes ``next_fire_at`` only
-    when ``cron_expr``, ``timezone``, or ``dst_strategy`` actually changed.
-    Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
-    metadata keys.
+    ``timezone``, ``dst_strategy``, ``overlap_policy``, ``payload_factory``,
+    ``identity_key``, and ``metadata['static_payload']``) and recomputes
+    ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
+    ``dst_strategy`` actually changed. Preserves ``enabled``,
+    ``disabled_by``, failure counters, and unrelated metadata keys.
     """
     from taskq._ids import new_uuid
 
@@ -418,6 +425,7 @@ async def converge_schedule(
             args.cron_expr,
             args.timezone,
             args.dst_strategy,
+            args.overlap,
             args.payload_factory,
             args.enabled,
             args.next_fire_at,
@@ -518,6 +526,10 @@ def _build_update_clause(
         idx += 1
         sets.append(f"dst_strategy = ${idx}")
         params.append(args.dst_strategy)
+    if args.overlap is not None:
+        idx += 1
+        sets.append(f"overlap_policy = ${idx}")
+        params.append(args.overlap)
     effective_next_fire_at = (
         args.next_fire_at if args.next_fire_at is not None else next_fire_at_override
     )
@@ -582,8 +594,10 @@ async def update_schedule(
     ``timezone``, or ``dst_strategy`` is supplied, locks the target row in a
     single transaction, reads ``clock_timestamp()``, and recomputes
     ``next_fire_at`` only when the effective ``(cron_expr, timezone,
-    dst_strategy)`` tuple actually changed. Supplying ``args.next_fire_at``
-    directly writes it in one ``UPDATE``. Every pool checkout is bounded by
+    dst_strategy)`` tuple actually changed. Supplying ``args.overlap`` writes
+    ``overlap_policy`` without recomputing ``next_fire_at``. Supplying
+    ``args.next_fire_at`` directly writes it in one ``UPDATE``. Every pool
+    checkout is bounded by
     *acquire_timeout* and every mutating transaction arms ``SET LOCAL
     lock_timeout`` and ``SET LOCAL statement_timeout`` via
     :func:`bounded_batch_gucs` so an exhausted pool or contended row lock

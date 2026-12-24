@@ -53,7 +53,8 @@ class TestCronBootstrapAndWiring:
         module_pg_schema: ModulePgSchema,
     ) -> None:
         """TaskQ forwards create_schedule(owner=...), converge_schedule,
-        update_schedule(timezone=..., dst_strategy=...), disable_schedules_for_actors,
+        update_schedule(timezone=..., dst_strategy=..., overlap=...),
+        disable_schedules_for_actors,
         and recover_auto_disabled_schedules cleanly end-to-end."""
         async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as tq:
             # TaskQ.create_schedule owner= parity: default "operator" vs explicit "code".
@@ -62,6 +63,7 @@ class TestCronBootstrapAndWiring:
                 "0 3 * * *",
                 name="op_disabled",
                 enabled=False,
+                overlap="skip",
             )
             code_handle = await tq.create_schedule(
                 "taskq_owner_actor",
@@ -70,7 +72,9 @@ class TestCronBootstrapAndWiring:
                 enabled=False,
                 owner="code",
             )
+            assert op_handle.overlap == "skip"
             owner_rows = {r.id: r for r in await tq.list_schedules(actor="taskq_owner_actor")}
+            assert owner_rows[op_handle.schedule_id].overlap == "skip"
             assert owner_rows[op_handle.schedule_id].disabled_by == "operator"
             assert owner_rows[code_handle.schedule_id].disabled_by is None
 
@@ -101,9 +105,11 @@ class TestCronBootstrapAndWiring:
                 p1.schedule.id,
                 timezone="Europe/London",
                 dst_strategy="firstof",
+                overlap="skip",
             )
             assert updated_p1.timezone == "Europe/London"
             assert updated_p1.dst_strategy == "firstof"
+            assert updated_p1.overlap == "skip"
 
             # Re-converge prop-1 definition cleanly.
             conv_p1 = await tq.converge_schedule(
@@ -112,11 +118,13 @@ class TestCronBootstrapAndWiring:
                 name="prop-1",
                 timezone="Europe/London",
                 dst_strategy="firstof",
+                overlap="skip",
                 static_payload={"prop": 1, "rev": 2},
             )
             assert conv_p1.created is False
             assert conv_p1.schedule.id == p1.schedule.id
             assert conv_p1.schedule.cron_expr == "*/15 * * * *"
+            assert conv_p1.schedule.overlap == "skip"
             assert conv_p1.schedule.metadata == {"static_payload": {"prop": 1, "rev": 2}}
 
             # Turn off the dynamic lane with an explicit batch_size through TaskQ.
@@ -159,6 +167,77 @@ class TestCronBootstrapAndWiring:
                 "operator",
             )
             assert p_op.schedule_id == end_rows["prop-op"].id
+
+    async def test_worker_bootstrap_forwards_overlap_and_converges_without_timing_shift(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Bootstrap passes ``spec.overlap`` into create/converge and reports an
+        operator-owned overlap mismatch as drift."""
+        settings, backend, deps = self._bootstrap_context(clean_jobs_app, module_pg_schema)
+
+        with structlog.testing.capture_logs():
+            await _register_cron_schedules(
+                backend,
+                deps,
+                settings,
+                [
+                    CronScheduleSpec(
+                        actor="boot_overlap",
+                        name="s1",
+                        cron_expr="0 3 * * *",
+                        overlap="skip",
+                        owner="code",
+                        definition_owner="operator",
+                    )
+                ],
+            )
+        row = await fetch_schedule(backend, "boot_overlap", "s1")
+        assert row.overlap == "skip"
+
+        custom_fire = row.next_fire_at + timedelta(minutes=7)
+        seeded = await backend.update_schedule(row.id, ScheduleUpdateArgs(next_fire_at=custom_fire))
+        assert seeded.overlap == "skip"
+
+        with structlog.testing.capture_logs():
+            await _register_cron_schedules(
+                backend,
+                deps,
+                settings,
+                [
+                    CronScheduleSpec(
+                        actor="boot_overlap",
+                        name="s1",
+                        cron_expr="0 3 * * *",
+                        overlap="allow",
+                        owner="code",
+                        definition_owner="code",
+                    )
+                ],
+            )
+        converged = await fetch_schedule(backend, "boot_overlap", "s1")
+        assert converged.overlap == "allow"
+        assert converged.next_fire_at == custom_fire
+
+        with structlog.testing.capture_logs() as logs:
+            await _register_cron_schedules(
+                backend,
+                deps,
+                settings,
+                [
+                    CronScheduleSpec(
+                        actor="boot_overlap",
+                        name="s1",
+                        cron_expr="0 3 * * *",
+                        overlap="skip",
+                        owner="code",
+                        definition_owner="operator",
+                    )
+                ],
+            )
+        entry = next(e for e in logs if e["event"] == "cron-schedule-drift")
+        assert entry["drift"] == {"overlap": {"stored": "allow", "code": "skip"}}
 
     def _bootstrap_context(
         self,

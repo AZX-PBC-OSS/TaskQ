@@ -3,8 +3,8 @@
 Startup cron registration is create-only (`except UniqueViolationError`), which
 is deliberate: an operator's runtime change -- disabling a schedule, retiming
 it -- must not be reverted by the next redeploy. The consequence is that
-changing a `@cron`'s `cron_expr`, `timezone` or `dst_strategy` in code deploys
-"successfully" while the stored row keeps the OLD cadence.
+changing a `@cron`'s `cron_expr`, `timezone`, `dst_strategy`, or `overlap`
+in code deploys "successfully" while the stored row keeps the OLD definition.
 
 Correcting the original report: it claimed this logged NOTHING. It logged
 `cron-schedule-already-registered` at DEBUG. The real defect is narrower and
@@ -51,6 +51,7 @@ class _Row:
         self.cron_expr = "0 3 * * *"
         self.timezone = "UTC"
         self.dst_strategy = "skip"
+        self.overlap = "allow"
         self.enabled = True
         for key, value in overrides.items():
             setattr(self, key, value)
@@ -118,6 +119,16 @@ async def test_changed_timezone_and_dst_strategy_warn() -> None:
     assert set(drift) == {"timezone", "dst_strategy"}
 
 
+async def test_changed_overlap_warns_with_both_values() -> None:
+    with structlog.testing.capture_logs() as logs:
+        await _warn_on_cron_drift(
+            _backend({("nightly_report", ""): _Row(overlap="allow")}),
+            _spec(overlap="skip"),
+        )
+    entry = next(e for e in logs if e["event"] == "cron-schedule-drift")
+    assert entry["drift"] == {"overlap": {"stored": "allow", "code": "skip"}}
+
+
 async def test_enabled_is_not_treated_as_drift() -> None:
     """`enabled` is operator-controlled at runtime -- the admin UI and CLI
     toggle it. Warning about a deliberately disabled schedule on every startup
@@ -130,8 +141,8 @@ async def test_enabled_is_not_treated_as_drift() -> None:
 
 
 async def test_drift_check_failure_never_breaks_startup() -> None:
-    """Unlike actor_config drift, a cron mismatch means the wrong cadence, not
-    a broken worker; detection must not be able to stop a worker booting."""
+    """Unlike actor_config drift, a cron mismatch means the wrong stored
+    definition, not a broken worker; detection must not stop a worker booting."""
     with structlog.testing.capture_logs() as logs:
         await _warn_on_cron_drift(_failing_backend(), _spec())  # must not raise
     assert [e for e in logs if e["event"] == "cron-schedule-drift-check-failed"]

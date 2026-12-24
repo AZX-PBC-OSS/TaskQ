@@ -14,6 +14,7 @@ import pytest
 import taskq.backend
 from taskq.backend import (
     BACKEND_PROTOCOL_VERSION,
+    CRON_OVERLAPS,
     TERMINAL_STATUSES,
     VALID_TRANSITIONS,
     AttemptOutcome,
@@ -21,6 +22,7 @@ from taskq.backend import (
     Backend,
     BackendDeps,
     CancelFlag,
+    CronOverlap,
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterOwnerKind,
@@ -49,6 +51,7 @@ from taskq.backend import (
     decode_cursor,
     encode_cursor,
     retention_policy_floor,
+    validate_cron_overlap,
 )
 
 
@@ -82,6 +85,8 @@ def test_eager_reexports_match_submodules() -> None:
         (Backend, "taskq.backend._protocol", "Backend"),
         (BackendDeps, "taskq.backend._protocol", "BackendDeps"),
         (CancelFlag, "taskq.backend._protocol", "CancelFlag"),
+        (CRON_OVERLAPS, "taskq.backend._protocol", "CRON_OVERLAPS"),
+        (CronOverlap, "taskq.backend._protocol", "CronOverlap"),
         (DstStrategy, "taskq.backend._protocol", "DstStrategy"),
         (EnqueueArgs, "taskq.backend._protocol", "EnqueueArgs"),
         (ErrorInfo, "taskq.backend._protocol", "ErrorInfo"),
@@ -107,6 +112,7 @@ def test_eager_reexports_match_submodules() -> None:
         (RedriveStatus, "taskq.dlq", "RedriveStatus"),
         (decode_cursor, "taskq.backend._cursor", "decode_cursor"),
         (encode_cursor, "taskq.backend._cursor", "encode_cursor"),
+        (validate_cron_overlap, "taskq.backend._protocol", "validate_cron_overlap"),
         (TERMINAL_STATUSES, "taskq.backend.statemachine", "TERMINAL_STATUSES"),
         (VALID_TRANSITIONS, "taskq.backend.statemachine", "VALID_TRANSITIONS"),
         (assert_valid_transition, "taskq.backend.statemachine", "assert_valid_transition"),

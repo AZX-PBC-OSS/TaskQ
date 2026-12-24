@@ -261,6 +261,14 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # and have not finished, so an existence check is bounded by the
         # live tree instead of terminal history or the estate's live backlog.
         "jobs_active_root_descendants_idx",
+        # 01.00.59_02 (pre), from
+        # src/taskq/migrations/01.00.59_02_pre_jobs_active_cron_schedule_idx.sql:
+        # the cron overlap preflight's active-job partial expression index on
+        # ((metadata->>'cron_schedule_id'), id) over rows that are pending,
+        # scheduled, or running and carry a 36-byte schedule id, so the
+        # ORDER BY id LIMIT 1 probe stops at the oldest blocker without a
+        # sort or a terminal-history scan.
+        "jobs_active_cron_schedule_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

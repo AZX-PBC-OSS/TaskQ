@@ -24,6 +24,7 @@ from taskq.backend._cursor import (
 )
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    CRON_OVERLAPS,
     EVENT_KIND_CANCEL_REQUEST,
     EVENT_KIND_DECISION,
     EVENT_KIND_HEARTBEAT_MISS,
@@ -36,6 +37,7 @@ from taskq.backend._protocol import (
     BackendDeps,
     BulkCancelResult,
     CancelFlag,
+    CronOverlap,
     CronScheduleOwner,
     DstStrategy,
     EnqueueArgs,
@@ -59,6 +61,7 @@ from taskq.backend._protocol import (
     WorkerInfo,
     normalize_event_job_id_filter,
     normalize_event_string_filter,
+    validate_cron_overlap,
     validate_event_poll_bounds,
 )
 from taskq.backend._retention_floor import (
@@ -97,6 +100,7 @@ def __getattr__(name: str) -> object:
 __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ lazily provides PostgresBackend at module level
     "ACTIVE_STATUSES",
     "BACKEND_PROTOCOL_VERSION",
+    "CRON_OVERLAPS",
     "EVENT_KIND_CANCEL_REQUEST",
     "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
@@ -111,6 +115,7 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "BackendDeps",
     "BulkCancelResult",
     "CancelFlag",
+    "CronOverlap",
     "CronScheduleOwner",
     "DeadLetterEntry",
     "DeadLetterFilter",
@@ -153,5 +158,6 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
     "retention_policy_floor",
+    "validate_cron_overlap",
     "validate_event_poll_bounds",
 ]

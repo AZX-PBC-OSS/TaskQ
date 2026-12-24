@@ -252,6 +252,7 @@ def test_schedules_template_renders_data(
                 "timezone": "UTC",
                 "next_fire_at": "2025-01-02T03:00:00+00:00",
                 "enabled": True,
+                "overlap_policy": "allow",
                 "last_fired_at": None,
                 "last_fire_error": None,
                 "consecutive_failures": 0,
@@ -262,6 +263,60 @@ def test_schedules_template_renders_data(
     assert "0 3 * * *" in html
     assert "UTC" in html
     assert "0" in html
+
+
+def test_schedules_template_renders_overlap_mode(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """schedules.html shows each schedule's overlap mode as badge text.
+
+    The mode is visible text, never color alone, and the skip badge is a
+    span so it stays distinct from the skip action's submit button.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    env = bundle.templates
+    template = env.get_template("schedules.html")
+
+    def _schedule(overlap_policy: str) -> dict[str, object]:
+        return {
+            "actor": f"{overlap_policy}_actor",
+            "cron_expr": "*/5 * * * *",
+            "timezone": "UTC",
+            "next_fire_at": "2025-01-02T03:00:00+00:00",
+            "enabled": True,
+            "overlap_policy": overlap_policy,
+            "last_fired_at": None,
+            "last_fire_error": None,
+            "consecutive_failures": 0,
+        }
+
+    html = template.render(
+        cron_installed=True,
+        schedules=[_schedule("allow"), _schedule("skip")],
+    )
+
+    assert "Overlap" in html
+
+    def _row(actor_name: str) -> str:
+        matches = [row for row in html.split("<tr") if actor_name in row]
+        assert len(matches) == 1, f"expected exactly one row for {actor_name}"
+        return matches[0]
+
+    # The badge is a <span>; the skip action's button never matches, so the
+    # assertion pins the mode display per row, not the action column.
+    allow_row = _row("allow_actor")
+    skip_row = _row("skip_actor")
+    assert ">Allow</span>" in allow_row and ">Skip</span>" not in allow_row
+    assert ">Skip</span>" in skip_row and ">Allow</span>" not in skip_row
+
+    allow_badge = re.search(r'<span class="([^"]*)">Allow</span>', allow_row)
+    assert allow_badge is not None
+    allow_classes = allow_badge.group(1).split()
+    # Small badge text needs WCAG AA contrast in both color schemes; the
+    # lighter slate-500/slate-400 pairing used elsewhere falls below 4.5:1.
+    assert "text-slate-700" in allow_classes
+    assert "dark:text-slate-300" in allow_classes
 
 
 def test_schedules_template_not_installed_notice(

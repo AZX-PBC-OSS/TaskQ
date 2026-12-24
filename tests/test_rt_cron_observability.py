@@ -22,7 +22,7 @@ committed writes, with the values a real tick produces):
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import asyncpg
@@ -46,8 +46,10 @@ from .test_rt_cron_harness import (
     make_backend,
     schedule_row,
     seed_actor_config,
+    seed_cron_job,
     seed_schedule,
     server_hour_floor,
+    server_now,
 )
 
 pytestmark = pytest.mark.integration
@@ -377,6 +379,105 @@ class TestObservabilityOnCommit:
         fresh = await schedule_row(clean_pg_conn, schema, fresh_id)
         assert recovering["consecutive_failures"] == 0
         assert fresh["consecutive_failures"] == 1
+
+    @pytest.mark.parametrize(
+        "reuse_planned_next_fire",
+        [False, True],
+        ids=["different-next-fire", "same-next-fire-different-definition"],
+    )
+    async def test_preserved_timing_edit_does_not_count_fired_slots_as_dropped(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+        reuse_planned_next_fire: bool,
+    ) -> None:
+        """A successful fire beside a concurrent timing edit preserves the
+        edited phase, so its planned catch-up count was not durably dropped.
+        This holds even when the edit reuses the planned timestamp: phase
+        identity, not value equality, decides whether the advance committed.
+        The gauge still observes that depth, but the cumulative counter and
+        dropped-slot warning must stay silent."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema, TASKQ_CRON_CATCH_UP_WINDOW="300")
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        now = await server_now(clean_pg_conn)
+        owed = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0) - timedelta(
+            minutes=10
+        )
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="success-preserved-catch-up",
+            cron_expr="*/5 * * * *",
+            next_fire_at=owed,
+        )
+        skipped_calls: list[tuple[str, int]] = []
+        gauge_calls: list[dict[str, int]] = []
+        monkeypatch.setattr(
+            cron_loop,
+            "record_cron_skipped_slots",
+            lambda actor, count: skipped_calls.append((actor, count)),
+        )
+        monkeypatch.setattr(
+            cron_loop,
+            "update_cron_slots_behind",
+            lambda data: gauge_calls.append(dict(data)),
+        )
+
+        other = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            new_expr = "15 * * * *"
+            new_next = await server_now(other) + timedelta(hours=2)
+
+            edited_next_fires: list[datetime] = []
+
+            class _EditBeforeSuccessUpdateConn:
+                def __init__(self, conn: asyncpg.Connection) -> None:
+                    self._conn = conn
+
+                async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+                    if "SET last_fired_at = clock_timestamp()" in sql:
+                        planned_next_fires = args[1]
+                        assert isinstance(planned_next_fires, list)
+                        assert len(planned_next_fires) == 1
+                        edited_next = planned_next_fires[0] if reuse_planned_next_fire else new_next
+                        edited_next_fires.append(edited_next)
+                        await other.execute(
+                            f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                            "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
+                            new_expr,
+                            edited_next,
+                            schedule_id,
+                        )
+                    return await self._conn.fetch(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._conn, name)
+
+            with structlog.testing.capture_logs() as captured:
+                async with clean_pg_conn.transaction():
+                    fired = await tick_cron(
+                        _EditBeforeSuccessUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                    )
+
+            assert fired == 1, "the planned job still lands beside the preserved edit"
+            row = await schedule_row(clean_pg_conn, schema, schedule_id)
+            assert row["cron_expr"] == new_expr
+            assert edited_next_fires == [row["next_fire_at"]]
+            event = next(e for e in captured if e["event"] == "cron fired")
+            assert event["next_fire_at_preserved"] is True
+            assert event["skipped_slots"] == 3
+            assert skipped_calls == [], "the preserved slots were not dropped"
+            assert gauge_calls == [{_ACTOR: 3}]
+            assert not [e for e in captured if e["event"] == "cron missed slots skipped"]
+        finally:
+            await other.close()
 
 
 class TestCronFireSpanAttribution:
@@ -1389,6 +1490,284 @@ class TestReconciliationRequiresADueSchedule:
             "assertion fails, self-correction is not merely delayed until "
             "the next active tick -- it is broken outright"
         )
+
+
+class TestOverlapSuppressionObservability:
+    """Post-commit log, counter and phase-guard behavior for overlap skips."""
+
+    async def test_oldest_blocker_is_logged_and_counter_incremented(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two active stamped blockers: the log names the deterministic
+        oldest job id; the actor counter increments once; no backpressure
+        error is emitted."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="overlap-observability",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            overlap_policy="skip",
+        )
+        oldest_id = await seed_cron_job(
+            clean_pg_conn,
+            schema,
+            _ACTOR,
+            schedule_id=schedule_id,
+            job_id=UUID(int=1),
+            status="running",
+        )
+        await seed_cron_job(
+            clean_pg_conn,
+            schema,
+            _ACTOR,
+            schedule_id=schedule_id,
+            job_id=UUID(int=2),
+            status="pending",
+        )
+        counter_calls: list[str] = []
+        backpressure_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(cron_loop, "record_cron_overlap_suppression", counter_calls.append)
+        monkeypatch.setattr(
+            cron_loop,
+            "record_backpressure_error",
+            lambda actor, *, kind="max_pending": backpressure_calls.append((actor, kind)),
+        )
+        worker_id = new_uuid()
+
+        with structlog.testing.capture_logs() as captured:
+            async with clean_pg_conn.transaction():
+                fired = await tick_cron(
+                    clean_pg_conn, settings, make_backend(settings), schema, worker_id
+                )
+
+        assert fired == 0
+        events = [e for e in captured if e["event"] == "cron-overlap-suppressed"]
+        assert len(events) == 1, f"expected one overlap event; saw {captured}"
+        event = events[0]
+        assert event["log_level"] == "info"
+        assert event["kind"] == "cron_fire"
+        assert event["actor"] == _ACTOR
+        assert event["schedule_id"] == str(schedule_id)
+        assert event["worker_id"] == str(worker_id)
+        assert event["blocking_job_id"] == str(oldest_id), (
+            "ORDER BY id LIMIT 1 must pick the oldest active blocker deterministically"
+        )
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert datetime.fromisoformat(str(event["next_fire_at"])) == row["next_fire_at"]
+        assert event["skipped_slots"] == 0
+        assert event["skipped_slots_partial"] is False
+        assert counter_calls == [_ACTOR]
+        assert backpressure_calls == [], "an overlap skip is not backpressure"
+
+    @pytest.mark.parametrize(
+        "reuse_planned_next_fire",
+        [False, True],
+        ids=["different-next-fire", "same-next-fire-different-definition"],
+    )
+    async def test_concurrent_timing_edit_is_preserved_and_logged(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+        reuse_planned_next_fire: bool,
+    ) -> None:
+        """A concurrent timing edit committed between the due read and the
+        suppression UPDATE survives (phase guard preserves it), and the log
+        carries the committed next_fire_at with next_fire_at_preserved.
+        The same-timestamp arm changes the definition while reusing the
+        planned next_fire_at, so value equality alone would not detect it."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="overlap-concurrent-edit",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            overlap_policy="skip",
+        )
+        await seed_cron_job(
+            clean_pg_conn, schema, _ACTOR, schedule_id=schedule_id, status="running"
+        )
+        counter_calls: list[str] = []
+        monkeypatch.setattr(cron_loop, "record_cron_overlap_suppression", counter_calls.append)
+
+        other = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            new_expr = "15 * * * *"
+            new_next = await server_now(other) + timedelta(hours=2)
+            edited_next_fires: list[datetime] = []
+
+            class _EditOnSuppressionUpdateConn:
+                def __init__(self, conn: asyncpg.Connection) -> None:
+                    self._conn = conn
+
+                async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+                    if "SET next_fire_at = CASE" in sql:
+                        planned_next_fires = args[1]
+                        assert isinstance(planned_next_fires, list)
+                        assert len(planned_next_fires) == 1
+                        edited_next = planned_next_fires[0] if reuse_planned_next_fire else new_next
+                        edited_next_fires.append(edited_next)
+                        await other.execute(
+                            f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                            "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
+                            new_expr,
+                            edited_next,
+                            schedule_id,
+                        )
+                    return await self._conn.fetch(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._conn, name)
+
+            with structlog.testing.capture_logs() as captured:
+                async with clean_pg_conn.transaction():
+                    fired = await tick_cron(
+                        _EditOnSuppressionUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                    )
+
+            assert fired == 0
+            row = await schedule_row(clean_pg_conn, schema, schedule_id)
+            assert row["cron_expr"] == new_expr
+            assert edited_next_fires == [row["next_fire_at"]], (
+                "the concurrent edit must land before the suppression UPDATE and survive it"
+            )
+            event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
+            assert event["next_fire_at_preserved"] is True
+            assert datetime.fromisoformat(str(event["next_fire_at"])) == edited_next_fires[0]
+            assert counter_calls == [_ACTOR]
+        finally:
+            await other.close()
+
+    @pytest.mark.parametrize(
+        "reuse_planned_next_fire",
+        [False, True],
+        ids=["different-next-fire", "same-next-fire-different-definition"],
+    )
+    async def test_preserved_timing_edit_does_not_count_slots_as_dropped(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+        reuse_planned_next_fire: bool,
+    ) -> None:
+        """A phase-guard miss leaves the owed slots due, so their planned
+        catch-up count must not reach the dropped-slot counter or warning
+        stream. The gauge still reports that current depth, and the overlap
+        event carries it alongside the preserved timestamp. The same-timestamp
+        arm reuses the planned next_fire_at while changing the definition, so
+        the phase guard must detect it on definition identity, not value."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema, TASKQ_CRON_CATCH_UP_WINDOW="300")
+        await seed_actor_config(clean_pg_conn, schema, _ACTOR, queue=_QUEUE)
+        now = await server_now(clean_pg_conn)
+        owed = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0) - timedelta(
+            minutes=10
+        )
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="overlap-preserved-catch-up",
+            cron_expr="*/5 * * * *",
+            next_fire_at=owed,
+            overlap_policy="skip",
+        )
+        await seed_cron_job(
+            clean_pg_conn, schema, _ACTOR, schedule_id=schedule_id, status="running"
+        )
+        await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_ACTOR,
+            name="healthy-sibling",
+            cron_expr="*/5 * * * *",
+            next_fire_at=now,
+        )
+        skipped_calls: list[tuple[str, int]] = []
+        gauge_calls: list[dict[str, int]] = []
+        monkeypatch.setattr(
+            cron_loop,
+            "record_cron_skipped_slots",
+            lambda actor, count: skipped_calls.append((actor, count)),
+        )
+        monkeypatch.setattr(
+            cron_loop,
+            "update_cron_slots_behind",
+            lambda data: gauge_calls.append(dict(data)),
+        )
+
+        other = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            new_expr = "15 * * * *"
+            new_next = await server_now(other) + timedelta(hours=2)
+            edited_next_fires: list[datetime] = []
+
+            class _EditOnSuppressionUpdateConn:
+                def __init__(self, conn: asyncpg.Connection) -> None:
+                    self._conn = conn
+
+                async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+                    if "SET next_fire_at = CASE" in sql:
+                        planned_next_fires = args[1]
+                        assert isinstance(planned_next_fires, list)
+                        assert len(planned_next_fires) == 1
+                        edited_next = planned_next_fires[0] if reuse_planned_next_fire else new_next
+                        edited_next_fires.append(edited_next)
+                        await other.execute(
+                            f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                            "SET cron_expr = $1, next_fire_at = $2 WHERE id = $3",
+                            new_expr,
+                            edited_next,
+                            schedule_id,
+                        )
+                    return await self._conn.fetch(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._conn, name)
+
+            with structlog.testing.capture_logs() as captured:
+                async with clean_pg_conn.transaction():
+                    fired = await tick_cron(
+                        _EditOnSuppressionUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                    )
+
+            assert fired == 1, "the healthy sibling fires beside the preserved suppression"
+            row = await schedule_row(clean_pg_conn, schema, schedule_id)
+            assert row["cron_expr"] == new_expr
+            assert edited_next_fires == [row["next_fire_at"]]
+            event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
+            assert event["next_fire_at_preserved"] is True
+            assert datetime.fromisoformat(str(event["next_fire_at"])) == edited_next_fires[0]
+            assert event["skipped_slots"] == 3
+            assert skipped_calls == [], "the preserved slot was not dropped and must not be counted"
+            assert gauge_calls == [{_ACTOR: 3}], (
+                "the gauge reports current depth even though nothing was dropped"
+            )
+            assert not [e for e in captured if e["event"] == "cron missed slots skipped"]
+        finally:
+            await other.close()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────

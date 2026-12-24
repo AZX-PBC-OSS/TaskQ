@@ -268,6 +268,10 @@ async def test_demoted_cron_tick_does_not_republish_disabled_schedule_gauges(
                         "cron_expr": "0 * * * *",
                         "timezone": "UTC",
                         "dst_strategy": "skip",
+                        # Every column the tick's due SELECT names: the planner
+                        # subscripts them, so a row double that omits one is
+                        # not a row.
+                        "overlap_policy": "allow",
                         "payload_factory": None,
                         "metadata": {},
                         "last_fired_at": None,
@@ -407,6 +411,10 @@ async def test_maintenance_leader_cron_loop_fences_disabled_gauges_on_elected_at
                         "cron_expr": "0 * * * *",
                         "timezone": "UTC",
                         "dst_strategy": "skip",
+                        # Every column the tick's due SELECT names: the planner
+                        # subscripts them, so a row double that omits one is
+                        # not a row.
+                        "overlap_policy": "allow",
                         "payload_factory": None,
                         "metadata": {},
                         "last_fired_at": None,

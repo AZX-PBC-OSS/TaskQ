@@ -63,11 +63,13 @@ class TestCreateSchedule:
         assert record.timezone == "UTC"
         assert record.enabled is True
         assert record.consecutive_failures == 0
+        assert record.overlap == "allow"
 
         # Verify the row exists in PG
         row = await _fetch_schedule_raw(clean_pg_conn, schema, record.id)
         assert row is not None
         assert row["actor"] == "actor_a"
+        assert row["overlap_policy"] == "allow"
         assert row["cron_expr"] == "0 0 * * *"
         assert row["enabled"] is True
 
@@ -86,6 +88,7 @@ class TestCreateSchedule:
             enabled=False,
             payload_factory="my.module:factory_func",
             dst_strategy="firstof",
+            overlap="skip",
             metadata={"owner": "test"},
         )
         record = await backend.create_schedule(args)
@@ -93,12 +96,14 @@ class TestCreateSchedule:
         assert record.enabled is False
         assert record.payload_factory == "my.module:factory_func"
         assert record.dst_strategy == "firstof"
+        assert record.overlap == "skip"
         assert record.metadata == {"owner": "test"}
 
         row = await _fetch_schedule_raw(clean_pg_conn, schema, record.id)
         assert row is not None
         assert row["enabled"] is False
         assert row["payload_factory"] == "my.module:factory_func"
+        assert row["overlap_policy"] == "skip"
 
 
 # ── list_schedules ─────────────────────────────────────────────────────────
@@ -382,6 +387,34 @@ class TestUpdateSchedule:
         assert updated.id == record.id
         assert updated.actor == record.actor
         assert updated.cron_expr == record.cron_expr
+
+    async def test_update_overlap_policy_without_recomputing_next_fire_at(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        backend = clean_jobs_app.backend
+        schema = clean_jobs_app.deps.settings.schema_name
+        fire_at = datetime.now(UTC) + timedelta(minutes=5)
+        created = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="overlap_update_actor",
+                cron_expr="0 0 * * *",
+                timezone="UTC",
+                next_fire_at=fire_at,
+                overlap="skip",
+            )
+        )
+        later_fire = fire_at + timedelta(days=2)
+        await backend.update_schedule(created.id, ScheduleUpdateArgs(next_fire_at=later_fire))
+
+        unchanged = await backend.update_schedule(created.id, ScheduleUpdateArgs(overlap=None))
+        assert unchanged.overlap == "skip"
+        assert unchanged.next_fire_at == later_fire
+
+        allowed = await backend.update_schedule(created.id, ScheduleUpdateArgs(overlap="allow"))
+        assert allowed.overlap == "allow"
+        assert allowed.next_fire_at == later_fire
+        row = await _fetch_schedule_raw(clean_pg_conn, schema, created.id)
+        assert row is not None and row["overlap_policy"] == "allow"
 
     async def test_update_nonexistent_raises_keyerror(self, clean_jobs_app: JobsApp) -> None:
         backend = clean_jobs_app.backend

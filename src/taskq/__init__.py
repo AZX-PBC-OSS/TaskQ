@@ -53,11 +53,13 @@ from taskq.backend import (
     retention_policy_floor,
 )
 from taskq.backend._protocol import (
+    CRON_OVERLAPS,
     Backend,
     BatchCounts,
     BatchFilter,
     BatchRow,
     CancelPhase,
+    CronOverlap,
     DstStrategy,
     EventRow,
     IdempotencyKey,
@@ -72,6 +74,7 @@ from taskq.backend._protocol import (
     RetryKind,
     ScheduleConvergenceResult,
     ScheduleRecord,
+    validate_cron_overlap,
 )
 from taskq.backend.clock import Clock, SystemClock
 from taskq.batch import (
@@ -214,6 +217,7 @@ from taskq.settings import (
 )
 
 __all__ = [
+    "CRON_OVERLAPS",
     "TERMINAL_STATUSES",
     "USE_STATIC_CREDENTIALS",
     "AbortBatchAfter",
@@ -254,6 +258,7 @@ __all__ = [
     "ConcurrentConnectionError",
     "ConnFactory",
     "CronDefinitionOwner",
+    "CronOverlap",
     "CronScheduleOwner",
     "CronScheduleSpec",
     "DIError",
@@ -404,6 +409,7 @@ __all__ = [
     "register_cron",
     "retention_policy_floor",
     "validate_actor_payload",
+    "validate_cron_overlap",
     "verify_reservation_slots",
     "wait_for_batch",
 ]

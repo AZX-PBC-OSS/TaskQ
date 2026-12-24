@@ -4,7 +4,11 @@ The leader's ``_cron_loop`` method delegates to :func:`tick_cron` each second;
 one tick selects a bounded batch of due schedules, plans every fire in
 memory (:func:`resolve_payload` resolves each schedule's payload) and
 writes the enqueues plus the schedule advances as a handful of batched
-statements inside the caller's transaction.
+statements inside the caller's transaction. A schedule with
+``overlap_policy = 'skip'`` first checks, in one batched query, whether a job
+stamped with its own ``cron_schedule_id`` is still active; a blocked fire is
+suppressed before payload resolution and advances through the same
+suppression UPDATE without touching failure accounting.
 """
 
 import asyncio
@@ -59,6 +63,7 @@ from taskq.obs import (
     record_cron_failure,
     record_cron_fired_to_paused_queue,
     record_cron_lock_contention,
+    record_cron_overlap_suppression,
     record_cron_skipped_slots,
     record_published_message,
     safe_start_span,
@@ -333,8 +338,8 @@ advance the previous leader committed.
 
 CRON_DUE_SQL_TEMPLATE: Final = (
     "SELECT statement_timestamp() AS server_now, s.id, s.actor, s.cron_expr, "
-    "s.timezone, s.dst_strategy, s.payload_factory, s.metadata, s.last_fired_at, "
-    "s.consecutive_failures, s.next_fire_at, s.identity_key "
+    "s.timezone, s.dst_strategy, s.overlap_policy, s.payload_factory, s.metadata, "
+    "s.last_fired_at, s.consecutive_failures, s.next_fire_at, s.identity_key "
     'FROM "{schema}".cron_schedules s '
     "WHERE s.enabled = true AND s.next_fire_at <= statement_timestamp() "
     "ORDER BY s.next_fire_at, s.id "
@@ -367,6 +372,34 @@ Incremental Sort costing only the tie prefix actually read under the
 LIMIT.  The index-audit test pins that shape.
 """
 
+CRON_OVERLAP_PREFLIGHT_SQL_TEMPLATE: Final = (
+    "SELECT a.idx AS idx, blocker.id AS blocking_job_id "
+    "FROM unnest($1::int[], $2::text[]) AS a(idx, schedule_id) "
+    "JOIN LATERAL ("
+    'SELECT j.id FROM "{schema}".jobs j '
+    "WHERE j.metadata->>'cron_schedule_id' = a.schedule_id "
+    "AND j.status IN ('pending', 'scheduled', 'running') "
+    "AND j.metadata ? 'cron_schedule_id' "
+    "AND octet_length(j.metadata->>'cron_schedule_id') = 36 "
+    "ORDER BY j.id "
+    "LIMIT 1"
+    ") blocker ON true"
+)
+"""One batched active-job preflight for every due schedule with
+``overlap_policy = 'skip'`` (``$1`` = position indexes, ``$2`` = schedule
+id text array).
+
+Each schedule id probes once through a LATERAL ``ORDER BY id LIMIT 1``, so
+the oldest active blocker for that schedule is selected deterministically
+and an existing backlog cannot turn the probe into a full scan or sort.
+The predicate spells the exact conjuncts of
+``jobs_active_cron_schedule_idx`` (01.00.59_02) so the planner can prove
+the partial index applies; ``tests/test_index_audit.py`` explains this
+production statement. It is scoped strictly to the schedule's provenance
+stamp ``metadata->>'cron_schedule_id'`` and the active statuses, never to
+``identity_key`` or the actor.
+"""
+
 CRON_DISABLED_COUNTS_SQL_TEMPLATE: Final = (
     "SELECT "
     "COUNT(*) FILTER (WHERE NOT enabled)::int AS disabled_count, "
@@ -396,6 +429,13 @@ def cron_due_sql(schema: str) -> str:
     (``tests/test_index_audit.py``) explains this statement, so the
     index-servable due bound cannot drift there unnoticed."""
     return shared_render(CRON_DUE_SQL_TEMPLATE, schema)
+
+
+def cron_overlap_preflight_sql(schema: str) -> str:
+    """The batched overlap-suppression preflight for *schema*, rendered
+    through the shared renderer like every cron statement so the index-
+    matching predicate has one definition."""
+    return shared_render(CRON_OVERLAP_PREFLIGHT_SQL_TEMPLATE, schema)
 
 
 def cron_disabled_counts_sql(schema: str) -> str:
@@ -847,19 +887,20 @@ what the tick read, preserving any concurrent ``update_schedule``,
 @dataclass(frozen=True, slots=True)
 class _SuppressedFire:
     """One planned fire dropped before the enqueue, by a policy preflight
-    (singleton / max_pending) or by the tick's budget running out before
-    the payload factory could be called, with the ``next_fire_at`` the
-    suppression UPDATE advances the schedule to, and the fields the
-    post-write log events need.
+    (singleton / max_pending), by the schedule's own active job
+    (overlap_active), or by the tick's budget running out before the payload
+    factory could be called, with the ``next_fire_at`` the suppression
+    UPDATE advances the schedule to, and the fields the post-write log
+    events need.
 
     Two advance flavours share this bucket because both must leave the
     schedule's failure accounting untouched (a suppressed slot neither
     punishes nor amnestiates), but they advance differently:
-    ``singleton_collision`` / ``max_pending`` advance to the computed
-    next CRON SLOT: that slot is genuinely unlandable while the blocker
-    holds, so re-trying it would hot-loop against the blocker, while
-    ``tick_budget`` advances only :data:`_TICK_BUDGET_RETRY_DELAY`: the
-    slot is still owed and perfectly landable, only its funding was
+    ``singleton_collision`` / ``max_pending`` / ``overlap_active`` advance
+    to the computed next CRON SLOT: that slot is genuinely unlandable while
+    the blocker holds, so re-trying it would hot-loop against the blocker,
+    while ``tick_budget`` advances only :data:`_TICK_BUDGET_RETRY_DELAY`:
+    the slot is still owed and perfectly landable, only its funding was
     missing, so the schedule retries on the very next tick instead of
     losing the slot.
     """
@@ -868,7 +909,7 @@ class _SuppressedFire:
     row: asyncpg.Record
     actor: str
     next_fire_at: datetime
-    reason: Literal["singleton_collision", "max_pending", "tick_budget"]
+    reason: Literal["singleton_collision", "max_pending", "overlap_active", "tick_budget"]
     blocking_job_id: UUID | None
     current_count: int | None
     max_pending: int | None
@@ -1402,6 +1443,148 @@ async def _enqueue_planned_fires(
     return landed
 
 
+async def _find_overlap_blockers(
+    conn: asyncpg.Connection,
+    schema: str,
+    rows: list[asyncpg.Record],
+) -> dict[UUID, UUID]:
+    """Find at most one active blocker per due ``overlap_policy='skip'`` schedule.
+
+    One batched query for every due row that opts into overlap suppression,
+    and zero statements when none does. The predicate repeats the
+    ``jobs_active_cron_schedule_idx`` conjuncts so the preflight is an index
+    seek per schedule rather than a scan of terminal history or the live
+    backlog; ``ORDER BY id LIMIT 1`` picks the oldest blocker deterministically.
+    """
+    opted_in = [row for row in rows if row["overlap_policy"] == "skip"]
+    if not opted_in:
+        return {}
+    blocker_rows: list[asyncpg.Record] = await conn.fetch(
+        cron_overlap_preflight_sql(schema),
+        list(range(len(opted_in))),
+        [str(row["id"]) for row in opted_in],
+    )
+    return {opted_in[int(rec["idx"])]["id"]: rec["blocking_job_id"] for rec in blocker_rows}
+
+
+def _resolve_catch_up_fire(
+    row: asyncpg.Record,
+    server_now: datetime,
+    settings: WorkerSettings,
+    *,
+    tick_deadline_at: float,
+    walk_budget: _SkipWalkBudget,
+) -> tuple[datetime, DstStrategy, int, bool]:
+    """Resolve one due row's fire instant and catch-up skip accounting.
+
+    Shared by ordinary planning and overlap suppression so a blocked overdue
+    schedule drops the same historical slots and spends the tick's single
+    walk budget exactly like a firing one.
+    """
+    catch_up_cutoff = server_now - settings.cron_catch_up_window
+    fire_at: datetime = row["next_fire_at"]
+    # Subscript, not .get(default): the tick's SELECT is contracted to provide
+    # this column, and a defaulting read is exactly what hid its absence,
+    # every schedule silently fired with 'skip' semantics, whatever it stored,
+    # and the dst-overlap branch was unreachable.
+    dst_strategy_raw: str = row["dst_strategy"]
+    dst_strategy: DstStrategy = dst_strategy_raw if dst_strategy_raw in DST_STRATEGIES else "skip"
+    # The drop count, in fire units: every schedule occurrence between the
+    # owed slot and the recomputed one is a fire this system will not even
+    # attempt -- the catch-up window's skip is the tick admitting it lost
+    # the race. Counted by hopping the schedule forward from the owed slot
+    # (the same walk the dst overlap-twin probe makes, bounded by the
+    # recomputed fire, with the same monotonicity belt), because the count
+    # must be in the schedule's own period units -- "3" on a */5 schedule
+    # means three dropped fires, the number the runaway predicate compares
+    # against the cron period -- and no cheaper expression of that exists
+    # for arbitrary cron expressions. The walk runs at most once per
+    # beyond-window fire attempt: after this tick, next_fire_at is in the
+    # future, so a sustained drop count means the schedule keeps losing
+    # the race, exactly the signal.
+    skipped_slots = 0
+    catching_up = fire_at < catch_up_cutoff
+    # The walk is bounded by the tick's shared walk-time slice (see
+    # _SKIP_WALK_BUDGET_FRACTION): a deep backlog trips the budget, the
+    # count stops at its floor, and the fire proceeds. The walk charges
+    # its own elapsed time against the shared pot; the clamp below also
+    # keeps earlier tick work from extending it past the absolute deadline.
+    skipped_slots_partial = False
+    if catching_up:
+        recomputed_fire = compute_next_fire_after(
+            row["cron_expr"], row["timezone"], server_now, dst_strategy=dst_strategy
+        )[0]
+        recomputed_fire_utc = recomputed_fire.astimezone(UTC)
+        cursor = fire_at
+        walk_started = _loop_clock()
+        # Earlier plans may have spent tick time since the shared slice was
+        # sized. The walk gets the smaller of its own pot and the funded time
+        # remaining now, leaving the write reserve for the batch and COMMIT.
+        walk_allowance = min(
+            walk_budget.remaining,
+            max(
+                0.0,
+                _funded_until(settings, tick_deadline_at=tick_deadline_at) - walk_started,
+            ),
+        )
+        while cursor.astimezone(UTC) < recomputed_fire_utc:
+            if _loop_clock() - walk_started >= walk_allowance:
+                skipped_slots_partial = True
+                break
+            nxt = compute_next_fire_after(
+                row["cron_expr"], row["timezone"], cursor, dst_strategy=dst_strategy
+            )[0]
+            if nxt.astimezone(UTC) <= cursor.astimezone(UTC):
+                # Monotonicity belt, as in the overlap-twin walk: the
+                # computation is pinned to answer strictly after its seed;
+                # a regression there must not turn this count into a loop.
+                break
+            skipped_slots += 1
+            cursor = nxt
+        walk_budget.remaining -= _loop_clock() - walk_started
+        fire_at = recomputed_fire
+    return fire_at, dst_strategy, skipped_slots, skipped_slots_partial
+
+
+def _overlap_suppressed_fire(
+    row: asyncpg.Record,
+    blocking_job_id: UUID,
+    server_now: datetime,
+    settings: WorkerSettings,
+    *,
+    tick_deadline_at: float,
+    walk_budget: _SkipWalkBudget,
+) -> _SuppressedFire:
+    """Plan a due fire blocked by its own schedule's active job.
+
+    Advances to the computed next cron slot without resolving the payload,
+    touching failure accounting, or pre-scheduling a DST ``allof`` twin: each
+    occurrence is evaluated on its own due tick.
+    """
+    fire_at, dst_strategy, skipped_slots, skipped_slots_partial = _resolve_catch_up_fire(
+        row,
+        server_now,
+        settings,
+        tick_deadline_at=tick_deadline_at,
+        walk_budget=walk_budget,
+    )
+    next_fire = compute_next_fire_after(
+        row["cron_expr"], row["timezone"], fire_at, dst_strategy=dst_strategy
+    )[0]
+    return _SuppressedFire(
+        schedule_id=row["id"],
+        row=row,
+        actor=row["actor"],
+        next_fire_at=next_fire,
+        reason="overlap_active",
+        blocking_job_id=blocking_job_id,
+        current_count=None,
+        max_pending=None,
+        skipped_slots=skipped_slots,
+        skipped_slots_partial=skipped_slots_partial,
+    )
+
+
 async def tick_cron(
     conn: asyncpg.Connection,
     settings: WorkerSettings,
@@ -1462,7 +1645,12 @@ async def tick_cron(
     enqueue would get, and a fire blocked by an active singleton
     job or a full pending cap is SUPPRESSED: dropped from the batch,
     ``next_fire_at`` advanced, neither a fire nor a failure (suppressed
-    slots are absent from the return count).  A factory-backed schedule
+    slots are absent from the return count).  A schedule whose stored
+    ``overlap_policy`` is ``skip`` is suppressed the same way while a job
+    stamped with its own ``cron_schedule_id`` is ``pending``, ``scheduled``
+    or ``running``; the check runs before payload resolution, is scoped
+    strictly to the schedule id (never ``identity_key`` or the actor), and
+    never pre-schedules a DST ``allof`` twin.  A factory-backed schedule
     the tick's funded budget could not pay for is suppressed the same
     way: one leader cadence of retry, no strike, because its factory
     never ran.  The ``max_pending`` cap is
@@ -1550,12 +1738,13 @@ async def tick_cron(
         for ac_row in ac_rows
     }
 
+    overlap_blockers = await _find_overlap_blockers(conn, schema, rows)
+
     successes: list[_FireSuccess] = []
     failures: list[_FireFailure] = []
-    # Budget deferrals are collected here, inside the planning loop, and
-    # policy suppressions join them below: both flow into the one
-    # suppression UPDATE, the branch that advances next_fire_at without
-    # touching failure accounting.
+    # Overlap suppression, budget deferrals and policy suppressions all
+    # flow into the one suppression UPDATE, the branch that advances
+    # next_fire_at without touching failure accounting.
     suppressed: list[_SuppressedFire] = []
     # Failure telemetry (spans, auto-disable events, metric deltas) is
     # buffered here and exported only after every statement of the tick
@@ -1588,6 +1777,30 @@ async def tick_cron(
             new_root=True,
         ) as fire_span:
             try:
+                blocking_job_id = overlap_blockers.get(row["id"])
+                if blocking_job_id is not None:
+                    # Decided before payload resolution: a blocked fire never
+                    # calls its factory, never takes a strike, and advances
+                    # through the suppression UPDATE with the shared catch-up
+                    # accounting. The span stays unset (no failure claim) and
+                    # carries the blocker's id for per-schedule attribution.
+                    suppressed_fire = _overlap_suppressed_fire(
+                        row,
+                        blocking_job_id,
+                        server_now,
+                        settings,
+                        tick_deadline_at=tick_deadline_at,
+                        walk_budget=walk_budget,
+                    )
+                    if suppressed_fire.skipped_slots:
+                        fire_span.set_attribute(
+                            "taskq.cron.skipped_slots", suppressed_fire.skipped_slots
+                        )
+                        if suppressed_fire.skipped_slots_partial:
+                            fire_span.set_attribute("taskq.cron.skipped_slots_partial", True)
+                    fire_span.set_attribute("taskq.cron.blocking_job_id", str(blocking_job_id))
+                    suppressed.append(suppressed_fire)
+                    continue
                 plan = await _plan_fire(
                     row,
                     server_now,
@@ -1704,7 +1917,7 @@ async def tick_cron(
             f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
             f"WHERE s.id = f.id "
             f"RETURNING s.id, s.next_fire_at, "
-            f"(s.next_fire_at IS NOT DISTINCT FROM f.next_fire) AS next_fire_advanced",
+            f"({_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE}) AS next_fire_advanced",
             [plan.schedule_id for plan in successes],
             [plan.next_fire_at for plan in successes],
             [str(plan.row["cron_expr"]) for plan in successes],
@@ -1826,12 +2039,10 @@ async def tick_cron(
     # a rollback delivers nothing and the tick reports nothing.
 
     def _emit() -> None:
-        # The per-actor skip depths this tick committed, for the
-        # slots-behind gauge: successes and suppressions (both durably
-        # advance next_fire_at past whatever the plan skipped). Max per
-        # actor -- the depth of the actor's worst schedule; a clean fire
-        # contributes 0, so an actor that caught up decays on its next
-        # observation. Published after the loop, below.
+        # The per-actor most recent observed skip depths, for the slots-behind
+        # gauge. Max per actor -- the depth of the actor's worst schedule; a
+        # clean fire contributes 0, so an actor that caught up decays on its
+        # next observation. Published after the loop, below.
         slots_behind: dict[str, int] = {}
         for plan in successes:
             if plan.prev_consecutive > 0:
@@ -1848,7 +2059,10 @@ async def tick_cron(
                 if committed is not None and not committed[1]
                 else {}
             )
-            if plan.skipped_slots or plan.skipped_slots_partial:
+            success_advanced = committed is not None and committed[1]
+            if success_advanced and (plan.skipped_slots or plan.skipped_slots_partial):
+                # A preserved concurrent edit leaves the owed slots due; only
+                # the committed advance makes their planned count a durable drop.
                 log.warning(
                     "cron missed slots skipped",
                     kind="cron_fire",
@@ -1874,7 +2088,7 @@ async def tick_cron(
                 skipped_slots_partial=plan.skipped_slots_partial,
                 **preserved_fields,
             )
-            if plan.skipped_slots:
+            if success_advanced and plan.skipped_slots:
                 record_cron_skipped_slots(plan.actor, plan.skipped_slots)
             if plan.queue_paused:
                 # The fire was durable (this closure runs post-commit), so
@@ -1982,16 +2196,18 @@ async def tick_cron(
             update_failure_disabled_schedules_count(disabled_counts_after.failure_disabled)
 
         for entry in suppressed:
-            if entry.skipped_slots:
-                # A committed suppression or deferral of an overdue schedule
-                # durably advances next_fire_at past the beyond-window state,
-                # so the later retry never re-walks those historical slots.
-                # Count them on the same series as any other skip so nothing
-                # vanishes silently from the metrics plane.
+            committed_sup = committed_suppressed_fire.get(entry.schedule_id)
+            suppression_advanced = committed_sup is not None and committed_sup[1]
+            if suppression_advanced and entry.skipped_slots:
+                # Only an advance that survived the phase guard drops the owed
+                # slots. A preserved concurrent edit leaves them due, so their
+                # planned count must not become durable-drop telemetry.
                 record_cron_skipped_slots(entry.actor, entry.skipped_slots)
-                if entry.skipped_slots > slots_behind.get(entry.actor, 0):
-                    slots_behind[entry.actor] = entry.skipped_slots
-            if entry.skipped_slots or entry.skipped_slots_partial:
+            if entry.skipped_slots > slots_behind.get(entry.actor, 0):
+                # Unlike the cumulative counter, the gauge reports the current
+                # depth even when a preserved edit leaves that depth outstanding.
+                slots_behind[entry.actor] = entry.skipped_slots
+            if suppression_advanced and (entry.skipped_slots or entry.skipped_slots_partial):
                 log.warning(
                     "cron missed slots skipped",
                     kind="cron_fire",
@@ -2024,7 +2240,6 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
-                committed_sup = committed_suppressed_fire.get(entry.schedule_id)
                 if committed_sup is not None:
                     sup_next_dt, sup_advanced = committed_sup
                     sup_next_iso: str | None = (
@@ -2056,6 +2271,35 @@ async def tick_cron(
                     **sup_preserved_fields,
                 )
                 record_cron_budget_deferral(entry.actor)
+            elif entry.reason == "overlap_active":
+                if committed_sup is not None:
+                    sup_next_dt, sup_advanced = committed_sup
+                    overlap_next_iso: str | None = (
+                        sup_next_dt.isoformat() if sup_next_dt is not None else None
+                    )
+                    overlap_preserved_fields: dict[str, object] = (
+                        {"next_fire_at_preserved": True}
+                        if sup_next_dt is not None and not sup_advanced
+                        else {}
+                    )
+                else:
+                    overlap_next_iso = None
+                    overlap_preserved_fields = {}
+                log.info(
+                    "cron-overlap-suppressed",
+                    kind="cron_fire",
+                    actor=entry.actor,
+                    schedule_id=str(entry.schedule_id),
+                    worker_id=str(worker_id),
+                    blocking_job_id=(
+                        str(entry.blocking_job_id) if entry.blocking_job_id is not None else None
+                    ),
+                    next_fire_at=overlap_next_iso,
+                    skipped_slots=entry.skipped_slots,
+                    skipped_slots_partial=entry.skipped_slots_partial,
+                    **overlap_preserved_fields,
+                )
+                record_cron_overlap_suppression(entry.actor)
             else:
                 log.warning(
                     "max-pending-exceeded",
@@ -2149,6 +2393,9 @@ async def _skip_already_delivered_overlap_twins(
     preflight on each occurrence's own tick already suppresses a fire
     against any active blocker, including one at that instant, while
     leaving the slot retryable, which a permanent skip here would not.
+    Overlap-skip schedules stay in the walk: they do not pre-schedule twins
+    themselves, but a twin queued while the schedule was still ``allow``
+    must not be double-delivered after the policy flips.
     """
     adjusted: dict[UUID, _FireSuccess] = {}
     queries: list[tuple[_FireSuccess, datetime]] = []
@@ -2168,7 +2415,8 @@ async def _skip_already_delivered_overlap_twins(
         return successes
 
     rows = await conn.fetch(
-        f"SELECT a.idx AS idx, j.scheduled_at AS scheduled_at "  # Why: schema is a test-fixture identifier validated at the tick's entry; the actors, schedule ids and instants are $-bound arrays.
+        f"SELECT a.idx AS idx, j.scheduled_at AS scheduled_at, "
+        f"j.metadata->>'cron_occurrence_at' AS cron_occurrence_at "  # Why: schema is a test-fixture identifier validated at the tick's entry; the actors, schedule ids and instants are $-bound arrays.
         f"FROM unnest($1::int[], $2::text[], $3::timestamptz[], $4::timestamptz[], $5::text[]) "
         f"AS a(idx, actor, from_ts, to_ts, schedule_id) "
         f'JOIN "{schema}".jobs j ON j.actor = a.actor '
@@ -2205,7 +2453,16 @@ async def _skip_already_delivered_overlap_twins(
     # normalize both sides.
     delivered: dict[int, set[datetime]] = {}
     for row in rows:
-        delivered.setdefault(row["idx"], set()).add(row["scheduled_at"].astimezone(UTC))
+        # Sequential overlap-skip jobs carry their owed occurrence explicitly:
+        # scheduled_at is the actual enqueue instant for an immediate catch-up,
+        # not the occurrence it delivered. Legacy jobs have no marker and keep
+        # the original scheduled_at-based twin coverage.
+        occurrence_at = (
+            datetime.fromisoformat(str(row["cron_occurrence_at"]))
+            if row["cron_occurrence_at"] is not None
+            else row["scheduled_at"]
+        )
+        delivered.setdefault(row["idx"], set()).add(occurrence_at.astimezone(UTC))
     for idx, (plan, range_end_utc) in enumerate(queries):
         covered = delivered.get(idx, set())
         current = plan.next_fire_at
@@ -2283,69 +2540,19 @@ async def _plan_fire(
     ``actor_config`` row (the client path passes its capacity-cache-resolved
     value, not the raw literal), so the args carry the same effective cap a
     client enqueue's would.
+
+    Under ``overlap_policy = 'skip'`` a DST ``allof`` fire enqueues only the
+    first occurrence and defers the repeated-hour twin to its own due tick,
+    mirroring the singleton sequential branch so one schedule never has two
+    active jobs from one tick.
     """
-    catch_up_cutoff = server_now - settings.cron_catch_up_window
-    fire_at: datetime = row["next_fire_at"]
-    # Subscript, not .get(default): the tick's SELECT is contracted to provide
-    # this column, and a defaulting read is exactly what hid its absence,
-    # every schedule silently fired with 'skip' semantics, whatever it stored,
-    # and the dst-overlap branch below was unreachable.
-    dst_strategy_raw: str = row["dst_strategy"]
-    dst_strategy: DstStrategy = dst_strategy_raw if dst_strategy_raw in DST_STRATEGIES else "skip"
-    # The drop count, in fire units: every schedule occurrence between the
-    # owed slot and the recomputed one is a fire this system will not even
-    # attempt -- the catch-up window's skip is the tick admitting it lost
-    # the race. Counted by hopping the schedule forward from the owed slot
-    # (the same walk the dst overlap-twin probe makes, bounded by the
-    # recomputed fire, with the same monotonicity belt), because the count
-    # must be in the schedule's own period units -- "3" on a */5 schedule
-    # means three dropped fires, the number the runaway predicate compares
-    # against the cron period -- and no cheaper expression of that exists
-    # for arbitrary cron expressions. The walk runs at most once per
-    # beyond-window fire attempt: after this tick, next_fire_at is in the
-    # future, so a sustained drop count means the schedule keeps losing
-    # the race, exactly the signal.
-    skipped_slots = 0
-    catching_up = fire_at < catch_up_cutoff
-    # The walk is bounded by the tick's shared walk-time slice (see
-    # _SKIP_WALK_BUDGET_FRACTION): a deep backlog trips the budget, the
-    # count stops at its floor, and the fire proceeds. The walk charges
-    # its own elapsed time against the shared pot; the clamp below also
-    # keeps earlier tick work from extending it past the absolute deadline.
-    skipped_slots_partial = False
-    if catching_up:
-        recomputed_fire = compute_next_fire_after(
-            row["cron_expr"], row["timezone"], server_now, dst_strategy=dst_strategy
-        )[0]
-        recomputed_fire_utc = recomputed_fire.astimezone(UTC)
-        cursor = fire_at
-        walk_started = _loop_clock()
-        # Earlier plans may have spent tick time since the shared slice was
-        # sized. The walk gets the smaller of its own pot and the funded time
-        # remaining now, leaving the write reserve for the batch and COMMIT.
-        walk_allowance = min(
-            walk_budget.remaining,
-            max(
-                0.0,
-                _funded_until(settings, tick_deadline_at=tick_deadline_at) - walk_started,
-            ),
-        )
-        while cursor.astimezone(UTC) < recomputed_fire_utc:
-            if _loop_clock() - walk_started >= walk_allowance:
-                skipped_slots_partial = True
-                break
-            nxt = compute_next_fire_after(
-                row["cron_expr"], row["timezone"], cursor, dst_strategy=dst_strategy
-            )[0]
-            if nxt.astimezone(UTC) <= cursor.astimezone(UTC):
-                # Monotonicity belt, as in the overlap-twin walk: the
-                # computation is pinned to answer strictly after its seed;
-                # a regression there must not turn this count into a loop.
-                break
-            skipped_slots += 1
-            cursor = nxt
-        walk_budget.remaining -= _loop_clock() - walk_started
-        fire_at = recomputed_fire
+    fire_at, dst_strategy, skipped_slots, skipped_slots_partial = _resolve_catch_up_fire(
+        row,
+        server_now,
+        settings,
+        tick_deadline_at=tick_deadline_at,
+        walk_budget=walk_budget,
+    )
 
     actor: str = row["actor"]
     ac = actor_configs.get(actor)
@@ -2389,6 +2596,12 @@ async def _plan_fire(
     # instants to the schedule that enqueued them, identity_key cannot serve
     # that scope (it defaults to NULL and is a user-facing dedup handle shared
     # with on-demand jobs). The shared builder adds the actor's singleton flag.
+    metadata = {"cron_schedule_id": str(row["id"])}
+    if row["overlap_policy"] == "skip":
+        # Immediate catch-up jobs get scheduled_at from the INSERT clock, which
+        # is not the occurrence they delivered. Persist that occurrence for the
+        # twin-coverage walk; existing allow jobs keep their original shape.
+        metadata["cron_occurrence_at"] = fire_at.isoformat()
     enqueue_args = [
         build_fire_enqueue_args(
             actor=actor,
@@ -2402,7 +2615,7 @@ async def _plan_fire(
             # skewed ahead lands every cron fire 'scheduled' and
             # dispatch-ineligible for the skew duration.
             scheduled_at=None,
-            metadata={"cron_schedule_id": str(row["id"])},
+            metadata=metadata,
             identity_key=schedule_identity_key,
         )
     ]
@@ -2426,6 +2639,18 @@ async def _plan_fire(
             log.info(
                 "singleton-dst-overlap-second-deferred",
                 kind="cron_fire",
+                actor=actor,
+                schedule_id=str(row["id"]),
+                deferred_at=next_fires[1].isoformat(),
+            )
+        elif row["overlap_policy"] == "skip":
+            # overlap='skip' forbids two active jobs from one schedule in one
+            # tick, so the repeated-hour twin is delivered by its own later
+            # due tick instead of being pre-scheduled beside the first.
+            log.info(
+                "cron-dst-overlap-second-deferred",
+                kind="cron_fire",
+                reason="overlap_skip",
                 actor=actor,
                 schedule_id=str(row["id"]),
                 deferred_at=next_fires[1].isoformat(),

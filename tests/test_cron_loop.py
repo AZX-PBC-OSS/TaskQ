@@ -122,6 +122,7 @@ class _FakeCronConn(FakeConn):
         actor_config_rows: list[_FakeCronRecord] | None = None,
         disabled_count: int = 0,
         server_now: datetime | None = None,
+        overlap_blockers: Mapping[UUID, UUID] | None = None,
     ) -> None:
         super().__init__()
         self.schedule_rows = schedule_rows if schedule_rows is not None else []
@@ -130,6 +131,7 @@ class _FakeCronConn(FakeConn):
         # None reads the module's ``_NOW`` per tick, so a test that moves
         # the planning clock for a DST overlap case sees its override.
         self.server_now = server_now
+        self.overlap_blockers = dict(overlap_blockers or {})
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
         self.read_due_schedules = False
@@ -230,6 +232,18 @@ class _FakeCronConn(FakeConn):
                 if isinstance((next_fire := row["next_fire_at"]), datetime)
                 and next_fire <= planning_clock
             ]
+        if "JOIN LATERAL" in sql and "blocking_job_id" in sql:
+            # The overlap preflight: one batched query for the due rows whose
+            # overlap_policy is 'skip'; the fake answers from the blocker map.
+            schedule_ids = args[1]
+            assert isinstance(schedule_ids, list)
+            return [
+                _FakeCronRecord(
+                    {"idx": idx, "blocking_job_id": self.overlap_blockers[UUID(str(sid))]}
+                )
+                for idx, sid in enumerate(schedule_ids)
+                if UUID(str(sid)) in self.overlap_blockers
+            ]
         if '"taskq".jobs' in sql:
             # The policy preflights (singleton blockers, max_pending counts)
             # and the dst overlap-twin probe read the jobs table; this fake
@@ -251,6 +265,7 @@ def _make_schedule_row(
     schedule_id: UUID | None = None,
     identity_key: str | None = None,
     dst_strategy: str = "skip",
+    overlap_policy: str = "allow",
 ) -> _FakeCronRecord:
     return _FakeCronRecord(
         {
@@ -267,6 +282,7 @@ def _make_schedule_row(
             # Every column the tick's SELECT names: the planner subscripts
             # them, so a row double that omits one is not a row.
             "dst_strategy": dst_strategy,
+            "overlap_policy": overlap_policy,
         }
     )
 
@@ -3424,6 +3440,208 @@ async def test_cron_fire_onto_a_running_queue_is_not_reported() -> None:
 
     assert [e for e in captured if e["event"] == "cron fired to paused queue"] == []
     assert [e for e in captured if e["event"] == "cron fired"]
+
+
+# ── overlap suppression (overlap_policy='skip') ──────────────────────
+
+
+async def test_overlap_skip_suppresses_before_payload_and_emits_observability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A due overlap='skip' schedule with an active stamped job suppresses
+    before payload resolution: no factory call, no strike, no backpressure
+    error, one suppression UPDATE, the post-commit info event carrying the
+    blocker and committed next fire, and the per-actor counter."""
+    reader = setup_meter(monkeypatch)
+    _, exporter = setup_tracer(monkeypatch)
+    row = _make_schedule_row(
+        actor="overlap_actor",
+        next_fire_at=_NOW,
+        payload_factory="tests.test_cron_loop._fast_unit_factory",
+        overlap_policy="skip",
+    )
+    blocker_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[_make_actor_config_row(actor="overlap_actor")],
+        overlap_blockers={row["id"]: blocker_id},
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    worker_id = new_uuid()
+
+    resolver_calls: list[float | None] = []
+
+    async def _forbid_payload(
+        row_arg: object, *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        resolver_calls.append(timeout_s)
+        raise AssertionError("overlap-suppressed fire must not resolve its payload")
+
+    backpressure_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cron_loop, "resolve_payload", _forbid_payload)
+    monkeypatch.setattr(
+        cron_loop,
+        "record_backpressure_error",
+        lambda *args, **kwargs: backpressure_calls.append((args, kwargs)),
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, _cron_settings(), backend, worker_id=worker_id)
+
+    assert fired == 0, "a suppressed slot is not a fire"
+    assert resolver_calls == [], "the payload factory must never be called for a blocked fire"
+    assert _failure_updates(conn) == [], "an overlap skip is not a strike"
+    assert _success_updates(conn) == []
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    _, sup_args = suppression_updates[0]
+    assert sup_args[0] == [row["id"]]
+    assert sup_args[1] == [datetime(2025, 1, 1, 10, 10, tzinfo=UTC)]
+    assert backpressure_calls == [], "an overlap skip is not a backpressure error"
+
+    events = [e for e in captured if e["event"] == "cron-overlap-suppressed"]
+    assert len(events) == 1, f"expected one overlap suppression event; saw {captured}"
+    event = events[0]
+    assert event["log_level"] == "info"
+    assert event["kind"] == "cron_fire"
+    assert event["actor"] == "overlap_actor"
+    assert event["schedule_id"] == str(row["id"])
+    assert event["worker_id"] == str(worker_id)
+    assert event["blocking_job_id"] == str(blocker_id)
+    assert datetime.fromisoformat(str(event["next_fire_at"])) == datetime(
+        2025, 1, 1, 10, 10, tzinfo=UTC
+    )
+    assert event["skipped_slots"] == 0
+    assert event["skipped_slots_partial"] is False
+    assert "next_fire_at_preserved" not in event
+    assert not [e for e in captured if e["event"] in ("cron fire failed", "cron fired")]
+
+    counter = counter_data_points(reader, "taskq.cron.overlap_suppressions")
+    assert [(p.attributes["actor"], p.value) for p in counter if p.attributes] == [
+        ("overlap_actor", 1)
+    ]
+    spans = exporter.spans_named("cron fire")
+    assert len(spans) == 1
+    assert spans[0].status.status_code != StatusCode.ERROR
+    assert dict(spans[0].attributes or {})["taskq.cron.blocking_job_id"] == str(blocker_id)
+
+
+async def test_overlap_preflight_is_one_batched_query_and_absent_for_allow_schedules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When due rows opt into overlap suppression the tick issues exactly one
+    batched LATERAL query for those ids; when no row opts in it issues none."""
+    skip_a = _make_schedule_row(actor="overlap_actor", next_fire_at=_NOW, overlap_policy="skip")
+    skip_b = _make_schedule_row(actor="overlap_actor", next_fire_at=_NOW, overlap_policy="skip")
+    allowed = _make_schedule_row(actor="overlap_actor", next_fire_at=_NOW)
+    blocker_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[skip_a, skip_b, allowed],
+        actor_config_rows=[_make_actor_config_row(actor="overlap_actor")],
+        overlap_blockers={skip_a["id"]: blocker_id},
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    async def _static_payload(row: object, *, timeout_s: float | None = None) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _static_payload)
+
+    fired = await _tick(conn, _cron_settings(), backend)
+
+    assert fired == 2, "the unblocked skip schedule and the allow schedule both fire"
+    preflights = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "JOIN LATERAL" in sql and "blocking_job_id" in sql
+    ]
+    assert len(preflights) == 1, f"expected one batched preflight; saw {len(preflights)}"
+    _, preflight_args = preflights[0]
+    assert preflight_args[0] == [0, 1]
+    assert preflight_args[1] == [str(skip_a["id"]), str(skip_b["id"])]
+
+    allow_conn = _FakeCronConn(
+        schedule_rows=[_make_schedule_row(actor="allow_actor", next_fire_at=_NOW)],
+        actor_config_rows=[_make_actor_config_row(actor="allow_actor")],
+    )
+    assert await _tick(allow_conn, _cron_settings(), backend) == 1
+    assert not [
+        sql
+        for sql, _ in allow_conn.fetch_calls
+        if "JOIN LATERAL" in sql and "blocking_job_id" in sql
+    ], "a tick with only overlap='allow' rows must issue zero overlap queries"
+
+
+async def test_overlap_suppressed_overdue_schedule_counts_skipped_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked overdue schedule still walks its dropped slots through the
+    tick's shared skip accounting, and the suppression advance lands beyond
+    the backlog."""
+    reader = setup_meter(monkeypatch)
+    row = _make_schedule_row(
+        actor="overdue_overlap_actor",
+        cron_expr="*/5 * * * *",
+        next_fire_at=_NOW - timedelta(minutes=10),
+        overlap_policy="skip",
+    )
+    blocker_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[_make_actor_config_row(actor="overdue_overlap_actor")],
+        overlap_blockers={row["id"]: blocker_id},
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    settings = _worker_settings(
+        "postgresql://x:x@localhost/x",
+        CRON_CATCH_UP_WINDOW="300",
+        CRON_AUTO_DISABLE_THRESHOLD="3",
+    )
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
+
+    assert fired == 0
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    assert suppression_updates[0][1][1] == [datetime(2025, 1, 1, 10, 15, tzinfo=UTC)]
+    event = next(e for e in captured if e["event"] == "cron-overlap-suppressed")
+    assert event["skipped_slots"] == 3
+    assert event["skipped_slots_partial"] is False
+    skipped = counter_data_points(reader, "taskq.cron.skipped_slots")
+    assert [(p.attributes["actor"], p.value) for p in skipped if p.attributes] == [
+        ("overdue_overlap_actor", 3)
+    ]
+
+
+async def test_overlap_skip_allof_defers_the_second_occurrence_without_a_twin() -> None:
+    """Under overlap='skip', a DST allof fire enqueues only the first
+    occurrence (no pre-scheduled twin); the repeated hour evaluates on its
+    own later due tick."""
+    overlap_fire = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    row = _make_schedule_row(
+        actor="allof_overlap_actor",
+        cron_expr="30 1 1 11 *",
+        timezone="America/New_York",
+        dst_strategy="allof",
+        overlap_policy="skip",
+        next_fire_at=overlap_fire,
+    )
+    plan = await cron_loop._plan_fire(
+        row,
+        overlap_fire,
+        _cron_settings(),
+        {
+            "allof_overlap_actor": cron_loop._ActorConfig(
+                queue="default", max_attempts=3, retry_kind="transient"
+            )
+        },
+        tick_deadline_at=asyncio.get_running_loop().time() + 5.0,
+        walk_budget=cron_loop._SkipWalkBudget(0.5),
+    )
+    assert len(plan.enqueue_args) == 1, "no second twin may be pre-scheduled under overlap='skip'"
+    assert plan.enqueue_args[0].metadata["cron_occurrence_at"] == overlap_fire.isoformat()
+    assert plan.next_fire_at.astimezone(UTC) == datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
 
 
 # ── the assembled typed cron pipeline ────────────────────────────────

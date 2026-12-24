@@ -5,6 +5,8 @@ runner records every file, and a second ``apply_pending`` call is a
 no-op (idempotency).
 """
 
+from datetime import UTC, datetime
+
 import asyncpg
 import pytest
 
@@ -868,6 +870,214 @@ async def test_actor_defaults_migration_reapplies_over_its_own_result(
         "ADD CONSTRAINT guard must skip what already exists"
     )
     assert constraints[0]["convalidated"] is True
+
+
+# ── Cron overlap policy (01.00.59_01) ──────────────────────────────────
+
+
+async def test_cron_schedules_overlap_policy_column_default_check_and_comment(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.59_01`` adds ``overlap_policy`` with default ``'allow'``, a
+    validated allow/skip CHECK, and a column comment describing the mode."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    column = await pg_conn.fetchrow(
+        "SELECT data_type, is_nullable, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_schema = $1 AND table_name = 'cron_schedules' "
+        "AND column_name = 'overlap_policy'",
+        schema,
+    )
+    assert column is not None
+    assert column["data_type"] == "text"
+    assert column["is_nullable"] == "NO"
+    assert column["column_default"] == "'allow'::text"
+
+    constraint = await pg_conn.fetchrow(
+        "SELECT c.convalidated, pg_get_constraintdef(c.oid) AS definition "
+        "FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = 'cron_schedules' "
+        "AND c.conname = 'cron_schedules_overlap_policy_check'",
+        schema,
+    )
+    assert constraint is not None
+    assert constraint["convalidated"] is True
+    assert "allow" in constraint["definition"]
+    assert "skip" in constraint["definition"]
+
+    comment = await pg_conn.fetchval(
+        "SELECT col_description(a.attrelid, a.attnum) "
+        "FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'cron_schedules' "
+        "AND a.attname = 'overlap_policy'",
+        schema,
+    )
+    assert comment is not None and "allow" in comment and "skip" in comment
+
+    # An old writer omitting the column lands on 'allow'; explicit values pass
+    # and anything outside the allowed set is rejected by the CHECK.
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".cron_schedules (id, actor, cron_expr, next_fire_at) '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "VALUES ($1, 'overlap_default_actor', '0 * * * *', $2)",
+        new_uuid(),
+        datetime.now(UTC),
+    )
+    stored_default = await pg_conn.fetchval(
+        f'SELECT overlap_policy FROM "{schema}".cron_schedules WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "overlap_default_actor",
+    )
+    assert stored_default == "allow"
+
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".cron_schedules (id, actor, cron_expr, next_fire_at, overlap_policy) '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "VALUES ($1, 'overlap_skip_actor', '0 * * * *', $2, 'skip')",
+        new_uuid(),
+        datetime.now(UTC),
+    )
+    with pytest.raises(asyncpg.exceptions.CheckViolationError):
+        await pg_conn.execute(
+            f'INSERT INTO "{schema}".cron_schedules (id, actor, cron_expr, next_fire_at, overlap_policy) '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+            "VALUES ($1, 'overlap_bad_actor', '0 * * * *', $2, 'bogus')",
+            new_uuid(),
+            datetime.now(UTC),
+        )
+
+
+async def test_cron_overlap_policy_upgrade_backfills_existing_rows_in_place(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Upgrading a populated ``01.00.58`` schema defaults existing rows to
+    ``'allow'`` via the catalog default without rewriting their row versions or
+    the table's storage identity."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.58_01")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".cron_schedules (id, actor, cron_expr, next_fire_at) '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "VALUES ($1, 'pre_overlap_actor', '0 * * * *', $2)",
+        new_uuid(),
+        datetime.now(UTC),
+    )
+    before = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid FROM "{schema}".cron_schedules WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "pre_overlap_actor",
+    )
+    assert before is not None
+    relfilenode_before = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'cron_schedules'",
+        schema,
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_01")
+
+    assert [migration.key for migration in applied] == ["01.00.59_01:pre"]
+    after = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid, overlap_policy FROM "{schema}".cron_schedules '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "WHERE actor = $1",
+        "pre_overlap_actor",
+    )
+    assert after is not None
+    assert after["overlap_policy"] == "allow"
+    assert after["ctid"] == before["ctid"], (
+        "the upgrade rewrote an existing schedule row; a NOT NULL ADD COLUMN with "
+        "a constant default must leave row versions untouched"
+    )
+    relfilenode_after = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'cron_schedules'",
+        schema,
+    )
+    assert relfilenode_after == relfilenode_before
+
+
+async def test_cron_overlap_policy_migration_reapplies_over_its_own_result(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Removing the ledger row and re-applying must converge, not fail or
+    duplicate the CHECK constraint."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "01.00.59_01:pre",
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    assert [migration.key for migration in applied] == ["01.00.59_01:pre"]
+    constraints = await pg_conn.fetch(
+        "SELECT c.convalidated FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = 'cron_schedules' "
+        "AND c.conname = 'cron_schedules_overlap_policy_check'",
+        schema,
+    )
+    assert len(constraints) == 1
+    assert constraints[0]["convalidated"] is True
+
+
+async def test_jobs_active_cron_schedule_index_shape_and_reapply(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.59_02`` builds the partial expression index the overlap
+    preflight seeks, accepts oversized legacy provenance metadata through its
+    36-byte predicate guard, and is valid and idempotent on re-apply."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_01")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, metadata) "
+        "VALUES ($1, 'legacy', 'default', '{}'::jsonb, 'pending', 3, 'transient', "
+        "jsonb_build_object('cron_schedule_id', $2::text))",
+        new_uuid(),
+        "x" * 4096,
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
+
+    row = await pg_conn.fetchrow(
+        "SELECT ix.indisvalid AS valid, "
+        "pg_get_indexdef(ix.indexrelid) AS indexdef, "
+        "pg_get_expr(ix.indpred, ix.indrelid) AS predicate "
+        "FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_active_cron_schedule_idx'",
+        schema,
+    )
+    assert row is not None, "01.00.59_02 did not build jobs_active_cron_schedule_idx"
+    assert row["valid"] is True
+    indexdef = str(row["indexdef"])
+    assert "metadata ->> 'cron_schedule_id'" in indexdef
+    assert "id" in indexdef
+    predicate = " ".join(str(row["predicate"]).split())
+    assert "status" in predicate and "pending" in predicate and "running" in predicate
+    assert "cron_schedule_id" in predicate and "36" in predicate
+
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "01.00.59_02:pre",
+    )
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
+    still_valid = await pg_conn.fetchval(
+        "SELECT ix.indisvalid FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_active_cron_schedule_idx'",
+        schema,
+    )
+    assert still_valid is True
 
 
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────

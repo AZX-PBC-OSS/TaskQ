@@ -38,6 +38,7 @@ from pydantic import BaseModel, ValidationError, model_validator
 from taskq import PayloadValidationError, actor
 from taskq.backend._protocol import ScheduleRecord
 from taskq.cron import (
+    CRON_OVERLAPS,
     DST_STRATEGIES,
     CronScheduleSpec,
     ScheduleHandle,
@@ -64,6 +65,28 @@ def test_dst_strategies_matches_the_literal() -> None:
     updates the set - and every coercion site - with it.
     """
     assert frozenset({"skip", "firstof", "allof"}) == DST_STRATEGIES
+
+
+def test_cron_overlaps_matches_the_literal() -> None:
+    """One source of truth for the overlap mode set."""
+    assert frozenset({"allow", "skip"}) == CRON_OVERLAPS
+
+
+def test_cron_overlap_defaults_to_allow_and_accepts_skip() -> None:
+    default_spec = cron("0 3 * * *", "overlap_default_actor")
+    skip_spec = cron("0 3 * * *", "overlap_skip_actor", overlap="skip")
+
+    assert default_spec.overlap == "allow"
+    assert skip_spec.overlap == "skip"
+
+
+def test_cron_rejects_invalid_overlap() -> None:
+    with pytest.raises(ValueError, match=r"Invalid overlap: 'bogus'.*'allow'.*'skip'"):
+        cron(
+            "0 3 * * *",
+            "bad_overlap_actor",
+            overlap="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid overlap for boundary check
+        )
 
 
 def _sample_factory() -> dict[str, int]:
@@ -1338,8 +1361,10 @@ def test_schedule_record_roundtrip() -> None:
         "consecutive_failures": 0,
         "next_fire_at": now,
         "metadata": {},
+        "overlap": "skip",
     }
     record = ScheduleRecord.model_validate(data)
+    assert record.overlap == "skip"
     assert record.id == uid
     assert record.actor == "my_actor"
     assert record.consecutive_failures == 0
@@ -1480,6 +1505,27 @@ async def test_schedule_handle_delete() -> None:
     )
     await handle.delete()
     assert stub.calls == [("delete", uid, None)]
+
+
+def test_schedule_handle_positional_fields_keep_their_meaning() -> None:
+    fire_at = datetime(2026, 1, 1, tzinfo=UTC)
+    handle = ScheduleHandle(
+        UUID(int=1),
+        "positional_actor",
+        "0 3 * * *",
+        "UTC",
+        True,
+        fire_at,
+        _StubBackend(),
+        "firstof",
+        "nightly",
+        "tenant-1",
+    )
+
+    assert handle.dst_strategy == "firstof"
+    assert handle.name == "nightly"
+    assert handle.identity_key == "tenant-1"
+    assert handle.overlap == "allow"
 
 
 # ── ScheduleHandle frozen ────────────────────────────────────────────
