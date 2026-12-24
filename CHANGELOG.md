@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.10.2...v0.11.0) (2026-12-24)
+
+
+### Features
+
+* **cron:** let a schedule skip a fire while its previous job is active ([91a7975](https://github.com/AZX-PBC-OSS/TaskQ/commit/91a7975837bd0ba56aa8189425cf77224ec7efb8))
+
 ## [0.10.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.10.1...v0.10.2) (2026-12-23)
 
 
