@@ -839,6 +839,14 @@ match on a `succeeded` row is still a terminal dedup: it logs
 `enqueue_deduplicated` at `WARNING`, increments `taskq.enqueue.dedups`, and sets
 `JobHandle.deduplicated_onto_terminal`.
 
+Both dedup terms are validated wherever they reach the enqueue boundary: a
+resolved `unique_for` must be a positive `timedelta` and a resolved
+`unique_states` a non-empty tuple of known job statuses. `JobsClient.enqueue()`,
+`TaskQ.enqueue()`, `SubJobEnqueuer.enqueue()` (including per-call overrides),
+batch items, and direct `EnqueueArgs` construction raise `ValueError` naming the
+field before the invalid job row is written. `unique_states` without
+`unique_for` stays valid.
+
 ### Idempotency by sweep role
 
 | Property | `idempotency_key` | `unique_for` |
@@ -846,7 +854,7 @@ match on a `succeeded` row is still a terminal dedup: it logs
 | Uniqueness | `(idempotency_scope, idempotency_key)`, schema-wide | `(actor, identity_key)` inside the window |
 | Status filter | None; collides with any status in hot `jobs` | Only `unique_states`; default includes `succeeded`, excludes `cancelled`, `failed`, `crashed`, and `abandoned` |
 | Lifetime | Until the hot row is pruned to `jobs_archive`: 30 days for `succeeded` and `cancelled`, 90 days for `failed` and `abandoned` (also `crashed`) | Sliding `unique_for` window from `created_at` |
-| Preconditions | Key within length and non-blank | Both `unique_for` and `identity_key`; omitted `identity_key` is warn-once `actor_config_unique_for_ignored` |
+| Preconditions | Key within length and non-blank | Both `unique_for` and `identity_key`; `unique_for` positive `timedelta` and `unique_states` non-empty known-status tuple; omitted `identity_key` is warn-once `actor_config_unique_for_ignored` |
 | Observability | `enqueue_deduplicated` at `WARNING` on terminal targets, `INFO` otherwise, aggregate batch `WARNING`, `taskq.enqueue.dedups`, `JobHandle.deduplicated_onto_terminal`, `was_existing` | Same signals |
 
 The three sweep roles use different mechanisms: the root relies on an

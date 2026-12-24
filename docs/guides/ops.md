@@ -639,6 +639,10 @@ to fix a fleet-wide condition is the mistake these sections exist to prevent.
 - One giant sync job blocks the pipeline and repeats on resync. Chunk it.
 - `unique_for` without `identity_key` leaves the window inert and emits a
   warn-once `actor_config_unique_for_ignored` event.
+- `unique_for` must be a positive `timedelta` and `unique_states` a non-empty
+  tuple of known job statuses. Invalid values are refused at actor declaration,
+  enqueue, and direct `EnqueueArgs` construction instead of silently disarming
+  deduplication.
 - Everything through transaction-mode PgBouncer breaks listeners and advisory
   locks. Pool only `worker_pool`.
 - A TaskQ client sharing the request-handler pool can deadlock the process.

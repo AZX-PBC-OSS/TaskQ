@@ -38,6 +38,8 @@ from taskq.backend._protocol import (
     JobId,
     QueueName,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; redefining it here would let the enqueue and actor chokepoints drift.
+    validate_unique_for,
+    validate_unique_states,
 )
 from taskq.constants import (
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -256,7 +258,12 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     ``unique_for`` and ``unique_states`` default to ``None`` so the
     caller can pass actor-declared values (``ref.unique_for``,
     ``ref.unique_states``) or per-call overrides. When ``None``,
-    the actor-declared values from ``ref`` are used.
+    the actor-declared values from ``ref`` are used. The resolved values are
+    validated here before any ``EnqueueArgs`` is built: ``unique_for`` must be
+    a positive ``timedelta`` and ``unique_states`` a non-empty tuple of known
+    job statuses, and an invalid value raises ``ValueError`` naming the field
+    so no enqueue path can write a job with disarmed dedup terms. A valid
+    window with no ``identity_key`` stays a warn-once no-op.
 
     ``default_priority`` and ``default_tags`` are the actor's *effective*
     defaults resolved from the capacity snapshot
@@ -390,6 +397,9 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
 
     resolved_unique_for = unique_for if unique_for is not None else ref.unique_for
     resolved_unique_states = unique_states if unique_states is not None else ref.unique_states
+    if resolved_unique_for is not None:
+        resolved_unique_for = validate_unique_for(resolved_unique_for, what="unique_for")
+    validated_unique_states = validate_unique_states(resolved_unique_states, what="unique_states")
     resolved_max_pending = max_pending if max_pending is not None else ref.max_pending
     resolved_start_to_close = start_to_close if start_to_close is not None else ref.start_to_close
     resolved_queue = queue if queue is not None else ref.queue
@@ -426,7 +436,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         span_id=span_id,
         result_ttl=ref.result_ttl,
         unique_for=resolved_unique_for,
-        unique_states=resolved_unique_states,  # type: ignore[arg-type]  # Why: tuple[str, ...] from caller and tuple[JobStatus, ...] from ActorRef both satisfy the runtime contract; JobStatus is Literal[str, ...]
+        unique_states=validated_unique_states,
         metadata=metadata_dict,
         tags=merge_tags(
             ref.tags if default_tags is None else default_tags,

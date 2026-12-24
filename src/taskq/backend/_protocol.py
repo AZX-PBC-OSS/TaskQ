@@ -163,6 +163,8 @@ __all__ = [
     "validate_schedule_key",
     "validate_snooze_outcome",
     "validate_timezone",
+    "validate_unique_for",
+    "validate_unique_states",
 ]
 
 # ── Protocol version ───────────────────────────────────────────────────
@@ -404,6 +406,49 @@ suppress every later attempt for the rest of the window.
 Callers who want the narrower "block only concurrent execution" rule
 spell the three unfinished states explicitly.
 """
+
+
+def validate_unique_for(value: object, *, what: str) -> timedelta:
+    """Validate a dedupe window: a positive ``timedelta``.
+
+    A non-timedelta is refused rather than coerced: ``unique_for`` is compared
+    against a server-side interval, so a bare number would silently mean
+    something other than what the caller wrote. A zero or negative window can
+    never match a row (``created_at`` is in the past), so it is a declaration
+    bug, not an "always dedupe" request. Shared by actor declarations, the
+    client argument builder, ``EnqueueArgs``, and workflow declarations.
+    """
+    if not isinstance(value, timedelta):
+        raise ValueError(f"{what} must be a datetime.timedelta; got {type(value).__name__}")
+    if value <= timedelta(0):
+        raise ValueError(
+            f"{what} must be a positive window (a job is matched when it was created "
+            f"less than this ago); got {value!r}"
+        )
+    return value
+
+
+def validate_unique_states(value: object, *, what: str) -> tuple[JobStatus, ...]:
+    """Validate a match-state set: a non-empty tuple of known job statuses.
+
+    Every member is checked against the canonical ``JobStatus`` members, so a
+    typo'd state is refused at the boundary instead of quietly matching
+    nothing (an empty match set would turn the window into a no-op while
+    looking armed).
+    """
+    if not isinstance(value, tuple) or not value:
+        raise ValueError(f"{what} must be a non-empty tuple of job statuses; got {value!r}")
+    members = cast("tuple[object, ...]", value)
+    invalid = [
+        state for state in members if not isinstance(state, str) or state not in JOB_STATUS_VALUES
+    ]
+    if invalid:
+        raise ValueError(
+            f"{what} names unknown job statuses {invalid!r}; the vocabulary is "
+            f"{sorted(JOB_STATUS_VALUES)!r}"
+        )
+    return cast("tuple[JobStatus, ...]", value)
+
 
 type AttemptOutcome = Literal[
     "succeeded",
@@ -1005,6 +1050,10 @@ class EnqueueArgs:
     ``status``; a non-None value is the caller's explicit absolute intent
     (deprecated cross-domain residue, kept only for explicit scheduling ,
     prefer delay/interval forms where available).
+
+    ``unique_for`` (when set) must be a positive ``timedelta`` and
+    ``unique_states`` a non-empty tuple of known ``JobStatus`` values;
+    construction refuses invalid dedup terms before any backend write.
     """
 
     id: JobId
@@ -1095,16 +1144,20 @@ class EnqueueArgs:
         validated in memory certifies an enqueue production rejects. The
         negative durations are worse than either: both backends store
         them, and every dispatch of that job is instantly past its own
-        deadline.
+        deadline. The dedup terms use the shared validators, so a zero or
+        negative window and an empty or unknown status set are refused here
+        too.
         """
         check_max_attempts_domain(self.max_attempts)
         check_priority_domain(self.priority)
+        if self.unique_for is not None:
+            validate_unique_for(self.unique_for, what="unique_for")
+        validate_unique_states(self.unique_states, what="unique_states")
         for value, what in (
             (self.start_to_close, "start_to_close"),
             (self.heartbeat_timeout, "heartbeat_timeout"),
             (self.result_ttl, "result_ttl"),
             (self.schedule_to_close_interval, "schedule_to_close_interval"),
-            (self.unique_for, "unique_for"),
             # The stamped backoff curve joins the deadline columns: a
             # negative base or cap feeds the reclaim sweep's delay
             # computation a curve anchored in the past, the same

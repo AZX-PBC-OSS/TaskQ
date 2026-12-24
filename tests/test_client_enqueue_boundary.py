@@ -40,11 +40,19 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
-from taskq.actor import actor
-from taskq.backend._protocol import ActorSnapshot, EnqueueArgs, JobRow
+from taskq.actor import ActorRef, actor
+from taskq.backend._protocol import (
+    DEFAULT_UNIQUE_STATES,
+    ActorSnapshot,
+    EnqueueArgs,
+    JobFilter,
+    JobRow,
+    JobStatus,
+)
 from taskq.backend.clock import SystemClock
+from taskq.batch import EnqueueItem
 from taskq.client._jobs import JobsClient
 from taskq.exceptions import IdempotencyKeyActorMismatchError, UnknownQueueError
 from taskq.retry import RetryPolicy
@@ -81,6 +89,33 @@ async def _neg_budget_actor(_payload: _Payload) -> None:
 
 def _make_client() -> JobsClient:
     return JobsClient(backend=InMemoryBackend(FakeClock(_START)), clock=SystemClock())
+
+
+def _dedup_ref(
+    *,
+    name: str = "client_boundary_dedup_actor",
+    unique_for: timedelta | None = None,
+    unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+) -> ActorRef[_Payload, _Payload]:
+    """Build a ref directly so enqueue-time resolution is tested independently
+    of declaration-time validation."""
+
+    async def _handler(payload: _Payload) -> _Payload:
+        return payload
+
+    return ActorRef(
+        name=name,
+        queue="default",
+        fn=_handler,
+        wants_ctx=False,
+        dependencies={},
+        payload_type=_Payload,
+        result_adapter=TypeAdapter(_Payload),
+        retry=RetryPolicy(),
+        result_ttl=None,
+        unique_for=unique_for,
+        unique_states=unique_states,
+    )
 
 
 def _stored_defaults_client(backend: InMemoryBackend) -> JobsClient:
@@ -233,6 +268,73 @@ class _RecordingBackend(InMemoryBackend):
     async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:
         self.enqueue_with_conn_calls.append((conn, args))
         return await super().enqueue_with_conn(conn, args)
+
+
+# ── Dedup term validation at the client boundary ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("ref_kwargs", "match"),
+    [
+        ({"unique_for": timedelta(0)}, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, "unique_for"),
+        ({"unique_for": 15.0}, "unique_for"),
+        ({"unique_states": ()}, "unique_states"),
+        ({"unique_states": "pending"}, "unique_states"),
+        ({"unique_states": ["pending"]}, "unique_states"),
+        ({"unique_states": ("bogus",)}, "unique_states"),
+    ],
+    ids=[
+        "zero-window",
+        "negative-window",
+        "non-timedelta-window",
+        "empty-states",
+        "bare-string-states",
+        "list-states",
+        "unknown-state",
+    ],
+)
+async def test_jobs_client_and_taskq_refuse_invalid_resolved_dedup_terms_before_write(
+    ref_kwargs: dict[str, object], match: str
+) -> None:
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+    ref = _dedup_ref(**ref_kwargs)  # type: ignore[arg-type]  # Why: the invalid runtime value is the boundary contract under test.
+
+    with pytest.raises(ValueError, match=match):
+        await client.enqueue(ref, _Payload())
+
+    with pytest.raises(ValueError, match=match):
+        await tq.enqueue(ref, _Payload())
+
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+    assert await backend.list_jobs(JobFilter(limit=50)) == []
+
+
+async def test_batch_enqueue_refuses_invalid_resolved_dedup_terms_before_any_write() -> None:
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    valid_ref = _dedup_ref(
+        name="client_boundary_valid_dedup_actor", unique_for=timedelta(minutes=1)
+    )
+    invalid_ref = _dedup_ref(name="client_boundary_invalid_dedup_actor", unique_states=())
+
+    with pytest.raises(ValueError, match="unique_states"):
+        await client.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=valid_ref, payload=_Payload(value=1)),
+                EnqueueItem(actor_ref=invalid_ref, payload=_Payload(value=2)),
+            ]
+        )
+
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+    assert await backend.list_jobs(JobFilter(limit=50)) == []
 
 
 async def test_jobs_client_enqueue_with_connection_routes_to_enqueue_with_conn() -> None:

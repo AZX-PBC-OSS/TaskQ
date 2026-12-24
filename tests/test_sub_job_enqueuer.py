@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, JobId, JobRow
+from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, IdentityKey, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._capacity import ActorCapacityCache
@@ -1777,6 +1777,67 @@ async def test_plain_batch_autonomous_arm_still_evaluates_unique_for() -> None:
     assert batch.item_handles[0].job_id == rows[0].id
     assert batch.item_handles[1].job_id == rows[0].id
     assert batch.item_handles[1].was_existing is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"unique_for": timedelta(0)}, "unique_for"),
+        ({"unique_for": timedelta(seconds=-1)}, "unique_for"),
+        ({"unique_for": 5.0}, "unique_for"),
+        ({"unique_states": ()}, "unique_states"),
+        ({"unique_states": "pending"}, "unique_states"),
+        ({"unique_states": ["pending"]}, "unique_states"),
+        ({"unique_states": ("bogus",)}, "unique_states"),
+    ],
+    ids=[
+        "zero-window",
+        "negative-window",
+        "non-timedelta-window",
+        "empty-states",
+        "bare-string-states",
+        "list-states",
+        "unknown-state",
+    ],
+)
+async def test_per_call_dedup_overrides_are_refused_before_any_write(
+    overrides: dict[str, object], match: str
+) -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with pytest.raises(ValueError, match=match):
+        await enqueuer.enqueue(ref, _Payload(), **overrides)  # type: ignore[arg-type]  # Why: the invalid runtime value is the boundary contract under test.
+
+    assert backend._jobs == {}
+
+
+async def test_actor_declared_invalid_unique_for_is_refused_before_any_write() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref(unique_for=timedelta(0))
+
+    with pytest.raises(ValueError, match="unique_for"):
+        await enqueuer.enqueue(ref, _Payload())
+
+    assert backend._jobs == {}
+
+
+async def test_valid_per_call_dedup_overrides_are_accepted() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    handle = await enqueuer.enqueue(
+        ref,
+        _Payload(),
+        identity_key=IdentityKey("valid-dedup"),
+        unique_for=timedelta(minutes=1),
+        unique_states=("pending", "running"),
+    )
+
+    assert handle.job_id in backend._jobs
 
 
 async def test_pending_views_flatten_every_operation_kind_in_call_order() -> None:

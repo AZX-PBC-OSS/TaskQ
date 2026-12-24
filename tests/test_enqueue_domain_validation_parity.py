@@ -7,7 +7,7 @@ mirror.  It is therefore the boundary where a value is *created* as a row, and
 the rule is that a value is validated once at that boundary so it
 cannot be wrong anywhere downstream.
 
-Three things an operator sees when this does not hold:
+The failure modes include:
 
 - A ``max_attempts`` of 0 or a negative number is accepted and the job is
   written.  It is dispatchable but can never complete: the first transient
@@ -25,6 +25,10 @@ Three things an operator sees when this does not hold:
   layer already rejects the negative forms it sees; a producer that builds
   ``EnqueueArgs`` directly (the documented direct-backend path the batch helpers
   use) bypasses that check entirely.
+- A zero or non-``timedelta`` ``unique_for`` or an empty or unknown-state
+  ``unique_states`` is accepted, silently disarming windowed deduplication or
+  failing late against the Postgres status enum.  The dedup terms now use the
+  shared validators here and at every actor and client seam.
 
 The parity half matters as much as the refusal: a divergence here is the false
 confidence the project's backend-equivalence rule exists to prevent -- the
@@ -38,9 +42,6 @@ import pytest
 from taskq._ids import new_job_id
 from taskq.backend import Backend, EnqueueArgs, JobFilter
 from taskq.retry import MAX_ENQUEUABLE_MAX_ATTEMPTS
-
-# The parity half exercises PG via backend_pair; the PG branch must be opt-in.
-pytestmark = pytest.mark.integration
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -104,6 +105,46 @@ def _args(**overrides: object) -> EnqueueArgs:
             timedelta(seconds=-5),
             "a negative backoff cap feeds the reclaim band a ceiling below zero",
         ),
+        (
+            "unique_for",
+            timedelta(0),
+            "a zero window can never match a job while looking armed",
+        ),
+        (
+            "unique_for",
+            timedelta(seconds=-5),
+            "a negative window can never match a job while looking armed",
+        ),
+        (
+            "unique_for",
+            15.0,
+            "a non-timedelta window would silently mean something other than a duration",
+        ),
+        (
+            "unique_states",
+            (),
+            "an empty match set turns the window into a no-op while looking armed",
+        ),
+        (
+            "unique_states",
+            "running",
+            "a bare string is not a tuple of job statuses",
+        ),
+        (
+            "unique_states",
+            ["running"],
+            "a list is not the non-empty tuple the dedup contract requires",
+        ),
+        (
+            "unique_states",
+            ("bogus",),
+            "an unknown status would fail late at the Postgres enum cast",
+        ),
+        (
+            "unique_states",
+            (1,),
+            "a non-string status is not a known JobStatus member",
+        ),
     ],
 )
 def test_out_of_domain_enqueue_value_is_refused_where_it_is_created(
@@ -146,11 +187,19 @@ def test_boundary_values_inside_the_domain_are_accepted() -> None:
     # non-positive, the struct refuses negative) and the reclaim writes
     # floor the degenerate curve it produces at MIN_DEFERRAL_INTERVAL.
     assert _args(retry_base=timedelta(0)).retry_base == timedelta(0)
+    assert _args(unique_for=timedelta(seconds=1)).unique_for == timedelta(seconds=1)
+    assert _args(unique_for=None).unique_for is None
+    assert _args(unique_states=("pending",)).unique_states == ("pending",)
+    assert _args(unique_for=None, unique_states=("pending", "running")).unique_states == (
+        "pending",
+        "running",
+    )
 
 
 # ── Parity: both backends refuse, neither writes ───────────────────────
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -179,6 +228,7 @@ async def test_both_backends_refuse_the_same_out_of_domain_enqueue(
     )
 
 
+@pytest.mark.integration
 async def test_a_valid_enqueue_still_lands_on_both_backends(backend_pair: Backend) -> None:
     """The parity refusals above are not a blanket refusal: an in-domain
     enqueue still writes exactly one pending row on both backends, so the
@@ -191,6 +241,7 @@ async def test_a_valid_enqueue_still_lands_on_both_backends(backend_pair: Backen
     assert row.status == "pending"
 
 
+@pytest.mark.integration
 async def test_batch_enqueue_inherits_the_same_domain_refusal(backend_pair: Backend) -> None:
     """The batch paths take the same struct, so they inherit the same refusal
     and no batch lands partially.

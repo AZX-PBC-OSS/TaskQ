@@ -100,8 +100,8 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | `max_pending` | `int \| Unset \| None` | omitted | Queue-depth cap. See [`max_pending` backpressure](#max_pending-backpressure). |
 | `capacity_owner` | `"operator" \| "code"` | `"operator"` | Who wins when the decorator and the stored row disagree. See [Who owns capacity](#who-owns-capacity). |
 | `metadata` | `dict[str, object] \| None` | `{}` | Arbitrary metadata stored in `actor_config.metadata`. Must be a plain `dict`; the `"singleton"` key is reserved. |
-| `unique_for` | `timedelta \| None` | `None` | Deduplication window. See [`unique_for` deduplication](#unique_for-deduplication). |
-| `unique_states` | `tuple[JobStatus, ...]` | `("pending", "scheduled", "running", "succeeded")` | Statuses a `unique_for` window matches. |
+| `unique_for` | `timedelta \| None` | `None` | Deduplication window. Must be a positive `timedelta` when set. See [`unique_for` deduplication](#unique_for-deduplication). |
+| `unique_states` | `tuple[JobStatus, ...]` | `("pending", "scheduled", "running", "succeeded")` | Statuses a `unique_for` window matches. Must be a non-empty tuple of known job statuses. |
 | `start_to_close` | `timedelta \| None` | `None` | Per-attempt execution timeout. Precedence: per-enqueue value, then this default, then `TASKQ_DEFAULT_START_TO_CLOSE`. |
 | `rate_limits` | `list[str \| KeyedRateLimitRef \| TokenBucket \| SlidingWindow] \| None` | `[]` | Named rate-limit buckets this actor consumes. |
 | `reservations` | `list[str \| KeyedReservationRef \| ConcurrencyReservation] \| None` | `[]` | Named concurrency reservations this actor claims. A `KeyedReservationRef` derives per-key buckets from the payload at dispatch. |
@@ -780,6 +780,14 @@ async def sync_account(payload: SyncPayload) -> None: ...
 
 Semantics:
 
+- **`unique_for` and `unique_states` are validated.** `unique_for` must be a
+  positive `timedelta` (zero, negative, and non-`timedelta` values are refused),
+  and `unique_states` must be a non-empty tuple of known job statuses (empty
+  tuples, bare strings, other non-tuples, and unknown statuses are refused). An
+  invalid declaration raises `ValueError` at `@actor` decoration or
+  `ActorRef.with_options()`; an invalid resolved value raises `ValueError` at
+  enqueue before the invalid job row is written. `unique_states` without
+  `unique_for` remains valid, and `unique_for=None` clears the window on a clone.
 - **`unique_for` only takes effect when you also pass `identity_key` at enqueue
   time.** Without it, the window is inert: the library logs a warn-once
   `actor_config_unique_for_ignored` event and creates a fresh job every time.

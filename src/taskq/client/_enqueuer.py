@@ -725,6 +725,13 @@ class SubJobEnqueuer:
         are the union of the actor's default tags, the inherited parent tags
         (``inherit_tags=False`` suppresses only those), and ``tags``, in
         first-occurrence order.
+
+        Per-call ``unique_for`` and ``unique_states`` overrides are resolved
+        against the actor declaration and then validated: ``unique_for`` must
+        be a positive ``timedelta`` and ``unique_states`` a non-empty tuple of
+        known job statuses. An invalid value raises ``ValueError`` naming the
+        field before any job is written. A valid window with no
+        ``identity_key`` stays a warn-once no-op.
         """
         resolved_queue = actor_ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
