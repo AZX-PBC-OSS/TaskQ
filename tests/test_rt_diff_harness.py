@@ -68,7 +68,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 from uuid import UUID
 
 import asyncpg
@@ -91,7 +91,12 @@ from taskq.backend._protocol import (
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.batch import apply_batch_terminal_outcome
+from taskq.constants import MIN_DEFERRAL_INTERVAL
 from taskq.migrate import apply_pending
+from taskq.retry import (  # pyright: ignore[reportPrivateUsage]  # Why: the reclaim fallback must compute the identical delay the sweep stamps - the one shared twin the SQL fragment and the mirror both call (test_reclaim_backoff_policy_parity pins them bit-identical), never a re-derived curve.
+    RetryPolicy,
+    _compute_reclaim_backoff,
+)
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -201,6 +206,85 @@ def _bucket_ms(
     return round(duration_ms / 1000)
 
 
+class _ScheduledAnchor(NamedTuple):
+    """The write that last restamped ``scheduled_at``, as the harness can know it.
+
+    ``start``/``end`` bracket the write. An exact same-statement stamp (the
+    enqueue's ``created_at``, a mutate's stamp, a terminal write's fused
+    event, the reclaim's attempt-derived writer stamp) is the degenerate
+    ``(p, p)``. A write with no readable stamp at all carries its call's
+    bracket: the write instant sits inside it by construction (pool checkout
+    before the statement, commit and wake notify after it).
+
+    ``expected_delay_s`` is the delay the write was asked to stamp, when the
+    harness knows it exactly: the deferral calls' floored delay, or the
+    reclaim's row-policy backoff through the shared twin both engines stamp
+    from. Both engines stamp ``write_clock + delay`` verbatim (the floor and
+    the ceiling applied identically), so a correct stamp lands in
+    ``[start + delay, end + delay]`` and the projection checks the stamped
+    value against that bracket plus the half-second rounding slack on each
+    side: ``[start + delay - 0.5s, end + delay + 0.5s]``. The tolerance is
+    therefore the bracket width plus 0.5s: a wrong delay within that distance
+    of the bracket can still project to the expected rounded delay, while a
+    delay that disagrees by more than the bracket width plus 0.5s lands
+    outside the window and falls through to the measured bracket bucket. The
+    window's delay comes from the call's own parameters and the row's policy
+    columns, never from ``scheduled_at`` itself.
+    """
+
+    start: datetime
+    end: datetime
+    expected_delay_s: float | None = None
+
+
+def _anchored_bucket(ts: datetime | None, anchor: _ScheduledAnchor) -> Any:
+    """One anchored ``scheduled_at`` onto the bucket scale, inside its own write.
+
+    Without an expected delay the bracket is all the harness knows and
+    ``_bucket``'s span fence alone governs - retry_job's delay-0 stamp reads
+    "now" wherever inside its call it landed. With the write's own expected
+    delay the stamp is checked against the window
+    ``[start + delay - 0.5s, end + delay + 0.5s]``, the half-second slack
+    ``_bucket``'s rounding grants around the write bracket. A stamp inside
+    the window reads ``round(delay)`` however one-sided the runner latency
+    around it was, and a stamp outside the window falls through to the
+    measured bracket bucket. Because the window spans the call bracket, its
+    tolerance is the bracket width plus 0.5s: for a non-degenerate bracket a
+    wrong delay within that tolerance can still project to ``round(delay)``,
+    and rejection is only guaranteed once the stamp falls outside the window.
+
+    For a point anchor ``(p, p)`` the window accepts the stamps whose
+    measured delay lies within half a second of the requested delay - the
+    same tolerance ``round()`` grants - and returns ``round(delay)``; every
+    other stamp falls to ``_bucket``, which returns what the previous point
+    form returned. For an integer expected delay the semantics are identical
+    at every stamp except the two exact half-second window edges of an
+    odd-valued ``round(delay)`` (e.g. delay 5: at a measured 4.5 s or 5.5 s
+    to the microsecond, banker's rounding reads the even neighbour 4 or 6
+    while the inclusive bound - the span fence's own edge convention - reads
+    5). At an even-valued ``round(delay)`` the edges agree, because banker's
+    ties-to-even also picks the in-window bucket there. A fractional expected
+    delay differs across a wider band: for delay 4.4 the window returns 4
+    from 3.9 s through 4.9 s, while the previous point rounding returns 5 in
+    (4.5 s, 4.9 s]. No correct write can land on an integer-delay edge (both
+    engines stamp the requested delay verbatim, sub-millisecond at most), and
+    the corpus authors no offset that can; a defective stamp would have to
+    miss by exactly half a second to the microsecond, a
+    sub-bucket-resolution miss. Sub-half-second delays skip the window
+    entirely and keep ``_bucket``'s "now" vocabulary.
+    """
+    if ts is None:
+        return None
+    if (
+        anchor.expected_delay_s is not None
+        and anchor.expected_delay_s >= 0.5
+        and anchor.start + timedelta(seconds=anchor.expected_delay_s - 0.5) <= ts
+        and ts <= anchor.end + timedelta(seconds=anchor.expected_delay_s + 0.5)
+    ):
+        return round(anchor.expected_delay_s)
+    return _bucket(ts, anchor.end, anchor.start)
+
+
 def _duration_bucket(ts: datetime | None, anchor: datetime | None, created_at: datetime) -> Any:
     """Normalize a write-plus-duration field to the DURATION it encodes.
 
@@ -300,7 +384,13 @@ class DiffSide:
         self._batches_by_token: dict[str, UUID] = {}
         self._result_ttl_enqueued: dict[str, bool] = {}
         self._result_ttl_finished: dict[str, bool] = {}
-        self._scheduled_at_anchor: dict[JobId, datetime] = {}
+        # The write that last restamped scheduled_at, as _ScheduledAnchor: an
+        # exact same-statement stamp is the degenerate bracket, a write with
+        # no readable stamp carries its call's bracket, and a write whose
+        # requested delay the harness knows exactly also carries that delay
+        # so the projection checks the stamp against the delay's window
+        # instead of estimating the write instant.
+        self._scheduled_at_anchor: dict[JobId, _ScheduledAnchor] = {}
         self._stc_anchor: dict[JobId, datetime] = {}
         self._records: dict[str, Any] = {}
 
@@ -472,9 +562,8 @@ class DiffSide:
         # rounded future buckets. setdefault preserves the existing row's
         # anchor when enqueue hits an idempotency or uniqueness dedup arm.
         assert self._t0 is not None
-        self._scheduled_at_anchor.setdefault(
-            jid, row.created_at if scheduled_in is None else self._t0
-        )
+        enqueue_anchor = row.created_at if scheduled_in is None else self._t0
+        self._scheduled_at_anchor.setdefault(jid, _ScheduledAnchor(enqueue_anchor, enqueue_anchor))
         if stc_in is not None:
             self._stc_anchor.setdefault(jid, self._t0)
         # The enqueue's own statement stamps result_expires_at beside
@@ -611,7 +700,7 @@ class DiffSide:
         self._jobs_by_token[token] = JobId(jid)
         self._token_by_id[jid] = token
         assert self._t0 is not None
-        self._scheduled_at_anchor[JobId(jid)] = self._t0
+        self._scheduled_at_anchor[JobId(jid)] = _ScheduledAnchor(self._t0, self._t0)
         if stc_in is not None:
             self._stc_anchor[JobId(jid)] = self._t0
         return JobId(jid)
@@ -645,7 +734,7 @@ class DiffSide:
                 updates["created_at"] = self.ts(-created_ago_s)
             if scheduled_in_s is not None:
                 updates["scheduled_at"] = self.ts(scheduled_in_s)
-                self._scheduled_at_anchor[jid] = self._t0
+                self._scheduled_at_anchor[jid] = _ScheduledAnchor(self._t0, self._t0)
             if stc_in_s is not None:
                 updates["schedule_to_close"] = self.ts(stc_in_s)
                 self._stc_anchor[jid] = self._t0
@@ -675,7 +764,7 @@ class DiffSide:
             )
             if isinstance(mutated_at, datetime):
                 if scheduled_in_s is not None:
-                    self._scheduled_at_anchor[jid] = mutated_at
+                    self._scheduled_at_anchor[jid] = _ScheduledAnchor(mutated_at, mutated_at)
                 if stc_in_s is not None:
                     self._stc_anchor[jid] = mutated_at
 
@@ -752,18 +841,82 @@ class DiffSide:
             return events[-1].occurred_at
         return await self.now()
 
+    async def _reclaim_write_bracket(
+        self, row: JobRow, before: datetime, after: datetime
+    ) -> _ScheduledAnchor:
+        """The reclaim re-pend's own write, as an anchor.
+
+        Primary: the reclaim batch that re-pends a row also records its
+        crashed attempt, and that row's ``duration_ms`` is measured by the
+        re-pend UPDATE's own clock: PG computes it from the statement's
+        RETURNING ``now_ts``, a separate ``clock_timestamp()`` read from the
+        one in the SET ``scheduled_at`` arm (adjacent readings in the same
+        statement), and the mirror from the same frozen ``now``, so
+        ``started_at + duration_ms`` reconstructs the write instant on both
+        engines closely, independent of the call's span and of the trailing
+        event INSERT's stamp. The freshness guard (``finished_at >=
+        before``) rejects a row an earlier write at the same attempt number
+        left behind (the batched INSERT's keep-first guard); the no-claim
+        fence (a NULL ``started_at`` row, the claim-loss reconcile's refund)
+        records no attempt at all.
+
+        Fallback for both shapes: no readable stamp exists, so the anchor
+        carries the call bracket plus the delay the re-pend stamps from the
+        row's own policy columns - computed through the same shared twin
+        both engines compute it from (the SQL fragment's ``_RECLAIM_DELAY_SQL``
+        operand and the mirror both call ``_compute_reclaim_backoff``; the
+        parity pin holds them bit-identical, jitter included, because the
+        fraction is a deterministic hash of the row's own id and attempt),
+        at the default ``max_retry_backoff`` every backend this harness
+        constructs binds. A correct re-pend then lands inside the window
+        however one-sided the runner latency inside the call was. The window
+        tolerance is the call bracket width plus 0.5s, so a delay that
+        disagrees with the row's own policy by more than that tolerance falls
+        out of the window and mismatches the mirror.
+        """
+        for a in await self.backend.get_attempts(row.id):
+            if (
+                a.attempt == row.attempt
+                and a.finished_at is not None
+                and a.duration_ms is not None
+                and a.finished_at >= before
+            ):
+                written_at = a.started_at + timedelta(milliseconds=a.duration_ms)
+                return _ScheduledAnchor(written_at, written_at)
+        expected = _compute_reclaim_backoff(
+            RetryPolicy.model_construct(
+                backoff=row.retry_backoff,
+                base=row.retry_base,
+                cap=row.retry_cap,
+                jitter=row.retry_jitter,
+            ),
+            row.attempt,
+            job_id=row.id,
+        )
+        return _ScheduledAnchor(before, after, expected.total_seconds())
+
     async def sweep_reclaim(self, *, batch_size: int = 100) -> int:
         prior_scheduled: dict[JobId, datetime] = {}
         for jid in set(self._jobs_by_token.values()):
             row = await self.backend.get(jid)
             if row is not None:
                 prior_scheduled[jid] = row.scheduled_at
+        before = await self.now()
         count = await self.backend.reclaim_expired_locks(_GRACE, _GRACE, batch_size=batch_size)
         if count > 0:
+            after = await self.now()
             for jid, prev_scheduled in prior_scheduled.items():
                 row = await self.backend.get(jid)
                 if row is not None and row.scheduled_at != prev_scheduled:
-                    self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+                    # The re-pend's own writer stamp when the reclaim records
+                    # an attempt (see _reclaim_write_bracket), else that
+                    # stamp's place: the call bracket plus the row-policy
+                    # delay the same helper computes, so the projection's
+                    # window check replaces the write-instant estimate the
+                    # one-sided-latency flake broke.
+                    self._scheduled_at_anchor[jid] = await self._reclaim_write_bracket(
+                        row, before, after
+                    )
         return count
 
     async def sweep_deadline(self, *, batch_size: int = 100) -> int:
@@ -856,7 +1009,8 @@ class DiffSide:
             claim_epoch=await self._claim_epoch_of(token),
         )
         if row.status in ("scheduled", "pending"):
-            self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+            evt_stamp = await self._latest_event_stamp(jid)
+            self._scheduled_at_anchor[jid] = _ScheduledAnchor(evt_stamp, evt_stamp)
         return row
 
     async def mark_cancelled(self, token: str, worker_token: str) -> bool:
@@ -893,8 +1047,16 @@ class DiffSide:
             claim_epoch=claim_epoch,
         )
         if outcome_result == "scheduled":
+            # The write's own requested delay, floored exactly as both
+            # engines floor it (the mirror's max(), the SQL's greatest()):
+            # a correct stamp is write_clock + floored delay, and the write
+            # instant sits inside the call bracket by construction, so the
+            # anchor carries the delay for the projection's window check -
+            # no write-instant estimate left to drift under one-sided
+            # runner latency inside the call.
             after = await self.now()
-            self._scheduled_at_anchor[jid] = before + (after - before) / 2
+            expected_s = max(delay_s, MIN_DEFERRAL_INTERVAL.total_seconds())
+            self._scheduled_at_anchor[jid] = _ScheduledAnchor(before, after, expected_s)
         return outcome_result
 
     async def mark_retry_after(
@@ -920,17 +1082,34 @@ class DiffSide:
         )
         if outcome_result == "scheduled":
             if consume_budget:
-                self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+                evt_stamp = await self._latest_event_stamp(jid)
+                self._scheduled_at_anchor[jid] = _ScheduledAnchor(evt_stamp, evt_stamp)
             else:
+                # mark_snoozed's doctrine: the non-consuming arm writes no
+                # event and no attempt row, so the anchor carries the call
+                # bracket plus the floored requested delay for the
+                # projection's window check.
                 after = await self.now()
-                self._scheduled_at_anchor[jid] = before + (after - before) / 2
+                expected_s = max(delay_s, MIN_DEFERRAL_INTERVAL.total_seconds())
+                self._scheduled_at_anchor[jid] = _ScheduledAnchor(before, after, expected_s)
         return outcome_result
 
     async def retry_job(self, token: str) -> bool:
         jid = self._jobs_by_token[token]
+        before = await self.now()
         ok = await self.backend.retry_job(jid)
         if ok:
-            self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+            # retry_job stamps scheduled_at at the write's own instant and
+            # writes no event and no attempt row, so no same-statement
+            # stamp exists to anchor to. Keep the call's own bracket (no
+            # expected delay: the stamp is the write itself, delay 0): the
+            # write instant sits inside it by construction (pool checkout
+            # before the UPDATE, commit and wake notify after it), and
+            # _bucket's span rule reads a write inside its own span as
+            # 'now' on both engines - runner latency on either side of the
+            # UPDATE is not a backend behavioral difference.
+            after = await self.now()
+            self._scheduled_at_anchor[jid] = _ScheduledAnchor(before, after)
         return ok
 
     # ── Batch operations ───────────────────────────────────────────────
@@ -1032,9 +1211,9 @@ class DiffSide:
             if (
                 event.kind == "state_change"
                 and event.detail.get("reason") == "interrupted"
-                and (scheduled_anchor is None or event.occurred_at > scheduled_anchor)
+                and (scheduled_anchor is None or event.occurred_at > scheduled_anchor.end)
             ):
-                scheduled_anchor = event.occurred_at
+                scheduled_anchor = _ScheduledAnchor(event.occurred_at, event.occurred_at)
         stc_anchor = self._stc_anchor.get(jid)
         return {
             "present": True,
@@ -1059,7 +1238,7 @@ class DiffSide:
             "heartbeat_timeout": _seconds(row.heartbeat_timeout),
             "created_at": _bucket(row.created_at, now, span_start),
             "scheduled_at": (
-                _bucket(row.scheduled_at, scheduled_anchor)
+                _anchored_bucket(row.scheduled_at, scheduled_anchor)
                 if scheduled_anchor is not None
                 else _bucket(row.scheduled_at, now, span_start)
             ),
@@ -1257,13 +1436,13 @@ class DiffSide:
 # ── Side builders ──────────────────────────────────────────────────────
 
 
-def _memory_side(actors: Sequence[str]) -> DiffSide:
-    clock = FakeClock(_MEM_START)
-    backend = InMemoryBackend(
-        clock=clock,
-        cancellation_grace_period=_GRACE,
-        cleanup_grace_period=_GRACE,
-    )
+def _memory_side(actors: Sequence[str], *, backend: InMemoryBackend | None = None) -> DiffSide:
+    if backend is None:
+        backend = InMemoryBackend(
+            clock=FakeClock(_MEM_START),
+            cancellation_grace_period=_GRACE,
+            cleanup_grace_period=_GRACE,
+        )
     backend.register_actor_configs(
         ActorConfig(actor=actor, max_concurrent=None, max_pending=None, queue="default")
         for actor in actors
@@ -1275,6 +1454,22 @@ def _memory_side(actors: Sequence[str]) -> DiffSide:
     # so the assignment is exactly what calibrate() would await to do.
     side._t0 = _MEM_START  # pyright: ignore[reportPrivateUsage]  # Why: harness-owned anchor seeding; the established same-module pattern.
     return side
+
+
+async def _memory_write_latency_observables(
+    scenario: Scenario, delayed_backend: InMemoryBackend
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compare an undelayed mirror with one delayed around a backend write."""
+    baseline = _memory_side((_DEFAULT_ACTOR,))
+    delayed = _memory_side((_DEFAULT_ACTOR,), backend=delayed_backend)
+    await scenario(baseline)
+    ref_baseline = await baseline.now()
+    await scenario(delayed)
+    ref_delayed = await delayed.now()
+    return (
+        await baseline.snapshot(ref=ref_baseline),
+        await delayed.snapshot(ref=ref_delayed),
+    )
 
 
 async def _pg_side(pg_dsn: str, *, schema: str, actors: Sequence[str]) -> DiffSide:
@@ -1389,13 +1584,20 @@ async def run_differential(
         await _close_pg_side(pg)
 
 
-def assert_mirror(contract: str, mem: dict[str, Any], pg: dict[str, Any]) -> None:
-    """Assert the mirror produced PG's observables; PG is the contract source."""
+def assert_mirror(
+    contract: str,
+    mem: dict[str, Any],
+    pg: dict[str, Any],
+    *,
+    mem_label: str = "InMemoryBackend (mirror)",
+    pg_label: str = "PostgresBackend (contract source)",
+) -> None:
+    """Assert the two snapshots match, labeling each side in the failure text."""
     assert mem == pg, (
-        "MIRROR DIVERGENCE - the InMemoryBackend must reproduce PostgresBackend's "
+        "MIRROR DIVERGENCE - the two backends must produce identical "
         f"observables for identical inputs.\nContract: {contract}\n"
-        f"PostgresBackend (contract source): {pg}\n"
-        f"InMemoryBackend (mirror):          {mem}"
+        f"{pg_label}: {pg}\n"
+        f"{mem_label}: {mem}"
     )
 
 
@@ -1617,4 +1819,307 @@ def test_bucket_ms_absorbs_in_span_runner_latency_and_preserves_planted_duration
             span_ms=200,
         )
         == 5
+    )
+
+
+def test_anchored_bucket_rejects_stamp_outside_expected_delay_window() -> None:
+    """A stamp past either edge of the expected-delay window falls back to the measured bucket."""
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    anchor = _ScheduledAnchor(start, start, expected_delay_s=5.0)
+
+    assert _anchored_bucket(start + timedelta(seconds=6.1), anchor) == 6
+    assert _anchored_bucket(start + timedelta(seconds=3.9), anchor) == 4
+
+
+class _DelayedReclaimEventBackend(InMemoryBackend):
+    """InMemoryBackend whose reclaim event lands after a wall gap from the UPDATE.
+
+    Mirrors PostgresBackend.reclaim_expired_locks executing the reclaim UPDATE
+    and the job_events INSERT in separate statements: under runner load the
+    clock advances between them, so occurred_at trails the UPDATE instant that
+    stamped scheduled_at.
+    """
+
+    def __init__(
+        self,
+        *,
+        pre_update_lag: timedelta = timedelta(0),
+        event_lag: timedelta,
+        clock: FakeClock,
+        cancellation_grace_period: timedelta,
+        cleanup_grace_period: timedelta,
+    ) -> None:
+        super().__init__(
+            clock=clock,
+            cancellation_grace_period=cancellation_grace_period,
+            cleanup_grace_period=cleanup_grace_period,
+        )
+        self._pre_update_lag = pre_update_lag
+        self._event_lag = event_lag
+
+    async def reclaim_expired_locks(
+        self,
+        cancel_grace: timedelta,
+        cleanup_grace: timedelta,
+        *,
+        batch_size: int = 100,
+    ) -> int:
+        assert isinstance(self._clock, FakeClock)
+        if self._pre_update_lag:
+            self._clock.advance(self._pre_update_lag)
+        before_count = len(self._events)
+        count = await super().reclaim_expired_locks(
+            cancel_grace, cleanup_grace, batch_size=batch_size
+        )
+        if count > 0 and self._event_lag:
+            self._clock.advance(self._event_lag)
+            event_ts = self._clock.now()
+            for idx in range(before_count, len(self._events)):
+                self._events[idx] = replace(self._events[idx], occurred_at=event_ts)
+        return count
+
+
+@pytest.mark.parametrize(
+    ("pre_update_lag_s", "event_lag_s", "unclaimed_row"),
+    [
+        (0.0, 0.75, False),
+        (0.6, 0.6, False),
+        (0.0, 1.25, False),
+        (0.0, 1.25, True),
+    ],
+    ids=[
+        "post_update_event_gap",
+        "symmetric_pre_and_post_update_gap",
+        "extended_post_update_event_gap",
+        "unclaimed_row_post_update_event_gap",
+    ],
+)
+async def test_sweep_reclaim_anchors_scheduled_at_across_event_write_gap(
+    pre_update_lag_s: float,
+    event_lag_s: float,
+    unclaimed_row: bool,
+) -> None:
+    """Reclaim projection keeps the 5s backoff bucket when the event INSERT lags the UPDATE."""
+
+    async def _reclaim_retry_scenario(side: DiffSide) -> None:
+        enqueued = await side.enqueue("retry", scheduled_in=-30.0, max_attempts=3, retry_jitter=0.0)
+        await side.dispatch("wholder", ["default"], limit=1)
+        if unclaimed_row:
+            # The claim-loss reconcile refunds the attempt and clears
+            # started_at; the later reclaim re-pends without writing an attempt.
+            memory = side.backend
+            assert isinstance(memory, InMemoryBackend)
+            row = memory._jobs[enqueued.id]  # pyright: ignore[reportPrivateUsage]  # Why: seed the documented claim-refund shape at the twin's storage boundary.
+            memory._jobs[enqueued.id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same storage-boundary seeding.
+                row, started_at=None, attempt=max(row.attempt - 1, 0)
+            )
+        await side.mutate("retry", lock_expired_ago_s=10.0)
+        side.record("reclaimed", await side.sweep_reclaim())
+
+    delayed_backend = _DelayedReclaimEventBackend(
+        pre_update_lag=timedelta(seconds=pre_update_lag_s),
+        event_lag=timedelta(seconds=event_lag_s),
+        clock=FakeClock(_MEM_START),
+        cancellation_grace_period=_GRACE,
+        cleanup_grace_period=_GRACE,
+    )
+    baseline_obs, delayed_obs = await _memory_write_latency_observables(
+        _reclaim_retry_scenario, delayed_backend
+    )
+
+    assert delayed_obs["jobs"]["retry"]["scheduled_at"] == 5
+    assert_mirror(
+        "reclaim scheduled_at projection must remain 5s even when a wall gap separates "
+        "the reclaim UPDATE from the subsequent job_events INSERT",
+        baseline_obs,
+        delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
+    )
+
+
+class _DelayedRetryWriteBackend(InMemoryBackend):
+    """InMemoryBackend whose retry_job write lands after a wall gap from the job's last event.
+
+    Mirrors PostgresBackend.retry_job: the write stamps scheduled_at and
+    writes no job_events row, so under runner load the clock advances
+    between the job's last event stamp and the retry UPDATE - the gap the
+    frozen mirror never shows.
+    """
+
+    def __init__(
+        self,
+        *,
+        pre_write_lag: timedelta = timedelta(0),
+        post_write_lag: timedelta = timedelta(0),
+        clock: FakeClock,
+        cancellation_grace_period: timedelta,
+        cleanup_grace_period: timedelta,
+    ) -> None:
+        super().__init__(
+            clock=clock,
+            cancellation_grace_period=cancellation_grace_period,
+            cleanup_grace_period=cleanup_grace_period,
+        )
+        self._pre_write_lag = pre_write_lag
+        self._post_write_lag = post_write_lag
+
+    async def retry_job(self, job_id: JobId) -> bool:
+        assert isinstance(self._clock, FakeClock)
+        if self._pre_write_lag:
+            self._clock.advance(self._pre_write_lag)
+        ok = await super().retry_job(job_id)
+        if ok and self._post_write_lag:
+            self._clock.advance(self._post_write_lag)
+        return ok
+
+
+@pytest.mark.parametrize(
+    ("pre_write_lag_s", "post_write_lag_s"),
+    [
+        (0.75, 0.0),
+        (0.6, 0.6),
+        (1.25, 0.0),
+        (0.0, 1.25),
+    ],
+    ids=[
+        "last_event_to_write_gap",
+        "symmetric_pre_and_post_write_gap",
+        "extended_pre_write_gap",
+        "extended_post_write_gap",
+    ],
+)
+async def test_retry_job_anchors_scheduled_at_across_stale_event_gap(
+    pre_write_lag_s: float,
+    post_write_lag_s: float,
+) -> None:
+    """retry_job's projection keeps the 'now' bucket when the write lags the job's last event."""
+
+    async def _retry_now_scenario(side: DiffSide) -> None:
+        await side.enqueue("failed", scheduled_in=-1.0, max_attempts=1)
+        await side.dispatch("wholder", ["default"], limit=1)
+        await side.mark_failed_or_retry("failed", "wholder", retry_delay_s=None)
+        side.record("retried", await side.retry_job("failed"))
+
+    delayed_backend = _DelayedRetryWriteBackend(
+        pre_write_lag=timedelta(seconds=pre_write_lag_s),
+        post_write_lag=timedelta(seconds=post_write_lag_s),
+        clock=FakeClock(_MEM_START),
+        cancellation_grace_period=_GRACE,
+        cleanup_grace_period=_GRACE,
+    )
+    baseline_obs, delayed_obs = await _memory_write_latency_observables(
+        _retry_now_scenario, delayed_backend
+    )
+
+    assert delayed_obs["jobs"]["failed"]["scheduled_at"] == "now"
+    assert_mirror(
+        "retry_job scheduled_at projection must stay 'now' even when a wall gap "
+        "separates the retry UPDATE from the job's last event stamp",
+        baseline_obs,
+        delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
+    )
+
+
+class _DelayedDeferralWriteBackend(_DelayedRetryWriteBackend):
+    """InMemoryBackend with runner latency around non-consuming deferral writes."""
+
+    async def mark_snoozed(
+        self,
+        job_id: JobId,
+        worker_id: UUID,
+        delay: timedelta,
+        *,
+        metadata_update: dict[str, object] | None = None,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        outcome: SnoozeOutcome = "snoozed",
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+        denial_reason: DenialReason = "capacity",
+    ) -> Literal["scheduled", "failed", "noop"]:
+        assert isinstance(self._clock, FakeClock)
+        if self._pre_write_lag:
+            self._clock.advance(self._pre_write_lag)
+        result = await super().mark_snoozed(
+            job_id,
+            worker_id,
+            delay,
+            metadata_update=metadata_update,
+            progress_seq=progress_seq,
+            progress_state=progress_state,
+            outcome=outcome,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            denial_reason=denial_reason,
+        )
+        if result == "scheduled" and self._post_write_lag:
+            self._clock.advance(self._post_write_lag)
+        return result
+
+    async def mark_retry_after(
+        self,
+        job_id: JobId,
+        worker_id: UUID,
+        delay: timedelta,
+        *,
+        consume_budget: bool = True,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+    ) -> Literal["scheduled", "failed:DeadlineExceeded", "failed:MaxAttemptsExceeded", "noop"]:
+        assert isinstance(self._clock, FakeClock)
+        if self._pre_write_lag:
+            self._clock.advance(self._pre_write_lag)
+        result = await super().mark_retry_after(
+            job_id,
+            worker_id,
+            delay,
+            consume_budget=consume_budget,
+            progress_seq=progress_seq,
+            progress_state=progress_state,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+        if result == "scheduled" and self._post_write_lag:
+            self._clock.advance(self._post_write_lag)
+        return result
+
+
+@pytest.mark.parametrize("deferral", ["snooze", "retry_after"])
+async def test_non_consuming_deferral_anchors_scheduled_at_across_post_write_gap(
+    deferral: str,
+) -> None:
+    """A non-consuming deferral keeps its 10s bucket when its call returns after the write."""
+
+    async def _deferral_scenario(side: DiffSide) -> None:
+        await side.enqueue("deferred", scheduled_in=-1.0, max_attempts=3)
+        await side.dispatch("wholder", ["default"], limit=1)
+        if deferral == "snooze":
+            result = await side.mark_snoozed("deferred", "wholder", 10.0)
+        else:
+            result = await side.mark_retry_after("deferred", "wholder", 10.0, consume_budget=False)
+        side.record("deferred", result)
+
+    delayed_backend = _DelayedDeferralWriteBackend(
+        post_write_lag=timedelta(seconds=1.25),
+        clock=FakeClock(_MEM_START),
+        cancellation_grace_period=_GRACE,
+        cleanup_grace_period=_GRACE,
+    )
+    baseline_obs, delayed_obs = await _memory_write_latency_observables(
+        _deferral_scenario, delayed_backend
+    )
+
+    assert delayed_obs["jobs"]["deferred"]["scheduled_at"] == 10
+    assert_mirror(
+        "non-consuming deferral projection must keep its delay when the call returns "
+        "after the scheduled_at write",
+        baseline_obs,
+        delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
     )
