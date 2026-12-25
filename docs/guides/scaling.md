@@ -230,6 +230,13 @@ Do not add workers to escape a stalled sweep. Extra workers consume
 Per-actor `retention_days` metadata can shorten the hot-table dwell for
 high-volume actors.
 
+Hot-table dwell is a storage tradeoff. Deeper terminal history costs heap,
+VACUUM, index, and scan budget without changing claim semantics, and
+shortening it couples to `idempotency_key` lifetime and `job_events`
+retention. For the full cost inventory, the couplings, and a copyable lower
+hot-table footprint preset, see
+[Storage planning and hot-table retention](configuration.md#storage-planning-and-hot-table-retention).
+
 ## One big worker or several small ones?
 
 Horizontal scale has fixed costs. A single larger worker pays each one once.

@@ -190,6 +190,82 @@ Prune retention uses the opposite polarity from deletion sweeps: `0` archives
 immediately at the next sweep. See [Maintenance sweeps](maintenance-sweeps.md)
 and [Scaling](scaling.md).
 
+### Storage planning and hot-table retention
+
+The 1.0 defaults are a deliberate triage balance: succeeded and cancelled rows
+stay hot for 30 days, failed and abandoned rows for 90 days (the abandoned
+knob also governs crashed), and archived rows for 365 days. The daily prune
+sweep does not delete terminal jobs: it moves `jobs` and `job_attempts` rows
+into `jobs_archive` and `job_attempts_archive`, preserving job and attempt
+history, and a separate archive-expiry sweep hard-deletes them once
+`TASKQ_ARCHIVE_RETENTION_PERIOD` elapses. Event history is not archived: an
+archived job keeps its job and attempt rows but not its event log (see
+[Admin UI](admin-ui.md#jobs)).
+
+The primary dispatch and wake claim indexes are partial on the active
+statuses (`pending`, `scheduled`, `running`), so how deep terminal history
+stacks in `jobs` changes neither claim semantics nor the claim working set.
+What terminal depth does cost:
+
+- **Heap and VACUUM footprint.** Every day of retention keeps roughly a day's
+  terminal throughput in the hot tables, so 30 days at 100k jobs per day is
+  about 3M rows. The storage tuning (`fillfactor = 80`, bounded autovacuum
+  thresholds) keeps vacuum steady under churn, but retained history still
+  consumes heap space and adds to the table VACUUM must maintain.
+- **All-row metadata and tag indexes.** `jobs_metadata_gin_idx` and
+  `jobs_tags_gin_idx` index every row including terminal ones, so metadata and
+  tag filtering grows with history depth, not with active work.
+- **Filter and count scans.** `list_jobs` and the Admin `/jobs` page filter
+  and count over `jobs` under their read deadlines. Sparse filters and
+  substring search scan through more terminal rows as history deepens; the
+  deadlines and the 1,000-row count cap bound the response, not the scan.
+- **DDL lock windows.** Transactional index builds on `jobs` hold locks that
+  scale with table size, so migrations over a deeper hot table block longer.
+
+Three couplings matter when you shorten hot retention:
+
+- **`idempotency_key` deduplication lasts only while the row is hot.** The
+  uniqueness index is a partial index over `jobs`, so a key stops colliding
+  once the prune sweep moves its row to the archive. Hot dwell is the dedup
+  window (see [Idempotency keys](jobs-clients.md#idempotency_key)).
+- **Pruning cascades into `job_events`.** `job_events.job_id` references
+  `jobs(id) ON DELETE CASCADE` and there is no event archive. Pruning a
+  terminal job deletes its events and advances the `job_events_prune_state`
+  watermark. That makes `TASKQ_EVENT_RETENTION_PERIOD` (7 days by default) an
+  upper bound only while no hot dwell is shorter than it: a hot dwell set
+  below the event window deletes that job's narration at prune time, and a
+  `watch_reclaims` or `watch_events` cursor lagging behind the watermark fails
+  with `EventRetentionGapError` earlier than the event window advertises (see
+  [Lifecycle events](lifecycle-events.md)).
+- **Per-actor `retention_days` overrides.** The `retention_days` entry in
+  `actor_config.metadata` shortens hot dwell for one actor below the global
+  knobs, with `0` archiving its terminal jobs at the next sweep. That actor's
+  events cascade then too, regardless of the global event window.
+
+### A lower hot-table footprint preset
+
+For high-throughput fleets that triage in the fast surfaces and rarely audit
+successes older than a day, export these settings into the worker environment:
+
+```bash
+export TASKQ_PRUNE_RETENTION_SUCCEEDED=24h
+export TASKQ_PRUNE_RETENTION_CANCELLED=24h
+export TASKQ_PRUNE_RETENTION_FAILED=7d
+export TASKQ_PRUNE_RETENTION_ABANDONED=7d
+export TASKQ_EVENT_RETENTION_PERIOD=24h
+export TASKQ_ARCHIVE_RETENTION_PERIOD=365d
+```
+
+This lowers the hot-table footprint only. `TASKQ_ARCHIVE_RETENTION_PERIOD`
+stays at 365 days, so `jobs_archive` and `job_attempts_archive` can remain the
+dominant total-storage cost. The preset sets
+`TASKQ_EVENT_RETENTION_PERIOD=24h` to match the shortest hot dwell, so the
+prune cascade does not silently outrun advertised event retention. Keep
+`watch_reclaims` and `watch_events` cursors inside that 24-hour window: a
+cursor that falls behind loses the events pruned past it and fails with
+`EventRetentionGapError`. Per-actor `retention_days` overrides can still
+cascade one actor's events earlier than either window.
+
 ## Cron and schedules
 
 | Variable | Default | Purpose |
