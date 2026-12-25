@@ -315,9 +315,9 @@ class JobHandle[R: BaseModel | None]:
         Raises:
             RuntimeError: this handle was constructed without a
                 :class:`JobsClient`.
-            KeyError: the job does not exist (never enqueued, or pruned
-                past retention); the delegate's contract, a typo'd id and
-                a pruned job are indistinguishable here.
+            KeyError: the job exists in neither ``jobs`` nor
+                ``jobs_archive``. A typo'd id and an archive-expired id
+                are indistinguishable here.
         """
         if self._client is None:
             raise RuntimeError(

@@ -635,6 +635,51 @@ status = await wait_for_batch(
 )
 ```
 
+## `get_batch()`
+
+```python no-exec - fragment, names bound by an earlier fence
+async def get_batch(
+    self,
+    batch_id: UUID,
+) -> BatchRow | None: ...
+```
+
+Fetches one batch's `batches` row by id, or `None` when no current row exists.
+Whether a row exists at all depends on how the batch was enqueued:
+
+- **Managed batches write a row.** Passing `failure_policy` or `finalizer` to
+  `enqueue_batch()` or `enqueue_batch_streaming()` inserts a `batches` row in
+  the same atomic unit as the members.
+- **Plain batches do not create one.** `enqueue_batch()` or
+  `enqueue_batch_streaming()` without either, and every `enqueue_batch_fast()`
+  call, stamp only `metadata.batch_id` on each job. The members are there; no
+  batch row is created.
+- **Pruning deletes completed rows.** `prune_old_batches` hard-deletes a
+  completed batch's row once it is past the prune cutoff and no member jobs
+  remain in the `jobs` table, so a managed batch that finished a while ago
+  reads as missing too.
+
+One qualification: a plain call that passes an explicit `batch_id` matching an
+existing active managed batch appends to that row, so `get_batch()` returns the
+pre-existing managed row; the same call against a terminal row raises
+`BatchIdExistsError`. Plain calls do not create a row for a generated id.
+
+`None` therefore means "no current `batches` row", not "this batch never
+existed": a plain batch with a generated id, a pruned managed batch, and a
+typo'd id all read the same, and nothing in storage keeps a tombstone that
+could tell them apart.
+
+For live progress prefer the member-facing reads, which work for plain batches
+too:
+
+- `BatchHandle.status()`: one snapshot of completion counts, grouped from the
+  `metadata.batch_id` stamp on the jobs.
+- `wait_for_batch()`: block or snooze until every child is terminal.
+
+For managed batches, `list_batches()` pages the `batches` rows that still
+exist, with live counts. Plain batches never appear in it. `BatchSummary` is
+the read-friendly projection of the same row `get_batch()` returns.
+
 ## `list_batches()`
 
 ```python no-exec - fragment, names bound by an earlier fence

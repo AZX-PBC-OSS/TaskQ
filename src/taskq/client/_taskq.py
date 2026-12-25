@@ -2781,10 +2781,12 @@ class TaskQ:
         )
 
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
-        """Fetch a single batch row by ID.
+        """Fetch the current batch row by ID.
 
-        Delegates to :meth:`JobsClient.get_batch`. Returns ``None`` when
-        the batch does not exist.
+        Delegates to :meth:`JobsClient.get_batch`: a primary-key read of
+        the ``batches`` table, ``None`` when no current row exists.
+        Plain batches never write a row and pruning deletes completed
+        rows, so ``None`` does not prove the batch never existed.
         """
         return await self._require_open().get_batch(batch_id)
 
@@ -2834,9 +2836,11 @@ class TaskQ:
     async def get_row(self, job_id: JobId) -> JobRow | None:
         """Look up a job by id and return the raw ``JobRow``, no handle.
 
-        Delegates to :meth:`JobsClient.get_row`: one backend read,
-        ``None`` when the job does not exist, mirroring :meth:`get`'s
-        contract without the handle machinery.
+        Delegates to :meth:`JobsClient.get_row`: one backend read (hot
+        ``jobs`` table first, the ``jobs_archive`` fallback with
+        ``archived=True`` on an archive hit), ``None`` when the row is
+        in neither retained tier, mirroring :meth:`get`'s contract
+        without the handle machinery.
         """
         return await self._require_open().get_row(job_id)
 
@@ -2919,10 +2923,10 @@ class TaskQ:
         needed (the job was already terminal, or had a cancel request
         recorded).
 
-        Raises :class:`KeyError` carrying *job_id* when the job does not
-        exist (never enqueued, or pruned past retention) — the stdlib
-        "asked for an entry by id; it isn't there" idiom, matching
-        :meth:`stream` and :meth:`JobHandle.wait`.
+        Raises :class:`KeyError` carrying *job_id* when the job exists
+        in neither ``jobs`` nor ``jobs_archive``. A typo'd id and an
+        archive-expired id are indistinguishable. An archived terminal
+        row returns ``cancellation_initiated=False``.
         """
         return await self._require_open().cancel(job_id, reason)
 
@@ -3555,10 +3559,9 @@ class TaskQ:
             ``async with`` block, or if the client closes before the Redis
             subscription opens (subclass of :class:`RuntimeError`).
         KeyError
-            The job does not exist — at the opening read, or on any later
-            poll whose row has been pruned in the meantime (the stream
-            cannot fabricate the promised terminal event, so it raises
-            rather than ending quietly).
+            The job exists in neither ``jobs`` nor ``jobs_archive`` at
+            the opening read or a later poll. A terminal row pruned to
+            ``jobs_archive`` still yields the promised terminal event.
         StreamUnavailable
             The Postgres poll could not re-read the row for 30 s straight.
         """

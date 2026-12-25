@@ -161,7 +161,11 @@ class TaskQClient(Protocol):
         ...
 
     async def get_row(self, job_id: JobId) -> JobRow | None:
-        """Fetch a job's raw row, ``None`` when it does not exist."""
+        """Fetch a job's raw row, ``None`` when it is in neither retained tier.
+
+        Reads hot ``jobs`` first, then ``jobs_archive``; an archive hit
+        is stamped ``archived=True``.
+        """
         ...
 
     async def get[R: BaseModel | None](
@@ -170,7 +174,11 @@ class TaskQClient(Protocol):
         *,
         result_adapter: TypeAdapter[R] | None = None,
     ) -> JobHandle[R] | None:
-        """Fetch a job as a typed result handle, ``None`` when it does not exist."""
+        """Fetch a job as a typed result handle, ``None`` when it is in neither retained tier.
+
+        Reads hot ``jobs`` first, then ``jobs_archive``; an archive hit
+        is stamped ``archived=True``.
+        """
         ...
 
     async def list(self, filter: JobFilter) -> JobPage:
@@ -201,7 +209,12 @@ class TaskQClient(Protocol):
         ...
 
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
-        """Fetch a batch row, ``None`` when it does not exist."""
+        """Fetch the current batch row, ``None`` when no current row exists.
+
+        Plain batches (no ``failure_policy`` or ``finalizer``) never
+        write a row and pruning deletes completed rows, so ``None``
+        does not prove the batch never existed.
+        """
         ...
 
     async def list_batches(self, filter: BatchFilter) -> builtins.list[BatchSummary]:

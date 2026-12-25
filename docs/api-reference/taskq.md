@@ -39,14 +39,15 @@ recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
 
 ## Error contracts at a glance
 
-The client answers "is this job there?" in four different ways. Mixing them up
-is the most common integration bug.
+The client answers "is this target there?" in four different ways. Mixing them
+up is the most common integration bug.
 
 | Operation | Missing or nonexistent target |
 |---|---|
-| `TaskQ.get` / `get_row` | Returns `None`. The read checks the jobs table first, then the archive. |
-| `TaskQ.cancel` / `JobHandle.cancel` | Raises `KeyError` carrying the job id. A typo'd id and a pruned job are indistinguishable. |
-| `TaskQ.stream` | Raises `KeyError` at the opening read, and also if the row is pruned mid-stream: it cannot fabricate the promised terminal event. |
+| `TaskQ.get` / `get_row` | Returns `None`. The read checks the jobs table first, then the archive; an archive hit is stamped `archived=True`. `None` means the row is in neither retained tier, including after archive expiry. |
+| `TaskQ.get_batch` / `JobsClient.get_batch` | Returns `None` when no current `batches` row exists. Plain batches (enqueued without `failure_policy` or `finalizer`, `enqueue_batch_fast()` included) never write a row, and `prune_old_batches` deletes completed rows past the prune cutoff once no member jobs remain in the `jobs` table, so `None` does not prove the batch never existed. |
+| `TaskQ.cancel` / `JobHandle.cancel` | Raises `KeyError` carrying the job id when the row is in neither retained tier. A typo'd id and an archive-expired id are indistinguishable; an archived terminal row returns `CancelResult` with `cancellation_initiated=False`. |
+| `TaskQ.stream` | Raises `KeyError` when the row is in neither retained tier, at the opening read or a later poll. A terminal row pruned to `jobs_archive` still yields the promised terminal event. |
 | `TaskQ.retry_job` | Returns `False` for a nonexistent id, a non-terminal status, the attempt-ceiling conflict, and a source whose dead-letter episode is `redriven` (the clone is the re-run). All four are the same `False` by design. A workflow graph node or `__flow__` root raises `WorkflowRetryRequiredError` instead. `retry_workflow_node` re-arms only a `failed` node in a non-cancelled run; other terminal node states, cancelled runs, and roots need a new run. |
 | `wait_for_batch` with a foreign or typo'd batch id | Raises `EmptyBatchError` ("is empty or unknown to this client"). Pass `on_empty="ok"` when an empty batch is legitimate. |
 

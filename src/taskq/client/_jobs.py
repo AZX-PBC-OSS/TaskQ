@@ -1676,10 +1676,25 @@ class JobsClient:
         )
 
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
-        """Fetch a single batch row by ID.
+        """Fetch the current batch row by ID.
 
-        Delegates to :meth:`Backend.get_batch`. Returns ``None`` when the
-        batch does not exist.
+        Delegates to :meth:`Backend.get_batch`, a primary-key read of the
+        ``batches`` table. Returns ``None`` when no current ``batches``
+        row exists, which does not prove the batch never existed:
+
+        * A plain batch, enqueued without ``failure_policy`` or
+          ``finalizer`` (including every ``enqueue_batch_fast`` call),
+          never writes a ``batches`` row, only ``metadata.batch_id`` on
+          each job.
+        * A managed batch whose row :meth:`Backend.prune_old_batches`
+          deleted after completion returns ``None`` too.
+        * An id no batch ever used also returns ``None``.
+
+        The read cannot distinguish those cases. For live progress
+        prefer the member-facing :meth:`~taskq.batch.BatchHandle.status`
+        or :func:`~taskq.batch.wait_for_batch`, which also work for plain
+        batches. Use :meth:`list_batches` to page managed batches that
+        still have a ``batches`` row.
         """
         return await self._backend.get_batch(batch_id)
 
@@ -1887,7 +1902,7 @@ class JobsClient:
         result adapter. For callers that never need a
         :class:`JobHandle`, this is the direct form; for the fresh-read
         case that does want a handle, prefer ``get`` plus the handle's
-        ``row`` property (still a single round trip).
+        ``row`` property (no additional backend call).
         """
         with self._translate_schema_errors():
             return await self._backend.get(job_id)
@@ -2134,12 +2149,13 @@ class JobsClient:
     ) -> CancelResult:
         """Request cancellation of a job and return a :class:`CancelResult`.
 
-        Reads the row first via :meth:`Backend.get`. If the job does not
-        exist, raises :class:`KeyError` (carrying *job_id*), matching
-        Python's stdlib idiom for "asked for an entry by id; it isn't
-        there" — note this means a typo'd id and a pruned job are both
-        :class:`KeyError`, never a "not found" result; check existence
-        with :meth:`get` first when the distinction matters.
+        Reads the row first via :meth:`Backend.get`, with the hot
+        ``jobs`` then ``jobs_archive`` fallback. If the job exists in
+        neither retained tier, raises :class:`KeyError` (carrying
+        *job_id*), matching Python's stdlib idiom for "asked for an
+        entry by id; it isn't there". A typo'd id and an archive-expired
+        id are indistinguishable. An archived terminal row still returns
+        a :class:`CancelResult` with ``cancellation_initiated=False``.
 
         Then calls :meth:`Backend.write_cancel_request` and reads the
         row again to capture the new status. The ``previous_status``
