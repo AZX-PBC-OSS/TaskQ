@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq import actor
-from taskq.batch import EnqueueItem
+from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._args import build_enqueue_args
 from taskq.client._jobs import JobsClient
@@ -93,6 +93,23 @@ class TestStreamingBasic:
 
         assert handle.size == 10
         assert len(handle.job_handles) == 10
+
+    async def test_materialized_list_over_the_sized_cap(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        batch_id = UUID("12345678-1234-5678-1234-567812345678")
+        items = [_make_item(i) for i in range(1200)]
+
+        handle = await client.enqueue_batch_streaming(items, batch_id=batch_id)
+
+        assert isinstance(handle, BatchHandle)
+        assert handle.batch_id == batch_id
+        assert handle.size == 1200
+        assert len(handle.job_handles) == 1200
+        assert handle.item_handles[0].row.payload["value"] == 0
+        assert handle.item_handles[-1].row.payload["value"] == 1199
+        assert handle.item_handles[0].row.metadata.get("batch_id") == str(batch_id)
+        assert handle.item_handles[-1].row.metadata.get("batch_id") == str(batch_id)
 
     async def test_all_jobs_share_one_batch_id(self) -> None:
         backend = _make_backend()
@@ -332,6 +349,47 @@ async def test_no_conn_chunk_failure_commits_prefix_on_pg(
     # durably committed in their own transactions.
     assert await count_jobs(clean_pg_conn, schema, _partition_healthy.name) == 3
     assert await count_jobs(clean_pg_conn, schema, _partition_capped.name) == 1
+
+
+@pytest.mark.integration
+async def test_bare_conn_chunk_failure_commits_prefix_on_pg(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The same pin for a bare caller connection: each chunk commits in its
+    own transaction, so the committed prefix and the refusing chunk's
+    within-cap actor survive the refusal and the supplied connection is left
+    outside a transaction."""
+    from taskq.client._jobs import JobsClient as _JobsClient
+
+    from .test_rt_cron_harness import count_jobs, cron_settings, pool_backend
+
+    schema = module_pg_schema.schema_name
+    backend = pool_backend(cron_settings(schema), module_pg_pool)
+    client = _JobsClient(backend)
+    # Fill the capped actor's single slot.
+    await backend.enqueue(build_enqueue_args(_partition_capped, _Payload(value=99), max_pending=1))
+
+    def _stream() -> Iterable[EnqueueItem[None]]:
+        yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=0))
+        yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=1))
+        yield EnqueueItem(actor_ref=_partition_capped, payload=_Payload(value=2))
+        yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=3))
+        yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=4))
+
+    with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+        await client.enqueue_batch_streaming(_stream(), chunk_size=2, connection=clean_pg_conn)
+
+    err = exc_info.value
+    assert err.refused_indices == {_partition_capped.name: [2]}
+    assert err.admitted_count == 3
+    # Read through a separate connection so only rows committed by the
+    # streaming call are visible, never uncommitted rows on clean_pg_conn.
+    async with module_pg_pool.acquire() as observer:
+        assert await count_jobs(observer, schema, _partition_healthy.name) == 3
+        assert await count_jobs(observer, schema, _partition_capped.name) == 1
+    assert not clean_pg_conn.is_in_transaction()
 
 
 # ── Actor-default resolution on both streaming arms ─────────────────────
