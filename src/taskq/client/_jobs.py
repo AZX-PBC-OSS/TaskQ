@@ -1676,10 +1676,25 @@ class JobsClient:
         )
 
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
-        """Fetch a single batch row by ID.
+        """Fetch the current batch row by ID.
 
-        Delegates to :meth:`Backend.get_batch`. Returns ``None`` when the
-        batch does not exist.
+        Delegates to :meth:`Backend.get_batch`, a primary-key read of the
+        ``batches`` table. Returns ``None`` when no current ``batches``
+        row exists, which does not prove the batch never existed:
+
+        * A plain batch, enqueued without ``failure_policy`` or
+          ``finalizer`` (including every ``enqueue_batch_fast`` call),
+          never writes a ``batches`` row, only ``metadata.batch_id`` on
+          each job.
+        * A managed batch whose row :meth:`Backend.prune_old_batches`
+          deleted after completion returns ``None`` too.
+        * An id no batch ever used also returns ``None``.
+
+        The read cannot distinguish those cases. For live progress
+        prefer the member-facing :meth:`~taskq.batch.BatchHandle.status`
+        or :func:`~taskq.batch.wait_for_batch`, which also work for plain
+        batches. Use :meth:`list_batches` to page managed batches that
+        still have a ``batches`` row.
         """
         return await self._backend.get_batch(batch_id)
 
@@ -1887,7 +1902,7 @@ class JobsClient:
         result adapter. For callers that never need a
         :class:`JobHandle`, this is the direct form; for the fresh-read
         case that does want a handle, prefer ``get`` plus the handle's
-        ``row`` property (still a single round trip).
+        ``row`` property (no additional backend call).
         """
         with self._translate_schema_errors():
             return await self._backend.get(job_id)

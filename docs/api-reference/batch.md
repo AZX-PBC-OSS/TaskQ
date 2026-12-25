@@ -9,8 +9,9 @@ that abort a batch after consecutive failures: `BatchFailurePolicy` and
 
 The [Batch enqueue guide](../guides/jobs/batches.md) covers `enqueue_batch()`,
 `enqueue_batch_streaming()`, `enqueue_batch_fast()`, failure policies,
-finalizers, and completion waiting. The [Clients API reference](client.md)
-documents the client methods that accept `EnqueueItem` objects.
+finalizers, `get_batch()`, `wait_for_batch()`, and `list_batches()`. The [Clients
+API reference](client.md) documents the client methods that accept `EnqueueItem`
+objects.
 
 ::: taskq.batch
     options:

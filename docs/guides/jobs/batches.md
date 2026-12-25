@@ -635,6 +635,45 @@ status = await wait_for_batch(
 )
 ```
 
+## `get_batch()`
+
+```python no-exec - fragment, names bound by an earlier fence
+async def get_batch(
+    self,
+    batch_id: UUID,
+) -> BatchRow | None: ...
+```
+
+Fetches one batch's `batches` row by id, or `None` when no current row exists.
+Whether a row exists at all depends on how the batch was enqueued:
+
+- **Managed batches write a row.** Passing `failure_policy` or `finalizer` to
+  `enqueue_batch()` or `enqueue_batch_streaming()` inserts a `batches` row in
+  the same atomic unit as the members.
+- **Plain batches never write one.** `enqueue_batch()` or
+  `enqueue_batch_streaming()` without either, and every `enqueue_batch_fast()`
+  call, stamp only `metadata.batch_id` on each job. The members are there; the
+  batch row is not.
+- **Pruning deletes completed rows.** `prune_old_batches` hard-deletes a
+  completed batch's row once it is past the prune cutoff and no member jobs
+  remain in the `jobs` table, so a managed batch that finished a while ago
+  reads as missing too.
+
+`None` therefore means "no current `batches` row", not "this batch never
+existed": a plain batch, a pruned managed batch, and a typo'd id all read the
+same, and nothing in storage keeps a tombstone that could tell them apart.
+
+For live progress prefer the member-facing reads, which work for plain batches
+too:
+
+- `BatchHandle.status()`: one snapshot of completion counts, grouped from the
+  `metadata.batch_id` stamp on the jobs.
+- `wait_for_batch()`: block or snooze until every child is terminal.
+
+For managed batches, `list_batches()` pages the `batches` rows that still
+exist, with live counts. Plain batches never appear in it. `BatchSummary` is
+the read-friendly projection of the same row `get_batch()` returns.
+
 ## `list_batches()`
 
 ```python no-exec - fragment, names bound by an earlier fence

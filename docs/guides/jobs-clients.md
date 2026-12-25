@@ -1177,7 +1177,12 @@ async def get(
 async def get_row(self, job_id: JobId) -> JobRow | None: ...
 ```
 
-`get()` looks a job up by id and returns `None` when it does not exist.
+`get()` looks a job up by id. Both `get()` and `get_row()` read the hot `jobs`
+table first and fall back to `jobs_archive`, so a row the prune sweep moved to
+the archive still comes back: an archive hit is stamped `JobRow.archived=True`,
+and `JobHandle.archived` reads the same flag. `None` means the row is in
+neither retained tier, which covers an id that never existed and a row the
+archive expired under `TASKQ_ARCHIVE_RETENTION_PERIOD` (`archive_retention_period`).
 `result_adapter` is optional because an id carries no actor identity; when
 omitted it defaults to `TypeAdapter(type(None))`, which suits status-only
 lookups.
@@ -1193,8 +1198,9 @@ handle = await client.get(job_id, result_adapter=TypeAdapter(type(None)))
 ```
 
 `get_row()` returns the raw `JobRow` with no handle and no adapter. It is one
-backend read, and `None` when the job does not exist. This is the direct call for
-code that never needs the typed-result machinery.
+backend call with the same hot-then-archive lookup, and `None` when the row is
+in neither retained tier. This is the direct call for code that never needs the
+typed-result machinery.
 
 ```python no-exec - fragment, names bound by an earlier fence
 row = await client.get_row(job_id)
@@ -1202,8 +1208,8 @@ if row is not None:
     print(row.status, row.attempt, row.error_class)
 ```
 
-When you do want a handle, `get()` plus `handle.row` is still one round trip,
-because `get()` already fetched the row.
+When you do want a handle, `get()` plus `handle.row` avoids another backend
+call, because `get()` already fetched the row.
 
 ```python no-exec - fragment, names bound by an earlier fence
 handle = await client.get(job_id)
@@ -2139,7 +2145,7 @@ on the same field with `?tags=comma,separated,values`.
 
 ## Next steps
 
-- [Batches](jobs/batches.md): `enqueue_batch`, failure policies, finalizers, `wait_for_batch`.
+- [Batches](jobs/batches.md): `enqueue_batch`, failure policies, finalizers, `wait_for_batch`, `get_batch`.
 - [Actors](actors.md): the `@actor` decorator, retries, concurrency limits, DI.
 - [Cancellation](cancellation.md): the cancel protocol end to end.
 - [Progress and Streaming](progress.md): progress events and the SSE endpoint.

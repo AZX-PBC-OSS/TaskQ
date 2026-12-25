@@ -2781,10 +2781,12 @@ class TaskQ:
         )
 
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
-        """Fetch a single batch row by ID.
+        """Fetch the current batch row by ID.
 
-        Delegates to :meth:`JobsClient.get_batch`. Returns ``None`` when
-        the batch does not exist.
+        Delegates to :meth:`JobsClient.get_batch`: a primary-key read of
+        the ``batches`` table, ``None`` when no current row exists.
+        Plain batches never write a row and pruning deletes completed
+        rows, so ``None`` does not prove the batch never existed.
         """
         return await self._require_open().get_batch(batch_id)
 
@@ -2834,9 +2836,11 @@ class TaskQ:
     async def get_row(self, job_id: JobId) -> JobRow | None:
         """Look up a job by id and return the raw ``JobRow``, no handle.
 
-        Delegates to :meth:`JobsClient.get_row`: one backend read,
-        ``None`` when the job does not exist, mirroring :meth:`get`'s
-        contract without the handle machinery.
+        Delegates to :meth:`JobsClient.get_row`: one backend read (hot
+        ``jobs`` table first, the ``jobs_archive`` fallback with
+        ``archived=True`` on an archive hit), ``None`` when the row is
+        in neither retained tier, mirroring :meth:`get`'s contract
+        without the handle machinery.
         """
         return await self._require_open().get_row(job_id)
 
