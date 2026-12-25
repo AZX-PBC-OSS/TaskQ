@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.3](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.11.2...v0.11.3) (2026-12-25)
+
+
+### Documentation
+
+* **batch:** point oversize batch callers at streaming and pin durability guidance ([#1173](https://github.com/AZX-PBC-OSS/TaskQ/issues/1173)) ([b66719a](https://github.com/AZX-PBC-OSS/TaskQ/commit/b66719ae294d3a4e435f7b128560cfa66ca66e04))
+* **configuration:** document the 1.0 retention decision and hot-table tradeoffs ([#1175](https://github.com/AZX-PBC-OSS/TaskQ/issues/1175)) ([ed07210](https://github.com/AZX-PBC-OSS/TaskQ/commit/ed07210b966e60c282a647755ed75d6c01e7afb8))
+
 ## [0.11.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.11.1...v0.11.2) (2026-12-25)
 
 
