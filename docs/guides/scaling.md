@@ -201,8 +201,9 @@ so its volume tracks fleet activity. Plain Postgres is the default.
 
 With `TASKQ_TIMESCALEDB_HYPERTABLES=true`, three retention tables become
 hypertables: `job_events`, `jobs_archive`, and `job_attempts_archive`.
-Retention then drops whole chunks. Chunk intervals derive from the retention
-setting as `retention / 4`, clamped to between 1 and 30 days. See
+On `timescale-tsl`, retention policies drop whole chunks; `timescale-apache`
+keeps row-level retention. Chunk intervals derive from the retention setting
+as `retention / 4`, clamped to between 1 and 30 days. See
 [TimescaleDB](timescaledb.md).
 
 ### Sweep throughput
@@ -229,6 +230,13 @@ Do not add workers to escape a stalled sweep. Extra workers consume
 
 Per-actor `retention_days` metadata can shorten the hot-table dwell for
 high-volume actors.
+
+Hot-table dwell is a storage tradeoff. Deeper terminal history costs heap,
+VACUUM, index, and scan budget without changing claim semantics, and
+shortening it couples to `idempotency_key` lifetime and `job_events`
+retention. For the full cost inventory, the couplings, and a copyable lower
+hot-table footprint preset, see
+[Storage planning and hot-table retention](configuration.md#storage-planning-and-hot-table-retention).
 
 ## One big worker or several small ones?
 
