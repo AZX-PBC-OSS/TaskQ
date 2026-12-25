@@ -201,8 +201,9 @@ so its volume tracks fleet activity. Plain Postgres is the default.
 
 With `TASKQ_TIMESCALEDB_HYPERTABLES=true`, three retention tables become
 hypertables: `job_events`, `jobs_archive`, and `job_attempts_archive`.
-Retention then drops whole chunks. Chunk intervals derive from the retention
-setting as `retention / 4`, clamped to between 1 and 30 days. See
+On `timescale-tsl`, retention policies drop whole chunks; `timescale-apache`
+keeps row-level retention. Chunk intervals derive from the retention setting
+as `retention / 4`, clamped to between 1 and 30 days. See
 [TimescaleDB](timescaledb.md).
 
 ### Sweep throughput

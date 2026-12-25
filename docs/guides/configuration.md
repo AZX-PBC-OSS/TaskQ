@@ -194,13 +194,17 @@ and [Scaling](scaling.md).
 
 The 1.0 defaults are a deliberate triage balance: succeeded and cancelled rows
 stay hot for 30 days, failed and abandoned rows for 90 days (the abandoned
-knob also governs crashed), and archived rows for 365 days. The daily prune
+knob also governs crashed), and archive retention is 365 days. The daily prune
 sweep does not delete terminal jobs: it moves `jobs` and `job_attempts` rows
 into `jobs_archive` and `job_attempts_archive`, preserving job and attempt
-history, and a separate archive-expiry sweep hard-deletes them once
-`TASKQ_ARCHIVE_RETENTION_PERIOD` elapses. Event history is not archived: an
-archived job keeps its job and attempt rows but not its event log (see
-[Admin UI](admin-ui.md#jobs)).
+history. On vanilla Postgres, a separate archive-expiry sweep hard-deletes
+`jobs_archive` rows when their `expire_at`, stamped as archive time plus
+`TASKQ_ARCHIVE_RETENTION_PERIOD`, passes, cascading their archived attempts.
+TimescaleDB TSL retention policies use the archive tables' partition timestamps
+instead and can drop archived jobs before that stamp (see
+[TimescaleDB](timescaledb.md#retention-under-policies)). Event
+history is not archived: an archived job keeps its job and attempt rows but
+not its event log (see [Admin UI](admin-ui.md#jobs)).
 
 The primary dispatch and wake claim indexes are partial on the active
 statuses (`pending`, `scheduled`, `running`), so how deep terminal history
@@ -215,12 +219,13 @@ What terminal depth does cost:
 - **All-row metadata and tag indexes.** `jobs_metadata_gin_idx` and
   `jobs_tags_gin_idx` index every row including terminal ones, so metadata and
   tag filtering grows with history depth, not with active work.
-- **Filter and count scans.** `list_jobs` and the Admin `/jobs` page filter
-  and count over `jobs` under their read deadlines. Sparse filters and
+- **Filter and count scans.** `list_jobs` filters over `jobs`, with any
+  query timeout its pool configures. The Admin `/jobs` page filters
+  and counts over it under explicit read deadlines. Sparse filters and
   substring search scan through more terminal rows as history deepens; the
-  deadlines and the 1,000-row count cap bound the response, not the scan.
-- **DDL lock windows.** Transactional index builds on `jobs` hold locks that
-  scale with table size, so migrations over a deeper hot table block longer.
+  Admin deadlines and 1,000-row count cap bound its response, not the scan.
+- **DDL lock windows.** Transactional index builds on `jobs` can block
+  writes for longer as the table grows.
 
 Three couplings matter when you shorten hot retention:
 
@@ -231,12 +236,15 @@ Three couplings matter when you shorten hot retention:
 - **Pruning cascades into `job_events`.** `job_events.job_id` references
   `jobs(id) ON DELETE CASCADE` and there is no event archive. Pruning a
   terminal job deletes its events and advances the `job_events_prune_state`
-  watermark. That makes `TASKQ_EVENT_RETENTION_PERIOD` (7 days by default) an
-  upper bound only while no hot dwell is shorter than it: a hot dwell set
-  below the event window deletes that job's narration at prune time, and a
-  `watch_reclaims` or `watch_events` cursor lagging behind the watermark fails
-  with `EventRetentionGapError` earlier than the event window advertises (see
+  watermark. A hot dwell below `TASKQ_EVENT_RETENTION_PERIOD` (7 days by
+  default) therefore deletes that job's narration before the ordinary event-age
+  window. On vanilla Postgres and TimescaleDB Apache mode, a resumed or
+  live-tail `watch_reclaims` or `watch_events` cursor strictly behind the
+  watermark fails with `EventRetentionGapError` (see
   [Lifecycle events](lifecycle-events.md)).
+  TimescaleDB TSL chunk drops are a third retention path: they do not advance
+  the watermark, so an outdated cursor can lose events without that error (see
+  [TimescaleDB](timescaledb.md#retention-under-policies)).
 - **Per-actor `retention_days` overrides.** The `retention_days` entry in
   `actor_config.metadata` shortens hot dwell for one actor below the global
   knobs, with `0` archiving its terminal jobs at the next sweep. That actor's
@@ -259,12 +267,14 @@ export TASKQ_ARCHIVE_RETENTION_PERIOD=365d
 This lowers the hot-table footprint only. `TASKQ_ARCHIVE_RETENTION_PERIOD`
 stays at 365 days, so `jobs_archive` and `job_attempts_archive` can remain the
 dominant total-storage cost. The preset sets
-`TASKQ_EVENT_RETENTION_PERIOD=24h` to match the shortest hot dwell, so the
-prune cascade does not silently outrun advertised event retention. Keep
+`TASKQ_EVENT_RETENTION_PERIOD=24h` to match the shortest hot dwell, aligning
+the ordinary event-age window with terminal-parent pruning. Keep
 `watch_reclaims` and `watch_events` cursors inside that 24-hour window: a
-cursor that falls behind loses the events pruned past it and fails with
-`EventRetentionGapError`. Per-actor `retention_days` overrides can still
-cascade one actor's events earlier than either window.
+cursor that falls behind can lose events. Row-level deleters report that loss
+to resumed or live-tail cursors as `EventRetentionGapError`; TimescaleDB TSL
+chunk drops do not advance the watermark and can lose them silently. Per-actor
+`retention_days` overrides can still cascade one actor's events earlier than
+either window.
 
 ## Cron and schedules
 
