@@ -2149,12 +2149,13 @@ class JobsClient:
     ) -> CancelResult:
         """Request cancellation of a job and return a :class:`CancelResult`.
 
-        Reads the row first via :meth:`Backend.get`. If the job does not
-        exist, raises :class:`KeyError` (carrying *job_id*), matching
-        Python's stdlib idiom for "asked for an entry by id; it isn't
-        there" — note this means a typo'd id and a pruned job are both
-        :class:`KeyError`, never a "not found" result; check existence
-        with :meth:`get` first when the distinction matters.
+        Reads the row first via :meth:`Backend.get`, with the hot
+        ``jobs`` then ``jobs_archive`` fallback. If the job exists in
+        neither retained tier, raises :class:`KeyError` (carrying
+        *job_id*), matching Python's stdlib idiom for "asked for an
+        entry by id; it isn't there". A typo'd id and an archive-expired
+        id are indistinguishable. An archived terminal row still returns
+        a :class:`CancelResult` with ``cancellation_initiated=False``.
 
         Then calls :meth:`Backend.write_cancel_request` and reads the
         row again to capture the new status. The ``previous_status``

@@ -2923,10 +2923,10 @@ class TaskQ:
         needed (the job was already terminal, or had a cancel request
         recorded).
 
-        Raises :class:`KeyError` carrying *job_id* when the job does not
-        exist (never enqueued, or pruned past retention) — the stdlib
-        "asked for an entry by id; it isn't there" idiom, matching
-        :meth:`stream` and :meth:`JobHandle.wait`.
+        Raises :class:`KeyError` carrying *job_id* when the job exists
+        in neither ``jobs`` nor ``jobs_archive``. A typo'd id and an
+        archive-expired id are indistinguishable. An archived terminal
+        row returns ``cancellation_initiated=False``.
         """
         return await self._require_open().cancel(job_id, reason)
 
@@ -3559,10 +3559,9 @@ class TaskQ:
             ``async with`` block, or if the client closes before the Redis
             subscription opens (subclass of :class:`RuntimeError`).
         KeyError
-            The job does not exist — at the opening read, or on any later
-            poll whose row has been pruned in the meantime (the stream
-            cannot fabricate the promised terminal event, so it raises
-            rather than ending quietly).
+            The job exists in neither ``jobs`` nor ``jobs_archive`` at
+            the opening read or a later poll. A terminal row pruned to
+            ``jobs_archive`` still yields the promised terminal event.
         StreamUnavailable
             The Postgres poll could not re-read the row for 30 s straight.
         """

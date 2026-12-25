@@ -42,6 +42,8 @@ The Makefile routes every command through `uv run --no-sync` (`UVRUN` in the Mak
 
 Every command target above takes an `env` prerequisite that verifies the environment matches before running. If you call `uv` directly, use `uv run --no-sync <command>` — and change the environment only via `make install` (or the same `uv sync --locked ...` arguments), never an unlocked `uv sync`.
 
+The unit tier also drives the Admin UI's shipped JavaScript under Node (the `tests/web_admin/` runtime suites). On a developer machine without Node on `PATH` those tests skip; CI fails if Node is missing. With Node, they need the JS harness: run `npm ci` in the repository root once per checkout. A git worktree needs its own run, because `node_modules` is untracked and not shared with the main checkout, and CI installs the harness the same way before its test lanes. With Node but without the harness the suite fails by design, with a message naming `npm ci`.
+
 #### The `tors` dependency and the local `tors` checkout
 
 `tors` (declared in `pyproject.toml`, currently `tors>=0.28.0`) is a core

@@ -1227,8 +1227,10 @@ async def cancel(
 ) -> CancelResult: ...
 ```
 
-`cancel()` reads the row and raises `KeyError` when it does not exist, writes the
-cancel request, then re-reads to capture the new status. `previous_status`
+`cancel()` reads the row through the same hot-then-archive lookup and raises
+`KeyError` when the row is in neither retained tier. It writes the cancel
+request, then re-reads to capture the new status. An archived terminal row
+returns `CancelResult` with `cancellation_initiated=False`. `previous_status`
 reflects the first read, not an atomic read at write time.
 
 **Workflow rows are refused.** A graph node (a `step_key` under a `flow_id`) or a
