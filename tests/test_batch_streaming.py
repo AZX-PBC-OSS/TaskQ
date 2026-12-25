@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq import actor
-from taskq.batch import EnqueueItem
+from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._args import build_enqueue_args
 from taskq.client._jobs import JobsClient
@@ -93,6 +93,23 @@ class TestStreamingBasic:
 
         assert handle.size == 10
         assert len(handle.job_handles) == 10
+
+    async def test_materialized_list_over_the_sized_cap(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        batch_id = UUID("12345678-1234-5678-1234-567812345678")
+        items = [_make_item(i) for i in range(1200)]
+
+        handle = await client.enqueue_batch_streaming(items, batch_id=batch_id)
+
+        assert isinstance(handle, BatchHandle)
+        assert handle.batch_id == batch_id
+        assert handle.size == 1200
+        assert len(handle.job_handles) == 1200
+        assert handle.item_handles[0].row.payload["value"] == 0
+        assert handle.item_handles[-1].row.payload["value"] == 1199
+        assert handle.item_handles[0].row.metadata.get("batch_id") == str(batch_id)
+        assert handle.item_handles[-1].row.metadata.get("batch_id") == str(batch_id)
 
     async def test_all_jobs_share_one_batch_id(self) -> None:
         backend = _make_backend()

@@ -321,7 +321,9 @@ class TestTU6TooManyItemsRaisesValueError:
         client = _make_client(backend)
         items = [_make_item(i) for i in range(1001)]
 
-        with pytest.raises(ValueError, match="1000"):
+        with pytest.raises(
+            ValueError, match=r"at most 1000 entries, got 1001.*enqueue_batch_streaming"
+        ):
             await client.enqueue_batch(items)
 
 

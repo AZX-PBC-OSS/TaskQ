@@ -1004,7 +1004,10 @@ class SubJobEnqueuer:
         refusal costs nothing. The backend binds every item as 27
         parallel array parameters to a bulk ``unnest`` INSERT in one
         transaction, so an uncapped batch enqueued from inside a job body
-        is unbounded fan-out that bypasses the client-side guardrail.
+        is unbounded fan-out that bypasses the client-side guardrail. This
+        cap stays and there is no ``ctx.jobs`` streaming mirror: split larger
+        fan-outs across successor jobs or enqueue from a client with
+        :meth:`~taskq.client.JobsClient.enqueue_batch_streaming`.
 
         **max_pending:** the no-extras connection arm gets the backend's
         per-actor partition admission, over-cap actors' items are refused
@@ -1031,7 +1034,10 @@ class SubJobEnqueuer:
             raise ValueError("items must not be empty")
         if len(items) > MAX_BATCH_SIZE:
             raise ValueError(
-                f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}"
+                f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}; "
+                f"this in-actor guardrail stays capped at {MAX_BATCH_SIZE}: split larger "
+                "fan-outs across successor jobs or enqueue from a client with "
+                "TaskQ.enqueue_batch_streaming()"
             )
 
         resolved_batch_id = batch_id if batch_id is not None else UUID(bytes=new_job_id().bytes)

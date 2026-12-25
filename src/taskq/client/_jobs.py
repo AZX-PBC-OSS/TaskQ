@@ -1033,17 +1033,20 @@ class JobsClient:
         When ``failure_policy`` or ``finalizer`` is set, the entire
         operation (batch row + all child jobs + finalizer) is inserted in
         a single atomic unit via :meth:`Backend.enqueue_batch_atomic`. With
-        no ``connection`` the backend owns the transaction; with a
-        caller-owned ``connection`` the writes join the caller's
-        transaction as a nested ``SAVEPOINT`` (PostgreSQL), so a refusal
+        no ``connection`` the backend owns the transaction. With a
+        caller-owned ``connection`` already in an open transaction, the
+        writes join it as a nested ``SAVEPOINT`` (PostgreSQL), so a refusal
         rolls back only this call's rows and leaves the caller's outer
-        transaction usable. If any insert fails, none of this call's rows
-        are committed.
+        transaction usable. On a bare caller connection the backend opens
+        one top-level transaction for the call. If any insert fails, none
+        of this call's rows are committed.
 
         **Validation rules:**
 
         - ``len(items) == 0`` raises :class:`ValueError`.
-        - ``len(items) > MAX_BATCH_SIZE`` raises :class:`ValueError`.
+        - ``len(items) > MAX_BATCH_SIZE`` raises :class:`ValueError`. Use
+          :meth:`enqueue_batch_streaming` for larger batches: it accepts a
+          materialized list as well as a generator.
         - ALL item and finalizer payloads are validated before any INSERT.
           A single failure raises
           :class:`~taskq.exceptions.PayloadValidationError` and leaves no
@@ -1112,7 +1115,9 @@ class JobsClient:
             raise ValueError("items must not be empty")
         if len(items) > MAX_BATCH_SIZE:
             raise ValueError(
-                f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}"
+                f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}; "
+                "use enqueue_batch_streaming() for larger batches (materialized lists "
+                "and generators are both accepted)"
             )
 
         # Auto-generate batch_id if not provided (UUIDv7)
@@ -1200,11 +1205,12 @@ class JobsClient:
         finalizer_row: JobRow | None = None
         if has_batch_extras:
             # Managed batch: one atomic unit on every connection mode. The
-            # backend owns the transaction when connection is None, and joins
-            # the caller's as a nested SAVEPOINT when it is supplied, so a
-            # cap refusal rolls back exactly this call's rows and raises
-            # plain MaxPendingExceededError. The guard spans the whole unit:
-            # its internal writes share one connection and must not collide.
+            # backend owns the transaction when connection is None, joins an
+            # open caller transaction as a nested SAVEPOINT, and opens one
+            # top-level transaction on a bare caller connection. A cap refusal
+            # rolls back exactly this call's rows and raises plain
+            # MaxPendingExceededError. The guard spans the whole unit: its
+            # internal writes share one connection and must not collide.
             async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
                 all_rows = await self._backend.enqueue_batch_atomic(
                     args_list,
@@ -1286,18 +1292,22 @@ class JobsClient:
         When ``failure_policy`` or ``finalizer`` is set, the entire
         operation is delegated to :meth:`Backend.enqueue_batch_atomic` for
         a single atomic unit on every connection mode: with no
-        ``connection`` the backend owns the transaction; with a
-        caller-supplied connection the writes join the caller's transaction
-        as a nested ``SAVEPOINT`` (one transaction aggregate, the caller
-        owns the boundary). Otherwise, chunks are inserted via
+        ``connection`` the backend owns the transaction. With a
+        caller-supplied connection already in an open transaction, the
+        writes join it as a nested ``SAVEPOINT`` (one transaction aggregate,
+        the caller owns the boundary). On a bare caller connection the
+        backend opens one top-level transaction for the whole call.
+        Otherwise, chunks are inserted via
         :meth:`Backend.enqueue_batch`: with a caller-supplied connection
-        all chunks share that connection's open transaction, and with no
-        connection each chunk is its own pool transaction, so progress is
-        committed incrementally, chunk by chunk.
+        already in an open transaction, all chunks share that transaction.
+        With no connection each chunk is its own pool transaction, and a
+        bare caller connection likewise commits each chunk separately, so
+        progress is committed incrementally, chunk by chunk.
 
-        **No-connection failure surface (plain batches):** when chunk *N*
-        fails (cap refusal, payload validation, a driver error), chunks
-        1..*N*-1 are already durably committed and nothing is returned, the
+        **Incremental-commit failure surface (plain batches):** with no
+        connection or a bare caller connection, when chunk *N* fails (cap
+        refusal, payload validation, a driver error), chunks 1..*N*-1 are
+        already durably committed and nothing is returned, the
         ``BatchHandle`` is only constructed after the whole stream
         drains.  A blind retry of the full iterable would duplicate the
         committed prefix.  Retry safely by giving items
@@ -1322,11 +1332,12 @@ class JobsClient:
         with the same per-actor partition as :meth:`enqueue_batch`: each
         chunk's items carry their actors' effective caps, the backend
         admits every within-cap actor's items, and an over-cap actor's
-        items are refused. On the caller-connection path sequential chunks
-        share one transaction, so per-chunk admission accumulates to the
-        true aggregate. On the no-connection path each chunk counts against
-        the rows the previous committed chunks wrote, which also accumulates
-        to the true aggregate, but the refusal surfaces after the committed
+        items are refused. On the caller-connection path with an open
+        transaction, sequential chunks share one transaction, so per-chunk
+        admission accumulates to the true aggregate. On the no-connection path
+        and on a bare caller connection, each chunk counts against the rows the
+        previous committed chunks wrote, which also accumulates to the true
+        aggregate, but the refusal surfaces after the committed
         prefix: :class:`~taskq.exceptions.BatchMaxPendingExceededError`
         raises with STREAM-GLOBAL refused item indices and an
         ``admitted_count`` covering every committed item; items after
@@ -1521,9 +1532,10 @@ class JobsClient:
                 )[0]
             # The guard spans the whole atomic unit: its internal writes share
             # one connection and must not collide. With no connection the
-            # guard is a no-op; with a caller's, the backend joins its
-            # transaction as a nested SAVEPOINT, so a refusal rolls back only
-            # this call's rows.
+            # guard is a no-op. The backend joins an open caller transaction
+            # as a nested SAVEPOINT and opens one top-level transaction on a
+            # bare caller connection, so a refusal rolls back only this call's
+            # rows.
             async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
                 all_rows = await self._backend.enqueue_batch_atomic(
                     _lazy_args(_chain()),
@@ -1550,12 +1562,11 @@ class JobsClient:
             finalizer_row = all_rows[-1] if finalizer is not None else None
         else:
             # Plain batch (no failure_policy, no finalizer): chunks are
-            # inserted via Backend.enqueue_batch. With a caller-supplied
-            # connection all chunks share that connection's open transaction;
-            # with no connection each chunk is its own pool transaction, so
-            # progress commits incrementally. The guard spans every chunk as
-            # ONE in-flight unit: they share the caller's transaction and the
-            # sequential internal calls must not self-collide.
+            # inserted via Backend.enqueue_batch. A caller connection already
+            # in an open transaction shares it across chunks; with no
+            # connection or a bare caller connection each chunk commits
+            # separately. The guard spans every chunk as ONE in-flight unit:
+            # sequential calls on the caller's connection must not self-collide.
             async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
                 stream = _chain()
                 finalizer_row = None

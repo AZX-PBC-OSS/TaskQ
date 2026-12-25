@@ -143,7 +143,7 @@ async def enqueue_thumbnails(tq: TaskQ, jobs: list[ImageJob]) -> list[ImageResul
 What to notice:
 
 - `EnqueueItem` is generic over the result type, so `BatchHandle[ImageResult]` and each `JobHandle[ImageResult]` keep the actor's result model.
-- `enqueue_batch()` validates every payload before the insert. An empty batch raises `ValueError`, and so does a batch over 1,000 items.
+- `enqueue_batch()` validates every payload before the insert. An empty batch raises `ValueError`, and so does a batch over 1,000 items. For a larger materialized list or a generator, use `enqueue_batch_streaming()` instead; see [Batches](../guides/jobs/batches.md#enqueue_batch_streaming).
 - All items share one `batch_id`, stored in each job's `metadata.batch_id`. `batch.item_handles` excludes the optional finalizer.
 - Waiting on the handles in a loop does not serialize the work. Every job was already enqueued and can run in parallel. The loop only decides when your caller stops blocking.
 - Add `failure_policy=AbortBatchAfter(consecutive_failures=5)` to cancel pending and scheduled items after a run of failures. Running items finish normally.

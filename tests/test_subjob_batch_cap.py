@@ -3,7 +3,7 @@
 `JobsClient.enqueue_batch` has capped batches at 1000 since it was written.
 `SubJobEnqueuer.enqueue_batch` is the same operation reached from inside an actor
 body and had no cap at all, so a job could fan out without bound by going one
-layer down. The backend binds every item as 26 parallel array parameters to a
+layer down. The backend binds every item as 27 parallel array parameters to a
 single `unnest` INSERT in one transaction, so the cap is what keeps that
 statement a bounded size.
 
@@ -85,10 +85,14 @@ async def test_a_batch_over_the_cap_is_rejected(
     failure_policy: BatchFailurePolicy | None,
     finalizer: EnqueueItem[Any] | None,
 ) -> None:
-    with pytest.raises(ValueError, match=r"at most 1000 entries, got 1001"):
+    with pytest.raises(ValueError, match=r"at most 1000 entries, got 1001") as exc_info:
         await _enqueuer().enqueue_batch(
             _items(_CAP + 1), failure_policy=failure_policy, finalizer=finalizer
         )
+
+    message = str(exc_info.value)
+    assert "successor jobs" in message
+    assert "enqueue_batch_streaming" in message
 
 
 @pytest.mark.parametrize(

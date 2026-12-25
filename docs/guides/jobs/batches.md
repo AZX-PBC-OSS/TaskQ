@@ -8,7 +8,7 @@ return, and in how they fail.
 | Method | Round trips | Max items | Returns | Use it for |
 | --- | --- | --- | --- | --- |
 | `enqueue_batch()` | One INSERT | 1,000 | `BatchHandle` with a handle per item | The default for fan-out and managed batches |
-| `enqueue_batch_streaming()` | One INSERT per chunk | Unbounded iterable | `BatchHandle` | Lazy or very large iterables |
+| `enqueue_batch_streaming()` | One INSERT per chunk | Unbounded iterable | `BatchHandle` | Lazy inputs and materialized lists over 1,000 items |
 | `enqueue_batch_fast()` | One `COPY FROM` | 50,000 | Row count | Bulk import and backfill where throughput wins |
 
 ## Example
@@ -165,7 +165,9 @@ jobs with deadlines, size `time_budget` from enqueue time.
 ### Validation
 
 - An empty `items` raises `ValueError`.
-- More than 1,000 items raises `ValueError`.
+- More than 1,000 items raises `ValueError`. For larger batches use
+  `enqueue_batch_streaming()`; it accepts a materialized list as well as a
+  generator and returns the same typed `BatchHandle` with one shared `batch_id`.
 - Every item and finalizer payload is validated before any INSERT. One failure
   raises `PayloadValidationError` and leaves no rows inserted.
 - Every member and the finalizer carry their actor's effective priority and
@@ -319,9 +321,12 @@ async def enqueue_batch_streaming[R: BaseModel | None](
 ) -> BatchHandle[R]: ...
 ```
 
-Accepts a lazy `Iterable`, including a generator, and inserts in chunks of
-`chunk_size` from 1 to 1,000. Every item shares one `batch_id`. Use it for
-unbounded iterables where materialising the whole list is undesirable.
+Accepts any `Iterable`, including a generator and a materialized list over
+1,000 items, and inserts in chunks of `chunk_size` from 1 to 1,000. Every item
+shares one `batch_id`, and the return value is the same typed `BatchHandle[R]`
+as `enqueue_batch()`, with one handle per item in enqueue order. Use it for
+unbounded iterables and for materialized lists that exceed the 1,000-item
+`enqueue_batch()` cap.
 
 ```python no-exec - fragment, payload and actor are declared by the caller
 from collections.abc import Iterable
@@ -338,9 +343,31 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
     print(f"enqueued {batch.size} jobs, batch_id={batch.batch_id}")
 ```
 
+To replace a hand-rolled chunk loop that calls `enqueue_batch()` once per slice,
+pass the whole materialized list instead. A hand-rolled loop gives each slice
+its own `batch_id` unless you plumb one through by hand, and its errors are
+chunk-local:
+
+```python no-exec - fragment, client, batch_id, and payload types are supplied by the caller
+from taskq import EnqueueItem
+
+items = [
+    EnqueueItem(
+        actor_ref=process_doc,
+        payload=DocPayload(id=doc_id),
+        idempotency_key=f"process_doc:{doc_id}",
+    )
+    for doc_id in doc_ids
+]
+batch = await client.enqueue_batch_streaming(items, batch_id=batch_id)
+```
+
+Keep per-item `idempotency_key`s on the items when a plain stream may commit a
+prefix and be retried.
+
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `items` | `Iterable[EnqueueItem[R]]` | required | Lazy iterable, must not be empty |
+| `items` | `Iterable[EnqueueItem[R]]` | required | Any non-empty iterable, including a materialized list |
 | `batch_id` | `UUID \| None` | generated | Shared identifier |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Your own connection, for a transactional enqueue |
 | `failure_policy` | `BatchFailurePolicy \| None` | `None` | Setting it switches the call to the atomic path on every connection mode |
@@ -348,27 +375,41 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
 | `chunk_size` | `int` | `1000` | Items per INSERT, 1 to 1,000 |
 
 **With `failure_policy` or `finalizer`, the whole stream is one unit.** The call
-delegates to `enqueue_batch_atomic`, with the backend owning the transaction or
-the writes joining yours as a nested `SAVEPOINT`. Nothing lands until the
-iterable drains, so the incremental commits the streaming API exists for are
-gone. The atomic path resolves each actor's `max_pending` once at call entry,
-while live counts are still enforced per chunk.
+delegates to `enqueue_batch_atomic`. With no connection the backend owns the
+transaction. An open caller transaction is joined as a nested `SAVEPOINT`; on a
+bare caller connection the backend opens one top-level transaction for the whole
+call. Nothing lands until the iterable drains, so the incremental commits the
+streaming API exists for are gone. The atomic path resolves each actor's
+`max_pending` once at call entry, while live counts are still enforced per chunk.
 
 A streaming managed batch writes its `batches` row last, because the final size
 is unknown until the iterable drains. A sized `enqueue_batch()` writes the row
 first. Either way, members and the batch row become visible together at commit.
 
 **Plain streams commit chunk by chunk.** With no connection, each chunk is its own
-pool transaction, so progress is durable incrementally. If chunk N fails (a cap
-refusal, a payload validation error, a driver error), chunks 1 to N-1 are already
-committed, the refusing chunk's within-cap actors are committed, nothing is
-returned, and the call raises. A cap refusal raises `BatchMaxPendingExceededError`
+pool transaction, so progress is durable incrementally. A bare caller connection
+also commits each chunk separately. If chunk N fails (a cap refusal, a payload
+validation error, a driver error), chunks 1 to N-1 are already committed,
+nothing is returned, and the call raises. A cap refusal also commits the
+refusing chunk's within-cap actors; payload validation refuses the chunk before
+its INSERT. A cap refusal raises `BatchMaxPendingExceededError`
 with stream-global refused indices and an `admitted_count` covering every
 committed item; items after the refusing chunk were never attempted.
 
 Because of that, a blind retry of the full iterable duplicates the committed
 prefix. Retry safely by giving items `idempotency_key`s, so the retry deduplicates
 against the committed rows, or by resuming from the refused items.
+
+**Plain streams validate and admit chunk by chunk.** Payload validation and
+`max_pending` admission run as each chunk is consumed rather than over the
+whole input up front, so an invalid item or cap refusal in chunk N is reported
+only after chunks 1 to N-1 were validated, admitted, and (without an open caller
+transaction) committed. Passing your own `connection` with an open transaction
+changes durability only: every chunk joins that transaction, so rows become
+durable when you commit and vanish when you roll back, while validation and
+admission still run chunk by chunk. The managed arm is the one that validates
+inside a single transaction (or savepoint) and rolls the whole unit back on any
+failure.
 
 **`unique_for` is not applied here either.** Every item writes, and `unique_for`
 items count in full toward `max_pending`. The `idempotency_key` arbiter is applied
@@ -461,9 +502,10 @@ batch = await client.enqueue_batch(
 With `failure_policy` or `finalizer` set, the batch row, every child, and the
 finalizer are inserted in one atomic unit through the backend's atomic batch
 path, on every connection mode. With no `connection` the backend owns the
-transaction. With a caller-owned `connection` the unit joins your transaction as
-a nested `SAVEPOINT`, so a refusal rolls back only this call's rows and leaves
-your outer transaction usable.
+transaction. With a caller-owned `connection` already in an open transaction,
+the unit joins it as a nested `SAVEPOINT`, so a refusal rolls back only this
+call's rows and leaves your outer transaction usable. On a bare caller
+connection the backend opens one top-level transaction for the call.
 
 A sized call writes the finalizer, then the batch row, then the members. A
 streaming call writes the member chunks, then the finalizer, then the batch row
