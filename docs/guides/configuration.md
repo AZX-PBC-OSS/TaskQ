@@ -200,6 +200,10 @@ into `jobs_archive` and `job_attempts_archive`, preserving job and attempt
 history. On vanilla Postgres, a separate archive-expiry sweep hard-deletes
 `jobs_archive` rows when their `expire_at`, stamped as archive time plus
 `TASKQ_ARCHIVE_RETENTION_PERIOD`, passes, cascading their archived attempts.
+TimescaleDB Apache mode runs the same row-level `expire_at` expiry, but a
+converted schema drops the `job_attempts_archive` to `jobs_archive` foreign key,
+so expired archive parents can leave parentless attempts behind (see
+[Parentless archive attempts](timescaledb.md#parentless-archive-attempts)).
 TimescaleDB TSL retention policies use the archive tables' partition timestamps
 instead and can drop archived jobs before that stamp (see
 [TimescaleDB](timescaledb.md#retention-under-policies)). Event
@@ -238,13 +242,13 @@ Three couplings matter when you shorten hot retention:
   terminal job deletes its events and advances the `job_events_prune_state`
   watermark. A hot dwell below `TASKQ_EVENT_RETENTION_PERIOD` (7 days by
   default) therefore deletes that job's narration before the ordinary event-age
-  window. On vanilla Postgres and TimescaleDB Apache mode, a resumed or
-  live-tail `watch_reclaims` or `watch_events` cursor strictly behind the
-  watermark fails with `EventRetentionGapError` (see
+  window. In every storage mode, a resumed or live-tail `watch_reclaims` or
+  `watch_events` cursor strictly behind the watermark fails with
+  `EventRetentionGapError` (see
   [Lifecycle events](lifecycle-events.md)).
   TimescaleDB TSL chunk drops are a third retention path: they do not advance
-  the watermark, so an outdated cursor can lose events without that error (see
-  [TimescaleDB](timescaledb.md#retention-under-policies)).
+  the watermark, so they can additionally drop events silently without that
+  error (see [TimescaleDB](timescaledb.md#retention-under-policies)).
 - **Per-actor `retention_days` overrides.** The `retention_days` entry in
   `actor_config.metadata` shortens hot dwell for one actor below the global
   knobs, with `0` archiving its terminal jobs at the next sweep. That actor's
@@ -270,9 +274,10 @@ dominant total-storage cost. The preset sets
 `TASKQ_EVENT_RETENTION_PERIOD=24h` to match the shortest hot dwell, aligning
 the ordinary event-age window with terminal-parent pruning. Keep
 `watch_reclaims` and `watch_events` cursors inside that 24-hour window: a
-cursor that falls behind can lose events. Row-level deleters report that loss
-to resumed or live-tail cursors as `EventRetentionGapError`; TimescaleDB TSL
-chunk drops do not advance the watermark and can lose them silently. Per-actor
+cursor that falls behind can lose events. In every storage mode,
+watermark-visible deletions report that loss to resumed or live-tail cursors as
+`EventRetentionGapError`; TimescaleDB TSL chunk drops do not advance the
+watermark and can additionally lose them silently. Per-actor
 `retention_days` overrides can still cascade one actor's events earlier than
 either window.
 
