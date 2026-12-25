@@ -2766,7 +2766,7 @@ class TaskQ:
         finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
     ) -> BatchHandle[R]:
-        """Enqueue jobs from a lazy iterable in chunks.
+        """Enqueue jobs from an iterable in chunks.
 
         Delegates to :meth:`JobsClient.enqueue_batch_streaming`; see its
         docstring for chunk_size validation and streaming semantics.

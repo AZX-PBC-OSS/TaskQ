@@ -184,8 +184,8 @@ jobs with deadlines, size `time_budget` from enqueue time.
   than filling up to the cap. When any actor is refused, the other actors' items
   are still enqueued and `BatchMaxPendingExceededError` raises afterwards, naming
   each refused actor, the refused item indices, and the admitted count. Retry only
-  the refused items, or give items `idempotency_key`s so a whole-batch retry
-  deduplicates.
+  the refused items, or give items `idempotency_key`s and reuse the original
+  `batch_id` so a whole-batch retry deduplicates and stays one batch.
 - The atomic path, taken when `failure_policy` or `finalizer` is set, keeps
   all-or-nothing behaviour: a cap violation rolls back the whole unit and raises
   plain `MaxPendingExceededError` with nothing committed.
@@ -363,7 +363,9 @@ batch = await client.enqueue_batch_streaming(items, batch_id=batch_id)
 ```
 
 Keep per-item `idempotency_key`s on the items when a plain stream may commit a
-prefix and be retried.
+prefix and be retried. Retrying the full stream must also reuse the original
+`batch_id` so the deduplicated prefix and new remainder stay one batch;
+batch-wide status, wait, and cancellation are scoped to the returned id.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -388,17 +390,23 @@ first. Either way, members and the batch row become visible together at commit.
 
 **Plain streams commit chunk by chunk.** With no connection, each chunk is its own
 pool transaction, so progress is durable incrementally. A bare caller connection
-also commits each chunk separately. If chunk N fails (a cap refusal, a payload
-validation error, a driver error), chunks 1 to N-1 are already committed,
-nothing is returned, and the call raises. A cap refusal also commits the
+also commits each chunk separately. With no connection or a bare caller
+connection, if chunk N fails (a cap refusal, a payload validation error, a
+driver error), chunks 1 to N-1 are already committed, nothing is returned, and
+the call raises. A cap refusal also commits the
 refusing chunk's within-cap actors; payload validation refuses the chunk before
 its INSERT. A cap refusal raises `BatchMaxPendingExceededError`
 with stream-global refused indices and an `admitted_count` covering every
 committed item; items after the refusing chunk were never attempted.
 
 Because of that, a blind retry of the full iterable duplicates the committed
-prefix. Retry safely by giving items `idempotency_key`s, so the retry deduplicates
-against the committed rows, or by resuming from the refused items.
+prefix. Retry safely by giving items `idempotency_key`s and reusing the
+original `batch_id`, so the retry deduplicates against the committed rows and
+the deduplicated prefix and new remainder stay one batch; omitting `batch_id`
+on retry generates a new id and splits the prefix into a separate batch, and
+batch-wide status, wait, and cancellation are scoped to the returned id.
+Alternatively, resume from the refused items, passing the original `batch_id`
+so they join the existing batch.
 
 **Plain streams validate and admit chunk by chunk.** Payload validation and
 `max_pending` admission run as each chunk is consumed rather than over the

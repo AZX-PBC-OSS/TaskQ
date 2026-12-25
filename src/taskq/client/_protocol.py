@@ -157,7 +157,7 @@ class TaskQClient(Protocol):
         finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
     ) -> BatchHandle[R]:
-        """Enqueue a lazy iterable of jobs in bounded chunks."""
+        """Enqueue any iterable of jobs in bounded chunks."""
         ...
 
     async def get_row(self, job_id: JobId) -> JobRow | None:

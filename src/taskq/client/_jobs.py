@@ -1280,7 +1280,7 @@ class JobsClient:
         finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
     ) -> BatchHandle[R]:
-        """Enqueue jobs from a lazy iterable in chunks, returning a single
+        """Enqueue jobs from an iterable in chunks, returning a single
         :class:`~taskq.batch.BatchHandle`.
 
         Unlike :meth:`enqueue_batch`, this method accepts an
@@ -1311,8 +1311,12 @@ class JobsClient:
         ``BatchHandle`` is only constructed after the whole stream
         drains.  A blind retry of the full iterable would duplicate the
         committed prefix.  Retry safely by giving items
-        ``idempotency_key``s (a retry deduplicates against the committed
-        rows) or by resuming from the point of failure.
+        ``idempotency_key``s and reusing the original ``batch_id`` (a
+        retry deduplicates against the committed rows and keeps the
+        deduplicated prefix and new remainder in one batch), or by
+        resuming from the point of failure with the original
+        ``batch_id``.  Omitting ``batch_id`` on retry generates a new id
+        and splits the committed prefix into a separate batch.
 
         **Write order (streaming managed batches):** a streaming managed
         batch's final size is unknown until the iterable drains, so the
@@ -1342,7 +1346,8 @@ class JobsClient:
         raises with STREAM-GLOBAL refused item indices and an
         ``admitted_count`` covering every committed item; items after
         the refusing chunk were never attempted.  Retry only the
-        refused items (or rely on ``idempotency_key``s).
+        refused items (or rely on ``idempotency_key``s together with the
+        original ``batch_id``).
 
         **unique_for (not applied on batch paths):** actor-declared
         ``unique_for`` is a single-enqueue contract (see
