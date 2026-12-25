@@ -221,13 +221,15 @@ class _ScheduledAnchor(NamedTuple):
     reclaim's row-policy backoff through the shared twin both engines stamp
     from. Both engines stamp ``write_clock + delay`` verbatim (the floor and
     the ceiling applied identically), so a correct stamp lands in
-    ``[start + delay, end + delay]`` and the projection can CHECK the stamped
-    value against that window instead of estimating the write instant - the
-    estimate is what one-sided runner latency inside one call broke. The
+    ``[start + delay, end + delay]`` and the projection checks the stamped
+    value against that bracket plus the half-second rounding slack on each
+    side: ``[start + delay - 0.5s, end + delay + 0.5s]``. The tolerance is
+    therefore the bracket width plus 0.5s: a wrong delay within that distance
+    of the bracket can still project to the expected rounded delay, while a
+    delay that disagrees by more than the bracket width plus 0.5s lands
+    outside the window and falls through to the measured bracket bucket. The
     window's delay comes from the call's own parameters and the row's policy
-    columns, never from ``scheduled_at`` itself, so it cannot certify the
-    field it measures: a backend that stamps a different delay than it was
-    asked to apply lands outside the window and mismatches the mirror.
+    columns, never from ``scheduled_at`` itself.
     """
 
     start: datetime
@@ -241,29 +243,35 @@ def _anchored_bucket(ts: datetime | None, anchor: _ScheduledAnchor) -> Any:
     Without an expected delay the bracket is all the harness knows and
     ``_bucket``'s span fence alone governs - retry_job's delay-0 stamp reads
     "now" wherever inside its call it landed. With the write's own expected
-    delay the stamp is checked against the window that delay must land in:
-    ``[start + delay - 0.5s, end + delay + 0.5s]``, the same half-second
-    slack ``_bucket``'s rounding grants, so a correct write reads
-    ``round(delay)`` however one-sided the runner latency around it was,
-    while a stamp outside the window falls through to the measured bracket
-    bucket and mismatches the mirror.
+    delay the stamp is checked against the window
+    ``[start + delay - 0.5s, end + delay + 0.5s]``, the half-second slack
+    ``_bucket``'s rounding grants around the write bracket. A stamp inside
+    the window reads ``round(delay)`` however one-sided the runner latency
+    around it was, and a stamp outside the window falls through to the
+    measured bracket bucket. Because the window spans the call bracket, its
+    tolerance is the bracket width plus 0.5s: for a non-degenerate bracket a
+    wrong delay within that tolerance can still project to ``round(delay)``,
+    and rejection is only guaranteed once the stamp falls outside the window.
 
-    Degenerate equivalence: for a point anchor ``(p, p)`` the window accepts
-    the stamps whose measured delay lies within half a second of the
-    requested delay - the same tolerance ``round()`` grants - and returns
-    ``round(delay)``; every other stamp falls to ``_bucket``, which returns
-    what the previous point form returned. The semantics are identical at
-    every stamp except the two exact half-second window edges of an
+    For a point anchor ``(p, p)`` the window accepts the stamps whose
+    measured delay lies within half a second of the requested delay - the
+    same tolerance ``round()`` grants - and returns ``round(delay)``; every
+    other stamp falls to ``_bucket``, which returns what the previous point
+    form returned. For an integer expected delay the semantics are identical
+    at every stamp except the two exact half-second window edges of an
     odd-valued ``round(delay)`` (e.g. delay 5: at a measured 4.5 s or 5.5 s
     to the microsecond, banker's rounding reads the even neighbour 4 or 6
-    while the inclusive bound - the span fence's own edge convention -
-    reads 5). At an even-valued ``round(delay)`` the edges agree, because
-    banker's ties-to-even also picks the in-window bucket there. No correct
-    write can land on an edge (both engines stamp the requested delay
-    verbatim, sub-millisecond at most), and the corpus authors no offset
-    that can; a defective stamp would have to miss by exactly half a second
-    to the microsecond, a sub-bucket-resolution miss. Sub-half-second
-    delays skip the window entirely and keep ``_bucket``'s "now" vocabulary.
+    while the inclusive bound - the span fence's own edge convention - reads
+    5). At an even-valued ``round(delay)`` the edges agree, because banker's
+    ties-to-even also picks the in-window bucket there. A fractional expected
+    delay differs across a wider band: for delay 4.4 the window returns 4
+    from 3.9 s through 4.9 s, while the previous point rounding returns 5 in
+    (4.5 s, 4.9 s]. No correct write can land on an integer-delay edge (both
+    engines stamp the requested delay verbatim, sub-millisecond at most), and
+    the corpus authors no offset that can; a defective stamp would have to
+    miss by exactly half a second to the microsecond, a
+    sub-bucket-resolution miss. Sub-half-second delays skip the window
+    entirely and keep ``_bucket``'s "now" vocabulary.
     """
     if ts is None:
         return None
@@ -841,10 +849,11 @@ class DiffSide:
         Primary: the reclaim batch that re-pends a row also records its
         crashed attempt, and that row's ``duration_ms`` is measured by the
         re-pend UPDATE's own clock: PG computes it from the statement's
-        RETURNING ``now_ts`` - the same reading the ``scheduled_at`` delay is
-        stamped from - and the mirror from the same frozen ``now``, so
+        RETURNING ``now_ts``, a separate ``clock_timestamp()`` read from the
+        one in the SET ``scheduled_at`` arm (adjacent readings in the same
+        statement), and the mirror from the same frozen ``now``, so
         ``started_at + duration_ms`` reconstructs the write instant on both
-        engines exactly, independent of the call's span and of the trailing
+        engines closely, independent of the call's span and of the trailing
         event INSERT's stamp. The freshness guard (``finished_at >=
         before``) rejects a row an earlier write at the same attempt number
         left behind (the batched INSERT's keep-first guard); the no-claim
@@ -860,9 +869,10 @@ class DiffSide:
         fraction is a deterministic hash of the row's own id and attempt),
         at the default ``max_retry_backoff`` every backend this harness
         constructs binds. A correct re-pend then lands inside the window
-        however one-sided the runner latency inside the call was, and a
-        delay that disagrees with the row's own policy falls out of the
-        window and mismatches the mirror.
+        however one-sided the runner latency inside the call was. The window
+        tolerance is the call bracket width plus 0.5s, so a delay that
+        disagrees with the row's own policy by more than that tolerance falls
+        out of the window and mismatches the mirror.
         """
         for a in await self.backend.get_attempts(row.id):
             if (
@@ -1574,13 +1584,20 @@ async def run_differential(
         await _close_pg_side(pg)
 
 
-def assert_mirror(contract: str, mem: dict[str, Any], pg: dict[str, Any]) -> None:
-    """Assert the mirror produced PG's observables; PG is the contract source."""
+def assert_mirror(
+    contract: str,
+    mem: dict[str, Any],
+    pg: dict[str, Any],
+    *,
+    mem_label: str = "InMemoryBackend (mirror)",
+    pg_label: str = "PostgresBackend (contract source)",
+) -> None:
+    """Assert the two snapshots match, labeling each side in the failure text."""
     assert mem == pg, (
-        "MIRROR DIVERGENCE - the InMemoryBackend must reproduce PostgresBackend's "
+        "MIRROR DIVERGENCE - the two backends must produce identical "
         f"observables for identical inputs.\nContract: {contract}\n"
-        f"PostgresBackend (contract source): {pg}\n"
-        f"InMemoryBackend (mirror):          {mem}"
+        f"{pg_label}: {pg}\n"
+        f"{mem_label}: {mem}"
     )
 
 
@@ -1805,6 +1822,15 @@ def test_bucket_ms_absorbs_in_span_runner_latency_and_preserves_planted_duration
     )
 
 
+def test_anchored_bucket_rejects_stamp_outside_expected_delay_window() -> None:
+    """A stamp past either edge of the expected-delay window falls back to the measured bucket."""
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    anchor = _ScheduledAnchor(start, start, expected_delay_s=5.0)
+
+    assert _anchored_bucket(start + timedelta(seconds=6.1), anchor) == 6
+    assert _anchored_bucket(start + timedelta(seconds=3.9), anchor) == 4
+
+
 class _DelayedReclaimEventBackend(InMemoryBackend):
     """InMemoryBackend whose reclaim event lands after a wall gap from the UPDATE.
 
@@ -1907,6 +1933,8 @@ async def test_sweep_reclaim_anchors_scheduled_at_across_event_write_gap(
         "the reclaim UPDATE from the subsequent job_events INSERT",
         baseline_obs,
         delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
     )
 
 
@@ -1990,6 +2018,8 @@ async def test_retry_job_anchors_scheduled_at_across_stale_event_gap(
         "separates the retry UPDATE from the job's last event stamp",
         baseline_obs,
         delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
     )
 
 
@@ -2090,4 +2120,6 @@ async def test_non_consuming_deferral_anchors_scheduled_at_across_post_write_gap
         "after the scheduled_at write",
         baseline_obs,
         delayed_obs,
+        mem_label="baseline InMemoryBackend",
+        pg_label="delayed InMemoryBackend",
     )
