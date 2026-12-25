@@ -200,15 +200,12 @@ jobs:
   test:
     # The full suite runs as four runner-isolated shards on the dev interpreter;
     # the floor and ceiling run the non-integration tier (the matrix `include`
-    # gives only 3.13 `scope: full`). Measured before sharding: whole-suite legs
-    # 41-53 min at -n 2 (45116516991: 53:24/53:07/41:26; 45064054688: 53:18),
-    # and the 55-minute cap cancelled a 3.13 leg mid-suite twice with no failure
-    # inside it (45123557316 attempts 1 and 2); on main it cancelled a leg whose
-    # suite had already passed 14246 in 54:37 (44848562462). A shard runs a
-    # quarter of the same modules at the same density, so the wall divides by four.
+    # gives only 3.13 `scope: full`). Measured on 2026-12-24: shard 2 is the
+    # long pole (Python 3.13 full leg up to 25.9m), so the 40-minute cap
+    # keeps ~14 minutes of headroom over the observed worst case.
     name: test (${{ matrix.python-version }}, ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -260,22 +257,14 @@ jobs:
         run: |
           uv run --no-sync python -B -W error::SyntaxWarning -c "import pathlib; [compile(p.read_text(encoding='utf-8'), str(p), 'exec') for r in ('src', 'tests', 'examples', 'scripts', 'benchmarks', 'validation') for p in sorted(pathlib.Path(r).rglob('*.py')) if 'typeprobe' not in p.parts]"
 
-      # The lane filter: 'not slow and not load_sensitive'. The slow tier
-      # moved out of these legs after the 3.14 leg's 30-minute cap killed
-      # it mid-soak: the lost-job soak's own committed wall bounds
-      # (pytest-timeout 2700s per trial, the settle backstop's 4s/job x
-      # ~486 jobs = 1944s) exceed the job's remaining budget the moment
-      # co-tenancy (4 pytest workers + docker + the containers' PG on the
-      # same 4 threads) pushes a trial off its fast regime, and a
-      # pytest-timeout bound cannot fire inside a job cap that fires
-      # first - the leg goes silent at 99% and cancels with zero output.
-      # The slow tier's lane runs its remainder at -n 2, the density its
-      # fast regime assumes, on one interpreter: the slow tier's value is
-      # behaviour, not runtime parity (that lane's own comment). The
-      # lost-job soak's trials are no longer among that remainder - as
-      # load_sensitive they run in the load-sensitive lane below,
-      # serially. That tier has its own lane for the same wall-clock
-      # reason.
+      # The lane filter: 'not slow and not load_sensitive and not
+      # timescale' (the smoke legs add 'not integration'). The slow tier
+      # has its own lane: its wall-clock soak and settle scenarios cannot
+      # share a sharded leg under co-tenancy (2 pytest workers + docker +
+      # the containers' PG on the same 4 threads), and a pytest-timeout
+      # bound cannot fire inside a job cap that fires first - the leg goes
+      # silent at 99% and cancels with zero output. The load-sensitive and
+      # timescale tiers likewise have their own lanes below.
       - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         if: matrix.scope == 'full'
         run: |
@@ -427,6 +416,7 @@ jobs:
     # this duration. The importorskip guards inside these files stay as the
     # safety net for local runs without selection; under selection they must
     # never fire, and --fail-on-skip enforces that.
+    name: test-extras (${{ matrix.extra }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -463,6 +453,12 @@ jobs:
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
+      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18-alpine
+          docker pull -q timescale/timescaledb:2.32.1-pg18
+          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
       - name: Run the extra's own tests
         # Scope pytest to modules whose items match this leg's marker
         # expression before applying --fail-on-skip. Passing no paths would
@@ -486,6 +482,7 @@ jobs:
     # in a single interpreter so cross-talk (shared session state, module
     # interplay, container contention) surfaces here rather than in a
     # user's install. Small legs, standard runners.
+    name: test-cross (${{ matrix.pair }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -507,6 +504,12 @@ jobs:
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
+      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18-alpine
+          docker pull -q timescale/timescaledb:2.32.1-pg18
+          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
       - name: Run both families together
         # Same module-scoping rule as test-extras: pass only modules whose
         # items can match this pair's marker expression so --fail-on-skip
@@ -601,11 +604,10 @@ jobs:
     # is behaviour, not runtime parity.
     # The slow tier is the wave's longest wall-clock lane (wall-clock-bound
     # lease/failover/chaos windows). It runs on the standard `ubuntu-latest`
-    # runner (the larger-runner label does not yet exist, the same stand-in
-    # note the coverage lane carries), so the density it gets is -n 2 on 4
-    # cores. Parallelism stays at -n 2: every test here is xdist-safe by
-    # construction (this lane has always run -n 2), and the wall-clock
-    # scenarios must not tighten further under heavier packing.
+    # runner, so the density it gets is -n 2 on 4 cores. Parallelism stays
+    # at -n 2: every test here is xdist-safe by construction (this lane has
+    # always run -n 2), and the wall-clock scenarios must not tighten
+    # further under heavier packing.
     # The cap sits above the lane's slowest test: the 200k identity proof
     # carries a 50-minute (3,000 s) pytest-timeout (its own 45-minute inner
     # orchestration deadline plus teardown margin), so a 45-minute job cap
@@ -707,67 +709,18 @@ jobs:
   coverage-shard:
     # The coverage lane as four runner-isolated instrumented shards: the same
     # selection and the same -n 2 density, a quarter of the modules each.
-    # Before the sharding, the single whole-suite leg measured 59:09
-    # (44777648403) and its 60-minute cap already killed one at 98% on
-    # main (44848562462).
-    name: coverage-shard (${{ matrix.shard }}/4)
-    # The coverage lane was the single longest CI job when it ran the whole
-    # suite on one leg. The 8-core larger runner at -n 4 keeps the per-worker core
-    # density identical to -n 2 on 4 cores (the timing-sensitive tests'
-    # flake exposure is a per-core-density property, not a
-    # parallelism-count property) and roughly halves the wall time; the
-    # larger runner's cost is linear per core, so this is the cheapest
-    # wall-clock minute CI sells.
-    #
-    # The larger-runner label does not exist yet (the same stand-in note
-    # lives on the `test` matrix above), so this leg runs on the standard
-    # runner, and the density it advertises has to come from the worker
-    # count instead: -n 2 on 4 cores is 2 cores per worker, the density
-    # this lane was calibrated for. Measured on 2026-09-22, the -n 4
-    # stand-in (1 core per worker) stacked the coverage tracer's CPU tax
-    # on an already-saturated runner, and the instrumented leg became a
-    # harsher environment than the uninstrumented legs it shadows:
-    #
-    # - Wall tax (same commit, same filter, same -n 4, same runner type,
-    #   per-run pairs): the coverage leg's pytest wall ran 1123-1187s
-    #   (median 1123) against the plain test legs' 651-979s, +22-55%.
-    #   Locally, matched A/B (3 runs per config): heartbeat-chaos 22.6 ->
-    #   30.1s (+33%), cancel-sweep2 8.1 -> 13.8s (+69%), cron-integration
-    #   13.7 -> 16.9s (+23%); peak worker RSS +15% (489 -> 565MB tree,
-    #   110 -> 127MB per process) -- a wall tax, not a memory trap.
-    # - Board tally, same day (118 CI runs, 43 red): 11 instances of a
-    #   test failing on the coverage leg while green on ALL THREE plain
-    #   legs of the same run, against 9 instances in the other direction
-    #   across three times the leg-opportunities (the matrix runs three
-    #   legs per run, coverage one). Per leg-run that is ~9% (11/118) on
-    #   coverage vs ~2.5% (9/354) on a plain leg, ~3.7x. Every one of
-    #   the 11 was a wall-clock pin firing on starvation artifacts (the
-    #   heartbeat-chaos janitorial exit wait, sweep-trial starvation,
-    #   clock-smear on measured deltas, equal clock_timestamp() stamps,
-    #   a 5s LISTEN delivery wait), not a defect the uninstrumented legs
-    #   agreed with.
-    #
-    # Halving the worker count hands the tracer the spare core instead
-    # of the pins' headroom: at -n 2 the instrumented leg's per-worker
-    # demand (~1.3-1.7x traced CPU) fits the 2 cores it gets, which is
-    # milder than the plain legs' own 4-on-4 packing, so the coverage
-    # leg stops being the suite's harshest timing environment. The lane
-    # is the same test set with the same gate (--cov-fail-under=90 is
-    # untouched and the measured 95% has room); the price is wall time,
-    # ~2x the -n 4 median (est. ~37min for the pre-shard single leg).
-    # The cap needs headroom over the estimate, not parity with it: on
-    # the pre-shard single leg, run 36600780724 saw the pytest step
-    # finish GREEN (12039 passed, gate 95.90%) in 44:44 and the
-    # then-45-minute cap fire in the step's own teardown - a green leg
-    # killed by a cap that prices the median where the weather lands.
-    # Sharded four ways, the lane measured ~18-20 minutes per shard, and
-    # 40 gives that band its headroom.
-    runs-on: ubuntu-latest
+    # Measured on 2026-12-24: the four instrumented shards run roughly
+    # 16-35 minutes at -n 2 on the standard runner, shard 2 the long pole
+    # (up to 35.0m), so the 50-minute cap keeps ~15 minutes of headroom.
     # A cap is priced from the worst observed run plus the report steps,
-    # not the median: the pre-shard lane's own receipt was a green suite
-    # (12036 passed, 95.87% >= 90%) cancelled at 45m04s, four seconds
-    # after it finished, by a cap priced from the median.
-    timeout-minutes: 40
+    # not the median: one priced from the median cancelled the pre-shard
+    # single leg's green suite four seconds after the step finished.
+    # The interpreter is setup-uv-env's default (Python 3.12): this lane is
+    # the suite's full-integration coverage run; interpreter spread belongs
+    # to the test matrix's legs.
+    name: coverage-shard (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -788,13 +741,13 @@ jobs:
         run: npm ci
 
       # The mark filter matches the test matrix's ('not slow and not
-      # load_sensitive'): the wall-clock tiers' slow regimes do not fit a
-      # 30-minute lane under co-tenancy, and the gate holds without them -
-      # measured 95% against the 90% floor with this exact filter (the
-      # slow family's lines are shared with the fast tier's executions of
-      # the same code, not exclusive to it). This job stays the one place
-      # the fast+integration suite runs with coverage; the slow tier's
-      # lane owns the wall-clock families.
+      # load_sensitive and not timescale'): the wall-clock tiers' slow
+      # regimes do not fit a sharded leg under co-tenancy, and the gate
+      # holds without them - measured 95% against the 90% floor with this
+      # exact filter (the slow family's lines are shared with the fast
+      # tier's executions of the same code, not exclusive to it). This job
+      # stays the one place the fast+integration suite runs with coverage;
+      # the slow tier's lane owns the wall-clock families.
       - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
@@ -1102,9 +1055,10 @@ jobs:
     # THE CHOICE, stated: this is its own lane on EVERY pull_request event
     # (the maintainers' own shape: the e2e and system-e2e tiers are also
     # dedicated PR lanes precisely because their scenarios are
-    # wall-clock-bound), not a scheduled job. The lane costs ~8 minutes
-    # (cheaper than the e2e lane above), builds no images, and boots no
-    # testcontainers (plain prebuilt service containers), and a scheduled-only
+    # wall-clock-bound), not a scheduled job. The lane costs under two
+    # minutes (observed 1.4-1.6m, cheaper than the e2e lane above), builds
+    # no images, and boots no testcontainers (plain prebuilt service
+    # containers), and a scheduled-only
     # lane would let the examples rot on main silently between runs. The
     # scenarios' only failure mode is a src change that broke them, and that
     # change arrives on a PR. No `paths:` filter (the deploy-check deadlock
