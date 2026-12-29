@@ -1479,6 +1479,77 @@ DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_active_cron_schedule_idx;
 On a converted hypertable use plain `DROP INDEX` instead, because the
 concurrent form is refused there.
 
+### Archived batch member index (01.00.60)
+
+`01.00.60_01_pre_jobs_archive_batch_id_index.sql` builds
+`jobs_archive_batch_id_idx`, a partial expression index on
+`(metadata->>'batch_id')` over archived rows whose metadata carries a 36-byte
+batch id:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_batch_id_idx
+    ON "{schema}".jobs_archive ((metadata->>'batch_id'))
+    WHERE metadata ? 'batch_id'
+      AND octet_length(metadata->>'batch_id') = 36;
+```
+
+Why: a batch lookup reads the managed batch row first, then probes the live
+`jobs` table for a retained member, and only on a miss probes `jobs_archive`.
+Nothing indexed the archived `metadata.batch_id`, so the default archive probe
+sequentially scanned the whole retained archive, whose size grows with the
+retention window rather than with the batch being looked up. The partial index
+keys only the archived rows carrying a batch id, so that probe is an index seek.
+No hot `jobs` index is added: `jobs_metadata_gin_idx` already serves the live
+containment probe.
+
+The expression stays plain text and never casts `metadata->>'batch_id'` to
+`uuid`, so an unparseable legacy value cannot fail the build or the read. A
+B-tree entry larger than 2704 bytes would make `CREATE INDEX CONCURRENTLY` fail
+on every retry, so the partial predicate admits only the 36-byte UUID text
+length real batch ids use; oversized strings stay out of the index and can never
+block the build. The lookup query repeats the identical extraction and both
+predicate conjuncts so the planner can match the partial index byte-for-byte.
+
+The file is a single `CREATE INDEX CONCURRENTLY` statement under
+`-- taskq:no-transaction`, so it takes only `ShareUpdateExclusive` on
+`jobs_archive`: reads, writes, and the archive sweep proceed while the index
+builds, and `ddl_lock_timeout` bounds the wait for that lock. An interrupted
+build leaves only an invalid index, which the runner drops and rebuilds on the
+next run. `jobs_archive` is one of the tables a Timescale deployment converts to
+a hypertable, and hypertables and native partitioned tables reject
+`CONCURRENTLY`, so the file declares `-- taskq:hypertable-fallback=blocking`. On
+those shapes the runner downgrades the build to one lock-bounded transactional
+plain `CREATE INDEX`, logs `migration-concurrently-downgraded`, and keeps
+`use_transaction = false` in the ledger row. That fallback queues writes to
+`jobs_archive` for the build duration, so schedule the `pre` phase for a quiet
+period if a hypertable archive is large.
+
+The change is additive and no code path names the index, so no fleet ordering
+is needed beyond applying `pre` before rolling. A vanilla PostgreSQL
+fleet that pre-builds the index out of band can run the definition above with
+`CREATE INDEX CONCURRENTLY` before the migration, then verify the definition and
+`indisvalid` rather than trusting the name.
+
+Verify:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname = 'jobs_archive_batch_id_idx';
+```
+
+Revert:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_batch_id_idx;
+```
+
+On a converted hypertable use plain `DROP INDEX` instead, because the
+concurrent form is refused there.
+
 ### `BackendSettings.lock_lease`
 
 The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim

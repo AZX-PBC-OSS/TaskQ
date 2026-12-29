@@ -1042,7 +1042,7 @@ async def test_jobs_active_cron_schedule_index_shape_and_reapply(
         "x" * 4096,
     )
 
-    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_02")
     assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
 
     row = await pg_conn.fetchrow(
@@ -1068,13 +1068,75 @@ async def test_jobs_active_cron_schedule_index_shape_and_reapply(
         f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
         "01.00.59_02:pre",
     )
-    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_02")
     assert [migration.key for migration in applied] == ["01.00.59_02:pre"]
     still_valid = await pg_conn.fetchval(
         "SELECT ix.indisvalid FROM pg_class c "
         "JOIN pg_index ix ON ix.indexrelid = c.oid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = $1 AND c.relname = 'jobs_active_cron_schedule_idx'",
+        schema,
+    )
+    assert still_valid is True
+
+
+async def test_jobs_archive_batch_id_index_shape_and_reapply(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.60_01`` builds the partial expression index the batch lookup
+    archive probe seeks, accepts oversized and 36-byte non-UUID legacy metadata
+    through its 36-byte predicate guard, and is valid and idempotent on
+    re-apply."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.59_02")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs_archive '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, "
+        "expire_at, metadata) "
+        "VALUES ($1, 'legacy', 'default', '{}'::jsonb, 'succeeded', 3, 'transient', "
+        "now() + interval '1 day', jsonb_build_object('batch_id', $2::text)), "
+        "($3, 'legacy', 'default', '{}'::jsonb, 'succeeded', 3, 'transient', "
+        "now() + interval '1 day', jsonb_build_object('batch_id', $4::text))",
+        new_uuid(),
+        "x" * 4096,
+        new_uuid(),
+        "z" * 36,
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.60_01:pre"]
+
+    row = await pg_conn.fetchrow(
+        "SELECT ix.indisvalid AS valid, "
+        "pg_get_indexdef(ix.indexrelid) AS indexdef, "
+        "pg_get_expr(ix.indpred, ix.indrelid) AS predicate "
+        "FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_archive_batch_id_idx'",
+        schema,
+    )
+    assert row is not None, "01.00.60_01 did not build jobs_archive_batch_id_idx"
+    assert row["valid"] is True
+    indexdef = str(row["indexdef"])
+    assert "metadata ->> 'batch_id'" in indexdef
+    assert "::uuid" not in indexdef
+    predicate = " ".join(str(row["predicate"]).split())
+    assert "metadata ? 'batch_id'" in predicate
+    assert "octet_length" in predicate and "= 36" in predicate
+    assert "::uuid" not in predicate
+
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "01.00.60_01:pre",
+    )
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == ["01.00.60_01:pre"]
+    still_valid = await pg_conn.fetchval(
+        "SELECT ix.indisvalid FROM pg_class c "
+        "JOIN pg_index ix ON ix.indexrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'jobs_archive_batch_id_idx'",
         schema,
     )
     assert still_valid is True

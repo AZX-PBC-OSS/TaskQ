@@ -9,7 +9,8 @@ taskq.backend._sweeps / taskq.worker.cron_loop:
    retired single-column worker key is absent, and a re-run is a clean
    no-op. The audit set spans the cancel/cascade round (01.00.06_01),
    the triage round (01.00.51), the archive failure-history index
-   (01.00.56_01) and the completed-batch prune index (01.00.57_01);
+   (01.00.56_01), the completed-batch prune index (01.00.57_01), and the
+   archived batch-member index (01.00.60_01);
    the transactional 01.00.06_01 ledger record is pinned as shipped
    (it predates the runner's non-blocking pg_try_advisory_lock poll loop,
    which keeps waiting sessions transaction- and snapshot-free so newer
@@ -120,6 +121,7 @@ _AUDIT_INDEXES = (
     "jobs_archive_status_finished_at_idx",
     "batches_completed_at_idx",
     "jobs_active_cron_schedule_idx",
+    "jobs_archive_batch_id_idx",
 )
 
 #: Indexes a shipped migration deliberately retires. The migration pins assert
@@ -532,6 +534,52 @@ async def test_batches_completed_at_index_has_the_planned_shape(pg_dsn: str) -> 
             "cutoff comparison and exclude active rows with NULL completed_at. "
             f"Predicate: {row['predicate']}"
         )
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_jobs_archive_batch_id_index_has_the_planned_shape(pg_dsn: str) -> None:
+    """Migration 01.00.60_01 builds the archived batch-member probe's access
+    path as planned.
+
+    The batch lookup's archive probe extracts ``metadata->>'batch_id'`` as
+    plain text equality and repeats the partial predicate, so the index keys
+    that expression over rows carrying a 36-byte batch id. The plain-text
+    expression accepts malformed legacy text without a UUID cast, and the
+    byte-length guard keeps oversized values out of the index build.
+    """
+    schema = f"idx_audit_batch_id_shape_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        row = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid,
+                   ix.indnkeyatts::int AS key_columns,
+                   ix.indnatts::int AS total_columns,
+                   pg_get_indexdef(ix.indexrelid) AS indexdef,
+                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+            FROM pg_index ix
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = 'jobs_archive_batch_id_idx'
+            """,
+            schema,
+        )
+        assert row is not None, "01.00.60_01 did not build jobs_archive_batch_id_idx"
+        assert row["valid"] is True, "the archived batch-member index is INVALID"
+        assert row["key_columns"] == 1
+        assert row["total_columns"] == 1, "the expression is the only key"
+        indexdef = str(row["indexdef"])
+        assert "metadata ->> 'batch_id'" in indexdef
+        assert "::uuid" not in indexdef, "the expression must stay plain text"
+        normalized_predicate = re.sub(r"\s+", " ", (row["predicate"] or "").strip().strip("()"))
+        assert "metadata ? 'batch_id'" in normalized_predicate
+        assert "octet_length" in normalized_predicate and "= 36" in normalized_predicate
+        assert "::uuid" not in normalized_predicate
     finally:
         await _drop_schema(conn, schema)
         await conn.close()

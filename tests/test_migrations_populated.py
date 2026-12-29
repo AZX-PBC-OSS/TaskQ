@@ -889,6 +889,14 @@ async def _check_jobs_active_cron_schedule_index_pre(conn: asyncpg.Connection, s
     )
 
 
+async def _check_jobs_archive_batch_id_index_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.60_01:pre``: the archived batch-member partial expression
+    index exists and is VALID on the populated archive."""
+    assert await _index_validity(conn, schema, "jobs_archive_batch_id_idx") is True, (
+        "jobs_archive_batch_id_idx must exist and be VALID after 01.00.60_01:pre"
+    )
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
@@ -896,6 +904,7 @@ _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.58_01:pre": _check_actor_defaults_pre,
     "01.00.59_01:pre": _check_cron_overlap_pre,
     "01.00.59_02:pre": _check_jobs_active_cron_schedule_index_pre,
+    "01.00.60_01:pre": _check_jobs_archive_batch_id_index_pre,
 }
 
 
