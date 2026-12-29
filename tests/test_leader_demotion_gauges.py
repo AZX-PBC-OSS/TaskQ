@@ -53,10 +53,12 @@ from tests.test_leader import FakeConn
 
 _LEADER_ONLY_GAUGES: tuple[str, ...] = (
     "taskq.queue.depth",
+    "taskq.queue.depth_by_status",
     "taskq.queue.live_workers",
     "taskq.queue.utilization",
     "taskq.queue.paused",
     "taskq.queue.paused_age_seconds",
+    "taskq.jobs.cancel_pending",
     "taskq.reservation.slots_used",
     "taskq.queue.partition_active_count",
     "taskq.queue.partition_saturated_count",
@@ -821,6 +823,159 @@ async def test_queue_depth_loop_wf_progress_demotion_mid_read_does_not_republish
     await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
 
     assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == expected_values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "demote_at",
+    [
+        "paused",
+        "cancel",
+        "dead_letter",
+        "dead_letter_prune",
+        "cron_disabled",
+        "wf_progress",
+        "depth",
+    ],
+)
+@pytest.mark.parametrize("reelect", [False, True], ids=["demoted", "reelected"])
+@pytest.mark.parametrize("read_fails", [False, True], ids=["success", "read-failure"])
+async def test_queue_depth_demotion_mid_read_does_not_republish(
+    monkeypatch: pytest.MonkeyPatch,
+    demote_at: str,
+    reelect: bool,
+    read_fails: bool,
+) -> None:
+    """A queue-depth read from an old leadership term never republishes its gauges."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    import asyncpg
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.clock import FakeClock
+    from taskq.worker._leader_sweeps import SweepContext, _queue_depth_loop
+    from taskq.worker.deps import LeaderFlag, WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "1.0",
+            "TASKQ_WORKFLOWS_ENABLED": "true",
+        }
+    )
+    leader: MaintenanceLeader | None = None
+
+    def finish_read(point: str) -> None:
+        if point != demote_at:
+            return
+        assert leader is not None
+        leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: the production demotion edge clears the gauges whose late publication is under test.
+        if reelect:
+            is_leader.set()
+            if read_fails:
+                # Model the new term's values before the old read fails. Its
+                # failure handler must not clear these newer observations.
+                obs_mod.update_dead_letter_cache(7, 8.0)
+                obs_mod.update_dead_letter_prune_backlog_cache({"ready": 7, "unverified": 6}, 8.0)
+                obs_mod.update_disabled_schedules_count(7)
+                obs_mod.update_failure_disabled_schedules_count(6)
+                obs_mod.update_wf_progress_cache({("wf", "pending"): 7})
+        shutdown.set()
+        if read_fails:
+            raise RuntimeError(f"{point} read failed")
+
+    class _QueueDepthConn:
+        async def fetch(self, sql: str, *_args: object) -> list[dict[str, object]]:
+            if "paused_age_seconds" in sql:
+                finish_read("paused")
+                return [{"name": "default", "paused": 1, "paused_age_seconds": 45.0}]
+            if "j.status, count(*)" in sql:
+                finish_read("depth")
+                return [{"queue": "default", "status": "pending", "count": 1}]
+            if "dead_letter_entries" in sql:
+                finish_read("dead_letter_prune" if "closed_at" in sql else "dead_letter")
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            if "cron_schedules" in sql:
+                finish_read("cron_disabled")
+                return [{"disabled_count": 0, "failure_disabled_count": 0}]
+            if "WITH nodes AS MATERIALIZED" in sql:
+                finish_read("wf_progress")
+                return [{"workflow": "wf", "state": "pending", "count": 1}]
+            if "unnest" in sql:
+                return [{"queue": "default", "count": 1}]
+            if "sum(max_concurrent)" in sql:
+                return [{"queue": "default", "actor_capacity": 1}]
+            return [{"queue": "default", "count": 1}]
+
+        async def fetchval(self, sql: str, *_args: object) -> object:
+            if "cancel_phase > 0" in sql:
+                finish_read("cancel")
+                return 1
+            return None
+
+    class _SamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire's timeout parameter.
+        ) -> AsyncGenerator[_QueueDepthConn]:
+            yield _QueueDepthConn()
+
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=cast("asyncpg.Pool", _SamplerPool()),
+        heartbeat_pool=cast("asyncpg.Pool", _SamplerPool()),
+        worker_pool=cast("asyncpg.Pool", _SamplerPool()),
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,
+    )
+    leader = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        cast(Backend, SimpleNamespace()),
+        clock=FakeClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC)),
+    )
+    ctx = SweepContext(
+        deps=deps, backend=cast("Backend", object()), clock=SystemClock(), worker_id=new_uuid()
+    )
+
+    await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
+
+    for name in (
+        "taskq.queue.depth",
+        "taskq.queue.depth_by_status",
+        "taskq.queue.live_workers",
+        "taskq.queue.utilization",
+        "taskq.queue.paused",
+        "taskq.queue.paused_age_seconds",
+        "taskq.jobs.cancel_pending",
+    ):
+        assert _points(reader, name) == [], f"{name} republished after demotion at {demote_at}"
+
+    new_term_values = {
+        "taskq.jobs.dead_letter_depth": [7],
+        "taskq.jobs.dead_letter_oldest_age_seconds": [8],
+        "taskq.jobs.dead_letter_prune_backlog": [6, 7],
+        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds": [8],
+        "taskq.cron.disabled_schedules": [7],
+        "taskq.cron.failure_disabled_schedules": [6],
+        "taskq.wf_progress_nodes_total": [7],
+    }
+    for name, expected in new_term_values.items():
+        values = [point.value for point in _points(reader, name)]
+        if reelect and read_fails:
+            assert sorted(values) == expected, (
+                f"{name} lost the new term's values after the old {demote_at} read failed"
+            )
+        else:
+            assert values == [], f"{name} republished after demotion at {demote_at}"
 
 
 async def test_maintenance_leader_run_registers_and_publishes_partition_gauges(

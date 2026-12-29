@@ -45,6 +45,7 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_CANCEL_EXCLUDED_ROW_SQL,
     WORKFLOW_NODE_ROW_SQL,
     WORKFLOW_RETRY_EXCLUDED_ROW_SQL,
+    effective_routing_queue_sql,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
@@ -573,6 +574,7 @@ def render(schema: str) -> SqlTemplates:
     require_schema(schema)
 
     s = schema
+    live_queue = effective_routing_queue_sql("j", "ac")
 
     # ── The get-or-create conflict clauses ─────────────────────────────
     # One core INSERT per shape below, two conflict clauses. On PG 18 the
@@ -2530,14 +2532,21 @@ WITH per_queue AS MATERIALIZED (
            sum(scheduled)::int AS scheduled,
            sum(running)::int AS running
     FROM (
-        SELECT queue, count(*)::int AS pending, 0::int AS scheduled, 0::int AS running
-        FROM "{s}".jobs WHERE status = 'pending' GROUP BY queue
+        SELECT {live_queue} AS queue, count(*)::int AS pending,
+               0::int AS scheduled, 0::int AS running
+        FROM "{s}".jobs j
+        LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor
+        WHERE j.status = 'pending'
+        GROUP BY {live_queue}
         UNION ALL
-        SELECT queue, 0::int, count(*)::int, 0::int
-        FROM "{s}".jobs WHERE status = 'scheduled' GROUP BY queue
+        SELECT {live_queue}, 0::int, count(*)::int, 0::int
+        FROM "{s}".jobs j
+        LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor
+        WHERE j.status = 'scheduled'
+        GROUP BY {live_queue}
         UNION ALL
-        SELECT queue, 0::int, 0::int, count(*)::int
-        FROM "{s}".jobs WHERE status = 'running' GROUP BY queue
+        SELECT j.queue, 0::int, 0::int, count(*)::int
+        FROM "{s}".jobs j WHERE j.status = 'running' GROUP BY j.queue
     ) legs
     GROUP BY queue
 ),

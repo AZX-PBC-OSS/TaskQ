@@ -46,6 +46,7 @@ from taskq.backend._protocol import (
     validate_has_active_descendants_bounds,
     validate_queue_summary_bounds,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
     DEFAULT_EVENT_POLL_LIMIT,
@@ -377,14 +378,24 @@ async def _queue_summary(
     oldest_due: datetime | None = None
     per_queue: dict[str, list[int]] = {}
     for row in self._jobs.values():  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; _jobs is this backend's own store.
-        if row.status == "pending":
-            pending_jobs += 1
-            per_queue.setdefault(row.queue, [0, 0, 0])[0] += 1
-        elif row.status == "scheduled":
-            scheduled_jobs += 1
-            per_queue.setdefault(row.queue, [0, 0, 0])[1] += 1
-            if row.scheduled_at <= now and (oldest_due is None or row.scheduled_at < oldest_due):
-                oldest_due = row.scheduled_at
+        if row.status in ("pending", "scheduled"):
+            config = self._actor_configs_meta.get(row.actor)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; actor_config rows are this backend's own store.
+            eff_queue = effective_routing_queue(
+                row.queue,
+                row.queue_override,
+                assignment_routed=row.assignment_routed,
+                actor_queue=config.queue if config is not None else None,
+            )
+            if row.status == "pending":
+                pending_jobs += 1
+                per_queue.setdefault(eff_queue, [0, 0, 0])[0] += 1
+            else:
+                scheduled_jobs += 1
+                per_queue.setdefault(eff_queue, [0, 0, 0])[1] += 1
+                if row.scheduled_at <= now and (
+                    oldest_due is None or row.scheduled_at < oldest_due
+                ):
+                    oldest_due = row.scheduled_at
         elif row.status == "running":
             running_jobs += 1
             per_queue.setdefault(row.queue, [0, 0, 0])[2] += 1

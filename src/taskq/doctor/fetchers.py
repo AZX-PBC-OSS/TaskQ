@@ -56,7 +56,7 @@ from taskq.timescale import (
     _read_registered_policy_jobs,  # pyright: ignore[reportPrivateUsage]  # Why: doctor must preserve the policy catalog's error for its visibility caveat; the public wrapper intentionally erases it.
     detect_storage_mode,
 )
-from taskq.worker.queue_ops import list_queues
+from taskq.worker.queue_ops import list_queues, queue_retirement_statuses
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -271,6 +271,10 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
     workflows_enabled = settings.workflows_enabled if isinstance(settings, WorkerSettings) else True
     actor_rows = await list_actor_configs(conn, schema=schema)
     queues = await list_queues(conn, schema=schema)
+    # One bounded grouped read over every retiring queue: the same SQL core
+    # and cap semantics as `queue_retirement_status`, in constant query count
+    # regardless of how many queues are retiring.
+    retirement_statuses = await queue_retirement_statuses(conn, schema=schema)
     stranded = await fetch_stranded_jobs(
         conn,
         schema=schema,
@@ -328,6 +332,9 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
     return DoctorReads(
         actor_rows=actor_rows,
         queues=queues,
+        retirement_statuses=tuple(
+            retirement_statuses[name] for name in sorted(retirement_statuses)
+        ),
         stranded=stranded,
         worker_stalls=worker_stalls,
         imbalance_rows=imbalance_rows,

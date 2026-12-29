@@ -17,6 +17,7 @@ duplicate, no gap, in either direction.
 
 from __future__ import annotations
 
+import json
 import uuid as uuid_mod
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -34,7 +35,11 @@ from taskq._ids import new_base62
 from taskq.constants import _IDENT_RE  # pyright: ignore[reportPrivateUsage]
 from taskq.web.admin._constants import _PAGE_SIZE  # pyright: ignore[reportPrivateUsage]
 from taskq.web.admin.history import _history_list_sql
-from taskq.web.admin.queues import _QUEUE_DETAIL_SQL_CURSOR, _QUEUE_DETAIL_SQL_CURSOR_BACKWARD
+from taskq.web.admin.queues import (
+    _QUEUE_DETAIL_SQL_CURSOR,
+    _QUEUE_DETAIL_SQL_CURSOR_BACKWARD,
+    _QUEUE_DETAIL_SQL_FIRST,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -217,6 +222,20 @@ async def test_queue_detail_round_trip_is_row_exact(
             base + timedelta(minutes=i),
             base,
         )
+    missing_config_id = uuid_mod.uuid5(uuid_mod.NAMESPACE_URL, "qwalk-missing-config")
+    await walk_conn.execute(
+        f'INSERT INTO "{walk_schema}".jobs '
+        "(id, actor, queue, status, scheduled_at, created_at, attempt, max_attempts, "
+        "retry_kind, payload, assignment_routed) "
+        "VALUES ($1, $2, $3, $4, $5, $6, 0, 3, 'transient', '{}'::jsonb, true)",
+        missing_config_id,
+        "actor_without_config",
+        "walk_queue",
+        "pending",
+        base + timedelta(minutes=_POP),
+        base,
+    )
+    ids.append(missing_config_id)
     reference = list(ids)  # asc by scheduled_at = insertion order
 
     async def _fetch(cursor: tuple[Any, ...] | None, direction: str) -> list[asyncpg.Record]:
@@ -272,4 +291,52 @@ async def test_queue_detail_round_trip_is_row_exact(
     assert seen_backward == reference[:covered], (
         "the prev walk must return to the top of the queue's order over "
         f"its covered prefix, row-exact (covered {covered})"
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "scheduled"])
+async def test_queue_detail_first_page_keeps_a_targeted_live_plan(
+    walk_conn: asyncpg.Connection, walk_schema: str, status: str
+) -> None:
+    """A selective queue page must not scan every live job to find its target."""
+    await walk_conn.execute(
+        f"INSERT INTO \"{walk_schema}\".actor_config (actor, queue) VALUES ($1, 'walk_queue')",
+        f"assigned_actor_{status}",
+    )
+    await walk_conn.execute(
+        f'INSERT INTO "{walk_schema}".jobs '
+        "(id, actor, queue, status, scheduled_at, payload, max_attempts, retry_kind, "
+        "assignment_routed) "
+        f"VALUES (uuidv7(), 'assigned_actor_{status}', 'placement_queue', "
+        f"$1::\"{walk_schema}\".job_status, now(), '{{}}'::jsonb, 3, 'transient', true)",
+        status,
+    )
+    await walk_conn.execute(
+        f'INSERT INTO "{walk_schema}".jobs '
+        "(id, actor, queue, status, scheduled_at, payload, max_attempts, retry_kind) "
+        f"SELECT uuidv7(), 'walk_actor', 'other_queue', $1::\"{walk_schema}\".job_status, "
+        "now(), '{}'::jsonb, 3, 'transient' FROM generate_series(1, 20000)",
+        status,
+    )
+    await walk_conn.execute(f'ANALYZE "{walk_schema}".jobs')
+    sql = _QUEUE_DETAIL_SQL_FIRST.format(schema=walk_schema, limit=_FETCH)
+    plan_text = await walk_conn.fetchval(
+        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
+        "walk_queue",
+        status,
+    )
+    plan = json.loads(plan_text)[0]["Plan"]
+
+    def _nodes(node: dict[str, Any]) -> Any:
+        yield node
+        for child in node.get("Plans", []):
+            yield from _nodes(child)
+
+    sequential = [
+        node
+        for node in _nodes(plan)
+        if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs"
+    ]
+    assert not sequential, (
+        f"queue detail scanned the whole jobs table:\n{json.dumps(plan, indent=2)}"
     )

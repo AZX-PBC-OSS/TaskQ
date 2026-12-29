@@ -1212,7 +1212,7 @@ async def test_backlog_depth_gauge_is_index_bounded(audit_schema: Any, pg_dsn: s
     conn = await asyncpg.connect(pg_dsn)
     try:
         plan = await _explain(conn, _QUERY_QUEUE_DEPTH_SQL_TEMPLATE.format(schema=schema))
-        assert "Seq Scan" not in plan, (
+        assert not re.search(r"Seq Scan on jobs\b", plan), (
             "the backlog-depth gauge must not fall back to a sequential scan "
             "over jobs - its cost has to stay bounded by the active "
             f"pending/scheduled population, not by terminal history:\n{plan}"

@@ -25,6 +25,7 @@ from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
 from taskq.backend._protocol import Backend, ConnLike
 from taskq.backend._retention_floor import retention_policy_floor
+from taskq.backend._sql_fragments import effective_routing_queue_sql
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import (
     SweepBatchSizer,
@@ -287,10 +288,18 @@ async def cleanup_stale_workers(
     return int(tag.rsplit(" ", 1)[-1]) if tag else 0
 
 
-_QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (
-    'SELECT queue, count(*) FROM "{schema}".jobs '
-    "WHERE status IN ('pending', 'scheduled') GROUP BY queue"
+_ROUTED_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
+_ROUTED_ACTOR_JOIN_SQL = (
+    'LEFT JOIN LATERAL (SELECT ac.queue FROM "{schema}".actor_config ac '
+    "WHERE ac.actor = j.actor) ac "
+    "ON j.assignment_routed AND j.queue_override IS NULL "
 )
+
+_QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (
+    'SELECT __ROUTED_QUEUE__ AS queue, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status IN ('pending', 'scheduled') GROUP BY __ROUTED_QUEUE__"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 #: Queue pause state: one row per configured queue, the flag and the
 #: seconds since it was paused (NULL while running). Read in the same tick
@@ -323,10 +332,11 @@ _QUERY_QUEUE_PAUSED_SQL_TEMPLATE = (
 #: scheduled_at) WHERE status = 'pending' — the same two-clock rule as
 #: every sibling sampler here.
 _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE = (
-    'SELECT queue, count(*) FROM "{schema}".jobs '
-    "WHERE status = 'pending' AND scheduled_at <= statement_timestamp() "
-    "GROUP BY queue"
-)
+    'SELECT __ROUTED_QUEUE__ AS queue, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status = 'pending' AND j.scheduled_at <= statement_timestamp() "
+    "GROUP BY __ROUTED_QUEUE__"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 #: The length of the reserved tenant-partition prefix, pinned beside the
 #: predicates that repeat it verbatim (a partial index serves a query only
 #: when the planner can prove the query implies its predicate).
@@ -435,9 +445,10 @@ _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE = (
 #: statement_timestamp() vs clock_timestamp(): no time bound here (the
 #: two statuses are the population), matching the depth read above.
 _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE = (
-    'SELECT queue, status, count(*) FROM "{schema}".jobs '
-    "WHERE status IN ('pending', 'scheduled') GROUP BY queue, status"
-)
+    'SELECT __ROUTED_QUEUE__ AS queue, j.status, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status IN ('pending', 'scheduled') GROUP BY __ROUTED_QUEUE__, j.status"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 #: The retry ladder's per-actor read: one grouped aggregate over the
 #: non-terminal population past its first attempt, producing both haunt

@@ -29,6 +29,7 @@ from taskq.backend._protocol import ConnLike
 from taskq.backend._sql_fragments import (
     RECLAIM_CANCEL_LADDER_SQL,
     WORKFLOW_NODE_ROW_SQL,
+    effective_routing_queue_sql,
 )
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
@@ -2967,6 +2968,11 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.queue_depth", period=ctx.deps.settings.queue_depth_interval)
         if ctx.deps.leading():
+            demotion_count = ctx.deps.is_leader.demotion_count
+
+            def can_publish(demotion_count: int = demotion_count) -> bool:
+                return ctx.deps.leading() and ctx.deps.is_leader.demotion_count == demotion_count
+
             try:
                 async with ctx.deps.dispatcher_pool.acquire(
                     timeout=ctx.deps.settings.dispatcher_command_timeout
@@ -2985,16 +2991,20 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # reads below take, for the same reason.
                     try:
                         paused_rows = await conn.fetch(paused_sql)
-                        update_queue_paused_cache(
-                            {str(row["name"]): int(row["paused"]) for row in paused_rows}
-                        )
-                        update_queue_paused_age_cache(
-                            {
-                                str(row["name"]): float(row["paused_age_seconds"])
-                                for row in paused_rows
-                                if row["paused_age_seconds"] is not None
-                            }
-                        )
+                        # Demotion clears both caches while this read is in
+                        # flight. Re-check with no await before publishing so
+                        # the old leader cannot refill them afterward.
+                        if can_publish():
+                            update_queue_paused_cache(
+                                {str(row["name"]): int(row["paused"]) for row in paused_rows}
+                            )
+                            update_queue_paused_age_cache(
+                                {
+                                    str(row["name"]): float(row["paused_age_seconds"])
+                                    for row in paused_rows
+                                    if row["paused_age_seconds"] is not None
+                                }
+                            )
                     except Exception as exc:
                         _sampler_read_failed(
                             ctx, "queue_paused", "queue-paused-sampling-failed", exc
@@ -3011,7 +3021,8 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # the opposite of the truth.
                     try:
                         cancel_pending: int = int(await conn.fetchval(cancel_pending_sql) or 0)
-                        update_cancel_pending_cache(cancel_pending)
+                        if can_publish():
+                            update_cancel_pending_cache(cancel_pending)
                     except Exception as exc:
                         _sampler_read_failed(
                             ctx, "cancel_pending", "cancel-pending-sampling-failed", exc
@@ -3038,16 +3049,16 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             )
                         oldest_age_seconds = sample_rows[0]["oldest_age_seconds"]
                         # Demotion may have cleared the caches while this read
-                        # was in flight. There is no await between this check
-                        # and the write, so a demoted pod cannot republish the
-                        # stale sample after its clear.
-                        if ctx.deps.leading():
+                        # was in flight. Publish only in the same leadership
+                        # term, with no await between the check and the write.
+                        if can_publish():
                             update_dead_letter_cache(
                                 int(sample_rows[0]["depth"]),
                                 None if oldest_age_seconds is None else float(oldest_age_seconds),
                             )
                     except Exception as exc:
-                        update_dead_letter_cache(None, None)
+                        if can_publish():
+                            update_dead_letter_cache(None, None)
                         _sampler_read_failed(ctx, "dead_letter", "dead-letter-sampling-failed", exc)
                     # The closed-episode prune backlog: what the dlq_prune
                     # sweep owes (aged ready rows, and legacy rows whose
@@ -3069,7 +3080,8 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         # with no prune there is no backlog to claim, so the
                         # series goes absent rather than freezing at the last
                         # level (which would read as an owed backlog).
-                        update_dead_letter_prune_backlog_cache(None, None)
+                        if can_publish():
+                            update_dead_letter_prune_backlog_cache(None, None)
                     else:
                         try:
                             backlog_rows = await conn.fetch(
@@ -3080,10 +3092,9 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     f"dead-letter prune-backlog sample returned "
                                     f"{len(backlog_rows)} rows, expected 1"
                                 )
-                            # Same demotion guard as the open pair: no await
-                            # between the check and the write, so a demoted
-                            # pod cannot republish a stale backlog.
-                            if ctx.deps.leading():
+                            # Same leadership-term guard as the open pair,
+                            # with no await before the write.
+                            if can_publish():
                                 backlog = backlog_rows[0]
                                 oldest_due = backlog["oldest_age_seconds"]
                                 update_dead_letter_prune_backlog_cache(
@@ -3094,7 +3105,8 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     None if oldest_due is None else float(oldest_due),
                                 )
                         except Exception as exc:
-                            update_dead_letter_prune_backlog_cache(None, None)
+                            if can_publish():
+                                update_dead_letter_prune_backlog_cache(None, None)
                             _sampler_read_failed(
                                 ctx,
                                 "dead_letter",
@@ -3112,13 +3124,14 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     if otel_enabled():
                         try:
                             disabled_counts = await fetch_cron_disabled_counts(conn, schema)
-                            if ctx.deps.leading():
+                            if can_publish():
                                 update_disabled_schedules_count(disabled_counts.disabled)
                                 update_failure_disabled_schedules_count(
                                     disabled_counts.failure_disabled
                                 )
                         except Exception as exc:
-                            clear_disabled_schedules_count()
+                            if can_publish():
+                                clear_disabled_schedules_count()
                             _sampler_read_failed(
                                 ctx,
                                 "cron_disabled",
@@ -3158,12 +3171,13 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 key = (name, str(row["state"]))
                                 collapsed[key] = collapsed.get(key, 0) + int(row["count"])
                             # Demotion may have cleared caches while this read was
-                            # in flight; re-check before writing with no await in
-                            # between so a demoted pod cannot republish stale counts.
-                            if ctx.deps.leading():
+                            # in flight; publish only in that same term, with no
+                            # await between the check and the write.
+                            if can_publish():
                                 update_wf_progress_cache(collapsed)
                         except Exception as exc:
-                            update_wf_progress_cache({})
+                            if can_publish():
+                                update_wf_progress_cache({})
                             _sampler_read_failed(
                                 ctx, "wf_progress", "wf-progress-sampling-failed", exc
                             )
@@ -3175,27 +3189,32 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     (str(row["queue"]), str(row["status"])): int(row["count"])
                     for row in by_status_rows
                 }
-                update_queue_depth_cache(cache)
-                update_queue_depth_by_status_cache(depth_by_status)
-                update_queue_live_workers_cache(live_workers)
-                # All four reads share the tick's connection, so the ratio
-                # describes the same moment its due-depth and live-worker
-                # operands do — a join across ticks would mix a pre-burst
-                # depth with a post-scale capacity. The numerator is the
-                # due population (fetch_queue_imbalance's own `depth`
-                # definition), not the pending+scheduled population the
-                # depth gauge carries: a future-armed wave must not read
-                # as starvation.
-                update_queue_utilization_cache(
-                    _queue_utilization(due_depth, live_workers, capacity)
-                )
+                # The reads above can outlive their leadership term. Demotion
+                # clears these caches; publish only in that same term, with no
+                # await between the check and the writes.
+                if can_publish():
+                    update_queue_depth_cache(cache)
+                    update_queue_depth_by_status_cache(depth_by_status)
+                    update_queue_live_workers_cache(live_workers)
+                    # All four reads share the tick's connection, so the ratio
+                    # describes the same moment its due-depth and live-worker
+                    # operands do — a join across ticks would mix a pre-burst
+                    # depth with a post-scale capacity. The numerator is the
+                    # due population (fetch_queue_imbalance's own `depth`
+                    # definition), not the pending+scheduled population the
+                    # depth gauge carries: a future-armed wave must not read
+                    # as starvation.
+                    update_queue_utilization_cache(
+                        _queue_utilization(due_depth, live_workers, capacity)
+                    )
             except Exception as exc:
                 # A failure in an earlier queue read bypasses the isolated
                 # samplers below; clear them so stale samples do not look current.
-                update_dead_letter_cache(None, None)
-                update_dead_letter_prune_backlog_cache(None, None)
-                clear_disabled_schedules_count()
-                update_wf_progress_cache({})
+                if can_publish():
+                    update_dead_letter_cache(None, None)
+                    update_dead_letter_prune_backlog_cache(None, None)
+                    clear_disabled_schedules_count()
+                    update_wf_progress_cache({})
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 
@@ -3405,20 +3424,27 @@ _ACTOR_BACKLOG_SAMPLE_CAP: Final[int] = 1000
 #   trade away small backlogs for the bound).
 # * ``sampled`` reads each pair's first _ACTOR_BACKLOG_SAMPLE_CAP
 #   pending rows in the index's own (priority desc, scheduled_at, id)
-#   order, an ordered index probe that stops at the cap, with no sort
-#   and no heap access (scheduled_at rides the index). The probe order
-#   is dispatch-head order: the rows a consumer would take first.
-# * the outer GROUP BY aggregates the bounded sample, so one tick's row
-#   work is Σ min(depth_pair, cap) + #pairs, flat at fixed pair counts
-#   as the backlog grows (the depth-bound pin's oracle).
+#   order, an ordered index probe that stops at the cap with no sort.
+#   Reading the routing columns adds bounded heap probes to that sample and
+#   one actor_config lookup per raw pair. The probe order is dispatch-head
+#   order: the rows a consumer would take first.
+# * the outer GROUP BY aggregates the bounded sample by the shared effective
+#   routing queue, so overrides and assignment-routed rows appear under the
+#   queue that will actually consume them. Sampling still walks the raw
+#   placement pairs above; combining several raw pairs into one effective
+#   queue clamps their summed sample at the cap, preserving the lower-bound
+#   depth semantics. One tick's jobs row work is
+#   Σ min(depth_pair, cap) + #pairs, flat at
+#   fixed pair counts as the backlog grows (the depth-bound pin's oracle).
 #
 # Series semantics under the cap, which the gauge descriptions in
 # docs/guides/ops.md state for operators: ``depth`` is exact below the
 # cap and reads the cap at or above it (a lower bound, never an
-# under-count); ``oldest_age`` is the age of the oldest row in the
-# pair's dispatch-head sample, exactly the oldest pending row whenever
-# the pair is below the cap or priorities are uniform, and in every case
-# the head-of-line age an unconsumed actor grows without bound, which is
+# under-count); ``oldest_age`` is the oldest timestamp across the raw-pair
+# samples merged into that effective pair, exactly the oldest pending row
+# whenever the effective pair is below the cap or priorities are uniform, and
+# in every case the head-of-line age an unconsumed actor grows without bound,
+# which is
 # the condition TaskQQueueDepthHigh fires on. scheduled_at, not
 # created_at, is the waiting-since clock for a pending row: it is when
 # the job became eligible, and it is the column the index already
@@ -3445,10 +3471,12 @@ _QUERY_ACTOR_BACKLOG_SQL_TEMPLATE = (
     ") nxt "
     "), "
     "sampled AS ( "
-    "SELECT p.actor, p.queue, s.scheduled_at "
+    f"SELECT p.actor, {effective_routing_queue_sql('s', 'ac')} AS queue, s.scheduled_at "
     "FROM backlog_pairs p "
+    'LEFT JOIN "{schema}".actor_config ac ON ac.actor = p.actor '
     "CROSS JOIN LATERAL ( "
-    'SELECT j3.scheduled_at FROM "{schema}".jobs j3 '
+    "SELECT j3.scheduled_at, j3.queue, j3.queue_override, j3.assignment_routed "
+    'FROM "{schema}".jobs j3 '
     "WHERE j3.status = 'pending' "
     "AND j3.actor = p.actor "
     "AND j3.queue = p.queue "
@@ -3456,7 +3484,7 @@ _QUERY_ACTOR_BACKLOG_SQL_TEMPLATE = (
     f"LIMIT {_ACTOR_BACKLOG_SAMPLE_CAP} "
     ") s "
     ") "
-    "SELECT actor, queue, count(*) AS depth, "
+    f"SELECT actor, queue, LEAST(count(*), {_ACTOR_BACKLOG_SAMPLE_CAP}) AS depth, "
     "EXTRACT(EPOCH FROM (clock_timestamp() - MIN(scheduled_at)))::float8 AS oldest_age "
     "FROM sampled "
     "GROUP BY actor, queue"

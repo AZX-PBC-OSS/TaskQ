@@ -110,6 +110,19 @@ def test_queue_detail_nul_in_queue_name_returns_400(
     assert "NUL" in response.text  # pyright: ignore[reportUnknownVariableType]
 
 
+def test_queue_detail_invalid_queue_name_returns_400(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
+) -> None:
+    """A queue name outside the canonical domain is a client error, not a 500."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = make_app()
+
+    response = client.get("/queues/bad%3Aname")  # pyright: ignore[reportUnknownVariableType]
+
+    assert response.status_code == 400  # pyright: ignore[reportUnknownVariableType]
+    assert "invalid queue name" in response.text  # pyright: ignore[reportUnknownVariableType]
+
+
 # ── Queue detail: invalid status filter ────────────────────────────────
 
 
@@ -795,21 +808,25 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     # One connection minted per checkout; the request's own is the last.
     assert stub_pool.connections, "the overview must check out a connection"
     connection = stub_pool.connections[-1]
-    # A rendered queue makes all seven reads run: overview, configured census,
-    # stored state, cap-slot occupancy, orphans, live workers, and stranded.
-    statements = 7
-    assert len(connection.transactions) == statements, (
+    # A rendered queue makes all eight reads run: overview, configured census,
+    # stored state, cap-slot occupancy, retirement status, orphans, live
+    # workers, and stranded. The retirement read nests one savepoint inside
+    # its own read-only transaction.
+    statements = 8
+    readonly_transactions = [t for t in connection.transactions if t.readonly]
+    assert len(readonly_transactions) == statements, (
         "one READ ONLY transaction per statement, never one grouped "
         "transaction over the whole read sequence"
     )
-    assert all(transaction.readonly for transaction in connection.transactions)
-    assert [transaction.exits for transaction in connection.transactions] == [1] * statements
+    assert len(connection.transactions) == statements + 1
+    assert [transaction.exits for transaction in readonly_transactions] == [1] * statements
     timeouts = [
         args
         for query, args in connection.executed_calls
         if "set_config('statement_timeout'" in query
     ]
-    assert timeouts == [("2000ms",)] * statements
+    assert timeouts.count(("2000ms",)) == statements
+    assert ("0",) in timeouts
 
 
 def test_queue_overview_page_uses_exactly_one_refresh_transport_per_mode(

@@ -17,7 +17,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import QueueSummary
+from taskq.backend._protocol import ErrorInfo, QueueSummary
 from taskq.client import JobsClient, TaskQ
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_CONCURRENCY_PREFIX
 from taskq.exceptions import ClientNotOpenError, SchemaNotMigratedError
@@ -89,6 +89,60 @@ async def test_queue_summary_reports_live_depths_and_due_age() -> None:
         False,
         (("alpha", 2, 3, 0, False, None), ("beta", 1, 0, 0, False, None)),
     )
+
+
+async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue() -> None:
+    """Pending and scheduled rows are attributed to their effective routing
+    queue (durable override first, then the actor's current assignment),
+    never to the recorded placement label."""
+    backend = _memory_backend()
+    backend.register_actor_config(actor="home_actor", queue="home_q")
+    future = _NOW + timedelta(hours=2)
+
+    await backend.enqueue(
+        make_enqueue_args(
+            actor="test_actor",
+            queue="placed_q",
+            queue_override="override_q",
+            scheduled_at=_NOW,
+        )
+    )
+    await backend.enqueue(
+        make_enqueue_args(
+            actor="test_actor",
+            queue="placed_q",
+            queue_override="override_q",
+            scheduled_at=future,
+        )
+    )
+
+    error = ErrorInfo(error_class="TransientError", error_message="boom", error_traceback=None)
+    for delay in (timedelta(seconds=1), timedelta(hours=5)):
+        args = make_enqueue_args(actor="home_actor", queue="placed_q", scheduled_at=_NOW)
+        await backend.enqueue(args)
+        [claimed] = await backend.dispatch_batch(
+            backend.worker_id, ["placed_q"], 1, timedelta(seconds=60)
+        )
+        await backend.mark_failed_or_retry(
+            args.id,
+            backend.worker_id,
+            error,
+            delay,
+            attempt=claimed.attempt,
+            claim_epoch=claimed.claim_epoch,
+        )
+    backend.advance_clock_to(_NOW + timedelta(seconds=5))
+    await backend.scheduled_to_pending()
+
+    summary = await backend.queue_summary()
+    counts = {row.queue: (row.pending, row.scheduled, row.running) for row in summary.queues}
+
+    assert counts == {
+        "home_q": (1, 1, 0),
+        "override_q": (1, 1, 0),
+    }
+    assert summary.pending_jobs == 2
+    assert summary.scheduled_jobs == 2
 
 
 async def test_queue_summary_orders_paused_queues_first_and_truncates() -> None:

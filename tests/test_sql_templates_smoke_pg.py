@@ -289,6 +289,44 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "its three rendered variants are the statements production sends "
         "(plain strict-FIFO, round-robin, and the strict-FIFO cursor render)",
     ),
+    "taskq.worker._leader_shared:_ROUTED_ACTOR_JOIN_SQL": (
+        (
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DEPTH_SQL_TEMPLATE",
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE",
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE",
+        ),
+        "LEFT JOIN LATERAL (SELECT ac.queue",
+        "the actor-assignment LATERAL join shared by the leader's three "
+        "queue-depth gauges so each can project the effective routing queue; "
+        "a join fragment, never a standalone statement, contained verbatim "
+        "by every gauge template that splices it",
+    ),
+    "taskq.backend._sweeps:_SWEEP_3_BODY": (
+        ("taskq.backend._sweeps:_SWEEP_3_SQL",),
+        "WITH snap AS MATERIALIZED (",
+        "the scheduled-wake template before its park-marker core and "
+        "routing-queue token substitutions; its rendered product is the "
+        "statement production sends",
+    ),
+    "taskq.backend._sweeps:_SWEEP_3_EFFECTIVE_QUEUE_SQL": (
+        ("taskq.backend._sweeps:_SWEEP_3_SQL",),
+        "COALESCE(j.queue_override, CASE WHEN j.assignment_routed",
+        "the shared effective-routing expression projected on the scheduled "
+        "wake RETURNING clause; a fragment, never a standalone statement, "
+        "and the containment pin keeps the wake naming the dispatch route",
+    ),
+    "taskq.backend._dispatch_sql:_CLAIMED_ROUTING_QUEUE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "COALESCE(j.queue_override, CASE WHEN j.assignment_routed",
+        "the shared effective-routing expression projected as each dispatch "
+        "claim's claimed_routing_queue; a fragment, never a standalone "
+        "statement, and the containment pin keeps every dispatch render "
+        "carrying the same routing precedence",
+    ),
     "taskq.backend._dispatch_sql:_RR_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),
         "SELECT nxt.actor, nxt.queue, nxt.fkey",

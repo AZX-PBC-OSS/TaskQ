@@ -108,6 +108,76 @@
     </div>
 </section>
 
+{% set rs = retirement_status | default(none) %}
+<section id="queue-retirement" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 mb-4">
+    <div class="flex flex-wrap items-center gap-2">
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300">Retirement</h3>
+        {% if rs and rs.retiring_at %}
+        <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+              title="Retiring since {{ rs.retiring_at | iso_attr }} — new placements are refused while existing work drains">
+            Retiring since {{ rs.retiring_at | iso_attr }}
+        </span>
+        {% if rs.capped %}
+        <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">Counts capped</span>
+        {% endif %}
+        {% else %}
+        <span class="text-xs text-slate-600 dark:text-slate-400">Not retiring</span>
+        {% endif %}
+    </div>
+    {% if rs %}
+    <p class="mt-2 text-xs text-slate-600 dark:text-slate-400">
+        {% if rs.safe_to_stop_consumers %}
+        No blockers remain; safe to stop consumers for this queue.
+        {% else %}
+        <strong>{{ rs.blocking }} blocker{{ '' if rs.blocking == 1 else 's' }} remain</strong>{% if rs.capped %} (counts capped at the retirement-status cap){% endif %}.
+        Keep consumers running until the blocker count reaches zero.
+        {% endif %}
+    </p>
+    <dl class="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 text-sm">
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Actor assignments</dt>
+            <dd>{{ rs.actor_assignments }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Overrides pending or scheduled</dt>
+            <dd>{{ rs.override_pending_scheduled }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Overrides running</dt>
+            <dd>{{ rs.override_running }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Overrides terminal retryable</dt>
+            <dd>{{ rs.override_terminal_retryable }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Producer pending or scheduled</dt>
+            <dd>{{ rs.producer_pending_scheduled }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Assignment pending or scheduled</dt>
+            <dd>{{ rs.assignment_pending_scheduled }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Assignment running</dt>
+            <dd>{{ rs.assignment_running }}</dd>
+        </div>
+        <div>
+            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Active routed rows</dt>
+            <dd>{{ rs.active_routed_rows }}</dd>
+        </div>
+    </dl>
+    {% if not rs.safe_to_stop_consumers %}
+    <p class="mt-3 text-xs text-slate-600 dark:text-slate-400">
+        Move assigned actors with <code class="font-mono">taskq actor-config move-queue ACTOR NEW_QUEUE</code>,
+        retarget pinned overrides with <code class="font-mono">taskq queues retarget-overrides --from {{ queue_name }} --to NEW</code>
+        (or <code class="font-mono">--clear</code>), then re-check
+        <code class="font-mono">taskq queues retirement-status {{ queue_name }}</code>.
+    </p>
+    {% endif %}
+    {% endif %}
+</section>
+
 {# The queue's active tenant partitions. The population is the partitions
    holding leased slots right now, one page at a time over complete
    partitions: the values are read from the tenant buckets admission owns,

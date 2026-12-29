@@ -10,6 +10,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -301,6 +302,72 @@ async def _post(app: FastAPI, path: str) -> httpx.Response:
         return await client.post(path)
 
 
+def _queue_overview_row(html: str, queue: str) -> dict[str, str]:
+    """Visible cell text of one queue row, keyed by header label."""
+    headers = [
+        re.sub(r"<[^>]+>", "", h).strip()
+        for h in re.findall(r"<th[^>]*>(.*?)</th>", html, re.DOTALL)
+    ]
+    row = next(
+        (
+            block
+            for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+            if f"/queues/{queue}" in block
+        ),
+        None,
+    )
+    assert row is not None, f"row for {queue!r} not found"
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
+    return {
+        header: re.sub(r"<[^>]+>", "", cells[index]).strip() for index, header in enumerate(headers)
+    }
+
+
+class _RecordingConnection:
+    def __init__(
+        self, inner: asyncpg.Connection, calls: list[tuple[str, str, tuple[object, ...]]]
+    ) -> None:
+        self._inner = inner
+        self._calls = calls
+
+    async def fetch(self, query: str, *args: object) -> list[asyncpg.Record]:
+        self._calls.append(("fetch", query, args))
+        return await self._inner.fetch(query, *args)
+
+    async def fetchrow(self, query: str, *args: object) -> asyncpg.Record | None:
+        self._calls.append(("fetchrow", query, args))
+        return await self._inner.fetchrow(query, *args)
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        self._calls.append(("fetchval", query, args))
+        return await self._inner.fetchval(query, *args)
+
+    async def execute(self, query: str, *args: object) -> str:
+        self._calls.append(("execute", query, args))
+        return await self._inner.execute(query, *args)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+class _RecordingPool:
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.calls: list[tuple[str, str, tuple[object, ...]]] = []
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's timeout parameter.
+    ) -> AsyncIterator[_RecordingConnection]:
+        async with self._inner.acquire(timeout=timeout) as conn:
+            yield _RecordingConnection(conn, self.calls)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
 # ── Queue overview correct counts ──────────────────────────────────
 
 
@@ -349,6 +416,219 @@ async def test_queue_overview_correct_counts(pool: asyncpg.Pool, conn: asyncpg.C
     )
     assert cell_text["Pending"] == "3", f"pending_count expected 3, got {cell_text['Pending']!r}"
     assert cell_text["Running"] == "1", f"running_count expected 1, got {cell_text['Running']!r}"
+
+
+@pytest.mark.asyncio
+async def test_queue_pages_use_effective_routing_and_show_retirement(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """Overview, orphan banner, stranded counts, detail listings and job
+    detail all use the effective routing target for pending/scheduled rows,
+    while terminal history stays on the placement label; the retiring queue
+    renders its read-only badge, blockers and full detail."""
+    now = datetime.now(UTC)
+    await conn.execute(
+        f"INSERT INTO {_SCHEMA_LABEL}.actor_config (actor, max_concurrent, max_pending, queue) "
+        "VALUES ('home_actor', NULL, NULL, 'home_q')"
+    )
+
+    async def _insert_job(
+        *,
+        label: str,
+        override: str | None,
+        assignment_routed: bool,
+        status: str,
+        scheduled_at: datetime,
+        finished_at: datetime | None = None,
+    ) -> uuid.UUID:
+        jid = new_job_id()
+        await conn.execute(
+            f"""INSERT INTO {_SCHEMA_LABEL}.jobs (
+                    id, actor, queue, queue_override, assignment_routed,
+                    payload, max_attempts, retry_kind, status, priority,
+                    scheduled_at, finished_at, schedule_to_close
+                ) VALUES ($1, 'home_actor', $2, $3, $4, '{{}}'::jsonb, 3, 'transient',
+                          $5::{_SCHEMA_LABEL}.job_status, 0, $6::timestamptz, $7::timestamptz,
+                          $6::timestamptz + interval '1 hour')""",
+            jid,
+            label,
+            override,
+            assignment_routed,
+            status,
+            scheduled_at,
+            finished_at,
+        )
+        return jid
+
+    override_job = await _insert_job(
+        label="placement_label",
+        override="override_q",
+        assignment_routed=False,
+        status="pending",
+        scheduled_at=now - timedelta(minutes=1),
+    )
+    assignment_job = await _insert_job(
+        label="placement_label",
+        override=None,
+        assignment_routed=True,
+        status="pending",
+        scheduled_at=now - timedelta(minutes=1),
+    )
+    await _insert_job(
+        label="placement_label",
+        override="override_q",
+        assignment_routed=False,
+        status="scheduled",
+        scheduled_at=now + timedelta(hours=1),
+    )
+    retiring_job = await _insert_job(
+        label="placement_label",
+        override="retiring_q",
+        assignment_routed=False,
+        status="pending",
+        scheduled_at=now - timedelta(minutes=1),
+    )
+    await _insert_job(
+        label="failed_placement",
+        override=None,
+        assignment_routed=True,
+        status="failed",
+        scheduled_at=now - timedelta(minutes=2),
+        finished_at=now - timedelta(minutes=1),
+    )
+    await conn.execute(
+        f"INSERT INTO {_SCHEMA_LABEL}.queues (name, retiring_at) "
+        "VALUES ('retiring_q', clock_timestamp())"
+    )
+
+    app = _make_app(pool)
+    overview = await _get(app, "/admin/queues")
+
+    assert overview.status_code == 200, overview.text
+    html = overview.text
+    override_row = _queue_overview_row(html, "override_q")
+    home_row = _queue_overview_row(html, "home_q")
+    retiring_row = _queue_overview_row(html, "retiring_q")
+    failed_row = _queue_overview_row(html, "failed_placement")
+    assert (override_row["Pending"], override_row["Scheduled"]) == ("1", "1")
+    assert override_row["Stranded"] == "2"
+    assert home_row["Pending"] == "1"
+    assert (retiring_row["Pending"], retiring_row["Stranded"]) == ("1", "1")
+    assert "Retiring" in retiring_row["Retirement"]
+    assert "1 blocker" in retiring_row["Retirement"]
+    assert failed_row["Failed"] == "1"
+    assert 'href="/admin/queues/placement_label"' not in html
+    assert "<em>placement_label</em>" not in html
+    assert "<em>override_q</em>" in html
+
+    override_detail = await _get(app, "/admin/queues/override_q?status=pending")
+    home_detail = await _get(app, "/admin/queues/home_q?status=pending")
+    placement_detail = await _get(app, "/admin/queues/placement_label?status=pending")
+    assert str(override_job) in override_detail.text
+    assert str(assignment_job) not in override_detail.text
+    assert str(assignment_job) in home_detail.text
+    assert str(override_job) not in home_detail.text
+    assert str(override_job) not in placement_detail.text
+    assert str(assignment_job) not in placement_detail.text
+
+    retiring_detail = await _get(app, "/admin/queues/retiring_q")
+    assert retiring_detail.status_code == 200, retiring_detail.text
+    detail_html = retiring_detail.text
+    assert "Retiring since" in detail_html
+    assert "1 blocker" in detail_html
+    assert "Overrides pending or scheduled" in detail_html
+    assert "taskq actor-config move-queue ACTOR NEW_QUEUE" in detail_html
+    assert "taskq queues retarget-overrides --from retiring_q --to NEW" in detail_html
+    assert "taskq queues retirement-status retiring_q" in detail_html
+
+    job_detail = await _get(app, f"/admin/jobs/{override_job}")
+    assert job_detail.status_code == 200, job_detail.text
+    assert "Queue override" in job_detail.text
+    assert "override_q" in job_detail.text
+    assert str(retiring_job) in retiring_detail.text
+
+
+@pytest.mark.asyncio
+async def test_admin_has_no_queue_retirement_mutation_routes(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    await conn.execute(f"INSERT INTO {_SCHEMA_LABEL}.queues (name) VALUES ('readonly_retire_q')")
+    app = _make_app(pool)
+
+    for path in (
+        "/admin/queues/readonly_retire_q/retire",
+        "/admin/queues/readonly_retire_q/unretire",
+        "/admin/queues/retarget-overrides",
+    ):
+        response = await _post(app, path)
+        assert response.status_code == 405, (path, response.status_code, response.text)
+
+    row = await conn.fetchrow(
+        f"SELECT retiring_at FROM {_SCHEMA_LABEL}.queues WHERE name = 'readonly_retire_q'"
+    )
+    assert row is not None and row["retiring_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_queue_overview_retirement_read_query_count_is_constant_and_capped(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """The retirement read executes once per overview request regardless of
+    how many retiring queues render, and the page caps that queue set at
+    ``_QUEUE_ROW_CAP``."""
+    from taskq.web.admin.queues import _QUEUE_ROW_CAP
+
+    async def _seed_retiring_batch(first: int, last: int) -> None:
+        await conn.execute(
+            f"INSERT INTO {_SCHEMA_LABEL}.queues (name) "
+            "SELECT 'rq_' || lpad(g::text, 3, '0') FROM generate_series($1::int, $2::int) AS g",
+            first,
+            last,
+        )
+        await conn.execute(
+            f"""INSERT INTO {_SCHEMA_LABEL}.jobs (
+                    id, actor, queue, queue_override, payload, max_attempts,
+                    retry_kind, status, priority, scheduled_at
+                )
+                SELECT uuidv7(), 'test_actor', 'rq_' || lpad(g::text, 3, '0'),
+                       'rq_' || lpad(g::text, 3, '0'), '{{}}'::jsonb, 3, 'transient',
+                       'pending', 0, now()
+                FROM generate_series($1::int, $2::int) AS g""",
+            first,
+            last,
+        )
+        await conn.execute(
+            f"UPDATE {_SCHEMA_LABEL}.queues SET retiring_at = clock_timestamp() "
+            "WHERE name LIKE 'rq_%' AND retiring_at IS NULL"
+        )
+
+    async def _recorded_overview() -> tuple[list[tuple[str, tuple[object, ...]]], str]:
+        recording_pool = _RecordingPool(pool)
+        response = await _get(_make_app(recording_pool), "/admin/queues")  # type: ignore[arg-type]  # Why: duck-typed recording pool forwards asyncpg.Pool's surface.
+        assert response.status_code == 200, response.text
+        fetches = [
+            (query, args) for method, query, args in recording_pool.calls if method == "fetch"
+        ]
+        return fetches, response.text
+
+    await _seed_retiring_batch(1, 1)
+    one_fetches, one_html = await _recorded_overview()
+    one_status = [(query, args) for query, args in one_fetches if "AS actor_assignments" in query]
+    assert len(one_status) == 1
+    assert len(one_status[0][1][0]) == 1  # type: ignore[arg-type]  # Why: by-names grouped read binds the queue list as $1.
+
+    await _seed_retiring_batch(2, _QUEUE_ROW_CAP + 5)
+    many_fetches, many_html = await _recorded_overview()
+    many_status = [(query, args) for query, args in many_fetches if "AS actor_assignments" in query]
+    assert len(many_status) == 1
+    rendered_names = many_status[0][1][0]
+    assert isinstance(rendered_names, list)
+    assert len(rendered_names) == _QUEUE_ROW_CAP
+    assert len(many_fetches) == len(one_fetches), (
+        "the overview's query count must stay constant as retiring queues grow"
+    )
+    assert 'href="/admin/queues/rq_001"' in one_html
+    assert 'href="/admin/queues/rq_001"' in many_html
 
 
 # ── Job detail attempt history ─────────────────────────────────────

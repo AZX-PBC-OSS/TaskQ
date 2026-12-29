@@ -43,6 +43,7 @@ from taskq._ids import new_job_id
 from taskq.actor import ActorRef, actor
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.cli import app
+from taskq.queue_retirement import QueueRetirementStatus
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.timescale import StorageMode
@@ -112,6 +113,7 @@ def _patch_db(
     overprovisioning_rows: list[dict[str, Any]] | None = None,
     drain_rows: list[dict[str, Any]] | None = None,
     cron_rows: list[dict[str, Any]] | None = None,
+    retirement_statuses: Sequence[QueueRetirementStatus] = (),
 ) -> list[str]:
     """Point `doctor` at the module's real schema; fake the insight reads
     at the ``taskq.doctor.fetchers`` boundary.
@@ -155,6 +157,7 @@ def _patch_db(
     overprovisioning = [] if overprovisioning_rows is None else overprovisioning_rows
     drain = [] if drain_rows is None else drain_rows
     cron = [] if cron_rows is None else cron_rows
+    retirement = list(retirement_statuses)
 
     real_connect = asyncpg.connect
 
@@ -223,6 +226,14 @@ def _patch_db(
     async def fake_fetch_cron_ledger(conn: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return list(cron)
 
+    async def fake_queue_retirement_statuses(
+        conn: Any, queues: Sequence[str] | None = None, **kwargs: Any
+    ) -> dict[str, QueueRetirementStatus]:
+        if queues is None:
+            return {status.queue: status for status in retirement}
+        wanted = set(queues)
+        return {status.queue: status for status in retirement if status.queue in wanted}
+
     # The env-var scan reads the real process environment; the ambient
     # TASKQ_* variables must not decide what a finding test sees, and the
     # command must dial the module's own database.
@@ -240,6 +251,9 @@ def _patch_db(
     monkeypatch.setattr("taskq.doctor.fetchers.fetch_overprovisioning", fake_fetch_overprovisioning)
     monkeypatch.setattr("taskq.doctor.fetchers.fetch_drain_estimates", fake_fetch_drain_estimates)
     monkeypatch.setattr("taskq.doctor.fetchers.fetch_cron_ledger", fake_fetch_cron_ledger)
+    monkeypatch.setattr(
+        "taskq.doctor.fetchers.queue_retirement_statuses", fake_queue_retirement_statuses
+    )
     monkeypatch.setattr("taskq.doctor.fetchers.detect_storage_mode", fake_detect_storage_mode)
     monkeypatch.setattr(
         "taskq.doctor.fetchers._read_registered_policy_jobs",
@@ -471,6 +485,90 @@ async def test_doctor_reports_queue_cap_below_actor_cap_as_incoherent(
 
     assert "doctor_alpha" in plain_cli_output(result.output)
     assert "default" in plain_cli_output(result.output)
+
+
+async def test_doctor_reports_retiring_queue_blockers_with_cli_remedies(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retiring queue with blockers names the remaining categories and the
+    exact CLI verbs that clear each one."""
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=4)],
+        queue_rows=[],
+        retirement_statuses=[
+            QueueRetirementStatus(
+                queue="retiring_q",
+                retiring_at=datetime(2026, 1, 1, tzinfo=UTC),
+                actor_assignments=1,
+                override_pending_scheduled=2,
+                override_running=1,
+                override_terminal_retryable=1,
+                producer_pending_scheduled=1,
+                assignment_pending_scheduled=1,
+                assignment_running=1,
+                active_routed_rows=6,
+                capped=True,
+            )
+        ],
+    )
+
+    result = await asyncio.to_thread(_invoke)
+    output = plain_cli_output(result.output)
+
+    assert result.exit_code == 0, output
+    assert "retiring_q" in output
+    assert "RETIRING with 7 blocker(s) remaining" in output
+    assert "1 actor assignment(s)" in output
+    assert "2 override pending/scheduled" in output
+    assert "1 override running" in output
+    assert "1 override terminal retryable" in output
+    assert "1 non-override pending/scheduled" in output
+    assert "1 assignment-routed pending/scheduled" in output
+    assert "capped" in output.lower()
+    assert "taskq queues retirement-status retiring_q" in output
+    assert "taskq actor-config move-queue ACTOR NEW_QUEUE" in output
+    assert "taskq queues retarget-overrides --from retiring_q --to NEW" in output
+
+
+async def test_doctor_reports_retiring_queue_safe_to_stop_when_no_blockers(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=4)],
+        queue_rows=[],
+        retirement_statuses=[
+            QueueRetirementStatus(
+                queue="drained_q",
+                retiring_at=datetime(2026, 1, 1, tzinfo=UTC),
+                actor_assignments=0,
+                override_pending_scheduled=0,
+                override_running=0,
+                override_terminal_retryable=0,
+                producer_pending_scheduled=0,
+                assignment_pending_scheduled=0,
+                assignment_running=0,
+                active_routed_rows=0,
+            )
+        ],
+    )
+
+    result = await asyncio.to_thread(_invoke)
+    output = plain_cli_output(result.output)
+
+    assert result.exit_code == 0, output
+    assert "drained_q" in output
+    assert "no blockers remain; safe to stop consuming" in output
+    assert "taskq queues retirement-status drained_q" in output
 
 
 async def test_doctor_never_exits_non_zero_on_warnings(
