@@ -38,6 +38,7 @@ from taskq.backend._protocol import (
     MAX_JOB_LIST_LIMIT,
     Backend,
     BatchFilter,
+    BatchLookup,
     BatchRow,
     ConnLike,
     CronOverlap,
@@ -1697,6 +1698,32 @@ class JobsClient:
         still have a ``batches`` row.
         """
         return await self._backend.get_batch(batch_id)
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> BatchLookup:
+        """Report what retained evidence exists for *batch_id*.
+
+        Delegates to :meth:`Backend.lookup_batch` under the missing-schema
+        translation: the current ``batches`` row (``BatchFound``), live
+        member evidence on hot ``jobs`` (``BatchMembersRetained`` with
+        ``tier="live"``), archived member evidence on ``jobs_archive``
+        (``tier="archive"``), or ``BatchNotRetained`` when no retained
+        evidence exists in one snapshot. Unlike :meth:`get_batch`, which
+        returns ``None`` for a plain live batch and an unknown id alike,
+        the result distinguishes a managed row, retained member evidence,
+        and absence of evidence. Absence of evidence never proves the
+        batch never existed.
+
+        ``timeout`` seconds bounds pool checkout and each backend statement;
+        a non-number, boolean, non-finite, zero, or negative timeout raises
+        :class:`ValueError` before any backend access.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.lookup_batch(batch_id, timeout=timeout)
 
     async def list_batches(
         self,

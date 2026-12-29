@@ -36,6 +36,7 @@ from pydantic import BaseModel, TypeAdapter
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
     BatchFilter,
+    BatchLookup,
     BatchRow,
     ConnLike,
     CronOverlap,
@@ -215,6 +216,15 @@ class TaskQClient(Protocol):
         write a row and pruning deletes completed rows, so ``None``
         does not prove the batch never existed.
         """
+        ...
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the timeout is part of the client contract, forwarded to the backend's bounded read.
+    ) -> BatchLookup:
+        """Report what retained evidence exists for *batch_id*."""
         ...
 
     async def list_batches(self, filter: BatchFilter) -> builtins.list[BatchSummary]:

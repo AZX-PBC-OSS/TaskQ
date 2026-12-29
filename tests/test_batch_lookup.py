@@ -3,8 +3,9 @@
 The Postgres read, its executed plan, and cross-backend parity live in
 ``tests/test_batch_lookup_pg.py``. This module owns the fast contract: the
 three-way result across managed, plain, archived, pruned, expired, and
-unknown batches; strict probe precedence; and eager timeout validation on
-both backends through the shared validator.
+unknown batches; strict probe precedence; client and facade wiring over the
+full batch lifecycle; missing-schema translation; and eager timeout
+validation on both backends through the shared validator.
 """
 
 from __future__ import annotations
@@ -12,12 +13,26 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from taskq import (
+    BatchFound,
+    BatchLookup,
+    BatchMembersRetained,
+    BatchNotRetained,
+    EnqueueItem,
+    TaskQ,
+    actor,
+)
 from taskq._ids import new_uuid
-from taskq.backend import BatchFound, BatchMembersRetained, BatchNotRetained
 from taskq.backend._protocol import validate_batch_lookup_bounds
+from taskq.batch_policy import AbortBatchAfter
+from taskq.client import JobsClient
+from taskq.exceptions import ClientNotOpenError, EmptyBatchError, SchemaNotMigratedError
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
+from taskq.testing.in_memory import wait_for_batch as in_memory_wait_for_batch
 
 from ._read_bounds import (
     INVALID_TIMEOUT_BOUND_IDS,
@@ -71,6 +86,26 @@ def _archive_members(backend: InMemoryBackend) -> int:
         archive_retention=timedelta(days=7),
     )
     return result.archived
+
+
+class _Payload(BaseModel):
+    marker: str = ""
+
+
+@actor(name="test_actor", queue="default")
+async def _lookup_actor(payload: _Payload) -> None:
+    pass
+
+
+def _item(marker: str) -> EnqueueItem[None]:
+    return EnqueueItem(actor_ref=_lookup_actor, payload=_Payload(marker=marker))
+
+
+def _client_and_facade(backend: InMemoryBackend) -> tuple[JobsClient, TaskQ]:
+    client = JobsClient(backend, clock=FakeClock(_NOW))
+    taskq = TaskQ(dsn="postgresql://localhost/taskq")
+    taskq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: the open-client slot is what _require_open() returns; opening a real DSN belongs to the Postgres suite.
+    return client, taskq
 
 
 async def test_managed_active_batch_returns_found_row() -> None:
@@ -245,3 +280,143 @@ async def test_postgres_timeout_bounds_pool_acquisition() -> None:
         await backend.lookup_batch(new_uuid(), timeout=0.25)
 
     assert pool.seen_timeout == 0.25
+
+
+async def test_assembled_managed_batch_lifecycle_through_client_and_facade() -> None:
+    """A managed batch read through both client faces across its whole life."""
+    backend = _memory_backend()
+    client, taskq = _client_and_facade(backend)
+    batch_id = new_uuid()
+
+    handle = await client.enqueue_batch(
+        [_item("managed")],
+        batch_id=batch_id,
+        failure_policy=AbortBatchAfter(1),
+    )
+    member_id = handle.item_handles[0].job_id
+
+    live = await client.lookup_batch(batch_id, timeout=2.0)
+    assert isinstance(live, BatchFound)
+    assert live.row.status == "active"
+    assert await taskq.lookup_batch(batch_id, timeout=2.0) == live
+    assert await client.get_batch(batch_id) == live.row
+    hot_row = await client.get_row(member_id)
+    assert hot_row is not None and hot_row.archived is False
+
+    await _finish_member(backend, member_id)
+    await backend.complete_batch(batch_id)
+    completed = await taskq.lookup_batch(batch_id)
+    assert isinstance(completed, BatchFound)
+    assert completed.row.status == "complete"
+    assert await client.lookup_batch(batch_id) == completed
+    assert await client.get_batch(batch_id) == completed.row
+    completion = await in_memory_wait_for_batch(backend, batch_id, snooze_via_exception=False)
+    assert (completion.total, completion.succeeded, completion.is_complete) == (1, 1, True)
+
+    assert _archive_members(backend) == 1
+    archived_row = await client.get_batch(batch_id)
+    assert archived_row is not None and archived_row.status == "complete"
+    assert await taskq.lookup_batch(batch_id) == BatchFound(archived_row)
+    archived_member = await taskq.get_row(member_id)
+    assert archived_member is not None and archived_member.archived is True
+
+    assert await backend.prune_old_batches(cutoff=_NOW + timedelta(hours=3)) == 1
+    retained = await taskq.lookup_batch(batch_id)
+    assert retained == BatchMembersRetained(batch_id, tier="archive")
+    assert await client.lookup_batch(batch_id) == retained
+    assert await client.get_batch(batch_id) is None
+
+    backend.advance_clock_to(_NOW + timedelta(days=10))
+    assert backend.expire_archived_jobs().total_deleted == 1
+    assert await client.get_row(member_id) is None
+    assert await client.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+    assert await taskq.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+    assert await client.get_batch(batch_id) is None
+
+    missing = new_uuid()
+    assert await taskq.lookup_batch(missing) == BatchNotRetained(missing)
+    assert await client.lookup_batch(missing) == BatchNotRetained(missing)
+    assert await client.get_batch(missing) is None
+    assert await client.get_row(missing) is None
+
+
+async def test_assembled_plain_batch_lifecycle_through_client_and_facade() -> None:
+    """A plain batch never writes a row, so lookup distinguishes its tiers."""
+    backend = _memory_backend()
+    client, taskq = _client_and_facade(backend)
+    batch_id = new_uuid()
+
+    handle = await client.enqueue_batch([_item("plain")], batch_id=batch_id)
+    member_id = handle.item_handles[0].job_id
+
+    assert await client.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+    assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+    assert await client.get_batch(batch_id) is None
+    hot_row = await client.get_row(member_id)
+    assert hot_row is not None and hot_row.archived is False
+
+    await _finish_member(backend, member_id)
+    completion = await in_memory_wait_for_batch(backend, batch_id, snooze_via_exception=False)
+    assert (completion.total, completion.succeeded, completion.is_complete) == (1, 1, True)
+    assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+    assert await client.get_batch(batch_id) is None
+
+    assert _archive_members(backend) == 1
+    assert await client.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+    assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+    assert await client.get_batch(batch_id) is None
+    archived_member = await taskq.get_row(member_id)
+    assert archived_member is not None and archived_member.archived is True
+
+    assert await backend.prune_old_batches(cutoff=_NOW + timedelta(hours=3)) == 0
+    assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+
+    backend.advance_clock_to(_NOW + timedelta(days=10))
+    assert backend.expire_archived_jobs().total_deleted == 1
+    assert await client.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+    assert await taskq.get_row(member_id) is None
+
+    missing = new_uuid()
+    assert await client.lookup_batch(missing) == BatchNotRetained(missing)
+    assert await taskq.lookup_batch(missing) == BatchNotRetained(missing)
+    with pytest.raises(EmptyBatchError):
+        await in_memory_wait_for_batch(backend, missing)
+
+
+@pytest.mark.parametrize("bounds", _INVALID_TIMEOUT_BOUNDS, ids=_INVALID_TIMEOUT_BOUND_IDS)
+async def test_client_and_facade_reject_invalid_timeout_before_checkout(
+    bounds: dict[str, object],
+) -> None:
+    backend = postgres_backend(RefusingPool("lookup_batch"))
+    client = JobsClient(backend)
+    taskq = TaskQ(dsn="postgresql://localhost/taskq")
+    taskq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: the open-client slot is what _require_open() returns.
+
+    with pytest.raises(ValueError):
+        await client.lookup_batch(new_uuid(), **bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+    with pytest.raises(ValueError):
+        await taskq.lookup_batch(new_uuid(), **bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+
+
+async def test_facade_lookup_batch_requires_an_open_client() -> None:
+    taskq = TaskQ(dsn="postgresql://localhost/taskq")
+
+    with pytest.raises(ClientNotOpenError):
+        await taskq.lookup_batch(new_uuid())
+
+
+async def test_jobs_client_lookup_batch_translates_a_missing_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _memory_backend()
+
+    async def missing_schema(*_: object, **__: object) -> BatchLookup:
+        raise asyncpg.exceptions.UndefinedTableError('relation "taskq.batches" does not exist')
+
+    monkeypatch.setattr(backend, "lookup_batch", missing_schema)
+    client = JobsClient(backend)
+
+    with pytest.raises(SchemaNotMigratedError) as exc_info:
+        await client.lookup_batch(new_uuid())
+
+    assert isinstance(exc_info.value.__cause__, asyncpg.exceptions.UndefinedTableError)

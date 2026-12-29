@@ -25,6 +25,7 @@ from taskq import (
     AbortBatchAfter,
     BackpressureSnapshot,
     BatchFilter,
+    BatchLookup,
     BatchRow,
     BatchSummary,
     BulkCancelResult,
@@ -168,7 +169,7 @@ async def enqueue_operations_preserve_their_types(
 
 async def batch_operations_preserve_their_types(
     client: TaskQClient,
-) -> tuple[BatchHandle[Result], BatchRow | None, list[BatchSummary]]:
+) -> tuple[BatchHandle[Result], BatchRow | None, BatchLookup, list[BatchSummary]]:
     """Green face: the batch operations keep their typed returns."""
     batch = await client.enqueue_batch(
         [EnqueueItem(actor_ref=produce, payload=Payload(value=3))],
@@ -192,9 +193,12 @@ async def batch_operations_preserve_their_types(
     batch_row = await client.get_batch(new_uuid())
     assert_type(batch_row, BatchRow | None)
 
+    lookup = await client.lookup_batch(new_uuid(), timeout=0.5)
+    assert_type(lookup, BatchLookup)
+
     summaries = await client.list_batches(BatchFilter())
     assert_type(summaries, list[BatchSummary])
-    return batch, batch_row, summaries
+    return batch, batch_row, lookup, summaries
 
 
 async def schedule_operations_preserve_their_types(
@@ -382,6 +386,7 @@ class SurfaceWithoutScheduleRecovery:
     cancel_where: Any = None
     backpressure: Any = None
     get_batch: Any = None
+    lookup_batch: Any = None
     list_batches: Any = None
     create_schedule: Any = None
     converge_schedule: Any = None

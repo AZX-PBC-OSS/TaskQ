@@ -64,6 +64,13 @@ section](../guides/jobs-clients.md).
 typed result of `backpressure()` and `SubJobEnqueuer.backpressure()`.
 `BulkCancelResult` is the structured outcome of `cancel_where()`.
 
+`TaskQ.lookup_batch()` and `JobsClient.lookup_batch()` return the three-way
+`BatchLookup` result (`BatchFound`, `BatchMembersRetained`, or
+`BatchNotRetained`) from one bounded snapshot. The carriers are defined in
+`taskq.backend._protocol` and re-exported from `taskq.backend` and `taskq`; they
+are not part of `taskq.batch`. See the [Batches
+guide](../guides/jobs/batches.md#lookup_batch).
+
 `JobsClient.get_job_tree()`, `list_children()`, and `list_decisions()`
 delegate to `JobInspector`. The [Job inspection API reference](inspection.md)
 renders the inspector contract and its return carriers.

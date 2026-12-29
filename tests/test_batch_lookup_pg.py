@@ -6,7 +6,9 @@ The fast in-memory semantics and eager timeout validation live in
 ``tests/test_batch_lookup.py``. This module owns the production read: parity
 with ``InMemoryBackend`` across retention states, strict short-circuit probe
 order inside one snapshot, the archive and hot index plans, timeout and
-cancellation propagation, and tolerance for malformed legacy batch metadata.
+cancellation propagation, tolerance for malformed legacy batch metadata, and
+assembled ``TaskQ`` and ``JobsClient`` lifecycles including missing-schema
+translation.
 """
 
 from __future__ import annotations
@@ -20,20 +22,27 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from taskq import EnqueueItem, TaskQ, actor
 from taskq._ids import new_uuid
 from taskq.backend import BatchFound, BatchLookup, BatchMembersRetained, BatchNotRetained
 from taskq.backend._batch_sql import lookup_batch as _lookup_batch
 from taskq.backend._batch_sql import render_batch_sql
 from taskq.backend.postgres import PostgresBackend
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.batch import wait_for_batch
+from taskq.batch_policy import AbortBatchAfter
+from taskq.client import JobsClient
+from taskq.exceptions import EmptyBatchError, SchemaNotMigratedError
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
+from taskq.testing.fixtures import pg_backend_on_throwaway_schema
 from taskq.worker._leader_shared import archive_expiry_sweep, prune_terminal_jobs
 
 from ._read_bounds import plan_index_usage as _plan_index_usage
 
 if TYPE_CHECKING:
-    from taskq.testing.fixtures import JobsApp
+    from taskq.testing.fixtures import JobsApp, ModulePgSchema
 
 pytestmark = pytest.mark.integration
 
@@ -592,3 +601,169 @@ async def test_external_cancellation_propagates_instead_of_not_retained(
                     await backend.lookup_batch(missing, timeout=30.0)
 
     assert await backend.lookup_batch(missing, timeout=5.0) == BatchNotRetained(missing)
+
+
+class _Payload(BaseModel):
+    marker: str = ""
+
+
+@actor(name="test_actor", queue="default")
+async def _lookup_actor(payload: _Payload) -> None:
+    pass
+
+
+def _item(marker: str) -> EnqueueItem[None]:
+    return EnqueueItem(actor_ref=_lookup_actor, payload=_Payload(marker=marker))
+
+
+async def test_assembled_managed_batch_lifecycle_through_client_and_taskq(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A managed batch read through real JobsClient and TaskQ across its life."""
+    backend = clean_jobs_app.backend
+    schema = _schema(clean_jobs_app)
+    client = JobsClient(backend)
+    batch_id = new_uuid()
+
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as taskq:
+        handle = await taskq.enqueue_batch(
+            [_item("managed")],
+            batch_id=batch_id,
+            failure_policy=AbortBatchAfter(1),
+        )
+        member_id = handle.item_handles[0].job_id
+
+        live = await client.lookup_batch(batch_id, timeout=2.0)
+        assert isinstance(live, BatchFound)
+        assert live.row.status == "active"
+        assert await taskq.lookup_batch(batch_id, timeout=2.0) == live
+        assert await client.get_batch(batch_id) == live.row
+        hot_row = await client.get_row(member_id)
+        assert hot_row is not None and hot_row.archived is False
+
+        await _finish_member(backend, member_id)
+        await backend.complete_batch(batch_id)
+        completed = await taskq.lookup_batch(batch_id)
+        assert isinstance(completed, BatchFound)
+        assert completed.row.status == "complete"
+        assert await client.lookup_batch(batch_id) == completed
+        assert await client.get_batch(batch_id) == completed.row
+        completion = await wait_for_batch(
+            clean_pg_conn,
+            batch_id,
+            schema=schema,
+            snooze_via_exception=False,
+        )
+        assert (completion.total, completion.succeeded, completion.is_complete) == (1, 1, True)
+
+        assert await _archive_pg(clean_pg_conn, schema) == 1
+        archived_row = await client.get_batch(batch_id)
+        assert archived_row is not None and archived_row.status == "complete"
+        assert await taskq.lookup_batch(batch_id) == BatchFound(archived_row)
+        archived_member = await taskq.get_row(member_id)
+        assert archived_member is not None and archived_member.archived is True
+
+        assert await backend.prune_old_batches(cutoff=datetime.now(UTC) + timedelta(days=1)) == 1
+        retained = await taskq.lookup_batch(batch_id)
+        assert retained == BatchMembersRetained(batch_id, tier="archive")
+        assert await client.lookup_batch(batch_id) == retained
+        assert await client.get_batch(batch_id) is None
+
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".jobs_archive '
+            "SET expire_at = statement_timestamp() - interval '1 day' WHERE id = $1",
+            member_id,
+        )
+        expired = await archive_expiry_sweep(clean_pg_conn, schema=schema)
+        assert expired.total_deleted == 1
+        assert await client.get_row(member_id) is None
+        assert await client.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+        assert await taskq.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+        assert await client.get_batch(batch_id) is None
+
+        missing = new_uuid()
+        assert await taskq.lookup_batch(missing) == BatchNotRetained(missing)
+        assert await client.lookup_batch(missing) == BatchNotRetained(missing)
+        assert await client.get_batch(missing) is None
+        assert await client.get_row(missing) is None
+
+        with pytest.raises(ValueError):
+            await client.lookup_batch(batch_id, timeout=0)
+        with pytest.raises(ValueError):
+            await taskq.lookup_batch(batch_id, timeout=0)
+
+
+async def test_assembled_plain_batch_lifecycle_through_client_and_taskq(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A plain batch never writes a row, so lookup distinguishes its tiers."""
+    backend = clean_jobs_app.backend
+    schema = _schema(clean_jobs_app)
+    client = JobsClient(backend)
+    batch_id = new_uuid()
+
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as taskq:
+        handle = await taskq.enqueue_batch([_item("plain")], batch_id=batch_id)
+        member_id = handle.item_handles[0].job_id
+
+        assert await client.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+        assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+        assert await client.get_batch(batch_id) is None
+        hot_row = await client.get_row(member_id)
+        assert hot_row is not None and hot_row.archived is False
+
+        await _finish_member(backend, member_id)
+        completion = await wait_for_batch(
+            clean_pg_conn,
+            batch_id,
+            schema=schema,
+            snooze_via_exception=False,
+        )
+        assert (completion.total, completion.succeeded, completion.is_complete) == (1, 1, True)
+        assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="live")
+        assert await client.get_batch(batch_id) is None
+
+        assert await _archive_pg(clean_pg_conn, schema) == 1
+        assert await client.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+        assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+        assert await client.get_batch(batch_id) is None
+        archived_member = await taskq.get_row(member_id)
+        assert archived_member is not None and archived_member.archived is True
+
+        assert await backend.prune_old_batches(cutoff=datetime.now(UTC) + timedelta(days=1)) == 0
+        assert await taskq.lookup_batch(batch_id) == BatchMembersRetained(batch_id, tier="archive")
+
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".jobs_archive '
+            "SET expire_at = statement_timestamp() - interval '1 day' WHERE id = $1",
+            member_id,
+        )
+        expired = await archive_expiry_sweep(clean_pg_conn, schema=schema)
+        assert expired.total_deleted == 1
+        assert await client.lookup_batch(batch_id) == BatchNotRetained(batch_id)
+        assert await taskq.get_row(member_id) is None
+
+        missing = new_uuid()
+        assert await client.lookup_batch(missing) == BatchNotRetained(missing)
+        assert await taskq.lookup_batch(missing) == BatchNotRetained(missing)
+        with pytest.raises(EmptyBatchError):
+            await wait_for_batch(clean_pg_conn, missing, schema=schema)
+
+
+async def test_jobs_client_lookup_batch_translates_a_missing_schema(pg_dsn: str) -> None:
+    async with pg_backend_on_throwaway_schema(pg_dsn, prefix="bl_lookup") as app:
+        schema = _schema(app)
+        async with _pool(app).acquire() as conn:
+            await conn.execute(f'DROP TABLE "{schema}".batches CASCADE')
+
+        with pytest.raises(asyncpg.UndefinedTableError):
+            await app.backend.lookup_batch(new_uuid())
+
+        with pytest.raises(SchemaNotMigratedError) as exc_info:
+            await JobsClient(app.backend).lookup_batch(new_uuid())
+
+    assert isinstance(exc_info.value.__cause__, asyncpg.UndefinedTableError)
