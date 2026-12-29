@@ -16,23 +16,45 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import pytest
+import structlog
 
-from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq._ids import new_job_id, new_uuid
+from taskq.actor_config import ActorConfig
+from taskq.actor_config_ops import deregister_actor, move_actor_queue
+from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
+from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
+from taskq.backend._protocol import EnqueueArgs, JobId
+from taskq.backend._sql_templates import render
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, wake_channel
+from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.queue_retirement import OverrideRetargetResult, QueueRetirementStatus
 from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.pg import prune_terminal_jobs
 from taskq.worker.queue_ops import (
+    _RETARGET_BATCH_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the shipped batch statement is the subject of this real-engine plan check.
     DEFAULT_QUEUE_MODE,
     get_queue,
     list_queues,
+    queue_retirement_status,
+    queue_retirement_statuses,
+    retarget_queue_overrides,
+    retire_queue,
     set_queue_max_concurrent,
     set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
     set_queue_retiring,
+    unretire_queue,
 )
+from taskq.worker.startup import sync_actor_config
 from tests._pg_locks import wait_for_lock_waiter
+
+from .test_rt_cron_harness import cron_settings, make_backend
 
 pytestmark = pytest.mark.integration
 
@@ -635,3 +657,579 @@ async def test_a_mode_flip_committed_while_a_cap_write_waits_is_respected(
     stored = await get_queue(clean_pg_conn, "contended", schema=schema)
     assert stored is not None
     assert (stored.mode, stored.max_concurrent_per_key) == ("strict_fifo", None)
+
+
+# ── retirement lifecycle, status proof, retargeting, and purge guard ───
+
+_DUE = datetime(2020, 1, 1, tzinfo=UTC)
+_LEASE = timedelta(seconds=30)
+_RETIRE_ACTOR = "retire_actor"
+_RETIRE_QUEUE = "retire_queue"
+_NEW_QUEUE = "new_queue"
+
+
+class _WakeTap:
+    """Deterministic recorder for wake-channel NOTIFY payloads."""
+
+    def __init__(self) -> None:
+        self.payloads: list[str] = []
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+
+    def on_notify(
+        self,
+        _conn: asyncpg.Connection | asyncpg.pool.PoolConnectionProxy,
+        _pid: int,
+        _channel: str,
+        payload: str,
+    ) -> None:
+        self.payloads.append(payload)
+        self._queue.put_nowait(payload)
+
+    async def wait_for(self, expected: str) -> None:
+        async with asyncio.timeout(5.0):
+            while True:
+                item = await self._queue.get()
+                if item == expected:
+                    return
+
+
+async def _enqueue_one(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    actor: str,
+    queue: str,
+    queue_override: str | None = None,
+    scheduled_at: datetime | None = None,
+) -> JobId:
+    job_id = new_job_id()
+    backend = make_backend(cron_settings(schema))
+    await backend.enqueue_batch(
+        [
+            EnqueueArgs(
+                id=job_id,
+                actor=actor,
+                queue=queue,
+                queue_override=queue_override,
+                payload={"probe": actor},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=scheduled_at or _DUE,
+            )
+        ],
+        connection=conn,
+    )
+    return job_id
+
+
+async def _dispatch(
+    conn: asyncpg.Connection, schema: str, queues: list[str], limit_n: int
+) -> list[asyncpg.Record]:
+    return await dispatch_batch_sql(
+        conn,
+        sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
+        queues=queues,
+        limit_n=limit_n,
+        worker_id=new_uuid(),
+        lock_lease=_LEASE,
+    )
+
+
+async def _make_running_terminal_override(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    actor: str,
+    queue: str,
+    label: str | None = None,
+) -> JobId:
+    """Create one terminal override row through the real claim + terminal path."""
+    job_id = await _enqueue_one(
+        conn, schema, actor=actor, queue=label or queue, queue_override=queue
+    )
+    claimed = await _dispatch(conn, schema, [queue], 1)
+    assert [r["id"] for r in claimed] == [job_id]
+    row = claimed[0]
+    backend = make_backend(cron_settings(schema))
+    succeeded = await backend.mark_succeeded_with_conn(
+        conn,
+        job_id,
+        row["locked_by_worker"],
+        None,
+        attempt=int(row["attempt"]),
+        claim_epoch=int(row["claim_epoch"]),
+    )
+    assert succeeded
+    return job_id
+
+
+async def _make_assignment_routed(conn: asyncpg.Connection, schema: str, *, job_id: JobId) -> None:
+    """Re-pend a pending row via the operator retry path (assignment_routed=true)."""
+    sql = render(schema)
+    cancelled = await conn.fetchrow(sql.cancel_pending_scheduled, job_id)
+    assert cancelled is not None
+    retried = await conn.fetchrow(sql.retry_job, job_id)
+    assert retried is not None
+
+
+async def _count_override(
+    conn: asyncpg.Connection, schema: str, *, queue_override: str
+) -> dict[str, int]:
+    rows = await conn.fetch(
+        f'SELECT status::text AS status, count(*)::int AS cnt FROM "{schema}".jobs '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+        "WHERE queue_override = $1 GROUP BY status",
+        queue_override,
+    )
+    return {str(row["status"]): int(row["cnt"]) for row in rows}
+
+
+async def test_retire_queue_refuses_actor_assignments_preserves_instant_and_unretires(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_RETIRE_QUEUE)],
+        schema=schema,
+    )
+
+    with pytest.raises(QueueRetirementBlockedError) as excinfo:
+        await retire_queue(conn, _RETIRE_QUEUE, schema=schema)
+    assert excinfo.value.queue == _RETIRE_QUEUE
+    assert excinfo.value.actor_assignments == 1
+    assert await get_queue(conn, _RETIRE_QUEUE, schema=schema) is None
+
+    await move_actor_queue(conn, _RETIRE_ACTOR, _NEW_QUEUE, schema=schema)
+    first = await retire_queue(conn, _RETIRE_QUEUE, schema=schema)
+    assert first.retiring_at is not None
+    again = await retire_queue(conn, _RETIRE_QUEUE, schema=schema)
+    assert again.retiring_at == first.retiring_at
+    cleared = await unretire_queue(conn, _RETIRE_QUEUE, schema=schema)
+    assert cleared.retiring_at is None
+
+
+async def test_retirement_status_reports_every_blocker_class_pg(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [
+            ActorConfig(actor="home_actor", max_concurrent=None, queue="home"),
+            ActorConfig(actor="retiring_actor", max_concurrent=None, queue="Q"),
+        ],
+        schema=schema,
+    )
+
+    running_override = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="Q", queue_override="Q"
+    )
+    await _dispatch(conn, schema, ["Q"], 1)
+    assert running_override is not None
+    await _make_running_terminal_override(conn, schema, actor="home_actor", queue="Q")
+
+    assignment_running = await _enqueue_one(conn, schema, actor="retiring_actor", queue="Q")
+    await _make_assignment_routed(conn, schema, job_id=assignment_running)
+    await _dispatch(conn, schema, ["Q"], 1)
+
+    await _enqueue_one(conn, schema, actor="home_actor", queue="Q", queue_override="Q")
+    await _enqueue_one(
+        conn,
+        schema,
+        actor="home_actor",
+        queue="Q",
+        queue_override="Q",
+        scheduled_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await _enqueue_one(conn, schema, actor="home_actor", queue="Q")
+    assignment_pending = await _enqueue_one(conn, schema, actor="retiring_actor", queue="Q")
+    await _make_assignment_routed(conn, schema, job_id=assignment_pending)
+
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    status = await queue_retirement_status(conn, "Q", schema=schema)
+    assert isinstance(status, QueueRetirementStatus)
+    assert status.retiring_at is not None
+    assert status.actor_assignments == 1
+    assert status.override_pending_scheduled == 2
+    assert status.override_running == 1
+    assert status.override_terminal_retryable == 1
+    assert status.producer_pending_scheduled == 1
+    assert status.assignment_pending_scheduled == 1
+    assert status.assignment_running == 1
+    assert status.active_routed_rows == 6
+    assert status.blocking == 7
+    assert status.safe_to_stop_consumers is False
+
+    grouped = await queue_retirement_statuses(conn, ["Q"], schema=schema)
+    assert grouped == {"Q": status}
+    retire_rows = await queue_retirement_statuses(conn, schema=schema)
+    assert "Q" in retire_rows
+
+
+async def test_retirement_status_caps_and_excludes_archived_rows_pg(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    terminal = await _make_running_terminal_override(conn, schema, actor="home_actor", queue="Q")
+    assert terminal is not None
+    for _ in range(3):
+        await _enqueue_one(conn, schema, actor="home_actor", queue="Q", queue_override="Q")
+
+    await prune_terminal_jobs(conn, schema, workflows_enabled=False)
+    status = await queue_retirement_status(conn, "Q", schema=schema)
+    assert status.override_terminal_retryable == 0
+    assert status.override_pending_scheduled == 3
+    assert status.blocking == 3
+
+    capped = await queue_retirement_status(conn, "Q", schema=schema, cap=2)
+    assert capped.capped is True
+    assert capped.override_pending_scheduled == 2
+    assert capped.blocking == 2
+    assert capped.safe_to_stop_consumers is False
+
+    empty = await queue_retirement_status(conn, "empty_q", schema=schema)
+    assert empty.blocking == 0
+    assert empty.safe_to_stop_consumers is True
+    assert empty.capped is False
+
+
+async def test_retarget_updates_only_override_across_statuses_and_wakes_target(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    running = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _dispatch(conn, schema, ["old"], 1)
+    assert running is not None
+    terminal = await _make_running_terminal_override(
+        conn, schema, actor="home_actor", queue="old", label="origin"
+    )
+    pending = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    scheduled = await _enqueue_one(
+        conn,
+        schema,
+        actor="home_actor",
+        queue="origin",
+        queue_override="old",
+        scheduled_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    untouched = await _enqueue_one(conn, schema, actor="home_actor", queue="origin")
+
+    listener = await asyncpg.connect(module_pg_schema.pg_dsn)
+    observer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    tap = _WakeTap()
+    try:
+        await listener.add_listener(wake_channel(schema), tap.on_notify)
+        result = await retarget_queue_overrides(
+            conn, "old", to_queue="new", schema=schema, batch_size=2
+        )
+        assert result == OverrideRetargetResult(
+            from_queue="old",
+            to_queue="new",
+            cleared=False,
+            taken=4,
+            retargeted=4,
+            remaining=0,
+            batches=2,
+        )
+        await tap.wait_for("new")
+    finally:
+        await listener.close()
+        await observer.close()
+
+    rows = await conn.fetch(
+        f'SELECT id, queue, queue_override FROM "{schema}".jobs'  # noqa: S608  # Why: schema from module fixture; values are fixture-created ids.
+    )
+    by_id = {row["id"]: row for row in rows}
+    for job_id in (running, terminal, pending, scheduled):
+        assert by_id[job_id]["queue"] == "origin"
+        assert by_id[job_id]["queue_override"] == "new"
+    assert by_id[untouched]["queue"] == "origin"
+    assert by_id[untouched]["queue_override"] is None
+
+    sql = render(schema)
+    assert await conn.fetchrow(sql.retry_job, terminal) is not None
+    claimed = await _dispatch(conn, schema, ["new"], 10)
+    assert terminal in {row["id"] for row in claimed}
+
+
+async def test_retarget_clear_returns_rows_to_ordinary_routing_and_broadcasts_wake(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _make_assignment_routed(conn, schema, job_id=job_id)
+
+    listener = await asyncpg.connect(module_pg_schema.pg_dsn)
+    tap = _WakeTap()
+    try:
+        await listener.add_listener(wake_channel(schema), tap.on_notify)
+        result = await retarget_queue_overrides(
+            conn, "old", clear=True, schema=schema, batch_size=10
+        )
+        assert result.cleared is True and result.to_queue is None
+        assert result.retargeted == 1
+        await tap.wait_for("")
+    finally:
+        await listener.close()
+
+    row = await conn.fetchrow(
+        f'SELECT queue, queue_override, assignment_routed FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema from module fixture; id is $1-bound.
+        job_id,
+    )
+    assert row is not None
+    assert row["queue"] == "origin"
+    assert row["queue_override"] is None
+    assert row["assignment_routed"] is True
+    status = await queue_retirement_status(conn, "old", schema=schema)
+    assert status.blocking == 0
+
+
+async def test_retarget_clear_refuses_a_retiring_ordinary_routing_target(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await set_queue_retiring(conn, "origin", True, schema=schema)
+
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await retarget_queue_overrides(conn, "old", clear=True, schema=schema)
+
+    # A clear can span several ordinary targets, so the operator error
+    # deliberately leaves the optional queue attribution unset.
+    assert excinfo.value.queue is None
+    assert "origin" in str(excinfo.value)
+    row = await conn.fetchrow(
+        f'SELECT queue, queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema from module fixture; id is $1-bound.
+        job_id,
+    )
+    assert row is not None
+    assert row["queue"] == "origin"
+    assert row["queue_override"] == "old"
+
+
+async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """The window must not turn each committed batch into a full jobs scan."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    backend = make_backend(cron_settings(schema))
+    await backend.enqueue_batch(
+        [
+            EnqueueArgs(
+                id=new_job_id(),
+                actor="retarget_actor",
+                queue="origin",
+                queue_override="old",
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=_DUE,
+            )
+            for _ in range(20_000)
+        ],
+        connection=conn,
+    )
+    await conn.execute(f'ANALYZE "{schema}".jobs')
+
+    matching_buffers: list[int] = []
+    cursor: JobId | None = None
+    for _ in range(20):
+        plan_rows = await conn.fetch(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            + _RETARGET_BATCH_SQL.format(schema=schema),
+            "old",
+            "new",
+            1000,
+            cursor,
+        )
+        plan = json.loads(plan_rows[0][0])[0]["Plan"]
+        nodes = [plan]
+        scans: list[dict[str, object]] = []
+        matching: dict[str, object] | None = None
+        while nodes:
+            node = nodes.pop()
+            if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs":
+                scans.append(node)
+            if node.get("Subplan Name") == "CTE matching":
+                matching = node
+            nodes.extend(node.get("Plans", []))
+
+        assert not scans, (
+            "retargeting must probe the selected ids rather than rescan jobs for every batch; "
+            f"plan={plan!r}"
+        )
+        assert matching is not None
+        matching_buffers.append(
+            int(matching.get("Shared Hit Blocks", 0))
+            + int(matching.get("Shared Read Blocks", 0))
+        )
+        cursor = await conn.fetchval(
+            f'SELECT id FROM "{schema}".jobs WHERE queue_override = $1 '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+            "ORDER BY id DESC LIMIT 1",
+            "new",
+        )
+        assert cursor is not None
+
+    assert matching_buffers[-1] <= matching_buffers[0] * 3, (
+        "later windows are re-walking rows that earlier batches already retargeted; "
+        f"matching buffers per batch={matching_buffers!r}"
+    )
+
+
+async def test_retarget_midrun_timeout_commits_progress_logs_and_reruns(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    ids = [
+        await _enqueue_one(conn, schema, actor="home_actor", queue="origin", queue_override="old")
+        for _ in range(5)
+    ]
+    ordered = sorted(ids)
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await blocker.execute("BEGIN")
+        await blocker.execute(
+            f'SELECT 1 FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: schema from module fixture; id is $1-bound.
+            ordered[2],
+        )
+        with (
+            structlog.testing.capture_logs() as logs,
+            pytest.raises(asyncpg.exceptions.QueryCanceledError),
+        ):
+            await retarget_queue_overrides(
+                conn,
+                "old",
+                to_queue="new",
+                schema=schema,
+                batch_size=2,
+                statement_timeout_ms=50,
+            )
+        aborts = [e for e in logs if e["event"] == "queue-overrides-retarget-aborted"]
+        assert aborts, logs
+        assert aborts[0]["retargeted"] == 2
+        assert aborts[0]["from_queue"] == "old"
+        assert aborts[0]["to_queue"] == "new"
+        assert aborts[0]["error_class"] == "QueryCanceledError"
+    finally:
+        await blocker.execute("ROLLBACK")
+        await blocker.close()
+
+    counts = await _count_override(conn, schema, queue_override="new")
+    assert counts == {"pending": 2}
+    counts_old = await _count_override(conn, schema, queue_override="old")
+    assert counts_old == {"pending": 3}
+
+    rerun = await retarget_queue_overrides(conn, "old", to_queue="new", schema=schema, batch_size=2)
+    assert rerun.retargeted == 3
+    assert rerun.remaining == 0
+    assert await _count_override(conn, schema, queue_override="old") == {}
+    assert await _count_override(conn, schema, queue_override="new") == {"pending": 5}
+
+
+async def test_retarget_refuses_a_retiring_target_without_writing(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await set_queue_retiring(conn, "new", True, schema=schema)
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await retarget_queue_overrides(conn, "old", to_queue="new", schema=schema)
+    assert excinfo.value.queue == "new"
+    row = await conn.fetchrow(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema from module fixture; id is $1-bound.
+        job_id,
+    )
+    assert row is not None and row["queue_override"] == "old"
+
+
+async def test_deregister_purge_queue_refuses_pinned_and_effectively_routed_hot_jobs(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="purge_actor", max_concurrent=None, queue="Q")],
+        schema=schema,
+    )
+    await set_queue_mode(conn, "Q", "round_robin", schema=schema)
+    await _enqueue_one(conn, schema, actor="purge_actor", queue="origin", queue_override="Q")
+    result = await deregister_actor(
+        conn, "purge_actor", force=True, purge_queue=True, schema=schema
+    )
+    assert result.queue_purged is False
+    assert await get_queue(conn, "Q", schema=schema) is not None
+
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="purge_actor_2", max_concurrent=None, queue="Q")],
+        schema=schema,
+    )
+    await _enqueue_one(conn, schema, actor="ghost_actor", queue="Q", queue_override=None)
+    result2 = await deregister_actor(
+        conn, "purge_actor_2", force=True, purge_queue=True, schema=schema
+    )
+    assert result2.queue_purged is False
+    assert await get_queue(conn, "Q", schema=schema) is not None
+
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor="purge_actor_3", max_concurrent=None, queue="clean_queue")],
+        schema=schema,
+    )
+    await set_queue_mode(conn, "clean_queue", "round_robin", schema=schema)
+    clean = await deregister_actor(
+        conn, "purge_actor_3", force=True, purge_queue=True, schema=schema
+    )
+    assert clean.queue_purged is True
+    assert await get_queue(conn, "clean_queue", schema=schema) is None

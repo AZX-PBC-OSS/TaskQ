@@ -14,24 +14,39 @@ the uncapped state; an emergency drain to 0 belongs to
 it.
 """
 
+import asyncio
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import pytest
+import structlog
 from typer.testing import CliRunner
 
 from taskq.cli import app
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_BLOCKER_CAP,
+    OverrideRetargetResult,
+    QueueRetirementStatus,
+)
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
 from taskq.worker.queue_ops import (
+    queue_retirement_status,
+    queue_retirement_statuses,
+    retarget_queue_overrides,
+    retire_queue,
     set_queue_max_concurrent,
     set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_retiring,
+    unretire_queue,
 )
 
 runner = CliRunner()
@@ -484,3 +499,553 @@ async def test_in_memory_partition_cap_survives_an_actor_assignment_update() -> 
 
     with pytest.raises(ValueError, match="max_concurrent_per_key"):
         backend.set_queue_mode("target", "strict_fifo")
+
+
+# ── retirement lifecycle and override retargeting: operator seam ────────
+
+
+class _OpsTxn:
+    async def start(self) -> None: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...
+
+    async def __aenter__(self) -> "_OpsTxn":
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+class _RetireConn:
+    """Records the small retire/unretire transaction and answers its reads."""
+
+    def __init__(self, *, assigned: int = 0, stored_row: dict[str, object] | None = None) -> None:
+        self.assigned = assigned
+        self.stored_row = stored_row
+        self.calls: list[tuple[str, str, tuple[object, ...]]] = []
+
+    def transaction(self) -> _OpsTxn:
+        return _OpsTxn()
+
+    async def execute(self, query: str, *args: object) -> str:
+        self.calls.append(("execute", query, args))
+        return "OK"
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        self.calls.append(("fetchval", query, args))
+        return self.assigned
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+        self.calls.append(("fetchrow", query, args))
+        return self.stored_row
+
+
+def _queue_row_dict(name: str, *, retiring_at: datetime | None = None) -> dict[str, object]:
+    return {
+        "name": name,
+        "mode": "strict_fifo",
+        "max_concurrent": None,
+        "paused_at": None,
+        "max_concurrent_per_key": None,
+        "retiring_at": retiring_at,
+    }
+
+
+async def test_retire_queue_rejects_invalid_name_without_writing() -> None:
+    conn = _RetireConn(stored_row=_queue_row_dict("q"))
+    with pytest.raises(ValueError, match="invalid queue name"):
+        await retire_queue(conn, "foo:eu")
+    assert conn.calls == []
+
+
+async def test_retire_queue_refuses_while_actors_are_assigned() -> None:
+    """The refusal is typed and carries the count, and no retiring write lands."""
+    conn = _RetireConn(assigned=2, stored_row=_queue_row_dict("q"))
+    with pytest.raises(QueueRetirementBlockedError) as excinfo:
+        await retire_queue(conn, "q")
+    assert excinfo.value.queue == "q"
+    assert excinfo.value.actor_assignments == 2
+    assert [kind for kind, _q, _a in conn.calls] == ["execute", "fetchval"]
+
+
+async def test_retire_queue_marks_retiring_after_the_guard_passes() -> None:
+    retiring_at = datetime(2026, 1, 1, tzinfo=UTC)
+    conn = _RetireConn(assigned=0, stored_row=_queue_row_dict("q", retiring_at=retiring_at))
+    row = await retire_queue(conn, "q")
+    assert row.retiring_at == retiring_at
+    upserts = [q for kind, q, _a in conn.calls if kind == "fetchrow"]
+    assert len(upserts) == 1 and "retiring_at" in upserts[0]
+
+
+async def test_unretire_queue_clears_retiring_at() -> None:
+    conn = _RetireConn(stored_row=_queue_row_dict("q", retiring_at=None))
+    row = await unretire_queue(conn, "q")
+    assert row.retiring_at is None
+    assert [kind for kind, _q, _a in conn.calls] == ["fetchrow"]
+
+
+class _StatusConn:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+
+    def transaction(self) -> _OpsTxn:
+        return _OpsTxn()
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.statements.append(query)
+        if "current_setting('statement_timeout')" in query:
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 1750,
+                }
+            ]
+        return self.rows
+
+    async def execute(self, query: str, *args: object) -> str:
+        self.statements.append(query)
+        return "OK"
+
+
+def _status_row(queue: str = "q", **overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "queue": queue,
+        "retiring_at": None,
+        "actor_assignments": 0,
+        "override_pending_scheduled": 0,
+        "override_running": 0,
+        "override_terminal_retryable": 0,
+        "producer_pending_scheduled": 0,
+        "assignment_pending_scheduled": 0,
+        "assignment_running": 0,
+        "active_routed_rows": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+async def test_status_validation_rejects_bad_inputs_before_sql() -> None:
+    conn = _StatusConn([])
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="cap"):
+            await queue_retirement_statuses(conn, ["q"], cap=bad)  # type: ignore[arg-type]  # Why: the guard exists for a bool or non-positive cap slipping past the annotation.
+    with pytest.raises(ValueError, match="statement_timeout_ms"):
+        await queue_retirement_statuses(conn, ["q"], statement_timeout_ms=0)
+    with pytest.raises(ValueError, match="invalid queue name"):
+        await queue_retirement_statuses(conn, ["bad:name"])
+    with pytest.raises(ValueError, match="sequence of queue names"):
+        await queue_retirement_statuses(conn, "q")
+    assert conn.statements == []
+    assert await queue_retirement_statuses(conn, []) == {}
+    assert conn.statements == []
+
+
+async def test_status_caps_counts_and_keeps_zero_proof_exact() -> None:
+    dt = datetime(2026, 1, 1, tzinfo=UTC)
+    capped_conn = _StatusConn(
+        [
+            _status_row(
+                "q",
+                retiring_at=dt,
+                actor_assignments=3,
+                override_pending_scheduled=3,
+                override_terminal_retryable=3,
+                active_routed_rows=3,
+            )
+        ]
+    )
+    status = await queue_retirement_status(capped_conn, "q", cap=2)
+    assert status.capped is True
+    assert status.retiring_at == dt
+    assert status.actor_assignments == 2
+    assert status.override_pending_scheduled == 2
+    assert status.override_terminal_retryable == 2
+    assert status.active_routed_rows == 2
+    assert status.blocking == 6
+    assert status.safe_to_stop_consumers is False
+
+    clear_conn = _StatusConn([_status_row("q")])
+    clear = await queue_retirement_statuses(clear_conn, ["q"], cap=QUEUE_RETIREMENT_BLOCKER_CAP)
+    assert clear["q"].capped is False
+    assert clear["q"].blocking == 0
+    assert clear["q"].safe_to_stop_consumers is True
+
+
+async def test_grouped_status_read_uses_a_constant_query_count() -> None:
+    one = _StatusConn([_status_row("a")])
+    many = _StatusConn([_status_row("a"), _status_row("b"), _status_row("c"), _status_row("d")])
+    await queue_retirement_statuses(one, ["a"])
+    await queue_retirement_statuses(many, ["a", "b", "c", "d"])
+    assert len(one.statements) == len(many.statements)
+    assert sum("actor_assignments" in sql for sql in many.statements) == 1
+    assert sum("actor_assignments" in sql for sql in one.statements) == 1
+    core = next(sql for sql in many.statements if "actor_assignments" in sql)
+    assert "queue_override" in core and "actor_config" in core
+    assert "jobs_archive" not in core
+
+
+class _RetargetConn:
+    def __init__(
+        self,
+        *,
+        retiring_at: datetime | None = None,
+        batches: list[dict[str, object]] | None = None,
+        remaining: int = 0,
+        batch_error: BaseException | None = None,
+        batch_error_after: int = 0,
+    ) -> None:
+        self.retiring_at = retiring_at
+        self.batches = list(batches or [{"matched_count": 0, "updated_count": 0}])
+        self.remaining = remaining
+        self.batch_error = batch_error
+        self.batch_error_after = batch_error_after
+        self.batch_attempts = 0
+        self.statements: list[tuple[str, tuple[object, ...]]] = []
+        self.wakes: list[tuple[str, tuple[object, ...]]] = []
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
+    def transaction(self) -> _OpsTxn:
+        return _OpsTxn()
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.statements.append((query, args))
+        if "current_setting('statement_timeout')" in query:
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 1750,
+                }
+            ]
+        return []
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        self.statements.append((query, args))
+        if "retiring_at" in query and "queues" in query:
+            return self.retiring_at
+        if "queue_override" in query:
+            return self.remaining
+        return None
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+        self.statements.append((query, args))
+        self.batch_attempts += 1
+        if self.batch_error is not None and self.batch_attempts > self.batch_error_after:
+            raise self.batch_error
+        if not self.batches:
+            return {"matched_count": 0, "updated_count": 0, "last_id": None}
+        result = self.batches.pop(0)
+        if result["matched_count"]:
+            result.setdefault("last_id", UUID(int=self.batch_attempts))
+        return result
+
+    async def execute(self, query: str, *args: object) -> str:
+        self.statements.append((query, args))
+        self.wakes.append((query, args))
+        return "OK"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"to_queue": None, "clear": False}, "pass to_queue or clear=True"),
+        ({"to_queue": "new", "clear": True}, "not both"),
+        ({"to_queue": "old", "clear": False}, "both 'old'"),
+        ({"to_queue": "bad:name", "clear": False}, "invalid queue name"),
+        ({"to_queue": "new", "clear": False, "batch_size": 0}, "batch_size"),
+        ({"to_queue": "new", "clear": False, "statement_timeout_ms": 0}, "statement_timeout_ms"),
+        ({"to_queue": None, "clear": 1}, "clear must be a boolean"),
+    ],
+)
+async def test_retarget_validates_before_any_database_work(
+    kwargs: dict[str, object], match: str
+) -> None:
+    conn = _RetargetConn()
+    with pytest.raises(ValueError, match=match):
+        await retarget_queue_overrides(conn, "old", **kwargs)  # type: ignore[arg-type]  # Why: parametrized invalid input matrix over the validation surface.
+    assert conn.statements == []
+
+
+async def test_retarget_invalid_source_name_writes_nothing() -> None:
+    conn = _RetargetConn()
+    with pytest.raises(ValueError, match="invalid queue name"):
+        await retarget_queue_overrides(conn, "bad:name", clear=True)
+    assert conn.statements == []
+
+
+async def test_retarget_refuses_a_retiring_target_before_updating() -> None:
+    conn = _RetargetConn(retiring_at=datetime(2026, 1, 1, tzinfo=UTC))
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await retarget_queue_overrides(conn, "old", to_queue="new")
+    assert excinfo.value.queue == "new"
+    assert len(conn.statements) == 1, "only the retiring-target preflight read may run"
+
+
+async def test_retarget_batches_reports_counts_and_wakes_the_target() -> None:
+    first_cursor = UUID(int=1)
+    conn = _RetargetConn(
+        batches=[
+            {"matched_count": 2, "updated_count": 2, "last_id": first_cursor},
+            {"matched_count": 1, "updated_count": 1, "last_id": UUID(int=2)},
+        ]
+    )
+    result = await retarget_queue_overrides(conn, "old", to_queue="new", batch_size=2)
+    assert result == OverrideRetargetResult(
+        from_queue="old",
+        to_queue="new",
+        cleared=False,
+        taken=3,
+        retargeted=3,
+        remaining=0,
+        batches=2,
+    )
+    batch_calls = [(q, a) for q, a in conn.statements if "WITH matching AS MATERIALIZED" in q]
+    batch_sql = [q for q, _a in batch_calls]
+    assert len(batch_sql) == 2
+    assert batch_calls[0][1][3] is None
+    assert batch_calls[1][1][3] == first_cursor
+    assert "SET queue_override = $2" in batch_sql[0]
+    assert "SET queue = " not in batch_sql[0], "retargeting must preserve the placement label"
+    assert len(conn.wakes) == 1
+    wake_sql, wake_args = conn.wakes[0]
+    assert "pg_notify" in wake_sql
+    assert wake_args[1] == ["new"]
+
+
+class _FenceViolationError(Exception):
+    constraint_name = QueueRetiringError.constraint_name
+    message = "queue 'new' is retiring and refuses new job placements"
+
+
+async def test_retarget_translates_a_midrun_fence_violation_and_logs_abort() -> None:
+    conn = _RetargetConn(batch_error=_FenceViolationError())
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(QueueRetiringError) as excinfo,
+    ):
+        await retarget_queue_overrides(conn, "old", to_queue="new")
+    assert excinfo.value.queue == "new"
+    assert isinstance(excinfo.value.__cause__, _FenceViolationError)
+    aborts = [e for e in logs if e["event"] == "queue-overrides-retarget-aborted"]
+    assert aborts and aborts[0]["error_class"] == "QueueRetiringError"
+
+
+async def test_retarget_cancellation_logs_committed_progress_and_reraises() -> None:
+    conn = _RetargetConn(
+        batches=[{"matched_count": 1, "updated_count": 1}],
+        batch_error=asyncio.CancelledError(),
+        batch_error_after=1,
+    )
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await retarget_queue_overrides(conn, "old", to_queue="new", batch_size=1)
+
+    aborts = [e for e in logs if e["event"] == "queue-overrides-retarget-aborted"]
+    assert len(aborts) == 1
+    assert aborts[0]["retargeted"] == 1
+    assert aborts[0]["error_class"] == "CancelledError"
+
+
+async def test_retarget_clear_sets_null_and_broadcasts_wake() -> None:
+    conn = _RetargetConn(batches=[{"matched_count": 1, "updated_count": 1}])
+    result = await retarget_queue_overrides(conn, "old", clear=True, batch_size=10)
+    assert result.cleared is True and result.to_queue is None
+    batch_args = [a for q, a in conn.statements if "WITH matching AS MATERIALIZED" in q]
+    assert batch_args[0][1] is None, "clear must bind NULL into queue_override"
+    assert len(conn.wakes) == 1
+    wake_sql, wake_args = conn.wakes[0]
+    assert "pg_notify" in wake_sql and "pg_notify($1, '')" in wake_sql
+    assert len(wake_args) == 1
+    assert "unnest($2::text[])" not in wake_sql, "clear uses the broadcast wake, not a queue wake"
+
+
+# ── in-memory parity for retirement status and override retargeting ─────
+
+
+def _mem_args(
+    *,
+    actor: str,
+    queue: str,
+    queue_override: str | None = None,
+    scheduled_at: datetime | None = None,
+) -> Any:
+    return make_enqueue_args(
+        actor=actor,
+        queue=queue,
+        queue_override=queue_override,
+        scheduled_at=scheduled_at or _CLOCK_START,
+    )
+
+
+async def _mem_terminal_row(backend: InMemoryBackend, args: Any) -> None:
+    await backend.enqueue(args)
+    dispatched = await backend.dispatch_batch(
+        backend.worker_id, [args.queue], limit=10, lock_lease=timedelta(seconds=60)
+    )
+    row = next(r for r in dispatched if r.id == args.id)
+    succeeded = await backend.mark_succeeded(
+        row.id, backend.worker_id, None, attempt=row.attempt, claim_epoch=row.claim_epoch
+    )
+    assert succeeded
+
+
+async def test_in_memory_status_reports_every_blocker_class_and_cap() -> None:
+    backend = _memory()
+    backend.register_actor_config(actor="home_actor", queue="home")
+    backend.register_actor_config(actor="retiring_actor", queue="Q")
+    future = _CLOCK_START + timedelta(hours=1)
+
+    running_override = _mem_args(actor="home_actor", queue="Q", queue_override="Q")
+    await backend.enqueue(running_override)
+    dispatched = await backend.dispatch_batch(
+        backend.worker_id, ["Q"], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert [r.id for r in dispatched] == [running_override.id]
+
+    terminal_override = _mem_args(actor="home_actor", queue="Q", queue_override="Q")
+    await _mem_terminal_row(backend, terminal_override)
+
+    assignment_running = _mem_args(actor="retiring_actor", queue="Q")
+    await backend.enqueue(assignment_running)
+    assert await backend.write_cancel_request(assignment_running.id, None)
+    assert await backend.retry_job(assignment_running.id)
+    dispatched = await backend.dispatch_batch(
+        backend.worker_id, ["Q"], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert [r.id for r in dispatched] == [assignment_running.id]
+
+    await backend.enqueue(_mem_args(actor="home_actor", queue="Q", queue_override="Q"))
+    await backend.enqueue(
+        _mem_args(actor="home_actor", queue="Q", queue_override="Q", scheduled_at=future)
+    )
+    await backend.enqueue(_mem_args(actor="home_actor", queue="Q"))
+    assignment_pending = _mem_args(actor="retiring_actor", queue="Q")
+    await backend.enqueue(assignment_pending)
+    assert await backend.write_cancel_request(assignment_pending.id, None)
+    assert await backend.retry_job(assignment_pending.id)
+
+    await backend.set_queue_retiring("Q", True)
+    status = await backend.queue_retirement_status("Q")
+    assert isinstance(status, QueueRetirementStatus)
+    assert status.retiring_at == _CLOCK_START
+    assert status.actor_assignments == 1
+    assert status.override_pending_scheduled == 2
+    assert status.override_running == 1
+    assert status.override_terminal_retryable == 1
+    assert status.producer_pending_scheduled == 1
+    assert status.assignment_pending_scheduled == 1
+    assert status.assignment_running == 1
+    assert status.active_routed_rows == 6
+    assert status.blocking == 7
+    assert status.safe_to_stop_consumers is False
+
+    capped = await backend.queue_retirement_status("Q", cap=1)
+    assert capped.capped is True
+    assert capped.override_pending_scheduled == 1
+    assert capped.blocking == 6
+    statuses = await backend.queue_retirement_statuses(["Q", "missing"])
+    assert set(statuses) == {"Q", "missing"}
+    assert (await backend.queue_retirement_statuses())["Q"].queue == "Q"
+
+
+async def test_in_memory_status_excludes_archived_override_rows() -> None:
+    backend = _memory()
+    backend.register_actor_config(actor="home_actor", queue="home")
+    args = _mem_args(actor="home_actor", queue="Q", queue_override="Q")
+    await _mem_terminal_row(backend, args)
+    backend.advance_clock_to(_CLOCK_START + timedelta(days=1))
+    result = backend.archive_terminal_jobs(
+        retention=timedelta(0), archive_retention=timedelta(days=30)
+    )
+    assert result.archived == 1
+    status = await backend.queue_retirement_status("Q")
+    assert status.override_terminal_retryable == 0
+    assert status.blocking == 0
+    assert status.safe_to_stop_consumers is True
+
+
+async def test_in_memory_retarget_updates_only_override_wakes_and_clears() -> None:
+    backend = _memory()
+    backend.register_actor_config(actor="home_actor", queue="home")
+    args = [_mem_args(actor="home_actor", queue="origin", queue_override="old") for _ in range(3)]
+    for item in args:
+        await backend.enqueue(item)
+
+    async with backend.subscribe_wake({"new"}) as event:
+        result = await backend.retarget_queue_overrides("old", to_queue="new", batch_size=2)
+        assert event.is_set()
+
+    assert result == OverrideRetargetResult(
+        from_queue="old",
+        to_queue="new",
+        cleared=False,
+        taken=3,
+        retargeted=3,
+        remaining=0,
+        batches=2,
+    )
+    for item in args:
+        row = await backend.get(item.id)
+        assert row is not None
+        assert row.queue == "origin", "retargeting must preserve the placement label"
+        assert row.queue_override == "new"
+
+    async with backend.subscribe_wake() as event:
+        cleared = await backend.retarget_queue_overrides("new", clear=True)
+        assert event.is_set()
+    assert cleared.cleared is True and cleared.to_queue is None
+    for item in args:
+        row = await backend.get(item.id)
+        assert row is not None
+        assert row.queue == "origin"
+        assert row.queue_override is None
+
+    await backend.set_queue_retiring("retiring_target", True)
+    await backend.enqueue(_mem_args(actor="home_actor", queue="origin", queue_override="old"))
+    with pytest.raises(QueueRetiringError):
+        await backend.retarget_queue_overrides("old", to_queue="retiring_target")
+
+
+@pytest.mark.parametrize("routing", ["producer-label", "actor-assignment"])
+async def test_in_memory_retarget_clear_fences_the_ordinary_routing_target(
+    routing: str,
+) -> None:
+    backend = _memory()
+    backend.register_actor_config(actor="home_actor", queue="home")
+    args = _mem_args(actor="home_actor", queue="origin", queue_override="old")
+    await backend.enqueue(args)
+    if routing == "actor-assignment":
+        assert await backend.write_cancel_request(args.id, None)
+        assert await backend.retry_job(args.id)
+        target = "home"
+    else:
+        target = "origin"
+    await backend.set_queue_retiring(target, True)
+
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await backend.retarget_queue_overrides("old", clear=True)
+
+    assert excinfo.value.queue == target
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.queue_override == "old"

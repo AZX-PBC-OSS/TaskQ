@@ -56,9 +56,11 @@ with no row runs strict FIFO with no cap, which is exactly the state a
 clear-on-absent call asks for.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
 from taskq.backend._dispatch import (
     set_queue_max_concurrent as _set_queue_max_concurrent_sql,
@@ -81,24 +83,54 @@ from taskq.backend._protocol import (
     ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
 )
+from taskq.backend._sql import WAKE_NOTIFY_QUEUES_SQL, WAKE_NOTIFY_SQL
+from taskq.backend._sql_fragments import effective_routing_queue_sql
+from taskq.backend._txn_gucs import bounded_batch_gucs
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it
+    DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    validate_positive,
+    wake_channel,
+)
+from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.obs import get_logger
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_BLOCKER_CAP,
+    QUEUE_RETIREMENT_LOCK_SQL,
+    OverrideRetargetResult,
+    QueueRetirementStatus,
+    normalize_status_queue_filter,
+    queue_retirement_lock_key,
+    queue_retiring_error_from,
+    validate_retarget_arguments,
 )
 
 if TYPE_CHECKING:
     import asyncpg
 
+logger = get_logger(__name__)
+
 __all__ = [
     "DEFAULT_QUEUE_MODE",
     "QUEUE_MODES",
+    "QUEUE_RETIREMENT_BLOCKER_CAP",
+    "OverrideRetargetResult",
+    "QueueRetirementStatus",
     "QueueRow",
     "get_queue",
     "list_queues",
+    "queue_retirement_status",
+    "queue_retirement_statuses",
+    "retarget_queue_overrides",
+    "retire_queue",
     "set_queue_max_concurrent",
     "set_queue_max_concurrent_per_key",
     "set_queue_mode",
     "set_queue_paused",
     "set_queue_retiring",
+    "unretire_queue",
 ]
 
 # ``DEFAULT_QUEUE_MODE`` and ``QUEUE_MODES`` are re-exported from
@@ -333,8 +365,369 @@ async def set_queue_retiring(
     queue/queue_override update, including raw SQL; re-pend updates that do not
     touch those columns keep succeeding. A repeated retirement preserves the
     original instant; unretiring clears it.
+
+    This is the low-level marker write. Operator code should normally call
+    :func:`retire_queue`, which also refuses while actors remain assigned.
     """
     _check_schema(schema)
     _check_queue_name(name)
     row = await _set_queue_retiring_sql(conn, name, retiring, schema=schema)
     return _row_view(row)
+
+
+# ── queue retirement lifecycle and override retargeting ─────────────────
+
+# The shared status SQL core: one bounded read shape backs both the grouped
+# read and the single-queue wrapper. Each category is a `LIMIT cap + 1`
+# probe under the caller's statement timeout, so a deep backlog costs at most
+# cap + 1 index entries per category while `blocking == 0` stays exact.
+_RETIREMENT_STATUS_COUNT_FIELDS: tuple[str, ...] = (
+    "actor_assignments",
+    "override_pending_scheduled",
+    "override_running",
+    "override_terminal_retryable",
+    "producer_pending_scheduled",
+    "assignment_pending_scheduled",
+    "assignment_running",
+    "active_routed_rows",
+)
+
+
+def _render_retirement_status_sql(*, schema: str, by_names: bool) -> str:
+    """Render the one retirement-status SQL core for either target shape."""
+    cap_limit = "$2" if by_names else "$1"
+    terminal_bind = "$3" if by_names else "$2"
+    if by_names:
+        targets = (
+            "SELECT r.name AS name, q.retiring_at AS retiring_at "
+            "FROM unnest($1::text[]) AS r(name) "
+            'LEFT JOIN "{schema}".queues AS q ON q.name = r.name'
+        ).replace("{schema}", schema)
+    else:
+        targets = (
+            "SELECT q.name AS name, q.retiring_at AS retiring_at "
+            'FROM "{schema}".queues AS q '
+            "WHERE q.retiring_at IS NOT NULL"
+        ).replace("{schema}", schema)
+    effective = effective_routing_queue_sql("j", "ac")
+    body = (
+        "WITH targets AS (__TARGETS__) "
+        "SELECT s.name AS queue, s.retiring_at AS retiring_at, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".actor_config AS ac WHERE ac.queue = s.name '
+        "LIMIT __CAP_LIMIT__) AS bounded) AS actor_assignments, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.status IN ('pending', 'scheduled') "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS override_pending_scheduled, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.status = 'running' "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS override_running, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        'AND j.status = ANY(__TERMINAL_BIND__::"{schema}".job_status[]) '
+        "LIMIT __CAP_LIMIT__) AS bounded) AS override_terminal_retryable, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override IS NULL '
+        "AND NOT j.assignment_routed AND j.queue = s.name "
+        "AND j.status IN ('pending', 'scheduled') "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS producer_pending_scheduled, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor "
+        "WHERE j.queue_override IS NULL AND j.assignment_routed "
+        "AND j.status IN ('pending', 'scheduled') "
+        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) "
+        "AS assignment_pending_scheduled, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor "
+        "WHERE j.queue_override IS NULL AND j.assignment_routed "
+        "AND j.status = 'running' "
+        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) AS assignment_running, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor "
+        "WHERE j.status IN ('pending', 'scheduled', 'running') "
+        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) "
+        "AS active_routed_rows "
+        "FROM targets AS s ORDER BY s.name"
+    )
+    return (
+        body.replace("__TARGETS__", targets)
+        .replace("{schema}", schema)
+        .replace("__CAP_LIMIT__", cap_limit)
+        .replace("__TERMINAL_BIND__", terminal_bind)
+        .replace("__EFFECTIVE__", effective)
+    )
+
+
+def _bounded_count(record: "asyncpg.Record", field: str, cap: int) -> tuple[int, bool]:
+    raw = int(cast("int", record[field]) or 0)
+    return (cap, True) if raw > cap else (raw, False)
+
+
+def _status_from_record(record: "asyncpg.Record", *, cap: int) -> QueueRetirementStatus:
+    counts: dict[str, int] = {}
+    capped = False
+    for field in _RETIREMENT_STATUS_COUNT_FIELDS:
+        value, field_capped = _bounded_count(record, field, cap)
+        counts[field] = value
+        capped = capped or field_capped
+    return QueueRetirementStatus(
+        queue=cast("str", record["queue"]),
+        retiring_at=cast("datetime | None", record["retiring_at"]),
+        actor_assignments=counts["actor_assignments"],
+        override_pending_scheduled=counts["override_pending_scheduled"],
+        override_running=counts["override_running"],
+        override_terminal_retryable=counts["override_terminal_retryable"],
+        producer_pending_scheduled=counts["producer_pending_scheduled"],
+        assignment_pending_scheduled=counts["assignment_pending_scheduled"],
+        assignment_running=counts["assignment_running"],
+        active_routed_rows=counts["active_routed_rows"],
+        capped=capped,
+    )
+
+
+async def queue_retirement_statuses(
+    conn: ConnLike,
+    queues: Sequence[str] | None = None,
+    *,
+    schema: str = "taskq",
+    cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> dict[str, QueueRetirementStatus]:
+    """Bounded retirement-status reads for a queue set or every retiring queue.
+
+    ``queues=None`` reports every stored queue with ``retiring_at`` set;
+    an explicit sequence reports exactly those queues (including absent ones,
+    which read as never-retiring with their current live counts). All counts
+    arrive in one grouped SQL statement, so the query count does not grow with
+    the number of queues. Archived rows are excluded: only ``jobs`` is read.
+    """
+    _check_schema(schema)
+    validate_positive("cap", cap)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    names = normalize_status_queue_filter(queues)
+    if names is not None and not names:
+        return {}
+    fetch_limit = cap + 1
+    if names is None:
+        sql = _render_retirement_status_sql(schema=schema, by_names=False)
+        params: tuple[object, ...] = (fetch_limit, list(TERMINAL_STATUSES))
+    else:
+        sql = _render_retirement_status_sql(schema=schema, by_names=True)
+        params = (names, fetch_limit, list(TERMINAL_STATUSES))
+    async with bounded_batch_gucs(
+        conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+    ):
+        rows = await conn.fetch(sql, *params)
+    return {cast("str", row["queue"]): _status_from_record(row, cap=cap) for row in rows}
+
+
+async def queue_retirement_status(
+    conn: ConnLike,
+    queue: str,
+    *,
+    schema: str = "taskq",
+    cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> QueueRetirementStatus:
+    """Bounded retirement-status read for one queue (the grouped read's wrapper)."""
+    _check_schema(schema)
+    _check_queue_name(queue)
+    statuses = await queue_retirement_statuses(
+        conn,
+        [queue],
+        schema=schema,
+        cap=cap,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    return statuses[queue]
+
+
+async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> QueueRow:
+    """Mark a queue retiring after proving no actor is still assigned there.
+
+    The actor-assignment preflight and the retiring write share one short
+    transaction and one queue-lifecycle advisory lock with
+    ``move_actor_queue``, so a concurrent move onto the queue cannot slip an
+    assignment past the check. A repeated retirement preserves the original
+    ``retiring_at`` instant; ``unretire_queue`` clears it.
+    """
+    _check_schema(schema)
+    _check_queue_name(name)
+    async with conn.transaction():
+        await conn.execute(QUEUE_RETIREMENT_LOCK_SQL, queue_retirement_lock_key(schema, name))
+        assigned = await conn.fetchval(
+            f'SELECT count(*)::int FROM "{schema}".actor_config WHERE queue = $1',  # noqa: S608  # Why: schema validated above; queue is $1-bound.
+            name,
+        )
+        assigned_count = int(assigned or 0)
+        if assigned_count > 0:
+            raise QueueRetirementBlockedError(name, assigned_count)
+        row = await _set_queue_retiring_sql(conn, name, True, schema=schema)
+    return _row_view(row)
+
+
+async def unretire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> QueueRow:
+    """Clear a queue's retirement state (idempotent; creates no stale state)."""
+    _check_schema(schema)
+    _check_queue_name(name)
+    row = await _set_queue_retiring_sql(conn, name, False, schema=schema)
+    return _row_view(row)
+
+
+# Keyset progression is essential: re-selecting the first matching window
+# after every commit re-walks the prefix already retargeted, while spelling
+# the id correspondence as a join lets PostgreSQL choose a sequential scan of
+# jobs for every batch. The cursor plus the id = ANY restriction keep total
+# work linear in the rows visited; the final remaining read catches rows that
+# arrived behind the cursor while this run was in progress.
+_RETARGET_BATCH_SQL = """\
+WITH matching AS MATERIALIZED (
+    SELECT id
+      FROM "{schema}".jobs
+     WHERE queue_override = $1
+       AND ($4::uuid IS NULL OR id > $4)
+     ORDER BY id
+     LIMIT $3
+),
+batch_ids AS MATERIALIZED (
+    SELECT array_agg(id) AS ids
+    FROM matching
+),
+updated AS (
+    UPDATE "{schema}".jobs AS j
+       SET queue_override = $2
+     WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
+       AND j.queue_override = $1
+    RETURNING j.id
+)
+SELECT
+    (SELECT count(*)::int FROM matching) AS matched_count,
+    (SELECT count(*)::int FROM updated) AS updated_count,
+    (SELECT id FROM matching ORDER BY id DESC LIMIT 1) AS last_id
+""".strip()
+
+_RETARGET_REMAINING_SQL = """\
+SELECT count(*)::int
+  FROM (
+      SELECT 1
+        FROM "{schema}".jobs
+       WHERE queue_override = $1
+       LIMIT $2
+  ) AS bounded
+""".strip()
+
+_SELECT_QUEUE_RETIRING_AT_SQL = """\
+SELECT retiring_at FROM "{schema}".queues WHERE name = $1
+""".strip()
+
+
+async def retarget_queue_overrides(
+    conn: ConnLike,
+    from_queue: str,
+    *,
+    to_queue: str | None = None,
+    clear: bool = False,
+    schema: str = "taskq",
+    batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> OverrideRetargetResult:
+    """Retarget or clear durable overrides in bounded committed batches.
+
+    Exactly one of ``to_queue`` or ``clear=True`` must be supplied.
+    ``to_queue`` rewrites only ``jobs.queue_override`` across every hot
+    status, preserving the row's ``jobs.queue`` placement label; ``clear``
+    sets it to NULL so rows return to ordinary label/assignment routing. The
+    target queue is refused if it is retiring before any batch runs. Each
+    batch commits independently under a per-batch statement timeout and the
+    loop terminates on the window count, so an EPQ drop cannot end it early.
+    After the batches commit, the target queue is woken (or a broadcast wake
+    is sent on clear). A mid-run failure logs
+    ``queue-overrides-retarget-aborted`` with the committed count and
+    re-raises; a re-run continues from the durable progress.
+    """
+    _check_schema(schema)
+    validate_retarget_arguments(
+        from_queue=from_queue,
+        to_queue=to_queue,
+        clear=clear,
+        batch_size=batch_size,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+
+    if to_queue is not None:
+        retiring_at = await conn.fetchval(
+            _SELECT_QUEUE_RETIRING_AT_SQL.format(schema=schema), to_queue
+        )
+        if retiring_at is not None:
+            raise QueueRetiringError(to_queue)
+
+    target_override = None if clear else to_queue
+    batch_sql = _RETARGET_BATCH_SQL.format(schema=schema)
+    taken = 0
+    retargeted = 0
+    batches = 0
+    cursor: UUID | None = None
+    try:
+        while True:
+            try:
+                async with bounded_batch_gucs(
+                    conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+                ):
+                    row = await conn.fetchrow(
+                        batch_sql, from_queue, target_override, batch_size, cursor
+                    )
+            except Exception as exc:
+                translated = queue_retiring_error_from(exc, queue=to_queue)
+                if translated is not None:
+                    raise translated from exc
+                raise
+            matched = int(row["matched_count"]) if row is not None else 0
+            updated = int(row["updated_count"]) if row is not None else 0
+            cursor = cast("UUID | None", row["last_id"]) if row is not None else None
+            taken += matched
+            retargeted += updated
+            if matched > 0:
+                batches += 1
+            if matched < batch_size:
+                break
+        remaining_raw = await conn.fetchval(
+            _RETARGET_REMAINING_SQL.format(schema=schema),
+            from_queue,
+            QUEUE_RETIREMENT_BLOCKER_CAP + 1,
+        )
+        remaining = min(int(remaining_raw or 0), QUEUE_RETIREMENT_BLOCKER_CAP)
+        if retargeted > 0:
+            channel = wake_channel(schema)
+            if clear:
+                await conn.execute(WAKE_NOTIFY_SQL, channel)
+            else:
+                assert (
+                    to_queue is not None
+                )  # Why: validated above; narrows the Optional for pyright.
+                await conn.execute(WAKE_NOTIFY_QUEUES_SQL, channel, [to_queue])
+    except BaseException as exc:
+        logger.error(
+            "queue-overrides-retarget-aborted",
+            from_queue=from_queue,
+            to_queue=to_queue,
+            cleared=clear,
+            taken=taken,
+            retargeted=retargeted,
+            batches=batches,
+            error_class=type(exc).__name__,
+        )
+        raise
+    return OverrideRetargetResult(
+        from_queue=from_queue,
+        to_queue=to_queue,
+        cleared=clear,
+        taken=taken,
+        retargeted=retargeted,
+        remaining=remaining,
+        batches=batches,
+    )

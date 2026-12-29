@@ -181,11 +181,13 @@ taskq worker --actors myapp.actors:registry --queues default --queues priority -
 TASKQ_QUEUES=default,priority taskq worker --actors myapp.actors:registry
 ```
 
-The dispatch query filters `jobs.queue = ANY($queues)`, so one process serves any
-subset of queues per polling round. Actors choose their queue with
-`@actor(queue="...")`; a worker that does not subscribe to that queue never claims
-those jobs. Pass `--queues` once per name; use `TASKQ_QUEUES` for comma-separated
-input.
+The dispatch query filters each job's effective routing queue against the requested
+set. A durable `queue_override` wins. Without one, a re-pended
+(`assignment_routed`) row follows the actor's stored assignment, while other rows
+use `jobs.queue`. One process serves any subset of queues per polling round. Actors
+choose their home queue with `@actor(queue="...")`; a worker that does not subscribe
+to a job's effective queue never claims that job. Pass `--queues` once per name;
+use `TASKQ_QUEUES` for comma-separated input.
 
 ### Actors on unconsumed queues
 
@@ -437,10 +439,10 @@ dedicated direct connection on `wake_channel(schema)` (see
 [NOTIFY / Wake Mechanism](../architecture/dispatch-and-scheduling.md#notify-wake-mechanism)):
 a queue-named payload (from an insert, a scheduled promotion, or a COPY batch
 fixup) wakes only subscribers serving that routing queue, while an empty payload
-(from lock-expiry reclaim or admin retry, where re-pended rows follow the actor's
-current queue assignment rather than a retained label, or from an older producer
-or trigger in a rolling deploy, a manual wake, or the reconnect backfill) wakes
-every subscriber.
+(from lock-expiry reclaim or admin retry, where an unpinned re-pended row follows
+the actor's current queue assignment and an override row keeps its durable target,
+or from an older producer or trigger in a rolling deploy, a manual wake, or the
+reconnect backfill) wakes every subscriber.
 
 External code can wake sleeping workers without going through the enqueue path. The
 channel name embeds a hash of the schema, so it fits Postgres's 63-byte identifier
@@ -937,15 +939,20 @@ longer than its TTL still gets a full result lifetime.
 taskq actor-config move-queue mailer email_tier
 ```
 
-The backlog is rewritten onto the target queue in bounded committed batches, then one
-transaction flips the stored assignment. The target inherits the old queue's `queues`
-row (mode, `max_concurrent`, pause) first when it has no row of its own. Running jobs
-finish where they were claimed; any that re-pend keep their old queue label as an
-audit trail but route by the actor's current assignment. Cron fires follow the moved
-assignment from the flip on. Deploy the matching `@actor(queue=...)` literal before,
-during, or after the move, and keep workers on the old queue until every producer
-runs the new literal. A per-job `enqueue(queue=...)` override places the first attempt
-only; see [Queue overrides](jobs-clients.md#queue-overrides-first-placement-only).
+The actor's non-override pending and scheduled backlog is rewritten onto the target
+queue in bounded committed batches, then one transaction flips the stored assignment.
+The target inherits the old queue's `queues` row (mode, `max_concurrent`, pause) first
+when it has no row of its own. Running jobs finish where they were claimed; any
+non-override rows that re-pend keep their old queue label as an audit trail but
+route by the actor's current assignment. Durable queue-override rows are never
+rewritten or carried by the move:
+they stay pinned to the source queue and are reported as `override_jobs_on_old_queue`.
+Retarget or clear them with `taskq queues retarget-overrides`, then prove the queue
+safe with `taskq queues retirement-status`. A retiring target queue refuses the move.
+Cron fires follow the moved assignment from the flip on. Deploy the matching
+`@actor(queue=...)` literal before, during, or after the move, and keep workers on the
+old queue until every producer runs the new literal. See the queue overrides section
+of [the jobs clients guide](jobs-clients.md).
 
 Structural drift is checked on `metadata` only. Actor renames have no detection; they
 require a migration.

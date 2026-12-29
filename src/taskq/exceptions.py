@@ -59,6 +59,7 @@ __all__ = [
     "PgCapabilityProbeError",
     "ProgressTooLarge",
     "ProgressTreeTooLargeError",
+    "QueueRetirementBlockedError",
     "QueueRetiringError",
     "RateLimitBucketKindConflictError",
     "RateLimitCostError",
@@ -1884,13 +1885,34 @@ class ActorQueueResolutionUnavailableError(TaskQError):
         super().__init__(f"cannot resolve stored queue for actor {actor!r}: {reason}")
 
 
+class QueueRetirementBlockedError(TaskQError):
+    """Raised when retiring a queue while actors are still assigned to it.
+
+    ``retire_queue`` refuses until every ``actor_config.queue`` row naming
+    the queue is moved away, so an operator cannot close placement on a queue
+    whose actors would then fail on their next enqueue. ``actor_assignments``
+    is the count still assigned to ``queue``.
+    """
+
+    def __init__(self, queue: str, actor_assignments: int = 0) -> None:
+        self.queue = queue
+        self.actor_assignments = actor_assignments
+        super().__init__(
+            f"queue {queue!r} still has {actor_assignments} actor assignment(s); "
+            "move every actor off the queue with 'taskq actor-config move-queue ACTOR NEW_QUEUE' "
+            "before retiring it"
+        )
+
+
 class QueueRetiringError(TaskQError):
     """Raised when a job placement targets a queue that is retiring.
 
     The database placement fence refuses the insert or queue/queue_override
     update with SQLSTATE 23514 constraint ``jobs_queue_not_retiring``; every
     backend enqueue path and the in-memory mirror translate that refusal into
-    this typed error. ``queue`` is the effective target queue when the caller
+    this typed error. Operator verbs (``move_actor_queue``,
+    ``retarget_queue_overrides``) raise it directly when their target queue is
+    retiring. ``queue`` is the effective target queue when the caller
     can attribute it; a mixed-queue batch leaves it ``None`` and carries the
     trigger's bounded message instead.
     """

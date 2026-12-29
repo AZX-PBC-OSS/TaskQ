@@ -19,6 +19,7 @@ from the directory the operator ran the command in.
 
 import asyncio
 import contextlib
+import dataclasses
 import importlib
 import os
 import signal
@@ -75,6 +76,7 @@ from taskq._close import (
 from taskq._dsn import dsn_host
 from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
+from taskq._json import dumps_str as json_dumps_str
 from taskq._json import jsonb_values_equal, normalize_jsonb_value
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
@@ -123,7 +125,10 @@ from taskq.backend._filter_sql import (
 )
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import JobFilter, JobId
-from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
+from taskq.backend._sql_fragments import (
+    EFFECTIVE_ROUTING_QUEUE_SQL,
+    WORKFLOW_CANCEL_EXCLUDED_ROW_SQL,
+)
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -147,6 +152,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
+    DEFAULT_EVENT_WRITER_BATCH_SIZE,
     MAX_QUEUE_MAX_CONCURRENT,
     NO_DI_REGISTRY_REF,
     QUEUE_PARTITION_DIGEST_LOG_CHARS,
@@ -161,6 +167,8 @@ from taskq.exceptions import (
     DIError,
     EmptyFilterError,
     MissingProvider,
+    QueueRetirementBlockedError,
+    QueueRetiringError,
     ScopeViolation,
     UnsupportedPostgresVersionError,
     WorkflowCancellationRequiredError,
@@ -185,6 +193,7 @@ from taskq.obs import (
 )
 from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.obs._structlog import configure_cli_logging_if_unconfigured
+from taskq.queue_retirement import OverrideRetargetResult, QueueRetirementStatus
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
     ActorDefaultsMode,
@@ -204,14 +213,24 @@ from taskq.worker.queue_ops import (
     QueueRow,
     get_queue,
     list_queues,
+    queue_retirement_status,
+    retarget_queue_overrides,
+    retire_queue,
     set_queue_max_concurrent,
     set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
+    unretire_queue,
 )
 from taskq.worker.run import worker_main as _worker_main
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.cli")
+
+_BATCH_DEADLINE_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    *DEADLINE_ERRORS,
+    asyncpg.TransactionTimeoutError,
+)
+"""Statement, transaction, and client deadlines from a re-runnable bounded batch."""
 
 # ── UI first-use bounds (client/CLI processes arm no watchdogs) ────────
 #
@@ -1730,15 +1749,15 @@ async def _actor_config_move_queue(
         except ActorNotFoundError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=3) from None
-        except ValueError as exc:
+        except (ValueError, QueueRetiringError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from None
-        except DEADLINE_ERRORS:
+        except _BATCH_DEADLINE_ERRORS:
             # A drain batch ran out of its deadline, server-side
-            # (statement_timeout) or client-side (dropped connection, cancelled
-            # await). Both are the same fact to an operator: this batch did not
-            # land. Catching the named family rather than spelling the pair here
-            # is what keeps the client half from escaping as an untyped error.
+            # (statement_timeout or transaction_timeout) or client-side (dropped
+            # connection, cancelled await). All are the same fact to an operator:
+            # this batch did not land. Catching the named family rather than
+            # spelling each class here keeps every half from escaping untyped.
             # The batches that
             # committed before it are real progress and the drain's queue
             # predicate skips rows already moved, so the only action is to run
@@ -1747,7 +1766,7 @@ async def _actor_config_move_queue(
             # row values, which must not cross this boundary.
             typer.echo(
                 f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
-                "exceeded its statement timeout. Batches committed before the abort are "
+                "exceeded its deadline. Batches committed before the abort are "
                 "kept, so the move is incomplete and safe to re-run, re-run the same "
                 "command to continue from where it stopped.",
                 err=True,
@@ -1811,7 +1830,20 @@ def _report_queue_move(result: ActorQueueMoveResult) -> None:
         f" jobs_moved={result.jobs_moved}"
         f" running_jobs_left={result.running_jobs_left}"
         f" queues_row_carried={result.queues_row_carried}"
+        f" override_jobs_on_old_queue={result.override_jobs_on_old_queue}"
     )
+    override_residual = result.override_jobs_on_old_queue
+    override_line = (
+        f"{override_residual} job(s) carry a durable queue override pinned to "
+        f"{result.from_queue!r} (an actor move never rewrites or carries an override)."
+    )
+    if override_residual > 0:
+        override_line += (
+            f" Retarget or clear them with 'taskq queues retarget-overrides --from "
+            f"{result.from_queue} --to NEW' (or --clear), then prove the queue safe with "
+            f"'taskq queues retirement-status {result.from_queue}'."
+        )
+    typer.echo(override_line, err=True)
     residual = result.pending_jobs_on_old_queue
     residual_line = (
         f"{residual} pending/scheduled job(s) still carry queue {result.from_queue!r} "
@@ -3471,16 +3503,18 @@ def _print_queue_row(row: QueueRow) -> None:
     cap = "unlimited" if row.max_concurrent is None else str(row.max_concurrent)
     per_key = "unlimited" if row.max_concurrent_per_key is None else str(row.max_concurrent_per_key)
     state = "running" if row.paused_at is None else f"paused_since={row.paused_at.isoformat()}"
+    retiring = "-" if row.retiring_at is None else row.retiring_at.isoformat()
     typer.echo(
         f"{row.name}  mode={row.mode}  max_concurrent={cap}  "
-        f"max_concurrent_per_key={per_key}  state={state}"
+        f"max_concurrent_per_key={per_key}  state={state}  retiring_at={retiring}"
     )
 
 
-# Every default-state line names all three defaults, so "the queue runs on the
+# Every default-state line names all defaults, so "the queue runs on the
 # defaults" is a complete answer rather than a pointer to the docs.
 _QUEUE_DEFAULTS = (
-    "mode=strict_fifo, max_concurrent=unlimited, max_concurrent_per_key=unlimited, not paused"
+    "mode=strict_fifo, max_concurrent=unlimited, max_concurrent_per_key=unlimited, "
+    "not paused, not retiring"
 )
 
 
@@ -3908,31 +3942,309 @@ async def _queues_set_paused(
     _print_queue_row(row)
 
 
+@queues_app.command("retire")
+def queues_retire(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """Mark a queue retiring so it refuses new placements while rows drain.
+
+    Refuses while any actor is still assigned to the queue; move those actors
+    first. A repeated retirement keeps the original instant. Prove the queue
+    safe to stop consuming with `taskq queues retirement-status NAME`.
+
+    Exit codes: 0 retired (or already retiring), 2 refusal (invalid name or
+    actors still assigned).
+    """
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_retire(settings, name, pg_provider_ref=pg_credential_provider))
+
+
+async def _queues_retire(
+    settings: TaskQSettings,
+    name: str,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-retire",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            row = await retire_queue(conn, name, schema=settings.schema_name)
+        except (ValueError, QueueRetirementBlockedError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+    _print_queue_row(row)
+    typer.echo(
+        f"NOTE: placements into {name!r} are now refused; prove the queue drained with "
+        f"'taskq queues retirement-status {name}' before stopping its consumers.",
+        err=True,
+    )
+
+
+@queues_app.command("unretire")
+def queues_unretire(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """Clear a queue's retirement state so it accepts placements again."""
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_unretire(settings, name, pg_provider_ref=pg_credential_provider))
+
+
+async def _queues_unretire(
+    settings: TaskQSettings,
+    name: str,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-unretire",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            row = await unretire_queue(conn, name, schema=settings.schema_name)
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+    _print_queue_row(row)
+
+
+@queues_app.command("retirement-status")
+def queues_retirement_status(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print one JSON document on stdout instead of text.")
+    ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """Report whether a retiring queue is safe to stop consuming.
+
+    Prints the bounded blocker breakdown (actor assignments, hot override rows
+    by status, non-override producer strays, assignment-routed rows, and the
+    live effective-routed total). Exits 0 when no blocker remains and 1 while
+    any blocker remains; `--json` prints the same verdict as one JSON document.
+    """
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _queues_retirement_status(
+            settings,
+            name,
+            json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
+
+
+async def _queues_retirement_status(
+    settings: TaskQSettings,
+    name: str,
+    *,
+    json_output: bool,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-retirement-status",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            status = await queue_retirement_status(conn, name, schema=settings.schema_name)
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+        except _BATCH_DEADLINE_ERRORS:
+            typer.echo(
+                f"retirement-status for {name!r} exceeded its read deadline; "
+                "nothing was changed and it is safe to re-run.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+    _render_retirement_status(status, json_output=json_output)
+    if not status.safe_to_stop_consumers:
+        raise typer.Exit(code=1)
+
+
+def _retirement_status_document(status: QueueRetirementStatus) -> dict[str, object]:
+    document = dataclasses.asdict(status)
+    document["override_rows"] = status.override_rows
+    document["blocking"] = status.blocking
+    document["safe_to_stop_consumers"] = status.safe_to_stop_consumers
+    return document
+
+
+def _render_retirement_status(status: QueueRetirementStatus, *, json_output: bool) -> None:
+    if json_output:
+        typer.echo(json_dumps_str(_retirement_status_document(status)))
+        return
+    retiring = "not retiring" if status.retiring_at is None else status.retiring_at.isoformat()
+    typer.echo(f"queue={status.queue}  retiring_at={retiring}  capped={status.capped}")
+    typer.echo(
+        f"blocking={status.blocking}  actor_assignments={status.actor_assignments}  "
+        f"override_pending_scheduled={status.override_pending_scheduled}  "
+        f"override_running={status.override_running}  "
+        f"override_terminal_retryable={status.override_terminal_retryable}  "
+        f"producer_pending_scheduled={status.producer_pending_scheduled}  "
+        f"assignment_pending_scheduled={status.assignment_pending_scheduled}  "
+        f"assignment_running={status.assignment_running}  "
+        f"active_routed_rows={status.active_routed_rows}"
+    )
+    if status.safe_to_stop_consumers:
+        typer.echo("SAFE TO STOP CONSUMING")
+        return
+    typer.echo(
+        f"BLOCKED: {status.blocking} blocker(s) remain. Move assigned actors with "
+        "'taskq actor-config move-queue ACTOR NEW_QUEUE', retarget pinned overrides with "
+        f"'taskq queues retarget-overrides --from {status.queue} --to NEW' (or --clear), "
+        "and keep consumers running until this command exits 0.",
+        err=True,
+    )
+
+
+@queues_app.command("retarget-overrides")
+def queues_retarget_overrides(
+    from_queue: Annotated[
+        str,
+        typer.Option("--from", help="Queue whose durable override rows to retarget or clear."),
+    ],
+    to_queue: Annotated[
+        str | None,
+        typer.Option("--to", help="New target queue for the durable override rows."),
+    ] = None,
+    clear: Annotated[
+        bool,
+        typer.Option(
+            "--clear",
+            help="Set queue_override to NULL so rows return to ordinary label/assignment routing.",
+        ),
+    ] = False,
+    batch_size: Annotated[
+        int,
+        typer.Option("--batch-size", min=1, help="Rows per committed batch."),
+    ] = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """Retarget or clear durable overrides pinned to a queue in bounded batches.
+
+    Pass exactly one of `--to NEW` (rewrite queue_override only, waking NEW)
+    or `--clear` (return rows to ordinary routing with a broadcast wake).
+    Each batch commits independently under a per-batch statement timeout, so
+    an aborted run keeps committed progress and is safe to re-run.
+
+    Exit codes: 0 completed, 1 flag misuse, 2 refusal or an aborted batch
+    (incomplete and safe to re-run).
+    """
+    if clear and to_queue is not None:
+        typer.echo("pass either --to or --clear, not both", err=True)
+        raise typer.Exit(code=1)
+    if not clear and to_queue is None:
+        typer.echo("pass --to NEW or --clear", err=True)
+        raise typer.Exit(code=1)
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _queues_retarget_overrides(
+            settings,
+            from_queue,
+            to_queue,
+            clear,
+            batch_size,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
+
+
+async def _queues_retarget_overrides(
+    settings: TaskQSettings,
+    from_queue: str,
+    to_queue: str | None,
+    clear: bool,
+    batch_size: int,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-retarget-overrides",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            result = await retarget_queue_overrides(
+                conn,
+                from_queue,
+                to_queue=to_queue,
+                clear=clear,
+                schema=settings.schema_name,
+                batch_size=batch_size,
+            )
+        except (ValueError, QueueRetiringError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+        except _BATCH_DEADLINE_ERRORS:
+            typer.echo(
+                f"retarget-overrides from {from_queue!r} aborted: a batch exceeded its "
+                "deadline. Batches committed before the abort are kept, so the run "
+                "is incomplete and safe to re-run, run the same command again to continue "
+                "from where it stopped.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+    _report_override_retarget(result)
+
+
+def _report_override_retarget(result: OverrideRetargetResult) -> None:
+    action = (
+        f"cleared durable overrides pinned to {result.from_queue!r}"
+        if result.cleared
+        else f"retargeted durable overrides {result.from_queue!r} -> {result.to_queue!r}"
+    )
+    typer.echo(
+        f"{action}: taken={result.taken} retargeted={result.retargeted} "
+        f"remaining={result.remaining} batches={result.batches}"
+    )
+    if result.remaining > 0:
+        typer.echo(
+            f"NOTE: {result.remaining} row(s) still carry queue_override={result.from_queue!r}; "
+            "re-run the same command to continue from where it stopped.",
+            err=True,
+        )
+
+
 _DEPTH_SQL_TEMPLATE = (
-    "SELECT queue, "
-    "count(*) FILTER (WHERE status = 'pending')::int AS pending, "
-    "count(*) FILTER (WHERE status = 'scheduled')::int AS scheduled, "
-    "count(*) FILTER (WHERE status = 'running')::int AS running, "
-    "count(*) FILTER (WHERE status = 'failed')::int AS failed, "
+    "SELECT CASE WHEN j.status IN ('pending', 'scheduled', 'running') THEN "
+    "{effective_routing_queue}"
+    " ELSE j.queue END AS queue, "
+    "count(*) FILTER (WHERE j.status = 'pending')::int AS pending, "
+    "count(*) FILTER (WHERE j.status = 'scheduled')::int AS scheduled, "
+    "count(*) FILTER (WHERE j.status = 'running')::int AS running, "
+    "count(*) FILTER (WHERE j.status = 'failed')::int AS failed, "
     "EXTRACT(EPOCH FROM (clock_timestamp() "
-    "- MIN(created_at) FILTER (WHERE status = 'pending')))::float8 AS oldest_pending_age "
-    'FROM "{schema}".jobs '
-    "GROUP BY queue "
-    "ORDER BY max(created_at) DESC, queue ASC"
+    "- MIN(j.created_at) FILTER (WHERE j.status = 'pending')))::float8 AS oldest_pending_age "
+    'FROM "{schema}".jobs AS j '
+    'LEFT JOIN "{schema}".actor_config AS ac ON ac.actor = j.actor '
+    "GROUP BY 1 "
+    "ORDER BY max(j.created_at) DESC, 1 ASC"
 )
-"""One grouped pass over jobs, per queue: the four depth counts plus the
+"""One grouped pass over jobs, per effective queue: the four depth counts plus the
 oldest pending row's age.
 
-The shape reuses the leader sampler's reads: grouped counts over the
-live statuses with the age arithmetic done server-side
-(``clock_timestamp()``), never by subtracting this process's clock from
-a database timestamp. ``failed`` is the one deliberate widening beyond
-the sampler's live-status set: the sampler drops terminal statuses
-because a per-tick read must not grow with the terminal history between
-retention sweeps, while this command runs once, on demand, and an
-operator reading depth wants the failure signal next to the backlog.
-Ordering is newest activity first (the queue with the most recent job
-on top), queue name breaking ties."""
+Live statuses (pending/scheduled/running) group by the shared effective routing
+expression, so override rows and assignment-routed rows appear under the queue
+that will actually serve them. Terminal statuses keep the recorded placement
+label because a historical attempt's queue cannot be reconstructed after an
+actor move. The age arithmetic is done server-side (``clock_timestamp()``),
+never by subtracting this process's clock from a database timestamp. ``failed``
+is the one deliberate widening beyond the sampler's live-status set: the sample
+read must not grow with terminal history, while this command runs on demand and
+an operator reading depth wants the failure signal next to the backlog.
+Ordering is newest activity first (the queue with the most recent job on top),
+queue name breaking ties."""
 
 
 @queues_app.command("depth")
@@ -3951,7 +4263,9 @@ async def _queues_depth(settings: TaskQSettings, *, pg_provider_ref: str | None 
         # SQL interpolation site.
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
-    sql = _DEPTH_SQL_TEMPLATE.format(schema=settings.schema_name)
+    sql = _DEPTH_SQL_TEMPLATE.format(
+        schema=settings.schema_name, effective_routing_queue=EFFECTIVE_ROUTING_QUEUE_SQL
+    )
     async with cli_pg_connection(
         settings,
         pg_provider_ref=pg_provider_ref,

@@ -566,6 +566,7 @@ _MOVE_RESULT = ActorQueueMoveResult(
     running_jobs_left=1,
     queues_row_carried=True,
     pending_jobs_on_old_queue=2,
+    override_jobs_on_old_queue=2,
 )
 
 
@@ -600,6 +601,11 @@ def test_move_queue_reports_the_move_and_closes_the_conn(
     assert "jobs_moved=3" in plain_cli_output(result.stdout)
     assert "running_jobs_left=1" in plain_cli_output(result.stdout)
     assert "queues_row_carried=True" in plain_cli_output(result.stdout)
+    assert "override_jobs_on_old_queue=2" in plain_cli_output(result.stdout)
+    stderr_text = plain_cli_output(result.stderr)
+    assert "2 job(s) carry a durable queue override pinned to 'critical'" in stderr_text
+    assert "taskq queues retarget-overrides --from critical --to NEW" in stderr_text
+    assert "taskq queues retirement-status critical" in stderr_text
     # The residual is an operator action driver: stderr, not stdout.
     assert "2 pending/scheduled job(s) still carry queue 'critical'" in plain_cli_output(
         result.stderr

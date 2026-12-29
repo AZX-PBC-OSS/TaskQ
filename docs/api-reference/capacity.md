@@ -61,16 +61,30 @@ explains capacity ownership.
         - plan_pass1
         - validate_queue_int_mapping
 
+::: taskq.queue_retirement
+    options:
+      members:
+        - QUEUE_RETIREMENT_BLOCKER_CAP
+        - OverrideRetargetResult
+        - QueueRetirementStatus
+
 ::: taskq.worker.queue_ops
     options:
       members:
         - DEFAULT_QUEUE_MODE
         - QUEUE_MODES
+        - OverrideRetargetResult
+        - QueueRetirementStatus
         - QueueRow
         - get_queue
         - list_queues
+        - queue_retirement_status
+        - queue_retirement_statuses
+        - retarget_queue_overrides
+        - retire_queue
         - set_queue_max_concurrent
         - set_queue_max_concurrent_per_key
         - set_queue_mode
         - set_queue_paused
         - set_queue_retiring
+        - unretire_queue

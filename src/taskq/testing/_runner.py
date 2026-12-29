@@ -768,15 +768,17 @@ def set_queue_retiring(backend: "InMemoryBackend", queue_name: str, retiring: bo
 
     The twin of ``queues.retiring_at`` and the operator
     ``set_queue_retiring`` seam: validates the queue name through the same
-    rule PostgreSQL applies and records the queue as configured, exactly as
-    the UPSERT leaves a ``queues`` row in place.
+    rule PostgreSQL applies, records the queue as configured, and preserves
+    the first retiring instant across repeated retirement writes exactly as
+    the UPSERT does.
     """
     _validate_queue_name(queue_name)
     backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a retirement write upserts the `queues` row and unretiring leaves it in place.
     if retiring:
-        backend._retiring_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+        if queue_name not in backend._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+            backend._retiring_queues[queue_name] = backend._clock.now()  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern; the twin's clock mirrors clock_timestamp().
     else:
-        backend._retiring_queues.discard(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+        backend._retiring_queues.pop(queue_name, None)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
 
 
 def set_queue_max_concurrent(

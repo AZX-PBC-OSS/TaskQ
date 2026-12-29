@@ -134,6 +134,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
@@ -163,6 +164,11 @@ from taskq.queue_capacity import (
     BudgetedDispatchState,
     QueueCapacityBudgets,
     QueueWakeSignal,
+)
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_BLOCKER_CAP,
+    OverrideRetargetResult,
+    QueueRetirementStatus,
 )
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._batch import (
@@ -232,6 +238,11 @@ from taskq.testing._reads import (
     _read_job_lineage_children,
     _read_job_lineage_descendants,
     _schedule_read_copy,
+)
+from taskq.testing._retirement import (
+    _queue_retirement_status,
+    _queue_retirement_statuses,
+    _retarget_queue_overrides,
 )
 from taskq.testing._runner import (
     PassthroughPayload,
@@ -523,10 +534,11 @@ class InMemoryBackend:
         # nothing on the claim path reads a pause's age (the age belongs to
         # the admin UI and the gauge, both PG reads).
         self._paused_queues: set[str] = set()
-        # The retiring queue set: the mirror of `queues.retiring_at IS NOT NULL`.
-        # Placement is fenced eagerly against it; dispatch remains open for
-        # rows already placed.
-        self._retiring_queues: set[str] = set()
+        # The retiring queue map: queue name -> the first retiring instant,
+        # the mirror of `queues.retiring_at`. Placement is fenced eagerly
+        # against its membership; dispatch remains open for rows already
+        # placed.
+        self._retiring_queues: dict[str, datetime] = {}
         # The mirror of `queues.max_concurrent_per_key`: a queue absent from
         # this map has no per-partition cap. Keyed by queue name because the
         # column lives on the queue row; partition slot rows live in the slot
@@ -978,6 +990,57 @@ class InMemoryBackend:
 
     async def retiring_queues(self, queues: Sequence[str]) -> set[str]:
         return {queue for queue in queues if queue in self._retiring_queues}
+
+    async def queue_retirement_statuses(
+        self,
+        queues: Sequence[str] | None = None,
+        *,
+        cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> dict[str, QueueRetirementStatus]:
+        """In-memory mirror of the bounded grouped retirement-status read.
+
+        The same cap semantics and blocker categories as the PostgreSQL
+        operator read, over this backend's job and actor-config stores.
+        """
+        return await _queue_retirement_statuses(
+            self, queues, cap=cap, statement_timeout_ms=statement_timeout_ms
+        )
+
+    async def queue_retirement_status(
+        self,
+        queue: str,
+        *,
+        cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> QueueRetirementStatus:
+        """In-memory mirror of the single-queue retirement-status wrapper."""
+        return await _queue_retirement_status(
+            self, queue, cap=cap, statement_timeout_ms=statement_timeout_ms
+        )
+
+    async def retarget_queue_overrides(
+        self,
+        from_queue: str,
+        *,
+        to_queue: str | None = None,
+        clear: bool = False,
+        batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> OverrideRetargetResult:
+        """In-memory mirror of bounded override retargeting and clearing.
+
+        Updates only ``queue_override``, preserving the placement label, and
+        mirrors the target wake or broadcast clear wake.
+        """
+        return await _retarget_queue_overrides(
+            self,
+            from_queue,
+            to_queue=to_queue,
+            clear=clear,
+            batch_size=batch_size,
+            statement_timeout_ms=statement_timeout_ms,
+        )
 
     def set_queue_max_concurrent(self, queue_name: str, max_concurrent: int | None) -> None:
         """Set or clear a queue's concurrency cap (test-only).

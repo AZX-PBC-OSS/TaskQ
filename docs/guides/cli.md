@@ -221,9 +221,13 @@ taskq queues partitions <queue>
 ```
 
 `queues depth` prints pending, scheduled, running, and failed counts per queue,
-plus the age of the oldest pending job. `queues get` shows mode, cap, per-key
-budget, and pause state. `queues partitions` lists the partitions of a
-round-robin queue that hold slots, with `--limit` and `--after` for paging.
+plus the age of the oldest pending job. Live rows (pending, scheduled, running)
+are grouped by their effective routing queue, so override rows and
+assignment-routed rows appear under the queue that serves them; failed rows
+keep the recorded placement label. `queues get` shows mode, cap, per-key
+budget, pause state, and `retiring_at`. `queues partitions` lists the
+partitions of a round-robin queue that hold slots, with `--limit` and `--after`
+for paging.
 
 ### Set the dispatch mode
 
@@ -260,6 +264,26 @@ taskq queues resume email
 
 Pause stops new claims. Running jobs finish, and cron keeps producing, so depth
 can keep growing by design. A repeated pause keeps the original pause instant.
+
+### Retire a queue and retarget overrides
+
+```sh
+taskq queues retire email
+taskq queues retirement-status email
+taskq queues retirement-status email --json
+taskq queues retarget-overrides --from email --to billing
+taskq queues retarget-overrides --from email --clear
+taskq queues unretire email
+```
+
+`queues retire` closes a queue to new placements and refuses while any actor is
+still assigned to it. `queues retirement-status` prints the bounded blocker
+breakdown and exits `1` while any blocker remains, `0` when it is safe to stop
+the queue's consumers; `--json` prints the same document. `queues
+retarget-overrides` rewrites only `queue_override` in bounded committed
+batches, preserving the placement label, and wakes the target queue (or
+broadcasts a wake on `--clear`). A mid-run batch timeout leaves committed
+progress and is safe to re-run. `queues unretire` clears the retiring state.
 
 ## Actor configuration
 
@@ -308,17 +332,22 @@ taskq actor-config deregister my_actor
 taskq actor-config deregister my_actor --force --purge-queue
 ```
 
-`deregister` runs safety checks before deleting the row. `--force` overrides
-them; `--purge-queue` also removes the queue definition and cancels its jobs.
+`deregister` runs safety checks before deleting the row. `--force` cancels
+pending and scheduled jobs and disables cron schedules while still refusing
+active workflow-owned rows and running jobs. `--purge-queue` also removes the
+queue definition when no actor or hot job (pinned or effectively routed there)
+still references it.
 
 ```sh
 taskq actor-config move-queue my_actor new_queue
 ```
 
 `move-queue` copies the old queue's mode, cap, and pause state to the target
-when the target has no row, moves pending and scheduled rows in bounded
-batches, and then flips the assignment. Re-running after an abort continues
-where it stopped.
+when the target has no row, moves non-override pending and scheduled rows in
+bounded batches, and then flips the assignment. Durable override rows stay
+pinned to the source queue and are reported as `override_jobs_on_old_queue`;
+retarget or clear them before retiring that queue. Re-running after an abort
+continues where it stopped.
 
 `taskq queue migrate` is the older single-actor move verb.
 
@@ -496,9 +525,9 @@ See [Workgroups](workgroups.md).
 | Code | Meaning |
 |---|---|
 | `0` | success |
-| `1` | any failure: bad arguments, import or config errors, connection failures, a refused operation, or a negative health check |
-| `2` | watchdog force-exit, emitted by the process |
-| `3` | `taskq worker --until-idle`: some jobs failed during the drain |
+| `1` | general failure or a negative status or health verdict; see the command's help |
+| `2` | command-specific refusal or argument error; also watchdog force-exit, emitted by the worker process |
+| `3` | command-specific outcome, including an unknown actor or `taskq worker --until-idle` job failures |
 | `4` | `taskq worker --until-idle`: idle max runtime exceeded |
 
 ## Related documentation

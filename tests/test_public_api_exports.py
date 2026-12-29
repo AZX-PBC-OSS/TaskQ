@@ -66,6 +66,7 @@ _NEW_EXPORTS = [
     "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
+    "QueueRetirementBlockedError",
     "QueueRetiringError",
     "QueueSummary",
     "RateLimitSynchronizationError",
@@ -138,6 +139,22 @@ def test_queue_retiring_error_is_one_public_surface() -> None:
     assert error.queue == "retiring_q"
     assert error.constraint_name == "jobs_queue_not_retiring"
     assert "retiring_q" in str(error)
+
+
+def test_queue_retirement_blocked_error_is_one_public_surface() -> None:
+    """The actor-assignment retirement refusal resolves to one class from both homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetirementBlockedError is exc_mod.QueueRetirementBlockedError
+    assert "QueueRetirementBlockedError" in exc_mod.__all__
+    assert "QueueRetirementBlockedError" in taskq.__all__
+    assert issubclass(taskq.QueueRetirementBlockedError, taskq.TaskQError)
+
+    error = taskq.QueueRetirementBlockedError("retiring_q", 3)
+    assert error.queue == "retiring_q"
+    assert error.actor_assignments == 3
+    assert "retiring_q" in str(error)
+    assert "3 actor" in str(error)
 
 
 def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:
