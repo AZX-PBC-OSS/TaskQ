@@ -361,7 +361,12 @@ async def _claim_on_conn(
         )
     if claim_cursor is not None and records:
         for rec in records:
-            rec_queue = rec["queue"]
+            # Unpinned re-pends are cursor-exempt and never arm a cursor.
+            # Override rows belong to the bounded row-routed arm even when
+            # assignment_routed is set, so they advance their effective target.
+            if rec["assignment_routed"] and rec["queue_override"] is None:
+                continue
+            rec_queue = rec["claimed_routing_queue"] or rec["queue"]
             if rec_queue in round_queues:
                 claim_cursor.advance(rec_queue, rec["id"])
     return await _decode_claimed_rows(conn, sql, records, worker_id, effective_queue_attr)

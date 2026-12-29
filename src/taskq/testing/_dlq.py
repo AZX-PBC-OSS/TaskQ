@@ -394,13 +394,17 @@ def _redrive_entry(
         closed_by=actor_by,
         close_reason="redriven",
     )
-    # The PG insert trigger wakes the retained source queue. An
-    # assignment-routed clone is claimable on the actor's current queue too,
-    # so a queue move must wake that assignment as well.
-    wake_queues = {clone.queue}
+    # The PG insert trigger wakes the retained source queue; the effective
+    # route (override target, or the actor's current assignment when the
+    # override is absent) is woken too when it differs.
     config = self._actor_configs_meta.get(clone.actor)  # pyright: ignore[reportPrivateUsage]
-    if config is not None:
-        wake_queues.add(config.queue)
+    effective_queue = effective_routing_queue(
+        clone.queue,
+        clone.queue_override,
+        assignment_routed=clone.assignment_routed,
+        actor_queue=config.queue if config is not None else None,
+    )
+    wake_queues = {clone.queue, effective_queue}
     for event, queues in self._wake_queues.items():  # pyright: ignore[reportPrivateUsage]
         matched = wake_queues if queues is None else (queues & wake_queues)
         if matched:

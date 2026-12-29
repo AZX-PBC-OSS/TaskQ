@@ -57,7 +57,7 @@ from taskq.backend._dlq_read import (
 )
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import parse_rowcount
-from taskq.backend._sql_fragments import effective_routing_queue
+from taskq.backend._sql_fragments import effective_routing_queue, effective_routing_queue_sql
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
     CheckoutPool,
@@ -256,19 +256,20 @@ def _close_redriven_sql(schema: str) -> str:
 
 
 async def _wake_moved_clone(conn: ConnLike, schema: str, redriven_job_id: UUID) -> None:
-    """Wake the current assignment when it differs from the insert trigger's queue."""
+    """Wake the effective route when it differs from the insert trigger's queue."""
     await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), redriven_job_id)
 
 
 @lru_cache(maxsize=64)
 def _wake_moved_clone_sql(schema: str) -> str:
+    effective = effective_routing_queue_sql("clone", "ac")
     return f"""\
-SELECT pg_catalog.pg_notify($1, ac.queue)
-FROM "{schema}".actor_config AS ac
-JOIN "{schema}".jobs AS clone
+SELECT pg_catalog.pg_notify($1, {effective})
+FROM "{schema}".jobs AS clone
+LEFT JOIN "{schema}".actor_config AS ac
   ON clone.actor OPERATOR(pg_catalog.=) ac.actor
 WHERE clone.id OPERATOR(pg_catalog.=) $2
-  AND ac.queue OPERATOR(pg_catalog.<>) clone.queue"""
+  AND {effective} OPERATOR(pg_catalog.<>) clone.queue"""
 
 
 async def _redrive_locked(
@@ -358,10 +359,10 @@ async def _redrive_locked(
             raise QueueRetiringError(target, message=str(getattr(exc, "message", exc))) from exc
         raise
 
-    # The clone INSERT wakes its retained source queue on commit. Because the
-    # clone is assignment-routed, _wake_moved_clone also wakes the actor's
-    # current queue after a move; its predicate suppresses a duplicate when
-    # both queues are the same.
+    # The clone INSERT wakes its retained source queue on commit.
+    # _wake_moved_clone also wakes the effective route (override target, or
+    # the actor's current assignment for an unpinned clone) when it differs;
+    # its predicate suppresses a duplicate when both queues are the same.
     return RedriveOutcome(
         dead_letter_id=entry.dead_letter_id,
         status="redriven",

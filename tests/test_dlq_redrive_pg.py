@@ -271,6 +271,70 @@ async def test_redrive_after_actor_queue_move_wakes_the_current_assignment(
     assert [job.id for job in claimed] == [outcome.redriven_job_id]
 
 
+async def test_redrive_wakes_a_retargeted_override_target(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    source_id = await _failed_job(backend, worker_id, queue_override="initial_override_q")
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    moved_queue = "moved_default_q"
+    retargeted = "retarget_wake_q"
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET queue_override = $2 WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; values are bound.
+            source_id,
+            retargeted,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".actor_config SET queue = $2 WHERE actor = $1',  # noqa: S608
+            DEFAULT_ACTOR,
+            moved_queue,
+        )
+    finally:
+        await conn.close()
+
+    target_wake = asyncio.Event()
+    notification_payloads: list[str] = []
+
+    def on_notify(_conn: asyncpg.Connection, _pid: int, _channel: str, payload: str) -> None:
+        notification_payloads.append(payload)
+        if payload == retargeted:
+            target_wake.set()
+
+    listener = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        outcome = await backend.redrive_dead_letter(entry.dead_letter_id)
+        assert outcome.status == "redriven"
+        assert outcome.redriven_job_id is not None
+        await asyncio.wait_for(target_wake.wait(), timeout=2)
+    finally:
+        await listener.close()
+
+    assert notification_payloads.count(retargeted) == 1, notification_payloads
+    assert moved_queue not in notification_payloads, (
+        "the redrive wake named the actor's current assignment instead of the "
+        "row's retargeted durable override: "
+        f"{notification_payloads}"
+    )
+    assert (
+        await backend.dispatch_batch(
+            worker_id, [moved_queue], limit=10, lock_lease=timedelta(seconds=60)
+        )
+        == []
+    )
+    claimed = await backend.dispatch_batch(
+        worker_id, [retargeted], limit=10, lock_lease=timedelta(seconds=60)
+    )
+    assert [job.id for job in claimed] == [outcome.redriven_job_id]
+    assert claimed[0].claimed_routing_queue == retargeted
+
+
 async def test_fresh_ceiling_precedence(
     clean_jobs_app: JobsApp,
 ) -> None:
@@ -1421,6 +1485,14 @@ async def test_paused_pre_phase_apply_never_exposes_a_guarded_redriven_episode(
         try:
             await apply_pending(admin, schema=schema, phase="pre", target=pause_target)
             assert "01.00.52_05:pre" not in set(await list_applied(admin, schema))
+            # This guard test pauses the 01.00.52 pre phase and then drives
+            # the current backend against that older window. The additive
+            # 01.00.61 job columns the current writers name are not part of
+            # that window, so provision them explicitly for the fixture.
+            for table in ("jobs", "jobs_archive"):
+                await admin.execute(
+                    f'ALTER TABLE "{schema}"."{table}" ADD COLUMN IF NOT EXISTS queue_override text'  # Why: fixture-owned schema identifier and fixed table names.
+                )
             guards = {
                 str(row["tgname"])
                 for row in await admin.fetch(

@@ -1589,15 +1589,32 @@ The six index files each contain one `CREATE INDEX CONCURRENTLY` statement under
   `jobs_queue_override_retarget_idx` on `(queue_override, id)` over all statuses where `queue_override IS NOT NULL`.
 - `01.00.61_09_pre_jobs_unpinned_actor_queue_backlog_idx.sql` builds
   `jobs_unpinned_actor_queue_backlog_idx` on `(actor, queue, id)` over pending and scheduled rows with `queue_override IS NULL`.
+- `01.00.61_10_pre_jobs_row_routed_effective_queue_stats.sql` creates the
+  `jobs_row_routed_effective_queue_stats` expression statistics object on
+  `(COALESCE(queue_override, queue))` and analyzes `jobs`, so the planner prices
+  the row-routed dispatch probes at their real range instead of the default
+  expression selectivity.
 
-The four legacy dispatch indexes stay in place in this pre phase. The post
-phase that drops them ships separately after the worker rollout.
+The four legacy dispatch indexes stay in place in this pre phase. Four
+post-phase files drop them after the worker rollout:
+`01.00.61_04_post_drop_jobs_unrouted_actor_dispatch_idx.sql`,
+`01.00.61_05_post_drop_jobs_unrouted_round_robin_probe_idx.sql`,
+`01.00.61_06_post_drop_jobs_queue_actor_dispatch_idx.sql`, and
+`01.00.61_07_post_drop_jobs_assignment_routed_probe_idx.sql`. Each is paired
+with its same-version pre-phase index build, so the runner refuses the post
+phase until the pre phase has applied. `jobs_actor_queue_backlog_idx` stays.
 
 Rollout: apply the pre phase before deploying code that writes or reads
-`queue_override` or `retiring_at`. Older workers keep dispatching unchanged.
-Each concurrent index build takes `ShareUpdateExclusive` on `jobs`, so reads
-and writes proceed while it builds. On a converted hypertable the runner
-downgrades the build to a lock-bounded plain `CREATE INDEX`.
+`queue_override` or `retiring_at`. Deploy the new release to every worker, then
+deploy producers that write durable overrides, then apply the post phase. Older
+workers keep dispatching unchanged during the pre window, but they do not
+honor an override when routing a re-pended row, so override producers must wait
+until every worker runs the new release. Each concurrent index build takes
+`ShareUpdateExclusive` on `jobs`, so reads and writes proceed while it builds.
+On a converted hypertable the runner downgrades each build to a lock-bounded
+plain `CREATE INDEX` and each post-phase drop to a lock-bounded plain
+`DROP INDEX`. The blocking drop fallback queues writers for its brief lock
+hold.
 
 Verify the new columns, trigger, and indexes:
 
@@ -1630,9 +1647,26 @@ WHERE n.nspname = '{schema}'
   );
 ```
 
-Revert (forward-only, restore from backup when the data is in use):
+Revert (forward-only, restore from backup when the data is in use). If the
+post phase ran, the first four statements restore the indexes that older
+workers need. Their `IF NOT EXISTS` guards also make them safe in a pre-only
+revert:
 
 ```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_unrouted_actor_dispatch_idx
+    ON "{schema}".jobs (actor, queue, priority DESC, scheduled_at, id)
+    WHERE status = 'pending' AND NOT assignment_routed;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_unrouted_round_robin_probe_idx
+    ON "{schema}".jobs (actor, queue, COALESCE(fairness_key, '__null__'),
+                        priority DESC, scheduled_at, id)
+    WHERE status = 'pending' AND NOT assignment_routed;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_queue_actor_dispatch_idx
+    ON "{schema}".jobs (queue, actor)
+    WHERE status = 'pending' AND NOT assignment_routed;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_assignment_routed_probe_idx
+    ON "{schema}".jobs (actor, COALESCE(fairness_key, '__null__'),
+                        priority DESC, scheduled_at, id)
+    WHERE status = 'pending' AND assignment_routed;
 DROP TRIGGER IF EXISTS jobs_queue_not_retiring ON "{schema}".jobs;
 DROP FUNCTION IF EXISTS "{schema}".guard_jobs_queue_not_retiring();
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_actor_dispatch_idx;
@@ -1641,13 +1675,14 @@ DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_queue_actor_dispatc
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_assignment_routed_unpinned_probe_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_override_retarget_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unpinned_actor_queue_backlog_idx;
+DROP STATISTICS IF EXISTS "{schema}".jobs_row_routed_effective_queue_stats;
 ALTER TABLE "{schema}".queues DROP COLUMN IF EXISTS retiring_at;
 ALTER TABLE "{schema}".jobs DROP COLUMN IF EXISTS queue_override;
 ALTER TABLE "{schema}".jobs_archive DROP COLUMN IF EXISTS queue_override;
 ```
 
-On a converted hypertable use plain `DROP INDEX` for the indexes, because the
-concurrent form is refused there.
+On a converted hypertable use plain `CREATE INDEX` and `DROP INDEX` for these
+statements, because the concurrent forms are refused there.
 
 ### `BackendSettings.lock_lease`
 

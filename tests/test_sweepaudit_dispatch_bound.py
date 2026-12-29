@@ -194,7 +194,7 @@ async def test_dispatch_lateral_scheduled_at_bound_is_index_served(
     wrapped only with the outer CTE names it references): the
     scheduled_at bound must appear in an Index Cond on a per-(actor,
     queue) dispatch probe index (jobs_actor_dispatch_idx or its
-    marker-partial twin jobs_unrouted_actor_dispatch_idx, this seed is
+    row-routed twin jobs_row_routed_actor_dispatch_idx, this seed is
     exclusively producer-placed, so the twins cost the same; see the
     assertion below), the migration's promised "bounded LATERAL
     range scan decoupled from backlog depth". A bound that only appears
@@ -253,7 +253,7 @@ async def test_dispatch_lateral_scheduled_at_bound_is_index_served(
         # catalog-dependent (the planner may serve the probe from any index
         # whose key order delivers the per-(actor, queue) prefix plus the
         # priority/scheduled_at order — the shipped twins
-        # jobs_actor_dispatch_idx / jobs_unrouted_actor_dispatch_idx today, a
+        # jobs_actor_dispatch_idx / jobs_row_routed_actor_dispatch_idx today, a
         # renamed or rebuilt index tomorrow): asserting the name would make the
         # pin a catalog snapshot, planner-fragile in exactly the way that fails
         # on a healthy estate. The property: (1) no Seq Scan of jobs serves the

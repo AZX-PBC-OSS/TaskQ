@@ -24,9 +24,9 @@ Three pin families:
 
 3. Plan oracles (PG): the measurement shape (re-pended rows ahead
    of producer-placed rows on the same (actor, queue)): the production
-   candidates laterals' probes ride the new marker-partial indexes,
-   ``not assignment_routed`` is served by the index predicate instead of
-   walking the re-pended tail as a post-scan Filter.
+   candidates laterals' probes ride the widened row-routed partial
+   indexes, whose predicate excludes unpinned re-pended rows instead of
+   walking that tail as a post-scan Filter.
 """
 
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only this module's own throwaway schema identifier (built from new_base62, validated by the migration runner's _IDENT_RE) or renders a module SQL constant; all values are $n-bound.
@@ -94,13 +94,15 @@ def test_marker_round_files_apply_in_dependency_order() -> None:
     )
 
 
-def test_unrouted_dispatch_arms_use_the_marker_and_fairness_key() -> None:
-    """Both production dispatch arms select the unrouted population, and
-    round-robin addresses the cohort through the same COALESCE expression
-    the planner exercises below. The live catalog and EXPLAIN pins prove
-    the installed indexes serve those queries; no migration text is read."""
+def test_row_routed_dispatch_arms_use_the_override_predicate_and_fairness_key() -> None:
+    """Both production dispatch arms select the row-routed population by
+    its shared predicate and effective queue, and round-robin addresses
+    the cohort through the same COALESCE expression the planner exercises
+    below. The live catalog and EXPLAIN pins prove the installed indexes
+    serve those queries; no migration text is read."""
     for lateral in (_STRICT_FIFO_CANDIDATES_LATERAL, _ROUND_ROBIN_CANDIDATES_LATERAL):
-        assert "AND NOT j2.assignment_routed" in lateral
+        assert "AND (j2.queue_override IS NOT NULL OR NOT j2.assignment_routed)" in lateral
+        assert "COALESCE(j2.queue_override, j2.queue) = sq.queue_name" in lateral
         assert "AND j2.status = 'pending'" in lateral
     assert (
         "COALESCE(j2.fairness_key, '__null__') = ANY (ARRAY[k.fkey])"
@@ -111,6 +113,9 @@ def test_unrouted_dispatch_arms_use_the_marker_and_fairness_key() -> None:
     # ordered index to collapse onto, so it stays an estimate comparison
     # priced by migration 01.00.22_01's expression statistics.
     assert "COALESCE(j2.fairness_key, '__null__') = tk.fkey" in _REPENDED_ROUND_ROBIN_LATERAL
+    assert (
+        "AND (j2.assignment_routed AND j2.queue_override IS NULL)" in _REPENDED_ROUND_ROBIN_LATERAL
+    )
 
 
 def test_marker_round_files_stay_transactional() -> None:
@@ -172,14 +177,11 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # 01.00.12_06
         "jobs_tags_active_gin_idx",
         "jobs_tags_cancellable_running_gin_idx",
-        # 01.00.12_08 (assignment-routed population)
-        "jobs_assignment_routed_probe_idx",
+        # 01.00.12_08: the marker probe was retired by the 01.00.61_07 post
+        # drop; the move-backlog drain index stays.
         "jobs_actor_queue_backlog_idx",
-        # 01.00.12_09 (producer-placed population)
-        "jobs_unrouted_actor_dispatch_idx",
-        "jobs_unrouted_round_robin_probe_idx",
-        # 01.00.13_02
-        "jobs_queue_actor_dispatch_idx",
+        # 01.00.12_09 and 01.00.13_02: the producer-placed dispatch indexes
+        # were retired by the 01.00.61_04/05/06 post drops.
         # 01.00.13_03
         "jobs_batch_open_members_idx",
         # 01.00.20_01 (pre): the /history seam walk's expression index,
@@ -274,8 +276,8 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # (override rows plus producer-placed rows keyed by
         # COALESCE(queue_override, queue)), the narrowed assignment-routed
         # unpinned probe, the all-statuses override retarget lookup, and the
-        # unpinned move-backlog drain. The four legacy dispatch indexes stay
-        # intact in the pre phase (the post-phase drops are a later slice).
+        # unpinned move-backlog drain. The four legacy dispatch indexes are
+        # dropped by the 01.00.61_04/05/06/07 post-phase files.
         "jobs_row_routed_actor_dispatch_idx",
         "jobs_row_routed_round_robin_probe_idx",
         "jobs_row_routed_queue_actor_dispatch_idx",
@@ -452,16 +454,38 @@ async def test_consumer_upgrade_path_reaches_the_pinned_end_state(pg_dsn: str) -
             assert archive_names == _PINNED_JOBS_ARCHIVE_INDEXES, archive_names
 
         # Every index is valid (no interrupted-build debris) and the dead
-        # probe index is absent by name on both paths.
+        # probe index is absent by name on both paths. The 01.00.61 post
+        # drops retire only the four legacy dispatch indexes, leaving the
+        # move-backlog index intact.
         assert await migrate_mod.list_invalid_indexes(conn, fresh) == []
         assert await migrate_mod.list_invalid_indexes(conn, upgraded) == []
+        legacy_dispatch_indexes = (
+            "jobs_unrouted_actor_dispatch_idx",
+            "jobs_unrouted_round_robin_probe_idx",
+            "jobs_queue_actor_dispatch_idx",
+            "jobs_assignment_routed_probe_idx",
+        )
         for schema in (fresh, upgraded):
             inv = await _index_inventory(conn, schema, "jobs")
             assert "jobs_repended_probe_idx" not in inv
-            for name in ("jobs_unrouted_actor_dispatch_idx", "jobs_unrouted_round_robin_probe_idx"):
-                assert "NOT assignment_routed" in inv[name], (
-                    f"{schema}.{name} lost its marker predicate: {inv[name]}"
+            for name in legacy_dispatch_indexes:
+                assert name not in inv, f"{schema}.{name} survived the post-phase drop"
+            assert "jobs_actor_queue_backlog_idx" in inv
+            for name in (
+                "jobs_row_routed_actor_dispatch_idx",
+                "jobs_row_routed_round_robin_probe_idx",
+                "jobs_row_routed_queue_actor_dispatch_idx",
+            ):
+                assert "COALESCE(queue_override, queue)" in inv[name], (
+                    f"{schema}.{name} lost its effective queue key: {inv[name]}"
                 )
+                assert (
+                    "queue_override IS NOT NULL" in inv[name]
+                    and "NOT assignment_routed" in inv[name]
+                ), f"{schema}.{name} lost its row-routed predicate: {inv[name]}"
+            assert "queue_override IS NULL" in inv["jobs_assignment_routed_unpinned_probe_idx"], (
+                f"{schema}: unpinned probe lost its predicate: {inv}"
+            )
 
         # Ledger identity: both paths record the same full key set, and
         # the dead pair's keys appear on neither.
@@ -470,6 +494,7 @@ async def test_consumer_upgrade_path_reaches_the_pinned_end_state(pg_dsn: str) -
         assert ledger_a == ledger_b, f"ledger keys diverged: {ledger_a ^ ledger_b}"
         assert "01.00.11_01:pre" not in ledger_b
         assert all(key in ledger_b for key in _MARKER_ROUND_KEYS)
+        assert all(f"01.00.61_0{i}:post" in ledger_b for i in (4, 5, 6, 7))
     finally:
         await _drop_schema(conn, fresh)
         await _drop_schema(conn, upgraded)
@@ -615,14 +640,15 @@ async def _explain(conn: asyncpg.Connection, sql: str, *params: object) -> str:
 
 
 @pytest.mark.integration
-async def test_strict_fifo_lateral_probe_rides_the_unrouted_index(
+async def test_strict_fifo_lateral_probe_rides_the_row_routed_index(
     pg_dsn: str, mixed_population_schema: str
 ) -> None:
     """EXPLAIN ANALYZE the production strict-FIFO candidates lateral over
-    the shape: the probe must ride jobs_unrouted_actor_dispatch_idx
-    (the marker is in the index predicate), so not one re-pended row is
-    visited, the pending-only twin would walk all _REPEND_ROWS of them
-    as "Rows Removed by Filter" before the first admissible row."""
+    the shape: the probe must ride jobs_row_routed_actor_dispatch_idx
+    (the row-routed predicate is in the index predicate), so not one
+    unpinned re-pended row is visited, the unwidened index would walk all
+    _REPEND_ROWS of them as "Rows Removed by Filter" before the first
+    admissible row."""
     conn = await asyncpg.connect(pg_dsn)
     try:
         plan = await _explain_analyze(
@@ -642,12 +668,12 @@ async def test_strict_fifo_lateral_probe_rides_the_unrouted_index(
             timedelta(seconds=30),
             2,
         )
-        assert "jobs_unrouted_actor_dispatch_idx" in plan, (
-            f"the strict-FIFO probe must ride the marker-partial index:\n{plan}"
+        assert "jobs_row_routed_actor_dispatch_idx" in plan, (
+            f"the strict-FIFO probe must ride the row-routed partial index:\n{plan}"
         )
         assert "Rows Removed by Filter" not in plan, (
-            "the probe walked rows it cannot admit: the NOT assignment_routed "
-            "conjunct must be the index predicate, not a post-scan Filter:\n"
+            "the probe walked rows it cannot admit: the row-routed predicate "
+            "must be the index predicate, not a post-scan Filter:\n"
             f"{plan}"
         )
     finally:
@@ -655,18 +681,18 @@ async def test_strict_fifo_lateral_probe_rides_the_unrouted_index(
 
 
 @pytest.mark.integration
-async def test_round_robin_lateral_probe_rides_the_unrouted_index(
+async def test_round_robin_lateral_probe_rides_the_row_routed_index(
     pg_dsn: str, mixed_population_schema: str
 ) -> None:
     """Same oracle for the round-robin candidates lateral (rr_keys
     literalized to the one seeded cohort): the probe must ride
-    jobs_unrouted_round_robin_probe_idx, visit no re-pended row, and
-    discard none of the cohort it seeks.
+    jobs_row_routed_round_robin_probe_idx, visit no unpinned re-pended row,
+    and discard none of the cohort it seeks.
 
     This lateral's cohort qual is the single-key ScalarArrayOp and its
     ORDER BY leads with the cohort expression, which is what keeps the
     cohort term in the pathkeys and the narrower
-    jobs_unrouted_actor_dispatch_idx (priority-descending, no cohort
+    jobs_row_routed_actor_dispatch_idx (priority-descending, no cohort
     column) out of the running at every scale. The deep-backlog skew
     regime that motivates the form is pinned separately by
     tests/test_dispatch_backlog_depth_bound.py's skewed-cohort oracle."""
@@ -681,12 +707,12 @@ async def test_round_robin_lateral_probe_rides_the_unrouted_index(
             timedelta(seconds=30),
             2,
         )
-        assert "jobs_unrouted_round_robin_probe_idx" in plan, (
-            f"the round-robin probe must ride the cohort-keyed marker index:\n{plan}"
+        assert "jobs_row_routed_round_robin_probe_idx" in plan, (
+            f"the round-robin probe must ride the cohort-keyed row-routed index:\n{plan}"
         )
         assert "Rows Removed by Filter" not in plan, (
-            "the probe walked rows it cannot admit: the NOT assignment_routed "
-            "conjunct must be the index predicate, not a post-scan Filter:\n"
+            "the probe walked rows it cannot admit: the row-routed predicate "
+            "must be the index predicate, not a post-scan Filter:\n"
             f"{plan}"
         )
     finally:
@@ -694,7 +720,7 @@ async def test_round_robin_lateral_probe_rides_the_unrouted_index(
 
 
 @pytest.mark.integration
-async def test_full_dispatch_statements_pick_up_the_unrouted_indexes(
+async def test_full_dispatch_statements_pick_up_the_row_routed_indexes(
     pg_dsn: str, mixed_population_schema: str
 ) -> None:
     """EXPLAIN (no ANALYZE: the statements are UPDATEs) both production
@@ -704,8 +730,8 @@ async def test_full_dispatch_statements_pick_up_the_unrouted_indexes(
     conn = await asyncpg.connect(pg_dsn)
     try:
         for label, sql, expected in (
-            ("strict_fifo", DISPATCH_STRICT_FIFO_SQL, "jobs_unrouted_actor_dispatch_idx"),
-            ("round_robin", DISPATCH_ROUND_ROBIN_SQL, "jobs_unrouted_round_robin_probe_idx"),
+            ("strict_fifo", DISPATCH_STRICT_FIFO_SQL, "jobs_row_routed_actor_dispatch_idx"),
+            ("round_robin", DISPATCH_ROUND_ROBIN_SQL, "jobs_row_routed_round_robin_probe_idx"),
         ):
             plan = await _explain(
                 conn,

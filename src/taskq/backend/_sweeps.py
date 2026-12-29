@@ -124,6 +124,7 @@ from taskq.backend._sql_fragments import (
     RECLAIM_CANCEL_LADDER_SQL,
     WORKFLOW_NODE_ROW_SQL,
     double_braces,
+    effective_routing_queue_sql,
     emit_park_marker_core,
 )
 from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
@@ -1029,6 +1030,11 @@ RETURNING j.id,
     "{deadline_exceeded_class}", ERROR_CLASS_DEADLINE_EXCEEDED
 ).replace("{deadline_message}", DEADLINE_EXCEEDED_MESSAGE)
 
+_SWEEP_3_EFFECTIVE_QUEUE_SQL: str = effective_routing_queue_sql(
+    "j",
+    actor_queue_sql=('(SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor)'),
+)
+
 _SWEEP_3_BODY = """\
 -- Bounded batch + MATERIALIZED + the STABLE-bound ORDER BY: the full
 -- rationale is _SWEEP_1_SQL's comment block (LIMIT caps one call's
@@ -1063,18 +1069,18 @@ WHERE j.id = snap.id
 -- The promoted row's prior status, off the write's own OLD row (see
 -- _SWEEP_1_SQL's RETURNING comment): this statement's WHERE already admits
 -- only 'scheduled', but the log line reports what the locked row carried.
--- The wake names the queue dispatch will actually route through. Re-pends
--- retain their original label but follow the actor's current assignment.
+-- The wake names the queue dispatch will actually route through: a durable
+-- override first, then the actor's current assignment for a re-pended row,
+-- then the retained placement label.
 RETURNING j.id, OLD.status AS prev_status,
-       CASE WHEN j.assignment_routed THEN COALESCE(
-           (SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor),
-           j.queue
-       ) ELSE j.queue END AS queue"""
+       __EFFECTIVE_ROUTING_QUEUE__ AS queue"""
 
 #: The shared renderer's marker core, encoded for this module's
 #: `.format(schema=...)` convention (the collapse un-doubles it) — one
 #: predicate definition, never a second spelling.
-_SWEEP_3_SQL = _SWEEP_3_BODY.replace("{wf_park_core}", double_braces(emit_park_marker_core("")))
+_SWEEP_3_SQL = _SWEEP_3_BODY.replace(
+    "{wf_park_core}", double_braces(emit_park_marker_core(""))
+).replace("__EFFECTIVE_ROUTING_QUEUE__", _SWEEP_3_EFFECTIVE_QUEUE_SQL)
 
 _SWEEP_4_SQL = """\
 -- Bounded batch + MATERIALIZED + the STABLE-bound ORDER BY on
@@ -2238,8 +2244,9 @@ async def sweep_scheduled_to_pending(
     The wake is queue-scoped: the promoted rows' distinct dispatch-routing
     queues are the notify payloads, so only workers serving one of them wake
     (the empty payload would wake the whole fleet for work it cannot claim).
-    A re-pended row follows its actor's current assignment, not its retained
-    original queue label, exactly as the dispatch candidates do.
+    A durable override wins first, then a re-pended row follows its actor's
+    current assignment, then the retained original queue label, exactly as
+    the dispatch candidates do.
 
     Returns the count of rows promoted by this call.
     """

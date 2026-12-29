@@ -1157,7 +1157,22 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
     )
 
     applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
-    assert [migration.key for migration in applied] == [f"01.00.61_0{i}:pre" for i in range(1, 10)]
+    assert [migration.key for migration in applied] == [
+        "01.00.61_01:pre",
+        "01.00.61_02:pre",
+        "01.00.61_03:pre",
+        "01.00.61_04:pre",
+        "01.00.61_04:post",
+        "01.00.61_05:pre",
+        "01.00.61_05:post",
+        "01.00.61_06:pre",
+        "01.00.61_06:post",
+        "01.00.61_07:pre",
+        "01.00.61_07:post",
+        "01.00.61_08:pre",
+        "01.00.61_09:pre",
+        "01.00.61_10:pre",
+    ]
 
     columns = await pg_conn.fetch(
         """
@@ -1214,6 +1229,100 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
         f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
         job_id,
     )
+
+
+async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.60_01")
+
+    async def index_names() -> set[str]:
+        rows = await pg_conn.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'jobs'",
+            schema,
+        )
+        return {str(row["indexname"]) for row in rows}
+
+    legacy = {
+        "jobs_unrouted_actor_dispatch_idx",
+        "jobs_unrouted_round_robin_probe_idx",
+        "jobs_queue_actor_dispatch_idx",
+        "jobs_assignment_routed_probe_idx",
+    }
+    replacements = {
+        "jobs_row_routed_actor_dispatch_idx",
+        "jobs_row_routed_round_robin_probe_idx",
+        "jobs_row_routed_queue_actor_dispatch_idx",
+        "jobs_assignment_routed_unpinned_probe_idx",
+    }
+
+    await migrate_mod.apply_pending(pg_conn, schema=schema, phase="pre")
+    after_pre = await index_names()
+    assert legacy <= after_pre
+    assert replacements <= after_pre
+    assert "jobs_actor_queue_backlog_idx" in after_pre
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, phase="post")
+    assert [m.key for m in applied] == [f"01.00.61_0{i}:post" for i in (4, 5, 6, 7)]
+    after_post = await index_names()
+    assert legacy.isdisjoint(after_post)
+    assert replacements <= after_post
+    assert "jobs_actor_queue_backlog_idx" in after_post
+    assert after_pre - after_post == legacy
+
+
+@pytest.mark.parametrize(
+    ("sequence", "legacy_index"),
+    [
+        ("04", "jobs_unrouted_actor_dispatch_idx"),
+        ("05", "jobs_unrouted_round_robin_probe_idx"),
+        ("06", "jobs_queue_actor_dispatch_idx"),
+        ("07", "jobs_assignment_routed_probe_idx"),
+    ],
+    ids=["actor-dispatch", "round-robin", "queue-actor", "assignment-routed"],
+)
+async def test_queue_override_post_drops_support_partitioned_jobs(
+    pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    sequence: str,
+    legacy_index: str,
+) -> None:
+    """Each bundled post drop uses the runner's partitioned-table fallback."""
+    schema = f"override_drop_{new_uuid().hex[:12]}"
+    try:
+        await pg_conn.execute(f'CREATE SCHEMA "{schema}"')
+        await pg_conn.execute(
+            f'CREATE TABLE "{schema}".schema_migrations ('
+            "version text PRIMARY KEY, checksum text NOT NULL, "
+            "use_transaction boolean NOT NULL DEFAULT true)"
+        )
+        await pg_conn.execute(
+            f'CREATE TABLE "{schema}".jobs ('
+            "id int NOT NULL, actor text NOT NULL, queue text NOT NULL, "
+            "queue_override text, fairness_key text, priority int NOT NULL, "
+            "scheduled_at timestamptz NOT NULL, status text NOT NULL, "
+            "assignment_routed boolean NOT NULL) PARTITION BY RANGE (id)"
+        )
+        await pg_conn.execute(
+            f'CREATE TABLE "{schema}".jobs_p0 '
+            f'PARTITION OF "{schema}".jobs FOR VALUES FROM (0) TO (100)'
+        )
+        await pg_conn.execute(f'CREATE INDEX "{legacy_index}" ON "{schema}".jobs (actor)')
+
+        version = f"01.00.61_{sequence}"
+        pair = [m for m in migrate_mod.discover() if m.version == version]
+        assert [m.phase for m in pair] == ["pre", "post"]
+        monkeypatch.setattr(migrate_mod, "discover", lambda: pair)
+
+        applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+        assert [m.key for m in applied] == [f"{version}:pre", f"{version}:post"]
+        assert (
+            await pg_conn.fetchval("SELECT to_regclass($1)", f'"{schema}"."{legacy_index}"') is None
+        )
+    finally:
+        await pg_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────

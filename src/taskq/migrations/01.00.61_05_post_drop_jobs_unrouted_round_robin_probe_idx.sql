@@ -1,0 +1,36 @@
+-- Retire the superseded producer-placed round-robin probe index.
+-- Forward-only; there is no down migration. To revert, recreate it with the
+-- definition below. The literal "{schema}" token is substituted at apply time
+-- by the migration runner.
+--
+-- WHY. 01.00.61_05:pre builds jobs_row_routed_round_robin_probe_idx over the
+-- widened row-routed population (durable override rows plus producer-placed
+-- rows, keyed by COALESCE(queue_override, queue)). Once workers run the
+-- override-aware release, the legacy producer-only probe index has no reader
+-- left and would cost an extra pending-row index entry on every write.
+--
+-- WHY --phase post, AND WHY PAIRED WITH 01.00.61_05:pre. A schema that has
+-- applied only the pre phase is the rolling-deploy window, where an old
+-- worker still runs the producer-only dispatch statement that needs this
+-- index. The same-version pre pairing makes the runner refuse the post phase
+-- until 01.00.61_05:pre has applied.
+--
+-- ── Why CONCURRENTLY, and why the no-transaction directive ──
+-- DROP INDEX CONCURRENTLY takes ShareUpdateExclusive instead of ACCESS
+-- EXCLUSIVE, waits only on locks, and never blocks writers. The file is a
+-- single statement; IF EXISTS makes a re-run after interruption idempotent.
+--
+-- OPS NOTE (locks): on regular tables the runner bounds the concurrent drop's
+-- lock wait. On a hypertable or partitioned table the blocking fallback runs a
+-- plain DROP INDEX in one lock-bounded transaction; that fallback queues
+-- writers for the drop's brief lock hold.
+--
+-- Revert DDL:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_unrouted_round_robin_probe_idx
+--       ON "{schema}".jobs (actor, queue, COALESCE(fairness_key, '__null__'),
+--                           priority DESC, scheduled_at, id)
+--       WHERE status = 'pending' AND NOT assignment_routed;
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unrouted_round_robin_probe_idx;

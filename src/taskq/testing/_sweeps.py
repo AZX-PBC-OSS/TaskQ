@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from taskq.backend._protocol import AttemptRow, CancelPhase, JobId, JobRow
-from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE
+from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE, effective_routing_queue
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the twins must enforce the identical contract the Postgres sweeps enforce: one message map, one disposition map and total lookup, one seam, no drift.
     _ATTEMPT_MESSAGES,
     _reclaim_disposition,
@@ -85,11 +85,13 @@ async def _scheduled_to_pending(
                 to_state="pending",
                 job_id=str(job_id),
             )
-            wake_queue = row.queue
-            if row.assignment_routed:
-                actor_config = self._actor_configs_meta.get(row.actor)
-                if actor_config is not None:
-                    wake_queue = actor_config.queue
+            actor_config = self._actor_configs_meta.get(row.actor)
+            wake_queue = effective_routing_queue(
+                row.queue,
+                row.queue_override,
+                assignment_routed=row.assignment_routed,
+                actor_queue=actor_config.queue if actor_config is not None else None,
+            )
             promoted_queues.add(wake_queue)
             count += 1
     # Queue-scoped wake, the PG promotion's per-queue pg_notify payloads
