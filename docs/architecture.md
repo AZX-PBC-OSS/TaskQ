@@ -232,7 +232,7 @@ silently misbehave, returning wrong rows or ignoring inputs, instead of failing
 loudly. Purely additive changes that an old implementation can ignore without
 producing incorrect behavior do not require a bump.
 
-Version 4 adds the per-schedule overlap setting:
+Version 4 adds the per-schedule overlap setting and the bounded batch lookup read:
 
 - `ScheduleCreateArgs`, `ScheduleUpdateArgs`, and `ScheduleRecord` gained
   `overlap` (`"allow"` or `"skip"`), and `create_schedule`,
@@ -241,6 +241,11 @@ Version 4 adds the per-schedule overlap setting:
   implementation accepts the same args object without error but ignores
   `overlap`, so a caller opting into `"skip"` reports success while every fire
   keeps enqueuing.
+- `lookup_batch` is a required additive member, returning the managed row,
+  retained live or archive member evidence, or absence of retained evidence in
+  one bounded snapshot. An implementation predating it raises `AttributeError`
+  when the method is called, which is loud rather than silently reporting a
+  batch as not retained, so the addition folds into the same v4 contract.
 
 Version 3 (shipped) folded in every protocol change since v2:
 

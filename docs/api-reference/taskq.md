@@ -39,8 +39,8 @@ recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
 
 ## Error contracts at a glance
 
-The client answers "is this target there?" in four different ways. Mixing them
-up is the most common integration bug.
+The client answers "is this target there?" in several different ways. Mixing
+them up is the most common integration bug.
 
 | Operation | Missing or nonexistent target |
 |---|---|
