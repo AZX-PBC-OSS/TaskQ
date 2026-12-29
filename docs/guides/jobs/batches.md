@@ -723,9 +723,9 @@ PostgreSQL. A non-number, boolean, non-finite, zero, or negative timeout raises
 `ValueError` before any connection or storage is read. Timeout and cancellation
 errors propagate instead of becoming `BatchNotRetained`.
 
-Both `TaskQ` and `JobsClient` expose `lookup_batch()`. On `JobsClient`, a
-missing schema is translated to `SchemaNotMigratedError` like the other read
-methods.
+Both `TaskQ` and `JobsClient` expose `lookup_batch()`, and both translate a
+missing schema to `SchemaNotMigratedError`. The adjacent `get_batch()` and
+`list_batches()` reads do not translate missing-schema errors.
 
 ```python no-exec - fragment, client and batch_id are supplied by the caller
 from taskq import BatchFound, BatchMembersRetained, BatchNotRetained

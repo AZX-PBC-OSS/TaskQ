@@ -328,7 +328,12 @@ class _RecordingConnection:
 
     async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner.executions.append((sql, args))
-        return await self._inner.execute(sql, *args, **kwargs)
+        return await self._record_and_run("execute", sql, *args, **kwargs)
+
+    async def executemany(self, sql: str, args: Any, **kwargs: object) -> Any:
+        batch = tuple(args)
+        self._owner.statements.append((sql, batch))
+        return await self._inner.executemany(sql, batch, **kwargs)
 
     async def _record_and_run(
         self,
@@ -346,6 +351,9 @@ class _RecordingConnection:
             self._owner.plans.append((sql, parsed[0]["Plan"]))
         return await getattr(self._inner, method_name)(sql, *args, **kwargs)
 
+    async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
+        return await self._record_and_run("fetch", sql, *args, **kwargs)
+
     async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
         return await self._record_and_run("fetchrow", sql, *args, **kwargs)
 
@@ -354,6 +362,13 @@ class _RecordingConnection:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+
+def _lookup_probe_sql(recorder: _RecordingPool) -> list[str]:
+    """Probe SQL after the transaction-local GUC setup statement."""
+    guc_statement = recorder.executions[0]
+    assert recorder.statements[0] == guc_statement
+    return [sql for sql, _ in recorder.statements[1:]]
 
 
 async def test_lookup_batch_short_circuits_strictly_on_one_snapshot(
@@ -372,9 +387,10 @@ async def test_lookup_batch_short_circuits_strictly_on_one_snapshot(
     managed_recorder = _RecordingPool(_pool(clean_jobs_app))
     managed_result = await _lookup_batch(managed_recorder, batch_sql, managed_id, timeout=5.0)  # type: ignore[arg-type]  # Why: the recording proxy satisfies the acquire surface the read uses.
     assert isinstance(managed_result, BatchFound)
-    assert len(managed_recorder.statements) == 1
-    assert f'"{schema}".batches' in managed_recorder.statements[0][0]
-    assert f'"{schema}".jobs' not in managed_recorder.statements[0][0]
+    managed_probes = _lookup_probe_sql(managed_recorder)
+    assert len(managed_probes) == 1
+    assert f'"{schema}".batches' in managed_probes[0]
+    assert f'"{schema}".jobs' not in managed_probes[0]
     assert managed_recorder.acquire_timeouts == [5.0]
     assert managed_recorder.transactions == [
         ((), {"isolation": "repeatable_read", "readonly": True})
@@ -390,10 +406,11 @@ async def test_lookup_batch_short_circuits_strictly_on_one_snapshot(
     live_recorder = _RecordingPool(_pool(clean_jobs_app))
     live_result = await _lookup_batch(live_recorder, batch_sql, live_id, timeout=5.0)  # type: ignore[arg-type]  # Why: the recording proxy satisfies the acquire surface the read uses.
     assert live_result == BatchMembersRetained(live_id, tier="live")
-    assert len(live_recorder.statements) == 2
-    assert f'"{schema}".batches' in live_recorder.statements[0][0]
-    assert f'"{schema}".jobs' in live_recorder.statements[1][0]
-    assert all(f'"{schema}".jobs_archive' not in sql for sql, _ in live_recorder.statements)
+    live_probes = _lookup_probe_sql(live_recorder)
+    assert len(live_probes) == 2
+    assert f'"{schema}".batches' in live_probes[0]
+    assert f'"{schema}".jobs' in live_probes[1]
+    assert all(f'"{schema}".jobs_archive' not in sql for sql in live_probes)
     assert live_recorder.acquire_timeouts == [5.0]
     assert live_recorder.transactions == [((), {"isolation": "repeatable_read", "readonly": True})]
 
@@ -401,12 +418,13 @@ async def test_lookup_batch_short_circuits_strictly_on_one_snapshot(
     missing_recorder = _RecordingPool(_pool(clean_jobs_app))
     missing_result = await _lookup_batch(missing_recorder, batch_sql, missing_id, timeout=5.0)  # type: ignore[arg-type]  # Why: the recording proxy satisfies the acquire surface the read uses.
     assert missing_result == BatchNotRetained(missing_id)
-    assert len(missing_recorder.statements) == 3
-    assert f'"{schema}".batches' in missing_recorder.statements[0][0]
-    assert f'"{schema}".jobs' in missing_recorder.statements[1][0]
-    assert f'"{schema}".jobs_archive' in missing_recorder.statements[2][0]
-    assert f'"{schema}".jobs_archive' not in missing_recorder.statements[0][0]
-    assert f'"{schema}".jobs_archive' not in missing_recorder.statements[1][0]
+    missing_probes = _lookup_probe_sql(missing_recorder)
+    assert len(missing_probes) == 3
+    assert f'"{schema}".batches' in missing_probes[0]
+    assert f'"{schema}".jobs' in missing_probes[1]
+    assert f'"{schema}".jobs_archive' in missing_probes[2]
+    assert f'"{schema}".jobs_archive' not in missing_probes[0]
+    assert f'"{schema}".jobs_archive' not in missing_probes[1]
     assert missing_recorder.acquire_timeouts == [5.0]
     assert missing_recorder.transactions == [
         ((), {"isolation": "repeatable_read", "readonly": True})
