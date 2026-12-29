@@ -632,6 +632,30 @@ def test_actor_snapshot_is_reexported_from_backend_protocol() -> None:
     assert dataclasses.is_dataclass(taskq.backend.ActorSnapshot)
 
 
+def test_batch_lookup_carriers_are_identity_reexports() -> None:
+    """The batch lookup result carriers are one object on ``taskq``,
+    ``taskq.backend``, and ``taskq.backend._protocol``, and stay out of
+    ``taskq.batch``."""
+    import taskq.batch as batch_mod
+    from taskq import BatchFound, BatchLookup, BatchMembersRetained, BatchNotRetained
+    from taskq.backend import _protocol
+
+    for name, exported in (
+        ("BatchFound", BatchFound),
+        ("BatchLookup", BatchLookup),
+        ("BatchMembersRetained", BatchMembersRetained),
+        ("BatchNotRetained", BatchNotRetained),
+    ):
+        assert getattr(taskq, name) is exported
+        assert getattr(taskq.backend, name) is exported
+        assert getattr(_protocol, name) is exported
+        assert name in taskq.__all__
+        assert name in taskq.backend.__all__
+        assert name in _protocol.__all__
+        assert not hasattr(batch_mod, name)
+        assert name not in batch_mod.__all__
+
+
 def test_operator_snooze_types_are_backend_exports_only() -> None:
     """The operator-snooze carriers are a BACKEND-implementer surface.
 
@@ -773,6 +797,7 @@ _TASKQ_CLIENT_SURFACE = frozenset(
         "list_dead_letters",
         "list_schedules",
         "list_workers",
+        "lookup_batch",
         "ping_redis",
         "prune_orphan_schedules",
         "queue_summary",

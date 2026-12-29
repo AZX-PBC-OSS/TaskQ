@@ -300,6 +300,11 @@ _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
         # jobs_finished_at_idx gives its branch of the union, so a windowed
         # failed/crashed count is an index-only two-branch range seek.
         "jobs_archive_status_finished_at_idx",
+        # 01.00.60_01 (pre): the batch lookup archive probe's partial
+        # expression index on ((metadata->>'batch_id')) over rows that carry a
+        # 36-byte batch id, so the default hot-miss probe seeks the retained
+        # archive instead of sequentially scanning it.
+        "jobs_archive_batch_id_idx",
     }
 )
 

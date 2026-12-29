@@ -205,6 +205,8 @@ _TRUNCATE_TABLES: tuple[str, ...] = (
     "job_attempts_archive",
     "jobs_archive",
     "jobs",
+    # Managed batch rows are FK-less, so the jobs truncate does not reach them.
+    "batches",
     "workers",
     "actor_config",
     "queues",

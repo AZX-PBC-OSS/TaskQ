@@ -1,0 +1,57 @@
+-- The batch lookup archive probe's member access path.
+-- Forward-only; there is no down migration. To revert, drop the index. The
+-- literal "{schema}" token is substituted at apply time by the migration
+-- runner.
+--
+-- WHY. A batch lookup reads the managed batch row first, then probes the live
+-- jobs table for any member still carrying the batch id. Only when both miss
+-- does it probe jobs_archive for a retained member of the batch. Without a
+-- dedicated index keyed on the batch id, that archive probe sequentially scans
+-- the whole retained archive, whose size grows with the retention window and
+-- is never bounded by the batch being looked up. This partial B-tree keys the
+-- archived rows stamped with metadata.batch_id so the probe is an index seek.
+--
+-- WHY THE EXPRESSION IS PLAIN TEXT WITH A BYTE-LENGTH GUARD. The index
+-- extracts (metadata->>'batch_id') without a ::uuid cast, so an unparseable
+-- legacy value cannot fail the build (or the read). A B-tree entry larger than
+-- 2704 bytes would make CREATE INDEX CONCURRENTLY fail for every retry, and
+-- real batch ids are always 36-character UUID text, so the predicate indexes
+-- only that byte length; oversized strings stay out of the index and can never
+-- block the build. The lookup query spells the identical extraction, key
+-- existence check, and byte length so the planner matches the index expression
+-- byte-for-byte; a change to either side must change both.
+--
+-- WHY THE PREDICATE IS REPEATED IN THE QUERY. A partial index serves a query
+-- only when the planner can prove the query's quals imply its predicate, so
+-- the archive probe repeats both conjuncts (the key existence check and the
+-- byte length). The byte-length conjunct is redundant for the read's result
+-- and exists so the planner can prove the partial index applies.
+--
+-- LOCK SCOPE. CREATE INDEX CONCURRENTLY takes only ShareUpdateExclusive on
+-- "{schema}".jobs_archive: reads, writes, and the archive sweep proceed while
+-- the index builds. The no-transaction directive is required for the
+-- concurrent form; the file is a single statement, so a failure leaves only an
+-- INVALID index, which the runner's name-keyed preflight drops and rebuilds on
+-- the next run. TimescaleDB hypertables and native partitioned tables reject
+-- CONCURRENTLY, and jobs_archive is one of the tables a TimescaleDB deployment
+-- converts, so the blocking fallback opts a converted archive into a
+-- lock-bounded transactional build instead of failing the upgrade.
+--
+-- ROLLING DEPLOY. The migration is additive and no existing code path names
+-- the index, so no fleet ordering is needed beyond applying `pre` before
+-- rolling. Old workers keep reading and writing jobs_archive unchanged; a
+-- vanilla PostgreSQL fleet that pre-builds the index out of band can run the
+-- definition below with CREATE INDEX CONCURRENTLY before the migration and
+-- then verify the definition and indisvalid rather than trusting the name.
+--
+-- Revert DDL (vanilla PostgreSQL):
+--   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_batch_id_idx;
+-- Revert DDL (converted TimescaleDB hypertable, where concurrent drop is rejected):
+--   DROP INDEX IF EXISTS "{schema}".jobs_archive_batch_id_idx;
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_batch_id_idx
+    ON "{schema}".jobs_archive ((metadata->>'batch_id'))
+    WHERE metadata ? 'batch_id'
+      AND octet_length(metadata->>'batch_id') = 36;

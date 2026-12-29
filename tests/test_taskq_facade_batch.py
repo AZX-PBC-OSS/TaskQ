@@ -1,4 +1,4 @@
-"""Unit tests for TaskQ facade batch forwarding (review MEDIUM-2).
+"""Unit tests for TaskQ facade batch forwarding.
 
 Uses a mock backend to verify the facade threads failure_policy and
 finalizer through to JobsClient, without requiring a live Postgres.
@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from taskq import actor
 from taskq._ids import new_uuid
-from taskq.backend._protocol import BatchFilter
+from taskq.backend._protocol import BatchFilter, BatchNotRetained
 from taskq.batch import BatchCompletionStatus, BatchHandle, BatchSummary, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._jobs import JobsClient
@@ -57,6 +57,7 @@ def _make_mock_taskq() -> tuple[TaskQ, AsyncMock]:
     mock_jobs.enqueue_batch = AsyncMock()
     mock_jobs.enqueue_batch_streaming = AsyncMock()
     mock_jobs.list_batches = AsyncMock()
+    mock_jobs.lookup_batch = AsyncMock()
     mock_jobs.close = AsyncMock()
 
     tq = object.__new__(TaskQ)
@@ -132,6 +133,19 @@ class TestFacadeEnqueueBatchStreaming:
         call_kwargs = mock_jobs.enqueue_batch_streaming.call_args
         assert call_kwargs.kwargs.get("chunk_size") == 500
         assert result is expected_handle
+
+
+class TestFacadeLookupBatch:
+    async def test_facade_lookup_batch_forwards_batch_id_and_timeout(self) -> None:
+        tq, mock_jobs = _make_mock_taskq()
+        batch_id = new_uuid()
+        expected = BatchNotRetained(batch_id)
+        mock_jobs.lookup_batch.return_value = expected
+
+        result = await tq.lookup_batch(batch_id, timeout=1.25)
+
+        mock_jobs.lookup_batch.assert_awaited_once_with(batch_id, timeout=1.25)
+        assert result is expected
 
 
 class TestFacadeListBatches:

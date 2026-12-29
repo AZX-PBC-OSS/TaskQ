@@ -95,6 +95,7 @@ from taskq.backend._pg_capabilities import (
 from taskq.backend._protocol import (
     Backend,
     BatchFilter,
+    BatchLookup,
     BatchRow,
     CronOverlap,
     CronScheduleOwner,
@@ -2789,6 +2790,20 @@ class TaskQ:
         rows, so ``None`` does not prove the batch never existed.
         """
         return await self._require_open().get_batch(batch_id)
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> BatchLookup:
+        """Report what retained evidence exists for *batch_id*.
+
+        Delegates to :meth:`JobsClient.lookup_batch`; see it for the full
+        contract (the managed row, the live and archive member tiers, the
+        not-retained result, and the eager timeout validation).
+        """
+        return await self._require_open().lookup_batch(batch_id, timeout=timeout)
 
     async def list_batches(
         self,

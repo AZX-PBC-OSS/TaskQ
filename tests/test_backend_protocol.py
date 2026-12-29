@@ -3,7 +3,7 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 4
-- All 77 public members present (70 async methods + 5 sync
+- All 78 public members present (71 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
   supports_transactional_simulation + supports_progress_stream)
@@ -14,7 +14,7 @@ Covers the Definition of Done items:
 """
 
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
-from dataclasses import MISSING, asdict, fields
+from dataclasses import MISSING, FrozenInstanceError, asdict, fields
 from datetime import UTC, datetime
 from typing import Literal, get_type_hints
 
@@ -27,6 +27,10 @@ from taskq.backend import (
     AttemptOutcome,
     AttemptRow,
     Backend,
+    BatchFound,
+    BatchLookup,
+    BatchMembersRetained,
+    BatchNotRetained,
     CancelFlag,
     EnqueueArgs,
     ErrorInfo,
@@ -35,7 +39,7 @@ from taskq.backend import (
     JobRow,
     JobStatus,
 )
-from taskq.backend._protocol import CancelPhase, JobId
+from taskq.backend._protocol import BatchRow, CancelPhase, JobId
 
 # ── Helpers ────────────────────────────────────────────────────────────
 
@@ -220,9 +224,9 @@ class TestRuntimeCheckable:
 
 
 class TestMethodCount:
-    def test_exactly_seventy_seven_public_members(self) -> None:
+    def test_exactly_seventy_eight_public_members(self) -> None:
         public = [m for m in dir(Backend) if not m.startswith("_")]
-        assert len(public) == 77, f"Expected 77 public members, got {len(public)}: {public}"
+        assert len(public) == 78, f"Expected 78 public members, got {len(public)}: {public}"
 
     def test_all_member_names_present(self) -> None:
         expected = {
@@ -293,6 +297,7 @@ class TestMethodCount:
             "abort_batch",
             "complete_batch",
             "get_batch",
+            "lookup_batch",
             "list_batches",
             "count_batch_non_terminal",
             "prune_old_batches",
@@ -837,6 +842,68 @@ class TestNoForbiddenImports:
         mod = sys.modules.get("taskq.backend")
         assert mod is not None
         assert "redis" not in dir(mod)
+
+
+class TestBatchLookupCarriers:
+    def test_carriers_are_frozen_slotted_and_round_trip(self) -> None:
+        row = BatchRow(
+            id=_FIXED_UUID,
+            queue="default",
+            status="active",
+            expected_size=1,
+            consecutive_failures=0,
+            failure_threshold=None,
+            finalizer_job_id=None,
+            originating_actor="test_actor",
+            created_at=_NOW,
+            completed_at=None,
+            metadata={"nested": {"value": 1}},
+        )
+        found = BatchFound(row=row)
+        retained = BatchMembersRetained(batch_id=_FIXED_UUID, tier="archive")
+        missing = BatchNotRetained(batch_id=_FIXED_UUID)
+
+        assert BatchFound(row=BatchRow(**asdict(found)["row"])) == found
+        assert not hasattr(found, "__dict__")
+        assert not hasattr(retained, "__dict__")
+        assert not hasattr(missing, "__dict__")
+        for carrier, field_name in (
+            (found, "row"),
+            (retained, "tier"),
+            (missing, "batch_id"),
+        ):
+            with pytest.raises(FrozenInstanceError):
+                setattr(carrier, field_name, None)
+
+    def test_batch_lookup_alias_names_the_three_carriers(self) -> None:
+        from typing import get_args
+
+        assert set(get_args(BatchLookup.__value__)) == {  # type: ignore[attr-defined] # Why: PEP 695 type alias introspection
+            BatchFound,
+            BatchMembersRetained,
+            BatchNotRetained,
+        }
+
+    def test_carriers_and_validator_are_exported_once(self) -> None:
+        import taskq.backend as backend_mod
+        from taskq.backend import _protocol
+
+        for name in (
+            "BatchFound",
+            "BatchLookup",
+            "BatchMembersRetained",
+            "BatchNotRetained",
+        ):
+            assert getattr(backend_mod, name) is getattr(_protocol, name)
+            assert name in backend_mod.__all__
+        for name in (
+            "BatchFound",
+            "BatchLookup",
+            "BatchMembersRetained",
+            "BatchNotRetained",
+            "validate_batch_lookup_bounds",
+        ):
+            assert name in _protocol.__all__
 
 
 # ── write_cancel_escalation phase annotation ────────────────────────────

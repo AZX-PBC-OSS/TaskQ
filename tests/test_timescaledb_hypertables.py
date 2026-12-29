@@ -4643,7 +4643,7 @@ async def test_hypertable_concurrent_drop_requires_fallback_and_rolls_back_on_lo
         await conn.close()
 
 
-# ── The archive failure index on a converted hypertable ───────────────────
+# ── The archive indexes on a converted hypertable ─────────────────────────
 
 
 #: Run the production current-versus-prior failure summary unchanged against
@@ -4696,26 +4696,27 @@ async def _seed_failure_archive(conn: asyncpg.Connection, schema: str, *, now: d
     )
 
 
-async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answers_like_vanilla(
+async def test_archive_indexes_apply_to_a_converted_hypertable_and_answer_like_vanilla(
     timescale_dsn: str, pg_dsn: str
 ) -> None:
     """An already-converted fleet upgrades, answers the windowed failure
-    counts exactly as vanilla PostgreSQL does, and keeps the index through a
-    later disable.
+    counts exactly as vanilla PostgreSQL does, and keeps the archive indexes
+    through a later disable.
 
     The deploy order is the real one: a running TimescaleDB fleet has already
     converted ``jobs_archive`` when the next release's pending migrations
-    apply, so 01.00.56_01's concurrent build is refused by the hypertable and
-    must take its declared blocking fallback instead of failing the upgrade.
-    The index is then built on the parent and every chunk, and the window
-    counts over the chunked archive must equal the plain table's. The disable
-    round trip is the second half: it moves the migrations' own archive table
-    back in and retypes its status column between two schemas' enums, which no
-    index definition may stand in the way of.
+    apply, so 01.00.56_01's and 01.00.60_01's concurrent builds are refused by
+    the hypertable and must take their declared blocking fallback instead of
+    failing the upgrade. The indexes are then built on the parent and every
+    chunk, and the window counts over the chunked archive must equal the plain
+    table's. The disable round trip is the second half: it moves the
+    migrations' own archive table back in and retypes its status column
+    between two schemas' enums, which no index definition may stand in the
+    way of.
     """
     import structlog.testing
 
-    schema = "tsfail_" + new_uuid().hex[:12]
+    schema = "tsarchive_" + new_uuid().hex[:12]
     vanilla = "tsvan_" + new_uuid().hex[:12]
     conn = await asyncpg.connect(timescale_dsn)
     plain = await asyncpg.connect(pg_dsn)
@@ -4740,33 +4741,43 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
             "01.00.58_01:pre",
             "01.00.59_01:pre",
             "01.00.59_02:pre",
+            "01.00.60_01:pre",
         ]
-        assert any(
-            entry.get("event") == "migration-concurrently-downgraded"
-            and entry.get("reason") == "timescaledb_hypertable"
-            and entry.get("table") == "jobs_archive"
-            and entry.get("index") == "jobs_archive_status_finished_at_idx"
-            for entry in captured
-        ), captured
-        index_state = await conn.fetchrow(
-            """
-            SELECT ix.indisvalid AND ix.indisready AND ix.indislive AS usable
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_status_finished_at_idx'
-            """,
-            schema,
+        for index_name in (
+            "jobs_archive_status_finished_at_idx",
+            "jobs_archive_batch_id_idx",
+        ):
+            assert any(
+                entry.get("event") == "migration-concurrently-downgraded"
+                and entry.get("reason") == "timescaledb_hypertable"
+                and entry.get("table") == "jobs_archive"
+                and entry.get("index") == index_name
+                for entry in captured
+            ), captured
+            index_state = await conn.fetchrow(
+                """
+                SELECT ix.indisvalid AND ix.indisready AND ix.indislive AS usable
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+                WHERE n.nspname = $1 AND c.relname = $2
+                """,
+                schema,
+                index_name,
+            )
+            assert index_state is not None and index_state["usable"] is True, (
+                f"the blocking fallback must leave a usable {index_name} on the hypertable"
+            )
+        ledger_rows = await conn.fetch(
+            f'SELECT version, use_transaction FROM "{schema}".schema_migrations '
+            "WHERE version = ANY($1::text[])",
+            ["01.00.56_01:pre", "01.00.60_01:pre"],
         )
-        assert index_state is not None and index_state["usable"] is True, (
-            "the blocking fallback must leave a usable index on the hypertable"
-        )
-        ledger_row = await conn.fetchrow(
-            f'SELECT use_transaction FROM "{schema}".schema_migrations WHERE version = $1',
-            "01.00.56_01:pre",
-        )
-        assert ledger_row is not None and ledger_row["use_transaction"] is False, (
-            "the downgraded build stays recorded as the file's declared "
+        assert {row["version"]: row["use_transaction"] for row in ledger_rows} == {
+            "01.00.56_01:pre": False,
+            "01.00.60_01:pre": False,
+        }, (
+            "the downgraded builds stay recorded as the files' declared "
             "non-transactional mode, as every hypertable fallback does"
         )
 
@@ -4805,19 +4816,24 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
             conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
         )
         assert await _hypertable_names(conn, schema) == set()
-        restored_state = await conn.fetchrow(
-            """
-            SELECT ix.indisvalid AS valid
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_status_finished_at_idx'
-            """,
-            schema,
-        )
-        assert restored_state is not None and restored_state["valid"] is True, (
-            "the disable round trip must restore a valid archive failure index"
-        )
+        for index_name in (
+            "jobs_archive_status_finished_at_idx",
+            "jobs_archive_batch_id_idx",
+        ):
+            restored_state = await conn.fetchrow(
+                """
+                SELECT ix.indisvalid AS valid
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+                WHERE n.nspname = $1 AND c.relname = $2
+                """,
+                schema,
+                index_name,
+            )
+            assert restored_state is not None and restored_state["valid"] is True, (
+                f"the disable round trip must restore a valid {index_name}"
+            )
         restored_counts = await conn.fetchrow(_build_failure_summary_sql(schema), _FAILURE_WINDOW)
         assert restored_counts is not None
         assert tuple(restored_counts[column] for column in _FAILURE_COUNT_COLUMNS) == tuple(

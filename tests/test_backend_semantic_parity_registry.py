@@ -79,6 +79,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "count_pending_jobs_by_queue": "tests/test_children_count_parity.py",
     "count_pending_children_by_queue": "tests/test_children_count_parity.py",
     "has_active_descendants": "tests/test_has_active_descendants_pg.py",
+    "lookup_batch": "tests/test_batch_lookup_pg.py",
     "list_dead_letters": "tests/test_dlq_parity_pg.py",
     "redrive_dead_letter": "tests/test_dlq_parity_pg.py",
     "redrive_dead_letters": "tests/test_dlq_parity_pg.py",

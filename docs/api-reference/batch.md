@@ -9,7 +9,11 @@ that abort a batch after consecutive failures: `BatchFailurePolicy` and
 
 The [Batch enqueue guide](../guides/jobs/batches.md) covers `enqueue_batch()`,
 `enqueue_batch_streaming()`, `enqueue_batch_fast()`, failure policies,
-finalizers, `get_batch()`, `wait_for_batch()`, and `list_batches()`. The [Clients
+finalizers, `get_batch()`, `lookup_batch()`, `wait_for_batch()`, and
+`list_batches()`. The `BatchLookup`, `BatchFound`, `BatchMembersRetained`, and
+`BatchNotRetained` result carriers are defined in `taskq.backend._protocol`
+and re-exported from `taskq.backend` and `taskq`; they are not part of
+`taskq.batch`. The [Clients
 API reference](client.md) documents the client methods that accept `EnqueueItem`
 objects.
 

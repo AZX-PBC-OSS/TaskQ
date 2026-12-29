@@ -38,10 +38,18 @@ from taskq.backend._enqueue import _enqueue_batch
 from taskq.backend._protocol import (
     BatchCounts,
     BatchFilter,
+    BatchFound,
+    BatchLookup,
+    BatchMembersRetained,
+    BatchNotRetained,
     BatchRow,
     ConnLike,
     EnqueueArgs,
     JobRow,
+    validate_batch_lookup_bounds,
+)
+from taskq.backend._reads import (
+    _statement_timeout_ms,  # pyright: ignore[reportPrivateUsage]  # Why: the shared seconds-to-int4 statement_timeout conversion the bounded reads use; a local copy would drift from its floor and clamp rules.
 )
 from taskq.backend._records import _batch_row_from_record
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
@@ -74,6 +82,7 @@ __all__ = [
     "get_batch",
     "increment_batch_failures",
     "list_batches",
+    "lookup_batch",
     "prune_old_batches",
     "render_batch_sql",
     "reset_batch_failures",
@@ -124,6 +133,27 @@ SELECT id, queue, status, expected_size, consecutive_failures,
        created_at, completed_at, metadata
 FROM "{schema}".batches
 WHERE id = $1"""
+
+# The batch lookup's member probes, run only after the batches primary-key
+# read misses. The hot probe uses the containment form served by
+# jobs_metadata_gin_idx; the archive probe repeats the expression, key check,
+# and 36-byte guard of jobs_archive_batch_id_idx (01.00.60_01) verbatim so the
+# partial index matches. The archive predicate stays plain text and never
+# casts metadata->>'batch_id' to uuid, so legacy malformed or oversized values
+# cannot break the read.
+_LOOKUP_BATCH_HOT_MEMBER_SQL = """\
+SELECT 1
+FROM "{schema}".jobs
+WHERE metadata @> $1::jsonb
+LIMIT 1"""
+
+_LOOKUP_BATCH_ARCHIVE_MEMBER_SQL = """\
+SELECT 1
+FROM "{schema}".jobs_archive
+WHERE metadata->>'batch_id' = $1
+  AND metadata ? 'batch_id'
+  AND octet_length(metadata->>'batch_id') = 36
+LIMIT 1"""
 
 # Both counter writes run on every batched job's terminal write, so the
 # member count they return must not walk the batch: the lateral probe is
@@ -406,6 +436,8 @@ class BatchSql:
 
     create_batch: str
     get_batch: str
+    lookup_batch_hot_member: str
+    lookup_batch_archive_member: str
     increment_batch_failures: str
     reset_batch_failures: str
     abort_batch_jobs: str
@@ -427,6 +459,8 @@ def render_batch_sql(schema: str) -> BatchSql:
     return BatchSql(
         create_batch=_CREATE_BATCH_SQL.format(schema=schema),
         get_batch=_GET_BATCH_SQL.format(schema=schema),
+        lookup_batch_hot_member=_LOOKUP_BATCH_HOT_MEMBER_SQL.format(schema=schema),
+        lookup_batch_archive_member=_LOOKUP_BATCH_ARCHIVE_MEMBER_SQL.format(schema=schema),
         increment_batch_failures=_INCREMENT_BATCH_FAILURES_SQL.format(
             schema=schema, open_member=open_member_where("$2")
         ),
@@ -594,6 +628,48 @@ async def get_batch(
     if rec is None:
         return None
     return _batch_row_from_record(rec)
+
+
+async def lookup_batch(
+    pool: asyncpg.Pool,
+    sql: BatchSql,
+    batch_id: UUID,
+    *,
+    timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes SET LOCAL statement_timeout inside the transaction, the server-side bound an enclosing asyncio.timeout() cannot provide.
+) -> BatchLookup:
+    """Bounded three-probe batch lookup on one snapshot (see
+    ``Backend.lookup_batch``).
+
+    One ``REPEATABLE READ READ ONLY`` transaction on one bounded checkout
+    probes the batches row, then live member containment, then archive member
+    text, stopping at the first hit. Driver timeout and cancellation errors
+    propagate unchanged; they are never converted to ``BatchNotRetained``.
+    """
+    validate_batch_lookup_bounds(timeout=timeout)
+    statement_timeout_ms = _statement_timeout_ms(timeout)
+    async with _bounded_checkout(  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        pool, "lookup_batch", acquire_timeout=timeout
+    ) as conn:
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            # set_config binds; SET LOCAL cannot. Both settings are
+            # transaction-local, so neither outlives this read.
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true), "
+                "set_config('plan_cache_mode', 'force_custom_plan', true)",
+                f"{statement_timeout_ms}ms",
+            )
+            row = await get_batch(conn, sql, batch_id)
+            if row is not None:
+                return BatchFound(row=row)
+            hot_member = await conn.fetchval(
+                sql.lookup_batch_hot_member, _batch_filter_json(batch_id)
+            )
+            if hot_member is not None:
+                return BatchMembersRetained(batch_id, tier="live")
+            archived_member = await conn.fetchval(sql.lookup_batch_archive_member, str(batch_id))
+            if archived_member is not None:
+                return BatchMembersRetained(batch_id, tier="archive")
+            return BatchNotRetained(batch_id)
 
 
 async def increment_batch_failures(

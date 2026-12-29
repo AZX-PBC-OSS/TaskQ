@@ -1217,6 +1217,13 @@ if handle is not None:
     row = handle.row  # the row get() just fetched, no second read
 ```
 
+The archive-aware job read is already satisfied by `get()` and `get_row()` via
+`JobRow.archived`; no separate row lookup helper is needed. Batch-level presence
+is separate: `get_batch()` returns the current `batches` row or `None`, while
+`lookup_batch()` returns the three-way `BatchLookup` result (`BatchFound`,
+`BatchMembersRetained`, or `BatchNotRetained`) from one bounded snapshot. See the
+[Batches guide](jobs/batches.md#lookup_batch).
+
 ## `cancel()`
 
 ```python no-exec - fragment, names bound by an earlier fence
@@ -2147,7 +2154,7 @@ on the same field with `?tags=comma,separated,values`.
 
 ## Next steps
 
-- [Batches](jobs/batches.md): `enqueue_batch`, failure policies, finalizers, `wait_for_batch`, `get_batch`.
+- [Batches](jobs/batches.md): `enqueue_batch`, failure policies, finalizers, `wait_for_batch`, `get_batch`, `lookup_batch`.
 - [Actors](actors.md): the `@actor` decorator, retries, concurrency limits, DI.
 - [Cancellation](cancellation.md): the cancel protocol end to end.
 - [Progress and Streaming](progress.md): progress events and the SSE endpoint.

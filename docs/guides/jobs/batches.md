@@ -667,7 +667,9 @@ pre-existing managed row; the same call against a terminal row raises
 `None` therefore means "no current `batches` row", not "this batch never
 existed": a plain batch with a generated id, a pruned managed batch, and a
 typo'd id all read the same, and nothing in storage keeps a tombstone that
-could tell them apart.
+could tell them apart. When the question is whether any retained evidence
+exists for the batch, use [`lookup_batch()`](#lookup_batch), which returns the
+three-way result.
 
 For live progress prefer the member-facing reads, which work for plain batches
 too:
@@ -679,6 +681,72 @@ too:
 For managed batches, `list_batches()` pages the `batches` rows that still
 exist, with live counts. Plain batches never appear in it. `BatchSummary` is
 the read-friendly projection of the same row `get_batch()` returns.
+
+## `lookup_batch()`
+
+```python no-exec - fragment, names bound by an earlier fence
+from taskq import (
+    BatchFound,
+    BatchLookup,
+    BatchMembersRetained,
+    BatchNotRetained,
+)
+
+
+async def lookup_batch(
+    self,
+    batch_id: UUID,
+    *,
+    timeout: float = 5.0,
+) -> BatchLookup: ...
+```
+
+Reports what retained evidence exists for a batch id in one bounded snapshot.
+Unlike `get_batch()`, which returns only the `batches` row, `lookup_batch()`
+returns one of three results:
+
+| Result | Meaning |
+| --- | --- |
+| `BatchFound(row)` | A current `batches` row exists. `row` is an isolated `BatchRow`. |
+| `BatchMembersRetained(batch_id, tier)` | No `batches` row, but at least one member job carries `metadata.batch_id`; `tier` is `"live"` for hot `jobs` or `"archive"` for `jobs_archive`. |
+| `BatchNotRetained(batch_id)` | No `batches` row and no member evidence in the retained tiers at that snapshot. |
+
+The reads run in strict order on the same snapshot and stop at the first hit:
+the `batches` primary key, live member containment on `jobs`, then archived
+member text on `jobs_archive`. A live member hit never queries the archive.
+`BatchNotRetained` means no evidence was retained at that snapshot; it never
+proves the batch never existed, because archive expiry hard-deletes the last
+retained rows.
+
+`timeout` seconds bounds pool checkout and each server-side statement on
+PostgreSQL. A non-number, boolean, non-finite, zero, or negative timeout raises
+`ValueError` before any connection or storage is read. Timeout and cancellation
+errors propagate instead of becoming `BatchNotRetained`.
+
+Both `TaskQ` and `JobsClient` expose `lookup_batch()`, and both translate a
+missing schema to `SchemaNotMigratedError`. The adjacent `get_batch()` and
+`list_batches()` reads do not translate missing-schema errors.
+
+```python no-exec - fragment, client and batch_id are supplied by the caller
+from taskq import BatchFound, BatchMembersRetained, BatchNotRetained
+
+result = await client.lookup_batch(batch_id, timeout=5.0)
+if isinstance(result, BatchFound):
+    print(result.row.status, result.row.completed_at)
+elif isinstance(result, BatchMembersRetained):
+    print(f"member evidence retained in the {result.tier} tier")
+else:
+    assert isinstance(result, BatchNotRetained)
+    print(f"no retained evidence for {batch_id}")
+```
+
+The result carriers are defined once in `taskq.backend._protocol` and
+re-exported from `taskq.backend` and `taskq`. They are not part of
+`taskq.batch`, which carries the enqueue helpers.
+
+For a single job id, `get()` and `get_row()` already satisfy archive-aware
+reads: they check hot `jobs` then `jobs_archive` and stamp `JobRow.archived=True`
+on an archive hit, so no separate row lookup helper is needed.
 
 ## `list_batches()`
 

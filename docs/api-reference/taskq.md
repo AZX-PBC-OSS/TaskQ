@@ -39,17 +39,26 @@ recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
 
 ## Error contracts at a glance
 
-The client answers "is this target there?" in four different ways. Mixing them
-up is the most common integration bug.
+The client answers "is this target there?" in several different ways. Mixing
+them up is the most common integration bug.
 
 | Operation | Missing or nonexistent target |
 |---|---|
 | `TaskQ.get` / `get_row` | Returns `None`. The read checks the jobs table first, then the archive; an archive hit is stamped `archived=True`. `None` means the row is in neither retained tier, including after archive expiry. |
-| `TaskQ.get_batch` / `JobsClient.get_batch` | Returns `None` when no current `batches` row exists. Plain batches (enqueued without `failure_policy` or `finalizer`, `enqueue_batch_fast()` included) never write a row, and `prune_old_batches` deletes completed rows past the prune cutoff once no member jobs remain in the `jobs` table, so `None` does not prove the batch never existed. |
+| `TaskQ.get_batch` / `JobsClient.get_batch` | Returns `None` when no current `batches` row exists. Plain batches (enqueued without `failure_policy` or `finalizer`, `enqueue_batch_fast()` included) never write a row, and `prune_old_batches` deletes completed rows past the prune cutoff once no member jobs remain in the `jobs` table, so `None` does not prove the batch never existed. Use `lookup_batch` to distinguish a current row, retained member evidence, and absence of evidence. |
+| `TaskQ.lookup_batch` / `JobsClient.lookup_batch` | Returns the three-way `BatchLookup` result from one bounded snapshot: `BatchFound` when a current `batches` row exists, `BatchMembersRetained(tier="live" | "archive")` when no row exists but member evidence remains in hot jobs or the archive, and `BatchNotRetained` when no retained evidence exists at that snapshot. Absence of evidence never proves the batch never existed. |
 | `TaskQ.cancel` / `JobHandle.cancel` | Raises `KeyError` carrying the job id when the row is in neither retained tier. A typo'd id and an archive-expired id are indistinguishable; an archived terminal row returns `CancelResult` with `cancellation_initiated=False`. |
 | `TaskQ.stream` | Raises `KeyError` when the row is in neither retained tier, at the opening read or a later poll. A terminal row pruned to `jobs_archive` still yields the promised terminal event. |
 | `TaskQ.retry_job` | Returns `False` for a nonexistent id, a non-terminal status, the attempt-ceiling conflict, and a source whose dead-letter episode is `redriven` (the clone is the re-run). All four are the same `False` by design. A workflow graph node or `__flow__` root raises `WorkflowRetryRequiredError` instead. `retry_workflow_node` re-arms only a `failed` node in a non-cancelled run; other terminal node states, cancelled runs, and roots need a new run. |
 | `wait_for_batch` with a foreign or typo'd batch id | Raises `EmptyBatchError` ("is empty or unknown to this client"). Pass `on_empty="ok"` when an empty batch is legitimate. |
+
+The batch lookup result carriers (`BatchLookup`, `BatchFound`,
+`BatchMembersRetained`, and `BatchNotRetained`) are exported from `taskq`,
+`taskq.backend`, and `taskq.backend._protocol`; they are not part of
+`taskq.batch`. `lookup_batch(batch_id, *, timeout=5.0)` validates the timeout
+before any connection checkout and translates a missing schema to
+`SchemaNotMigratedError` on the client faces. See the [Batches
+guide](../guides/jobs/batches.md#lookup_batch).
 
 `enqueue` performs no actor-registration check. A ref whose actor no worker
 declares is enqueued successfully and then parked at the snooze cadence
