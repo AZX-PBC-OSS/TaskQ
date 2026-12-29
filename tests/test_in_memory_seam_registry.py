@@ -160,6 +160,10 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
         "tests.test_in_memory_read_isolation",
         "test_get_batch_row_does_not_alias_storage",
     ),
+    "lookup_batch": (
+        "tests.test_in_memory_read_isolation",
+        "test_lookup_batch_found_row_does_not_alias_storage",
+    ),
     "list_batches": (
         "tests.test_in_memory_read_isolation",
         "test_list_batches_rows_do_not_alias_storage",

@@ -1,6 +1,6 @@
 """Batch operations for InMemoryBackend.
 
-All 10 batch protocol methods live here as module-level functions taking
+All 11 batch protocol methods live here as module-level functions taking
 ``self: InMemoryBackend`` as the first parameter, following the companion-
 module pattern (``_enqueue.py``, ``_terminal.py``, etc.).
 """
@@ -16,11 +16,16 @@ from taskq.backend._cursor import decode_batch_cursor
 from taskq.backend._protocol import (
     BatchCounts,
     BatchFilter,
+    BatchFound,
+    BatchLookup,
+    BatchMembersRetained,
+    BatchNotRetained,
     BatchRow,
     BatchStatus,
     CancelPhase,
     EnqueueArgs,
     JobRow,
+    validate_batch_lookup_bounds,
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import DEFAULT_CHUNK_SIZE, ERROR_CLASS_BATCH_ABORTED
@@ -43,6 +48,7 @@ __all__ = [
     "_get_batch",
     "_increment_batch_failures",
     "_list_batches",
+    "_lookup_batch",
     "_prune_old_batches",
     "_reset_batch_failures",
 ]
@@ -116,6 +122,33 @@ def _create_batch(
 def _get_batch(backend: "InMemoryBackend", batch_id: UUID) -> BatchRow | None:
     row = backend._batches.get(batch_id)
     return None if row is None else _batch_row_read_copy(row)
+
+
+def _lookup_batch(
+    backend: "InMemoryBackend",
+    batch_id: UUID,
+    *,
+    timeout: float = 5.0,
+) -> BatchLookup:
+    """Mirror ``Backend.lookup_batch`` over the in-memory stores.
+
+    The same strict probe order as PostgreSQL: batch row, live hot member,
+    then archived member. The returned row is a read copy so nested metadata
+    cannot alias stored state.
+    """
+    validate_batch_lookup_bounds(timeout=timeout)
+    row = backend._batches.get(batch_id)
+    if row is not None:
+        return BatchFound(row=_batch_row_read_copy(row))
+    batch_id_str = str(batch_id)
+    if any(job.metadata.get("batch_id") == batch_id_str for job in backend._jobs.values()):
+        return BatchMembersRetained(batch_id, tier="live")
+    if any(
+        archived.row.metadata.get("batch_id") == batch_id_str
+        for archived in backend._archive.values()
+    ):
+        return BatchMembersRetained(batch_id, tier="archive")
+    return BatchNotRetained(batch_id)
 
 
 def _increment_batch_failures(

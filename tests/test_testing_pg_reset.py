@@ -480,6 +480,29 @@ async def test_reset_helpers_o1_round_trip_budget_pg(
 
 
 @pytest.mark.integration
+async def test_reset_schema_removes_batch_rows_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A reset removes managed batch state before the next test runs."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".batches (id, queue) VALUES ($1, $2)',  # noqa: S608  # Why: validated fixture schema identifier; values are bound.
+        new_uuid(),
+        "default",
+    )
+
+    await reset_schema(clean_pg_conn, schema)
+
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".batches'  # noqa: S608  # Why: validated fixture schema identifier.
+        )
+        == 0
+    )
+
+
+@pytest.mark.integration
 async def test_reset_schema_full_and_inside_transaction_pg(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,

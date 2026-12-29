@@ -58,6 +58,9 @@ from taskq.backend._batch_sql import (
     list_batches as _list_batches,
 )
 from taskq.backend._batch_sql import (
+    lookup_batch as _lookup_batch,
+)
+from taskq.backend._batch_sql import (
     prune_old_batches as _prune_old_batches,
 )
 from taskq.backend._batch_sql import (
@@ -128,6 +131,7 @@ from taskq.backend._protocol import (
     BackendDeps,
     BatchCounts,
     BatchFilter,
+    BatchLookup,
     BatchRow,
     BulkCancelResult,
     CancelFlag,
@@ -150,6 +154,7 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
     WorkerFleetSummary,
     parse_cancel_phase,
+    validate_batch_lookup_bounds,
     validate_dead_letter_summary_bounds,
     validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
@@ -2762,6 +2767,21 @@ class PostgresBackend:
     async def get_batch(self, batch_id: UUID) -> BatchRow | None:
         async with _bounded_checkout(self._worker_pool, "get_batch") as conn:
             return await _get_batch(conn, self._batch_sql, batch_id)
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> BatchLookup:
+        """Report what retained evidence exists for ``batch_id`` (see
+        ``Backend.lookup_batch``).
+
+        Bounds are validated before the pool is touched, so a bad ``timeout``
+        raises :class:`ValueError` without acquiring a connection.
+        """
+        validate_batch_lookup_bounds(timeout=timeout)
+        return await _lookup_batch(self._worker_pool, self._batch_sql, batch_id, timeout=timeout)
 
     async def list_batches(
         self,

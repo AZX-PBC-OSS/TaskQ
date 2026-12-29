@@ -97,6 +97,10 @@ __all__ = [
     "BackendDeps",
     "BatchCounts",
     "BatchFilter",
+    "BatchFound",
+    "BatchLookup",
+    "BatchMembersRetained",
+    "BatchNotRetained",
     "BatchRow",
     "BatchStatus",
     "BulkCancelResult",
@@ -147,6 +151,7 @@ __all__ = [
     "parse_cancel_phase",
     "parse_outcome_branch",
     "parse_retry_kind",
+    "validate_batch_lookup_bounds",
     "validate_cron_expr",
     "validate_cron_overlap",
     "validate_cron_owner",
@@ -182,6 +187,10 @@ __all__ = [
 #     args object without error but never reads `overlap`, so a caller
 #     opting into "skip" reports success while every fire keeps enqueuing
 #     - silent misbehaviour, so the version bumps to 4.
+#     lookup_batch added (required), the bounded three-way batch read. An
+#     implementation predating it lacks the method, so a caller raises
+#     AttributeError (loud, not silent) instead of reading a missing batch
+#     as not retained; the additive fold stays in the same v4 contract.
 # v3 (shipped; "unreleased" below refers to its pre-release assembly): list_jobs,
 #     JobFilter.status widened to accept a sequence
 #     and the `active` meta-filter was added; a v2 implementation returns
@@ -1838,6 +1847,16 @@ def validate_has_active_descendants_bounds(*, timeout: float) -> None:
     _validate_statement_timeout(timeout)
 
 
+def validate_batch_lookup_bounds(*, timeout: float) -> None:
+    """Validate one ``lookup_batch`` request before either backend reads.
+
+    Shared by both backends so a deadline that would disable the server-side
+    statement bound is refused identically, before any pool checkout or
+    storage access.
+    """
+    _validate_statement_timeout(timeout)
+
+
 def validate_dead_letter_summary_bounds(*, sample_cap: int, timeout: float) -> None:
     """Validate one ``dead_letter_summary`` request before either backend reads.
 
@@ -2826,6 +2845,32 @@ class BatchRow:
     created_at: datetime
     completed_at: datetime | None
     metadata: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchFound:
+    """A managed batch whose ``batches`` row is present in the snapshot."""
+
+    row: BatchRow
+
+
+@dataclass(frozen=True, slots=True)
+class BatchMembersRetained:
+    """No batch row, but member evidence remains in ``live`` or ``archive``."""
+
+    batch_id: UUID
+    tier: Literal["live", "archive"]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchNotRetained:
+    """No batch row or member evidence in the retained tiers at one snapshot."""
+
+    batch_id: UUID
+
+
+type BatchLookup = BatchFound | BatchMembersRetained | BatchNotRetained
+"""Honest three-way answer from :meth:`Backend.lookup_batch`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -4646,6 +4691,28 @@ class Backend(Protocol):
         self,
         batch_id: UUID,
     ) -> BatchRow | None: ...
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> BatchLookup:
+        """Report what retained evidence exists for *batch_id*.
+
+        Probes strictly in order and stops on the first hit, all against one
+        snapshot on Postgres: the ``batches`` row (``BatchFound``), live
+        member evidence on hot ``jobs`` (``BatchMembersRetained`` with
+        ``tier="live"``), then archived member evidence on ``jobs_archive``
+        (``tier="archive"``); otherwise ``BatchNotRetained``. Absence of
+        evidence is never a claim that the batch never existed.
+
+        *timeout* seconds bounds pool checkout and each server-side statement
+        on ``PostgresBackend``. :class:`ValueError` is raised eagerly for a
+        non-number, boolean, non-finite, zero, or negative *timeout* before a
+        connection or storage is touched.
+        """
+        ...
 
     async def list_batches(
         self,

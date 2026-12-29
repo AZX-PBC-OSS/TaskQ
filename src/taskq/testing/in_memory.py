@@ -99,6 +99,7 @@ from taskq.backend._protocol import (
     AttemptRow,
     BatchCounts,
     BatchFilter,
+    BatchLookup,
     BatchRow,
     BulkCancelResult,
     CancelFlag,
@@ -173,6 +174,7 @@ from taskq.testing._batch import (
     _get_batch,
     _increment_batch_failures,
     _list_batches,
+    _lookup_batch,
     _prune_old_batches,
     _reset_batch_failures,
 )
@@ -2121,6 +2123,14 @@ class InMemoryBackend:
         batch_id: UUID,
     ) -> BatchRow | None:
         return _get_batch(self, batch_id)
+
+    async def lookup_batch(
+        self,
+        batch_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+    ) -> BatchLookup:
+        return _lookup_batch(self, batch_id, timeout=timeout)
 
     async def list_batches(
         self,

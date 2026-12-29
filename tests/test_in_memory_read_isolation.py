@@ -23,6 +23,7 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
     EVENT_KIND_DECISION,
     BatchFilter,
+    BatchFound,
     BatchRow,
     EnqueueArgs,
     ErrorInfo,
@@ -748,6 +749,27 @@ async def test_get_batch_row_does_not_alias_storage() -> None:
     reread = await backend.get_batch(batch_id)
     assert reread is not None
     assert "injected" not in reread.metadata
+
+
+async def test_lookup_batch_found_row_does_not_alias_storage() -> None:
+    backend = _make_backend()
+    batch_id = new_uuid()
+    await backend.create_batch(
+        batch_id,
+        "default",
+        expected_size=2,
+        failure_threshold=None,
+        finalizer_job_id=None,
+        originating_actor=None,
+    )
+
+    found = await backend.lookup_batch(batch_id)
+    assert isinstance(found, BatchFound)
+    found.row.metadata["injected"] = True
+
+    reread = await backend.lookup_batch(batch_id)
+    assert isinstance(reread, BatchFound)
+    assert "injected" not in reread.row.metadata
 
 
 async def test_list_batches_rows_do_not_alias_storage() -> None:
