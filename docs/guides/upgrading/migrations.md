@@ -1555,26 +1555,68 @@ concurrent form is refused there.
 `01.00.61_01_pre_jobs_queue_override_column.sql` adds nullable
 `queue_override text` columns to `jobs` and `jobs_archive` with no default and
 no backfill. Existing rows read `NULL`, which keeps the two-way routing rule,
-and older writers that omit the column also land on `NULL`.
+and older writers that omit the column also land on `NULL`. Explicit
+`enqueue(queue=...)` rows created before this migration therefore keep their
+first-placement-only behavior at this one-time boundary; nothing is backfilled.
 
 `01.00.61_02_pre_queues_retiring_at.sql` adds nullable
 `queues.retiring_at timestamptz` with no default. A non-`NULL` value closes the
 queue to new placements; existing rows continue to dispatch.
 
-`01.00.61_03_pre_jobs_queue_not_retiring_trigger.sql` installs the
+`01.00.61_03_pre_jobs_queue_not_retiring_trigger.sql` adds the internal
+`queue_retirement_fences` marker table and installs two triggers. The
+`queues_retirement_fence_sync` trigger on `queues` mirrors retired state into
+the marker table in the same transaction as every insert, delete, and
+`retiring_at` or `name` update, including raw SQL writes, and takes the
+queue's exclusive lifecycle advisory lock whenever `retiring_at` is non-NULL so
+raw SQL retirement serializes with placements. The
 `jobs_queue_not_retiring` `BEFORE INSERT OR UPDATE OF queue, queue_override`
-trigger on `jobs`. It refuses placements into a retiring queue with SQLSTATE
+trigger on `jobs` refuses placements into a retiring queue with SQLSTATE
 `23514`, constraint name `jobs_queue_not_retiring`, and a bounded message naming
 the queue and remedy. Inserts and queue updates resolve
 `COALESCE(NEW.queue_override, NEW.queue)`. Clearing `queue_override` on an
 `assignment_routed` row resolves through the actor's current
 `actor_config.queue`, falling back to `NEW.queue`. Re-pend updates do not name
-`queue` or `queue_override`, so rows already placed drain freely. The function
-is schema-qualified and `pg_catalog`-qualified throughout, and its trigger
-installation takes a brief `SHARE ROW EXCLUSIVE` lock on `jobs`.
+`queue` or `queue_override`, so rows already placed drain freely. The functions
+and marker table are schema-qualified and `pg_catalog`-qualified throughout.
+Installing the triggers takes a brief `SHARE ROW EXCLUSIVE` lock on `jobs` and
+on `queues`; the queue trigger is installed before the marker seed so its
+transaction-held lock excludes writers between the seed and trigger activation.
 
-The six index files each contain one `CREATE INDEX CONCURRENTLY` statement under
-`-- taskq:no-transaction` with `-- taskq:hypertable-fallback=blocking`:
+Under `READ COMMITTED`, the jobs trigger reads the committed
+`queues.retiring_at` after taking the advisory lock. Under `REPEATABLE READ`
+or `SERIALIZABLE` the transaction snapshot can predate a committed retirement,
+and a locking read cannot reveal a queue row that retirement created by UPSERT.
+At these isolation levels the trigger therefore probes the marker table
+inside a subtransaction regardless of the snapshot-visible queue value: a
+committed marker raises a unique-index conflict and is refused with the same
+`jobs_queue_not_retiring` error, while a successful probe is rolled back with
+the subtransaction and leaves no row behind. The committed marker also
+overrides a stale snapshot that still shows retirement after the queue has
+reopened.
+
+Both fence functions run with invoker rights. Least-privilege deployments must
+therefore grant access to the internal marker table as well as the existing
+TaskQ tables. A producer using `REPEATABLE READ` or `SERIALIZABLE` needs
+`INSERT` on `queue_retirement_fences` for the rolled-back probe. A role that
+inserts, deletes, renames, or changes the retirement state of a `queues` row
+needs `INSERT` and `DELETE` on the marker table so the sync trigger can
+maintain it. A producer that only uses `READ COMMITTED` needs no marker-table
+privilege.
+
+Placement and retirement also serialize on a per-queue advisory lock. The
+operator verbs and the `queues` sync trigger take it exclusively; the jobs
+trigger takes it shared. A transactional producer whose trigger already
+accepted a row holds the shared lock until commit or rollback, so retirement
+cannot complete and report a zero-blocker drain while that row is still
+invisible. A producer racing with retirement waits and then sees the committed
+fence, through the queue read under `READ COMMITTED` or through the committed
+marker probe under snapshot isolation.
+
+The six `04` through `09` pre-phase files each contain one `CREATE INDEX
+CONCURRENTLY` statement under `-- taskq:no-transaction` with `--
+taskq:hypertable-fallback=blocking`. The `01.00.61_10_pre` file creates an
+expression statistics object and analyzes the table:
 
 - `01.00.61_04_pre_jobs_row_routed_actor_dispatch_idx.sql` builds
   `jobs_row_routed_actor_dispatch_idx` on `(actor, COALESCE(queue_override, queue), priority DESC, scheduled_at, id)` over pending rows where `queue_override IS NOT NULL OR NOT assignment_routed`.
@@ -1595,9 +1637,9 @@ The six index files each contain one `CREATE INDEX CONCURRENTLY` statement under
   the row-routed dispatch probes at their real range instead of the default
   expression selectivity.
 
-The four legacy dispatch indexes stay in place in this pre phase. Four
-post-phase files drop them after the worker rollout:
-`01.00.61_04_post_drop_jobs_unrouted_actor_dispatch_idx.sql`,
+The four legacy dispatch indexes stay in place in this pre phase, so old workers
+keep dispatching against them. Four post-phase files drop them after the worker
+rollout: `01.00.61_04_post_drop_jobs_unrouted_actor_dispatch_idx.sql`,
 `01.00.61_05_post_drop_jobs_unrouted_round_robin_probe_idx.sql`,
 `01.00.61_06_post_drop_jobs_queue_actor_dispatch_idx.sql`, and
 `01.00.61_07_post_drop_jobs_assignment_routed_probe_idx.sql`. Each is paired
@@ -1625,12 +1667,19 @@ WHERE table_schema = '{schema}'
   AND ((table_name IN ('jobs', 'jobs_archive') AND column_name = 'queue_override')
        OR (table_name = 'queues' AND column_name = 'retiring_at'));
 
+SELECT c.relname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}' AND c.relname = 'queue_retirement_fences';
+
 SELECT tg.tgname
 FROM pg_catalog.pg_trigger tg
 JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = '{schema}' AND c.relname = 'jobs'
-  AND tg.tgname = 'jobs_queue_not_retiring' AND NOT tg.tgisinternal;
+WHERE n.nspname = '{schema}'
+  AND ((c.relname = 'jobs' AND tg.tgname = 'jobs_queue_not_retiring')
+       OR (c.relname = 'queues' AND tg.tgname = 'queues_retirement_fence_sync'))
+  AND NOT tg.tgisinternal;
 
 SELECT c.relname, i.indisvalid
 FROM pg_index i
@@ -1669,6 +1718,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_assignment_routed_probe_idx
     WHERE status = 'pending' AND assignment_routed;
 DROP TRIGGER IF EXISTS jobs_queue_not_retiring ON "{schema}".jobs;
 DROP FUNCTION IF EXISTS "{schema}".guard_jobs_queue_not_retiring();
+DROP TRIGGER IF EXISTS queues_retirement_fence_sync ON "{schema}".queues;
+DROP FUNCTION IF EXISTS "{schema}".sync_queue_retirement_fence();
+DROP TABLE IF EXISTS "{schema}".queue_retirement_fences;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_actor_dispatch_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_round_robin_probe_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_queue_actor_dispatch_idx;

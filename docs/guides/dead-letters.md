@@ -147,7 +147,7 @@ set to `'redriven'`.
 | `id` | A new id, `uuidv7()`. |
 | `status` | `pending`. |
 | `attempt` | `0`. |
-| `actor`, `queue`, `identity_key`, `fairness_key`, `payload`, `payload_schema_ver` | Copied from the source. |
+| `actor`, `queue`, `queue_override`, `identity_key`, `fairness_key`, `payload`, `payload_schema_ver` | Copied from the source. A durable queue override survives redrive, so the clone stays pinned to its target queue. |
 | `priority`, `tags`, and the retry timing settings (`retry_kind`, `retry_base_seconds`, `retry_cap_seconds`, `retry_backoff`, `retry_jitter`) | Copied from the source. |
 | `start_to_close`, `heartbeat_timeout` | Copied from the source. |
 | `max_attempts` | The explicit `--max-attempts` value when given, otherwise a non-null stored `actor_config.max_attempts` for the actor when one exists, otherwise the source's `max_attempts`. |
@@ -155,7 +155,7 @@ set to `'redriven'`.
 | `scheduled_at` | The current database time. |
 | `idempotency_scope`, `idempotency_key` | Reset to `''` and `NULL` respectively, so the clone cannot collide with a live idempotency pair on the source row. |
 | `metadata` | Episode-owned keys are stripped first: `batch_id`, `wf_emit_reservation`, `blocking_reason`, `wf_deferral`, `wf_emit_backpressure`, `wf_not_draining`, `cancel_phase`, and `peer_cancel`. The clone then records `redriven_from_job_id` and `dead_letter_id`. |
-| `assignment_routed` | Set so the clone is routed by the actor's current assignment. |
+| `assignment_routed` | Set true. The clone follows its copied `queue_override` first, or the actor's current assignment when unpinned. |
 
 The clone is the re-run, and the source is excluded from a second execution.
 While an episode is `redriven`, `retry_job(source_job_id)` returns `False` and
@@ -164,8 +164,15 @@ leaves the source terminal. The reverse order is also safe: if the source leaves
 `source_reopened`, so a later redrive sees `not_open` and clones nothing. The
 same non-idempotent work can therefore never be pending twice.
 
-A redriven clone is an ordinary job. If it fails terminally, it opens its own
-episode.
+A redriven clone is an ordinary job and wakes the queue it will actually route
+through: the copied `queue_override` target when set, otherwise the actor's
+current assignment. If the clone's effective target queue is retiring, the
+database placement fence refuses the clone and the redrive raises
+`QueueRetiringError`; the episode stays open and the clone is rolled back. A
+bulk redrive stops at that error. Earlier batches stay committed, but the
+failing batch rolls back, including any clones it had already processed.
+
+If a clone fails terminally, it opens its own episode.
 
 ### Single redrive
 

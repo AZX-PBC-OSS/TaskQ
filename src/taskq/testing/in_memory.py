@@ -905,10 +905,10 @@ class InMemoryBackend:
         """Register one actor configuration row, the mirror of ``actor_config``.
 
         ``queue`` is the actor's stored routing assignment: dispatch routes
-        re-pended (``assignment_routed``) rows through it, damps their
-        queue-cap headroom against it, and projects it as
-        ``JobRow.claimed_routing_queue`` on claims — the in-memory twin of
-        the PostgreSQL gate's ``actor_config.queue`` read. ``default_priority``
+        unpinned re-pended (``assignment_routed``) rows through it, while a
+        durable ``queue_override`` takes precedence, and projects the
+        effective route as ``JobRow.claimed_routing_queue`` on claims (the
+        in-memory twin of the PostgreSQL gate's ``actor_config.queue`` read). ``default_priority``
         and ``actor_tags`` feed ``get_actor_snapshots`` the way the persisted
         columns feed the PostgreSQL folded read; both are validated and
         normalized by :class:`~taskq.actor_config.ActorConfig`.

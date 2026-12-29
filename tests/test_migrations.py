@@ -5,6 +5,8 @@ runner records every file, and a second ``apply_pending`` call is a
 no-op (idempotency).
 """
 
+import asyncio
+import contextlib
 from datetime import UTC, datetime
 
 import asyncpg
@@ -14,6 +16,7 @@ from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.settings import TaskQSettings
+from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
 
@@ -1229,6 +1232,56 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
         f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
         job_id,
     )
+
+
+async def test_retirement_fence_seed_includes_a_writer_that_commits_during_install(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The marker seed and trigger install must exclude intervening queue writes."""
+    schema = settings.schema_name
+    queue = "migration_retiring_q"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_02")
+    await pg_conn.execute(f'INSERT INTO "{schema}".queues (name) VALUES ($1)', queue)  # noqa: S608  # Why: schema is a fixture-provided identifier; queue is $1-bound.
+
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    writer = await asyncpg.connect(str(settings.pg_dsn))
+    try:
+        async with writer.transaction():
+            await writer.execute(
+                f'UPDATE "{schema}".queues SET retiring_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; queue is $1-bound.
+                queue,
+            )
+            migration = asyncio.create_task(
+                migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_03")
+            )
+            await wait_for_lock_waiter(
+                writer,
+                query_fragment="queues_retirement_fence_sync",
+                schema=schema,
+                timeout_s=5.0,
+            )
+        await migration
+    finally:
+        if migration is not None and not migration.done():
+            migration.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await migration
+        await writer.close()
+
+    markers = await pg_conn.fetch(
+        f'SELECT queue FROM "{schema}".queue_retirement_fences'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+    )
+    assert {row["queue"] for row in markers} == {queue}
+
+    async with pg_conn.transaction(isolation="repeatable_read"):
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await pg_conn.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+                "(actor, queue, payload, max_attempts, retry_kind) "
+                "VALUES ('migration_actor', $1, '{}'::jsonb, 3, 'transient')",
+                queue,
+            )
+        assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
 
 
 async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(

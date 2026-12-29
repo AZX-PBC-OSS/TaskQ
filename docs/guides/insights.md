@@ -46,6 +46,40 @@ The layer is Postgres-only. Redis carries live signals only, with nothing
 durable to aggregate. The SQL runs on plain Postgres and TimescaleDB
 hypertables; on hypertables, chunk pruning supplies the window bounds.
 
+## Live routing versus historical labels
+
+`jobs.queue` is the recorded placement label. By default, an explicit enqueue
+writes the same queue into `jobs.queue` and `jobs.queue_override`; `durable=False`
+leaves the override NULL. Retargeting changes
+only `queue_override`, so the placement label survives as history. Live
+pending and scheduled projections resolve the effective routing target first:
+`queue_override` when set, otherwise the actor's stored `actor_config.queue` for
+an unpinned re-pended row, otherwise `jobs.queue`. That applies to
+`fetch_queue_imbalance` depth, scheduled wave, due counts, and oldest due age,
+to `fetch_queue_status_counts` pending and scheduled columns, to the routing
+queue in `fetch_stranded_jobs`, and to the live queue gauges.
+
+Historical and terminal reads never join current `actor_config`: grouped
+terminal reads stay keyed on the recorded `jobs.queue` placement label. That
+covers `fetch_wait_distribution`, the terminalisation arms of
+`fetch_queue_imbalance`, `fetch_overprovisioning`, and
+`fetch_drain_estimates`, and `fetch_queue_status_counts.running_count`.
+`fetch_failure_summary` and `fetch_failure_trend` count terminal rows across
+both tiers without regrouping them by queue. Retargeting an override moves live
+pending and scheduled counts to its new target immediately, while jobs that
+already finished remain in their placement label's history.
+`fetch_overprovisioning` and `fetch_drain_estimates` mix the two definitions on
+purpose: their due depth is effective-routed while their terminalisation rate
+is placement-labeled.
+
+Two reads keep actor-assignment grouping rather than per-row effective routing.
+`fetch_actor_backlog` groups every row of an actor under the actor's stored
+`actor_config.queue`, and `fetch_queue_imbalance`'s `actor_capacity`,
+`routed_actor_count`, and `uncapped_actor_count` describe stored actor
+assignments. A queue that receives override rows from actors assigned elsewhere
+can therefore show depth with zero routed actors; read those columns together
+with the queue's live state.
+
 ```python no-exec - placeholder connection string
 from datetime import timedelta
 
@@ -87,7 +121,7 @@ rows = await fetch_wait_distribution(
 
 One row per queue and segment, or per actor, queue, and segment with
 `per_actor=True`. Columns are `count`, `p50_wait_s`, `p95_wait_s`, and
-`max_wait_s`.
+`max_wait_s`. The `queue` grouping is the recorded placement label.
 
 Segments:
 
@@ -121,8 +155,8 @@ Per queue, `fetch_queue_imbalance` returns:
 
 | Column | Meaning |
 |---|---|
-| `depth` | pending rows due now |
-| `scheduled_depth` | all scheduled rows, including future ones |
+| `depth` | pending rows due now, grouped by effective routing queue |
+| `scheduled_depth` | all scheduled rows, including future ones, grouped by effective routing queue |
 | `wave_min_scheduled_at` / `wave_max_scheduled_at` | span of the scheduled wave |
 | `live_workers` | workers subscribing the queue whose `last_seen_at` is inside the liveness window |
 | `actor_capacity` | sum of routed actors' `max_concurrent` |
@@ -148,7 +182,9 @@ Read it like this:
 Per actor and queue, `fetch_actor_backlog` returns `backlog` (pending and
 scheduled), `running`, `max_concurrent`, `saturation` (`running / cap`), and
 `unservable_backlog` (work still waiting after the next full claim wave). The
-`queue` column is the actor's routed queue.
+`queue` column is the actor's stored `actor_config.queue` assignment, not the
+effective target of each row; use `fetch_queue_imbalance` or
+`fetch_queue_status_counts` for effective per-queue pending and scheduled depth.
 
 On `wf`, `running` includes each live workflow run's root row, which holds no
 dispatch slot. A `wf` row can read saturated while dispatch still admits its
@@ -234,7 +270,7 @@ Each row counts four reasons, and a row belongs to exactly one by precedence:
 |---|---|
 | `workflow_root_missing` | a workflow node whose run lost its `__flow__` root row; no claim fence admits it |
 | `no_actor_config` | the actor has no stored config, so dispatch never selects it |
-| `unserved_queue` | the routing queue has no live worker |
+| `unserved_queue` | the effective routing queue has no live worker, including a durable `queue_override` target |
 | `stamp_unresolved` | a dead `metadata.hold` stamp the hold reconcile will clear |
 
 `workflow_root_missing` rows also carry up to ten lexicographic flow IDs.
@@ -277,7 +313,8 @@ queues_truncated = len(rows) > 200
 
 One bounded page of per-queue live state, ordered so a cap never hides an
 actionable queue: paused queues first, then queues carrying work, then the rest
-by name.
+by name. Pending and scheduled counts use the effective routing queue; the
+`running_count` column stays keyed on the recorded placement label.
 
 Each row carries:
 

@@ -194,6 +194,8 @@ filter scans bounded primary-key windows across the retained log at query speed.
 `actors` and `queues` read the owning job's row, joined by primary key on the bounded
 page. Both are first-placement values, so the join answers the same for a job's whole
 life; a pruned job is gone together with its events through the foreign key cascade.
+The `queues` filter matches the recorded placement label `jobs.queue`; retargeting a
+durable `queue_override` does not move a job's events into another queue's filter.
 
 ## Delivery guarantees
 

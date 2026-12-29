@@ -44,6 +44,21 @@ items carry the actor's default tags plus their own `EnqueueItem.tags`.
 implementing `get_actor_snapshots`. See the [Clients guide's actor defaults
 section](../guides/jobs-clients.md#actor-defaults-priority-and-tags).
 
+**Durable queue overrides.** `TaskQ.enqueue()`, `JobsClient.enqueue()`, and
+`TaskQClient.enqueue()` accept keyword-only `durable: bool = True` beside an
+explicit `queue=`. The default writes both `jobs.queue` and `jobs.queue_override`,
+pinning the job to that queue for its whole life; `durable=False` keeps the
+legacy first-placement-only behavior and stores `queue_override = NULL`. Omitting
+`queue` ignores `durable`, uses the actor's declared `ref.queue` for first
+placement without a pin, and follows its stored assignment after a re-pend. A
+non-`bool` value raises `TypeError` before backend I/O. The placement
+label `jobs.queue` remains the historical label on `JobHandle.queue` and
+`JobContext.queue`, while `JobRow.queue_override` exposes the durable routing
+target. A placement whose effective target queue has `queues.retiring_at` set
+raises `QueueRetiringError`. See the [Clients guide's durable queue overrides
+section](../guides/jobs-clients.md#durable-queue-overrides) and the
+[exceptions reference](exceptions.md).
+
 **Acquire timeout and strict queue resolution.** `TaskQ.enqueue()` and
 `JobsClient.enqueue()` accept a keyword-only `acquire_timeout` (a finite
 positive number of seconds) that bounds backend pool checkouts, including a
@@ -60,6 +75,9 @@ worst_case_client_close_timeout`). See the [Clients guide's close-sizing
 section](../guides/jobs-clients.md).
 
 `SubJobEnqueuer` is the enqueue surface handed to an actor body as `ctx.jobs`.
+It has no queue or durable parameter and keeps every sub-job unpinned; passing
+an `EnqueueItem` with `queue` set as a batch member or finalizer raises
+`ValueError` before any backend write or buffered mutation.
 `BackpressureSnapshot` and its per-queue entry `QueueBackpressure` are the
 typed result of `backpressure()` and `SubJobEnqueuer.backpressure()`.
 `BulkCancelResult` is the structured outcome of `cancel_where()`.

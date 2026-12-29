@@ -567,7 +567,7 @@ async def test_retire_queue_refuses_while_actors_are_assigned() -> None:
         await retire_queue(conn, "q")
     assert excinfo.value.queue == "q"
     assert excinfo.value.actor_assignments == 2
-    assert [kind for kind, _q, _a in conn.calls] == ["execute", "fetchval"]
+    assert [kind for kind, _q, _a in conn.calls] == ["fetchval"]
 
 
 async def test_retire_queue_marks_retiring_after_the_guard_passes() -> None:
@@ -706,7 +706,9 @@ class _RetargetConn:
         batch_error_after: int = 0,
     ) -> None:
         self.retiring_at = retiring_at
-        self.batches = list(batches or [{"matched_count": 0, "updated_count": 0}])
+        self.batches: list[dict[str, object]] = list(
+            batches or [{"matched_count": 0, "updated_count": 0}]
+        )
         self.remaining = remaining
         self.batch_error = batch_error
         self.batch_error_after = batch_error_after

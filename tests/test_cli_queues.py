@@ -38,7 +38,7 @@ from taskq._ids import new_job_id
 from taskq.backend._protocol import EnqueueArgs
 from taskq.cli import app
 from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
-from taskq.queue_retirement import OverrideRetargetResult
+from taskq.queue_retirement import QUEUE_RETIREMENT_BLOCKER_CAP, OverrideRetargetResult
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
 from tests.test_rt_cron_harness import cron_settings, make_backend
@@ -1059,6 +1059,36 @@ def test_retarget_overrides_reports_result(monkeypatch: pytest.MonkeyPatch) -> N
     output = plain_cli_output(result.output)
     assert "old" in output and "new" in output
     assert "taken=4 retargeted=4 remaining=0 batches=2" in output
+
+
+def test_retarget_overrides_marks_capped_remaining_as_a_lower_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        return OverrideRetargetResult(
+            from_queue=from_queue,
+            to_queue="new",
+            cleared=False,
+            taken=2,
+            retargeted=2,
+            remaining=QUEUE_RETIREMENT_BLOCKER_CAP,
+            batches=1,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 0, result.stderr
+    output = plain_cli_output(result.output)
+    assert f"at least {QUEUE_RETIREMENT_BLOCKER_CAP} row(s) still carry" in output
 
 
 def test_retarget_overrides_reports_clear_mode(monkeypatch: pytest.MonkeyPatch) -> None:

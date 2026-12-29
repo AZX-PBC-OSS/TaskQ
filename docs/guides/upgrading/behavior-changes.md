@@ -33,6 +33,66 @@ checked the boolean outcome keep working unchanged: a landed row is truthy and
 `None` is falsy, so `if not landed:` still means "fenced out". Callers that
 compared with `is True` / `is False` must switch to `is not None` / `is None`.
 
+### Explicit `enqueue(queue=...)` is a durable override by default
+
+Silent for callers that omit `queue`; observable for any caller that passes an
+explicit per-job `queue=`.
+
+An explicit `queue=` now writes both `jobs.queue` and `jobs.queue_override`, so
+the job stays pinned to that queue across failure retries, reclaims, snooze and
+admission denials, shutdown interruption, operator retries, and dead-letter
+redrive. Before this change the override steered first placement only, and a
+re-pended job followed the actor's stored `actor_config.queue`. Pass keyword-only
+`durable=False` beside `queue=` to keep the earlier first-placement-only
+behavior. Omitting `queue` is unchanged: Python enqueue uses the actor's
+declared `ref.queue` for first placement with `queue_override = NULL` and no
+pin, then follows the stored assignment after a re-pend. `durable` is ignored.
+
+- **HTTP enqueue:** an explicit body `queue` writes a durable override. An
+  omitted body `queue` resolves the stored actor queue with `durable=False`, so
+  it never becomes a pin. A placement into a retiring queue answers `409
+  queue_retiring`.
+- **Batch enqueue:** `EnqueueItem.queue` is a durable per-item override across
+  every batch mode and finalizer. There is no per-item opt-out.
+- **Out of scope:** workflow node queues, cron fires, and `SubJobEnqueuer` stay
+  unpinned. `SubJobEnqueuer` has no queue parameter and rejects any `EnqueueItem`
+  with `queue` set using `ValueError` before backend I/O or buffer mutation.
+- **Labels and history:** `jobs.queue` remains the placement and historical
+  label, exposed as `JobHandle.queue` and `JobContext.queue`. Live dispatch,
+  pause, cap, partition, round-robin, wake, queue-depth, stranded, and Admin
+  queue reads use the effective routing target: `queue_override` first, then an
+  unpinned re-pended row's actor assignment, then `jobs.queue`.
+- **Live versus historical analytics:** terminal histories, wait distributions,
+  failure trends, and event `queues` filters stay keyed on the recorded
+  `jobs.queue` placement label and never join current `actor_config`. Insight
+  reads that mix live due depth with terminalisations document that boundary.
+- **Actor moves:** `move_actor_queue` no longer rewrites or carries override
+  rows. They stay pinned to the source queue and the move reports them as
+  `override_jobs_on_old_queue`; a retiring target refuses the move. Retarget or
+  clear pinned overrides with `taskq queues retarget-overrides --from OLD --to
+  NEW` or `--from OLD --clear`.
+- **Queue retirement:** `queues.retiring_at` closes a queue to new placements.
+  The database placement fence refuses every insert and `queue`/`queue_override`
+  update into a retiring queue with `QueueRetiringError` (constraint
+  `jobs_queue_not_retiring`), while re-pend updates keep draining existing rows.
+  `retire_queue` refuses with `QueueRetirementBlockedError` while actors remain
+  assigned. New CLI verbs are `taskq queues retire`, `unretire`,
+  `retirement-status`, and `retarget-overrides`; `queues list` and `get` show
+  `retiring_at`. The Admin UI shows retirement state read-only and `taskq doctor`
+  reports retiring queues and blockers; no Admin retirement mutation route was
+  added. `deregister --purge-queue` now also refuses to delete a queue row while
+  hot override rows (any status) or active non-override rows effectively routed
+  to it still reference it.
+- **Pre-upgrade boundary:** migration `01.00.61` adds `jobs.queue_override` with
+  no backfill. Existing rows stay `NULL` and keep their original two-way routing,
+  so explicit `enqueue(queue=...)` rows created before the upgrade remain
+  first-placement-only. This is a one-time boundary.
+- **Protocol and rollout:** `BACKEND_PROTOCOL_VERSION` is now `5`; an older
+  backend would ignore `queue_override` and route a durable override by the
+  actor's assignment. Apply the `01.00.61` pre phase, deploy the new release to
+  every worker, deploy producers that write durable overrides, then apply the
+  post phase. See the [01.00.61 migration notes](migrations.md#durable-queue-overrides-and-retirement-fence-010061).
+
 ### Retention sweeps park on followers and catch up within the failover window
 
 No configuration or API change; observable for log alerts and dashboards that

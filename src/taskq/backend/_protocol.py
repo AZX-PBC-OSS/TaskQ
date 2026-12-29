@@ -1574,13 +1574,15 @@ class JobRow:
     retry_jitter: float = 0.2
     """``RetryPolicy.jitter`` stamped at enqueue time."""
     assignment_routed: bool = False
-    """Whether dispatch routes this row by its actor's stored assignment
+    """Whether an unpinned row routes by its actor's stored assignment
     rather than by its own ``queue`` label.  Producer-placed rows are
-    ``False`` (the label governs, so an explicit ``enqueue(queue=...)``
-    and a stale producer's post-move enqueue both stay where they were
-    put); every re-pend path sets it ``True``, so a row handed back to
-    the fleet follows the actor's current queue instead of stranding on
-    one the operator has retired.  See the routing contract in
+    ``False`` (the label governs, so a first-placement-only
+    ``enqueue(queue=..., durable=False)`` and a stale producer's post-move
+    enqueue stay where they were put); every re-pend path sets it
+    ``True``, so a row handed back to the fleet follows the actor's
+    current queue instead of stranding on one the operator has retired.
+    A non-NULL ``queue_override`` takes precedence over both the label and
+    this marker.  See the routing contract in
     ``taskq/backend/_dispatch_sql.py``.  Trailing default: rows
     materialised before the marker existed read producer-placed.
     """
@@ -1618,21 +1620,22 @@ class JobRow:
     does every row enqueued outside a parent context.
     """
     claimed_routing_queue: str | None = None
-    """The queue a claimed row was ROUTED through: the actor's stored
-    assignment for a re-pended (``assignment_routed``) row, the row's own
-    ``queue`` label otherwise.  Claim-scoped, not a column: only a
+    """The queue a claimed row was ROUTED through: a durable
+    ``queue_override`` when set, otherwise the actor's stored assignment for
+    an unpinned re-pended (``assignment_routed``) row, otherwise the row's
+    own ``queue`` label.  Claim-scoped, not a column: only a
     ``dispatch_batch`` round projects it, and every other read (``get``,
     ``list``, the archive fallback, ``enqueue``) leaves it None.
     Consumers resolve their admission queue as
-    ``claimed_routing_queue or queue``; ``queue`` remains the immutable
-    historical first-placement label everywhere else (job context, logs,
-    metrics, claim-cursor advancement). Trailing default: a row read
-    outside a claim carries no routing projection and falls back to its
-    label.
+    ``claimed_routing_queue or queue``; ``queue`` remains the recorded
+    placement label everywhere else (job context, logs, and terminal
+    analytics). Trailing default: a row read outside a claim
+    carries no routing projection and falls back to its label.
     """
     queue_override: str | None = None
     """Durable routing target for this job, or None when the row routes by
-    the two-way label/assignment rule. Trailing default: rows materialised
+    the two-way label/assignment rule. ``queue`` remains the placement and
+    historical label when this is set. Trailing default: rows materialised
     before the column existed read None, as do all pre-upgrade rows.
     """
 
@@ -3277,13 +3280,14 @@ class Backend(Protocol):
         respected by the next round in every process.
 
         Every claimed row must project its claim-time routing queue into
-        :attr:`JobRow.claimed_routing_queue`: the actor's stored queue
-        assignment for a re-pended (``assignment_routed``) row, the row's
-        own ``queue`` label otherwise. The field defaults to ``None``, so
-        an implementation that skips the projection silently falls worker
-        admission back to the historical label (the moved-actor queue-cap
+        :attr:`JobRow.claimed_routing_queue`: a durable ``queue_override``
+        when set, otherwise the actor's stored queue assignment for an
+        unpinned re-pended (``assignment_routed``) row, otherwise the row's
+        own ``queue`` label. The field defaults to ``None``, so an
+        implementation that skips the projection silently falls worker
+        admission back to the placement label (the moved-actor queue-cap
         bypass) instead of failing. Every non-claim read leaves the field
-        ``None``; ``queue`` stays the immutable first-placement label.
+        ``None``; ``queue`` stays the recorded placement label.
         """
         ...
 
@@ -4090,9 +4094,10 @@ class Backend(Protocol):
         The promotion wakes the wake subscribers serving a promoted
         row's dispatch-routing queue (plus every unscoped subscriber);
         both backends filter on the promoted queues identically, so a
-        worker serving an untouched queue is not woken. A re-pended row
-        routes by its actor's current assignment rather than its retained
-        original queue label.
+        worker serving an untouched queue is not woken. A promoted row's
+        dispatch route is its durable ``queue_override`` first, then the
+        actor's current assignment for an unpinned re-pended row, then its
+        retained placement label.
         """
         ...
 

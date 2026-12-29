@@ -144,6 +144,26 @@ its own queue label, while a re-pended row routes by its actor's current
 assignment in `actor_config.queue`, so a moved actor's pending work drains through
 the target queue's consumers instead of stranding on a retired queue.
 
+An explicit `enqueue(queue=X)` writes `queue = X` and `queue_override = X` by
+default; `durable=False` keeps the legacy first-placement-only behavior and
+leaves `queue_override` NULL. An omitted queue and rows written before
+`01.00.61` leave it NULL as well. Re-pends never update `queue` or
+`queue_override`, and retargeting updates only `queue_override`, so the placement
+label stays as history while live dispatch reads the effective target. The same
+effective routing expression drives pause, cap, partition, round-robin, wake,
+and live read surfaces.
+
+The two arms ride the `01.00.61` partial indexes:
+`jobs_row_routed_actor_dispatch_idx`,
+`jobs_row_routed_round_robin_probe_idx`, and
+`jobs_row_routed_queue_actor_dispatch_idx` for the row-routed population, and
+`jobs_assignment_routed_unpinned_probe_idx` for unpinned re-pended rows.
+`jobs_queue_override_retarget_idx` serves override retargeting and retirement
+counts, and `jobs_unpinned_actor_queue_backlog_idx` serves the actor-move drain.
+The same version's post phase drops the four superseded pre-`01.00.61` dispatch
+indexes. See the [migration notes](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061)
+for rollout and revert DDL.
+
 ```text
 candidates → row-routed branch: per_actor_capacity × the round's queues × a
              per-(actor, effective queue) LATERAL subquery (override rows plus

@@ -609,9 +609,10 @@ class QueueWakeSignal(asyncio.Event):
 
     Backward-compatible with plain ``asyncio.Event`` callers: ``set()`` marks
     ``wake_all=True`` (broadcast wake: empty NOTIFY payload from lock-expiry
-    reclaim or admin retry, where re-pended rows follow the actor's current
-    assignment, a rolling-deploy producer or trigger, a manual wake, reconnect
-    backfill, or ``slot_freed_event``).
+    reclaim or admin retry, where an unpinned re-pended row follows the actor's
+    current assignment while a durable override keeps its target, a
+    rolling-deploy producer or trigger, a manual wake, reconnect backfill, or
+    ``slot_freed_event``).
     ``notify_queue(queue)`` records a targeted queue payload without
     losing earlier queued payloads.
     :meth:`consume` atomically snapshots ``(wake_all, frozenset(queues))`` and

@@ -336,6 +336,7 @@ schema, and nothing is in `public`.
 | `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election. | The leader connection's claim, renew, and resign |
 | `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural metadata, and the worker-synced `default_priority` / `actor_tags`. Under `capacity_owner="operator"`, stored capacity values win over decorator literals; the retry contract and the two enqueue defaults are code-owned and converge on every boot. | `sync_actor_config`, `taskq actor-config` |
 | `queues` | Registered queue names and their `mode` (`strict_fifo` or `round_robin`), `max_concurrent`, `max_concurrent_per_key`, `paused_at`, and `retiring_at`. | Dispatch registration, `taskq queues`, Admin UI |
+| `queue_retirement_fences` | Internal marker rows mirroring the queues whose `retiring_at` is set, maintained transactionally by the `queues` sync trigger so snapshot-isolated job placements can check the fence against committed rows. | The `queues` trigger installed by migration 01.00.61 |
 | `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, overlap policy, `next_fire_at`, enable state, and failure strikes. | Worker registration and tick, client schedule CRUD, Admin UI |
 | `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder job id, worker id, lease, and the `keyed` and `draining` markers. This table is the cap's authority, never an in-process counter. | Slot sync, acquire and release, lease sweeps |
 | `rate_limit_buckets`, `rate_limit_window_entries` | Postgres-backed token-bucket and sliding-window state, whether Postgres is the declared backend or the Redis fallback. | Limiter backends, keyed-bucket publication, admin reset |
@@ -391,7 +392,13 @@ enum. The columns that matter most when reading a row:
   pending, and a dangling `parent_id` is a defined, harmless state.
 - `queue_override` is the durable routing target. NULL keeps the two-way
   label/assignment rule; a non-NULL value takes precedence over both for the job's
-  life while `queue` remains the first-placement label.
+  life while `queue` remains the first-placement label. An explicit `queue=`
+  writes both columns by default, `durable=False` leaves the override NULL, and
+  rows from before `01.00.61` stay NULL without a backfill.
+- `queues.retiring_at` closes a queue to new placements through the jobs
+  placement fence while existing rows drain; see the [dispatch and scheduling
+  guide](architecture/dispatch-and-scheduling.md) and the [migration
+  notes](guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
 
 `job_attempts` records every execution attempt with `started_at`, `finished_at`,
 `outcome`, error fields, `duration_ms`, `worker_id`, and `due_at`, and is pruned

@@ -542,8 +542,8 @@ If a job's claim-time routing queue has a registered cap, the worker prepends th
 reservation to the job's acquire list before running the actor, transparent to actor
 code. A durable `queue_override` wins first; otherwise a producer-placed row routes
 by its `jobs.queue` label and an unpinned re-pended row whose actor moved routes by
-the actor's current assignment. The historical label stays on the row, in logs, and
-in metrics without governing admission.
+the actor's current assignment. The historical label stays on the row, in job
+logs and context, and in terminal analytics without governing admission.
 
 The claim's reservation-headroom check also reads queue-cap occupancy for the same
 routing queue: an actor whose running jobs hold a queue's cap slots is admitted nothing

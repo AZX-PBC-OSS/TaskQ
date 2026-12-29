@@ -44,13 +44,16 @@ category value is clamped to ``cap`` and flagged ``capped``; a reported
 QUEUE_RETIREMENT_LOCK_SQL: Final[str] = (
     "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))"
 )
-"""Transaction-scoped advisory lock serializing retirement and actor moves.
+"""Transaction-scoped advisory lock serializing placement and queue lifecycle.
 
-Acquired by ``retire_queue`` around its actor-assignment preflight and the
-retiring write, and by ``move_actor_queue`` around the final assignment flip.
-The queue row may not exist yet, so an advisory lock keyed by schema and queue
-name is the serialization point both flows can always take. It is held only
-for the short preflight/flip transaction, never across a backlog drain.
+Retirement writes and ``move_actor_queue``'s final assignment flip take the
+lock exclusively; the jobs placement-fence trigger takes its shared twin on
+the same key. An accepted but uncommitted placement therefore finishes before
+retirement can mark the queue, and a placement that arrives after retirement
+waits and then reads the committed fence. The queue row may not exist yet, so
+an advisory lock keyed by schema and queue name is the serialization point all
+flows can always take. Operator locks are held only for the short
+preflight/flip transaction, never across a backlog drain.
 """
 
 

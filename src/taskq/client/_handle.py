@@ -181,7 +181,11 @@ class JobHandle[R: BaseModel | None]:
 
     @property
     def queue(self) -> str:
-        """The queue this job was enqueued on."""
+        """The recorded placement label (``jobs.queue``) for this job.
+
+        This stays the first-placement and historical label even when
+        ``row.queue_override`` pins live routing to another queue.
+        """
         return self._row.queue
 
     @property

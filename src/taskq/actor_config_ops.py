@@ -967,9 +967,10 @@ async def deregister_actor(
          :class:`ActorHasEnabledSchedulesError`.
       3. Delete the ``actor_config`` row.
       4. Optionally purge the orphaned queue (if ``purge_queue=True``, no
-          other ``actor_config`` row references the same queue, and no
-          non-terminal job in the ``jobs`` table still references it ,
-          ``jobs.actor``/``jobs.queue`` are plain text with no FK, so jobs
+          other ``actor_config`` row assigns the queue, no hot job carries
+          ``queue_override`` pointing at it in any status, and no pending,
+          scheduled, or running non-override job is effectively routed to it;
+          ``jobs.actor`` and ``jobs.queue`` are plain text with no FK, so jobs
           enqueued to unregistered actors are invisible to the
           actor_config-only guard).
 
@@ -985,7 +986,9 @@ async def deregister_actor(
       4. Re-verify no active workflow jobs arrived mid-drain, then disable
          enabled cron schedules for this actor.
       5. Delete the ``actor_config`` row.
-      6. Optionally purge the orphaned queue (same guards as above).
+      6. Optionally purge the orphaned queue (same guards as above: no
+         actor assignment, no hot override row pointing at it, and no pending,
+         scheduled, or running non-override row effectively routed to it).
 
     Terminal job history is never deleted or modified. With ``force=False``
     the whole operation runs inside a single ``conn.transaction()`` block;

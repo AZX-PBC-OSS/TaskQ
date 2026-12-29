@@ -22,9 +22,12 @@ for 5 minutes. The oldest pending job for one actor and queue pair has been
 ready for more than 15 minutes.
 
 The gauge has actor and queue labels because a queue alone hides misrouting.
-No worker refuses to start when an actor's declared queue has no consumer, so
-a misrouted actor piles up rows while every health check stays green. The alert uses
-age rather than depth because a deep queue that drains is healthy throughput.
+Pending and scheduled rows are labeled by their effective routing queue, so a
+durable `queue_override` is attributed to its target queue even when `jobs.queue`
+carries another placement label. No worker refuses to start when an actor's
+declared queue has no consumer, so a misrouted actor piles up rows while every
+health check stays green. The alert uses age rather than depth because a deep
+queue that drains is healthy throughput.
 
 **How to confirm.**
 
@@ -40,11 +43,17 @@ age rather than depth because a deep queue that drains is healthy throughput.
 - The pending head of every actor and queue pair:
 
   ```sql
-  SELECT actor, queue, count(*) AS depth,
-         extract(epoch FROM (clock_timestamp() - min(scheduled_at)))::int AS oldest_age_s
-  FROM taskq.jobs
-  WHERE status = 'pending' AND scheduled_at <= clock_timestamp()
-  GROUP BY actor, queue
+  SELECT j.actor,
+         COALESCE(j.queue_override,
+                  CASE WHEN j.assignment_routed
+                       THEN COALESCE(ac.queue, j.queue)
+                       ELSE j.queue END) AS queue,
+         count(*) AS depth,
+         extract(epoch FROM (clock_timestamp() - min(j.scheduled_at)))::int AS oldest_age_s
+  FROM taskq.jobs j
+  LEFT JOIN taskq.actor_config ac ON ac.actor = j.actor
+  WHERE j.status = 'pending' AND j.scheduled_at <= clock_timestamp()
+  GROUP BY j.actor, 2
   ORDER BY oldest_age_s DESC;
   ```
 
@@ -1227,9 +1236,11 @@ lease moves the reclaim deadline over the same wedged beat.
 
 **What fired.** `taskq_queue_depth{queue!="_other_"} > 0 unless on(queue)
 taskq_queue_live_workers > 0` for 2 minutes. A queue holds pending or scheduled
-jobs and no live worker subscribes to it. Live means a worker row with
-`last_seen_at` inside `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` (default 30 s)
-whose `queues` list contains the queue. Nothing will consume the work.
+jobs and no live worker subscribes to it. Depth uses each row's effective
+routing queue, including durable `queue_override` targets and unpinned re-pended
+rows. Live means a worker row with `last_seen_at` inside
+`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` (default 30 s) whose `queues` list
+contains the queue. Nothing will consume the work.
 
 Both gauges come from the same leader sample, so the comparison never mixes
 moments. A worker row that stopped heartbeating does not count even before the
@@ -1257,11 +1268,20 @@ stale-worker sweep removes it.
 
 **How to remediate.**
 
-1. Start or scale a worker whose `TASKQ_QUEUES` includes the queue, or add the
-   queue to an existing worker's subscription. The backlog drains on its own.
-2. If the queue name is a producer mistake, move the work with
-   `taskq actor-config move-queue` or re-enqueue.
-3. Confirm recovery: `taskq_queue_live_workers{queue="<q>"} > 0` and depth
+1. Check whether the queue is retiring: `taskq queues get <q>` shows
+   `retiring_at`, and `taskq queues retirement-status <q>` names remaining
+   blockers. Retirement refuses new placements but existing rows still need
+   consumers to drain, so keep the queue served while status exits `1` and stop
+   consumers only after it exits `0`. If the work should move elsewhere, retarget
+   or clear pinned overrides or cancel the rows.
+2. Otherwise start or scale a worker whose `TASKQ_QUEUES` includes the queue,
+   or add the queue to an existing worker's subscription. The backlog drains on
+   its own.
+3. If the queue name is a producer mistake, move the work with
+   `taskq actor-config move-queue` or re-enqueue. Durable override rows stay
+   pinned through an actor move; retarget or clear them with `taskq queues
+   retarget-overrides --from <q> --to NEW` or `--clear`.
+4. Confirm recovery: `taskq_queue_live_workers{queue="<q>"} > 0` and depth
    falls.
 
 ## TaskQStrandedJobs
@@ -1271,8 +1291,9 @@ jobs cannot make progress; the `reason` label says why.
 
 - `no_actor_config`: the actor has no `actor_config` row, so dispatch never
   sees the rows.
-- `unserved_queue`: the queue dispatch routes the actor on has no live worker
-  subscribed.
+- `unserved_queue`: the effective routing queue for the actor's pending or
+  scheduled rows has no live worker subscribed. This includes a durable
+  `queue_override` target that no worker consumes.
 - `stamp_unresolved`: the row carries a `metadata.hold` stamp whose
   `wf_signals` hold is no longer `held`.
 - `workflow_root_missing`: control-plane data corruption. The rows are
@@ -1340,8 +1361,12 @@ metric and the scan.
    flows cancel <flow_id>`. Ordinary jobs that merely carry a `metadata.flow_id`
    are cancelled by the bulk verb.
 2. `unserved_queue`: follow [TaskQQueueUnserved](#taskqqueueunserved). Subscribe
-   a live worker to the queue, or move the actor's assignment with `taskq
-   actor-config move-queue`.
+   a live worker to the queue, move the actor's assignment with `taskq
+   actor-config move-queue`, or retarget or clear a stale durable override with
+   `taskq queues retarget-overrides --from OLD --to NEW` or `--clear`. Retiring
+   the queue is an option once no actor is assigned to it; keep consumers
+   running until `taskq queues retirement-status` reports no blockers, then stop
+   them. See [Retiring a queue](#retiring-a-queue).
 3. `workflow_root_missing` (control-plane recovery, never a worker knob): stop
    every writer for the affected run, then restore the missing `__flow__` root
    row and its original flow identity through a validated database restore, or
@@ -1790,6 +1815,71 @@ Do not retry a chain row that has not failed; `taskq flows retry` re-opens
    claim headroom. Let the ladder run out, then step 1.
 4. The chain is genuinely long and healthy: raise the rule's 3600 s threshold
    in your own copy.
+
+## Retiring a queue
+
+Use this when decommissioning a queue: close it to new placements, drain its
+existing rows, and prove it is safe before stopping its consumers.
+
+1. **Move assigned actors off the queue.**
+
+   ```sh
+   taskq actor-config move-queue mailer email_tier
+   ```
+
+   `queues retire` refuses while any `actor_config.queue` row still assigns the
+   queue. The move does not carry durable overrides; it reports them as
+   `override_jobs_on_old_queue`, and a retiring target refuses the move.
+
+2. **Retarget or clear the pinned overrides.**
+
+   ```sh
+   taskq queues retarget-overrides --from email --to email_tier
+   taskq queues retarget-overrides --from email --clear
+   ```
+
+   Only `queue_override` changes; the placement label stays for history. The
+   target queue is woken after committed batches, the clear path broadcasts a
+   wake, and an aborted batch keeps its committed progress and is safe to
+   re-run. A retiring target is refused, including an ordinary routing target
+   restored by `--clear`.
+
+3. **Announce retirement.**
+
+   ```sh
+   taskq queues retire email
+   ```
+
+   The database placement fence refuses new inserts and `queue` or
+   `queue_override` updates that target the retiring queue, including raw SQL,
+   batch or COPY, workflow and cron inserts, and DLQ redrive clones. Enqueues
+   surface `QueueRetiringError` and HTTP enqueues answer `409 queue_retiring`.
+   Existing rows keep draining because re-pend updates do not touch those
+   columns.
+
+4. **Prove the queue drained while consumers stay up.**
+
+   ```sh
+   taskq queues retirement-status email
+   taskq queues retirement-status email --json
+   ```
+
+   Exit `0` means no blocker remains and consumers can stop. Exit `1` names the
+   blocking categories: actor assignments, hot override rows in any status
+   (pending or scheduled, running, and terminal retryable), non-override producer
+   pending or scheduled rows, and assignment-routed pending or scheduled rows. Counts
+   are bounded per category (1000 by default) and `capped` marks a saturated
+   category; `blocking == 0` stays exact. `assignment_running` and
+   `active_routed_rows` are context and do not add to the blocker total.
+
+5. **Stop consumers, or reopen.** Stop the queue's workers once status exits
+   `0`. If retirement was a mistake, `taskq queues unretire email` clears
+   `retiring_at` and placements resume.
+
+`taskq doctor` reports every retiring queue with its blocker breakdown and the
+remedies above. The Admin UI queue pages show retirement state and blocker
+counts read-only and offer no retire, unretire, or retarget control. The
+migration rollout and revert DDL live in the [migration notes](upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
 
 ## A workflow run's mid-run hard crash (the operator's page)
 

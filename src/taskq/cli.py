@@ -193,7 +193,11 @@ from taskq.obs import (
 )
 from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.obs._structlog import configure_cli_logging_if_unconfigured
-from taskq.queue_retirement import OverrideRetargetResult, QueueRetirementStatus
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_BLOCKER_CAP,
+    OverrideRetargetResult,
+    QueueRetirementStatus,
+)
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
     ActorDefaultsMode,
@@ -1612,7 +1616,7 @@ def actor_config_deregister(
         bool,
         typer.Option(
             "--purge-queue",
-            help="Also delete the orphaned queues row if no other actor_config"
+            help="Also delete the orphaned queues row if no actor assignment or hot job"
             " references the same queue.",
         ),
     ] = False,
@@ -1623,7 +1627,8 @@ def actor_config_deregister(
     By default refuses if non-terminal jobs or enabled cron schedules
     reference the actor. Use --force to cancel pending/scheduled jobs and
     disable schedules. Running jobs always block (force or not). Use
-    --purge-queue to also delete the queues row if no other actor uses it.
+    --purge-queue to also delete the queues row if no actor assignment or hot
+    job still references it.
 
     Exit codes: 0 success, 2 refusal (active jobs/schedules or invalid
     schema), 3 not found.
@@ -1700,25 +1705,30 @@ def actor_config_move_queue(
 ) -> None:
     """Move an actor to a different queue in one operator action.
 
-    Carries the old queue's mode, max_concurrent, and pause to the target when
-    the target has no row of its own, moves the actor's pending/scheduled
-    backlog onto the target (bounded batches, then one final transaction for
-    the flip), and rewrites the stored queue assignment, so old-queue strays
-    drain through the target's consumers. Running jobs finish on the
-    workers that claimed them; any that re-pend instead (failure retry,
-    crash reclaim, operator retry) keep their old queue label as an audit
-    trail but are ROUTED at dispatch by the actor's current assignment ,
-    the tail drains through the target queue's consumers, never stranded
-    on the retired source queue. Cron fires follow the moved assignment
-    from the flip on.
+    Carries the old queue's mode, max_concurrent, max_concurrent_per_key, and
+    pause state to the target when the target has no row of its own, moves
+    the actor's non-override pending/scheduled backlog onto the target
+    (bounded batches, then one final transaction for the flip), and rewrites
+    the stored queue assignment, so old-queue strays drain through the
+    target's consumers. Running jobs finish on the workers that claimed them;
+    any non-override row that re-pends instead (failure retry, crash reclaim,
+    operator retry) keeps its old queue label as an audit trail but is ROUTED
+    at dispatch by the actor's current assignment, so the tail drains through
+    the target queue's consumers and is never stranded on the retired source
+    queue. Durable override rows are not moved: they stay pinned to the source
+    queue and are reported as `override_jobs_on_old_queue` for
+    `taskq queues retarget-overrides` or `--clear` to handle. Cron fires follow
+    the moved assignment from the flip on.
+
+    A retiring target queue refuses the move with `QueueRetiringError`.
 
     Workers boot on either side of the matching code deploy, in any order:
     a stale `@actor(queue=...)` literal logs `actor-config-queue-override`
     and adopts the stored assignment instead of refusing boot.
 
     Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, or the assignment changed concurrently),
-    3 no stored row.
+    already on that queue, the target is retiring, or the assignment changed
+    concurrently), 3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
@@ -1790,11 +1800,13 @@ def queue_migrate(
 ) -> None:
     """Move an actor onto a different queue, and report the residual.
 
-    Carries the source's mode, cap, and pause to an unconfigured target
-    before rewriting the actor's pending/scheduled backlog in bounded
-    committed batches, then flips the stored assignment in one final
-    transaction. An abort leaves the carried row and committed batches in
-    place; re-running the command continues from that durable progress.
+    Carries the source's mode, both concurrency caps, and pause to an
+    unconfigured target before rewriting the actor's non-override
+    pending/scheduled backlog in bounded committed batches, then flips the
+    stored assignment in one final transaction. Durable override rows stay
+    pinned and are reported separately. A retiring target refuses the move.
+    An abort leaves the carried row and committed batches in place;
+    re-running the command continues from that durable progress.
 
     The target is named by `--to` rather than positionally: the two
     arguments of a move are an actor and a queue, both plain strings, and
@@ -1808,8 +1820,9 @@ def queue_migrate(
     what tells the operator when the retired queue can stop being consumed.
 
     Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, the assignment changed concurrently, or a drain
-    batch timed out and the move is re-runnable), 3 no stored row.
+    already on that queue, the target is retiring, the assignment changed
+    concurrently, or a drain batch timed out and the move is re-runnable),
+    3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
@@ -4209,8 +4222,13 @@ def _report_override_retarget(result: OverrideRetargetResult) -> None:
         f"remaining={result.remaining} batches={result.batches}"
     )
     if result.remaining > 0:
+        remaining = (
+            f"at least {result.remaining}"
+            if result.remaining >= QUEUE_RETIREMENT_BLOCKER_CAP
+            else str(result.remaining)
+        )
         typer.echo(
-            f"NOTE: {result.remaining} row(s) still carry queue_override={result.from_queue!r}; "
+            f"NOTE: {remaining} row(s) still carry queue_override={result.from_queue!r}; "
             "re-run the same command to continue from where it stopped.",
             err=True,
         )

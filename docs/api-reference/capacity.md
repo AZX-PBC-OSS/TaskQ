@@ -14,6 +14,23 @@ guide](../guides/rate-limiting.md) covers reservations, queue caps, and
 per-partition budgets. The [Actors guide](../guides/actors.md#who-owns-capacity)
 explains capacity ownership.
 
+**Queue retirement lifecycle.** `set_queue_retiring`, `unretire_queue`, and
+`retire_queue` write `queues.retiring_at`, exposed as `QueueRow.retiring_at`
+(`None` while the queue accepts placements); the `jobs` placement fence refuses
+new placements into a retiring queue with `QueueRetiringError`, while existing
+rows keep draining. `retire_queue` raises `QueueRetirementBlockedError` while
+any `actor_config.queue` row still assigns the queue. `queue_retirement_status`
+and `queue_retirement_statuses` are the bounded per-category blocker reads shared
+by the CLI, Admin UI, and Doctor: blockers are actor assignments, hot override
+rows in any status, non-override producer pending or scheduled rows, and
+assignment-routed pending or scheduled rows. `retarget_queue_overrides` rewrites
+or clears `jobs.queue_override` in bounded committed batches, preserving the
+`jobs.queue` placement label and waking the target queue (or broadcasting on
+clear). `InMemoryBackend` mirrors `set_queue_retiring`, `queue_retirement_status`,
+`queue_retirement_statuses`, and `retarget_queue_overrides` for tests. See the
+[Queues CLI section](../guides/cli.md#retire-a-queue-and-retarget-overrides) and
+[Upgrading: 01.00.61](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
+
 ::: taskq.actor_config
     options:
       members:

@@ -279,11 +279,24 @@ taskq queues unretire email
 `queues retire` closes a queue to new placements and refuses while any actor is
 still assigned to it. `queues retirement-status` prints the bounded blocker
 breakdown and exits `1` while any blocker remains, `0` when it is safe to stop
-the queue's consumers; `--json` prints the same document. `queues
+the queue's consumers; `--json` prints the same document, including per-category
+counts, `blocking`, `capped`, and `safe_to_stop_consumers`. Blockers are actor
+assignments, hot override rows in any status (pending or scheduled, running,
+and terminal retryable), non-override producer pending or scheduled rows, and
+assignment-routed pending or scheduled rows. Each category is counted under a
+bounded cap (`1000` by default) and reports `capped` when it saturates. `queues
 retarget-overrides` rewrites only `queue_override` in bounded committed
 batches, preserving the placement label, and wakes the target queue (or
-broadcasts a wake on `--clear`). A mid-run batch timeout leaves committed
-progress and is safe to re-run. `queues unretire` clears the retiring state.
+broadcasts a wake on `--clear`). A retiring `--to` target is refused, and a
+`--clear` whose ordinary routing target is retiring is refused the same way.
+`--batch-size` sets rows per committed batch. A mid-run batch timeout leaves
+committed progress and is safe to re-run. `queues unretire` clears the retiring
+state. Retirement waits for an already-accepted transactional placement to
+commit or roll back before it can complete, so a later zero-blocker read cannot
+miss that row. `queues retire` and `unretire` exit `2` on
+a refusal or invalid name. `queues retarget-overrides` exits `1` when the caller
+does not supply exactly one of `--to` and `--clear`, and `2` for other argument
+errors, a refusal, or an aborted batch.
 
 ## Actor configuration
 
@@ -335,19 +348,21 @@ taskq actor-config deregister my_actor --force --purge-queue
 `deregister` runs safety checks before deleting the row. `--force` cancels
 pending and scheduled jobs and disables cron schedules while still refusing
 active workflow-owned rows and running jobs. `--purge-queue` also removes the
-queue definition when no actor or hot job (pinned or effectively routed there)
-still references it.
+queue definition only when no actor assignment remains, no hot row has a
+`queue_override` pointing at it (any status), and no pending, scheduled, or
+running non-override row is effectively routed to it.
 
 ```sh
 taskq actor-config move-queue my_actor new_queue
 ```
 
-`move-queue` copies the old queue's mode, cap, and pause state to the target
-when the target has no row, moves non-override pending and scheduled rows in
-bounded batches, and then flips the assignment. Durable override rows stay
-pinned to the source queue and are reported as `override_jobs_on_old_queue`;
-retarget or clear them before retiring that queue. Re-running after an abort
-continues where it stopped.
+`move-queue` copies the old queue's mode, `max_concurrent`,
+`max_concurrent_per_key`, and pause state to the target when the target has no
+row, moves non-override pending and scheduled rows in bounded batches, and then
+flips the assignment. Durable override rows stay pinned to the source queue and
+are reported as `override_jobs_on_old_queue`; retarget or clear them before
+retiring that queue. A retiring target queue refuses the move. Re-running after
+an abort continues where it stopped.
 
 `taskq queue migrate` is the older single-actor move verb.
 
@@ -434,9 +449,12 @@ taskq doctor --actors myapp.actors:registry --platform-grace-seconds 120
 ```
 
 `doctor` reports conditions that fail silently: leader and worker liveness,
-unserved or stranded queues, actor capacity, stored-vs-code drift, hot-table
-health, migration state, storage mode, and shutdown-budget shortfalls. It always
-exits `0`; findings are text, not exit codes.
+unserved or stranded queues, retiring queues and their remaining blockers, actor
+capacity, stored-vs-code drift, hot-table health, migration state, storage mode,
+and shutdown-budget shortfalls. Each retiring queue finding reports the blocker
+breakdown, capped state, and the CLI remedies (`taskq queues retirement-status`,
+`taskq queues retarget-overrides`, and `taskq actor-config move-queue`). Doctor
+always exits `0`; findings are text, not exit codes.
 
 `--platform-grace-seconds` compares your orchestrator's stop grace against the
 worker's modelled shutdown and reports a shortfall.

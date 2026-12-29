@@ -1818,7 +1818,7 @@ __WF_FENCE_J__
 -- projection instead of re-resolving the actor's assignment (a worker
 -- holds caps only for its own subscribed queues). A durable override wins
 -- first; otherwise a re-pended row follows the actor's CURRENT assignment
--- while its own label stays the immutable historical placement label. The
+-- while its own label stays the recorded placement label. The
 -- correlated probe is a primary-key lookup, and COALESCE/CASE evaluate
 -- lazily, so override rows and producer-placed rows pay none and unpinned
 -- re-pended rows pay at most one per claimed row. The InitPlan UPDATE

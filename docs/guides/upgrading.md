@@ -46,13 +46,20 @@ point where you can still fix it.
    stored actor defaults](#rolling-out-stored-actor-defaults) if producers will
    read them.
 
-7. **Apply the `post` phase once, by hand, after the last worker is up:**
+7. **Deploy producers that need a new capability callout.** When a release's
+   migration notes name a producer rollout step, deploy those producers before
+   `post`. For `01.00.61`, deploy producers that write durable queue overrides
+   only after every worker runs the new release; see [the 01.00.61 migration
+   notes](upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
+
+8. **Apply the `post` phase once, by hand, after the last worker and any named
+   producers are up:**
 
    ```shell
    taskq migrate up --phase post
    ```
 
-8. **Verify.** Run `taskq migrate status` again and expect zero pending, zero
+9. **Verify.** Run `taskq migrate status` again and expect zero pending, zero
    drift. Then run one smoke flow end to end: `taskq flows list` shows the run,
    and the admin run page renders its graph.
 

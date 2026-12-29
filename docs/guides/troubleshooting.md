@@ -11,18 +11,20 @@ your `TASKQ_SCHEMA_NAME` (default `taskq`).
 **What to check.**
 
 ```sql
-SELECT queue, actor, count(*) AS cnt
+SELECT queue, queue_override, actor, count(*) AS cnt
 FROM {schema}.jobs WHERE status = 'pending'
-GROUP BY queue, actor ORDER BY cnt DESC;
+GROUP BY queue, queue_override, actor ORDER BY cnt DESC;
 ```
 
-Then check each possible blocker:
+`queue` is the placement label; `queue_override` is the durable routing target.
+Live routing uses `queue_override` first, then the actor's stored assignment for
+an unpinned re-pended row, then `queue`. Check each possible blocker:
 
 ```sql
 SELECT actor, queue, max_concurrent, max_pending
 FROM {schema}.actor_config ORDER BY actor;
 
-SELECT name, mode, max_concurrent, paused_at
+SELECT name, mode, max_concurrent, paused_at, retiring_at
 FROM {schema}.queues ORDER BY name;
 
 SELECT bucket_name,
@@ -51,7 +53,9 @@ Causes:
 | no worker | no live row in `workers` |
 | wrong queue | `TASKQ_QUEUES` does not include the actor's queue; bootstrap logs `actors-on-unconsumed-queues` or `worker-consumes-no-queues` |
 | actor missing from registry | `dispatch-actor-not-found`; the claim is released back to scheduled with `metadata.released_reason` |
-| queue paused | `queues.paused_at` is set |
+| queue paused | `queues.paused_at` is set for the effective routing queue |
+| queue retiring | `queues.retiring_at` is set; new placements fail with `QueueRetiringError` while existing rows drain |
+| override target unserved | `jobs.queue_override` names a queue no live worker consumes |
 | queue cap reached | `queues.max_concurrent` fully held |
 | reservation exhausted | every slot for the actor's bucket is held |
 | no actor config | the actor has no `actor_config` row |
@@ -67,6 +71,9 @@ Causes:
   It applies on the next dispatch cycle.
 - Resume a paused queue with `taskq queues resume <queue>`. See
   [Pausing a queue](ops.md#pausing-a-queue).
+- For an unserved override target, add the queue to `TASKQ_QUEUES` or retarget
+  or clear the pin with `taskq queues retarget-overrides --from OLD --to NEW`
+  (or `--clear`). See [Durable queue overrides](jobs-clients.md#durable-queue-overrides).
 - Raise a queue cap with `taskq queues set-max-concurrent`.
 - Reservation holds are real running jobs. Wait, or raise the declared slots
   and call `sync_slots`. See [Rate limiting](rate-limiting.md).
@@ -719,7 +726,8 @@ created after `TaskQ.open()` over forking a live worker.
 
 `taskq doctor` can report `STARVED`, `STRANDED WORK`, `OVERPROVISIONED`,
 `SLOW DRAIN`, or `CRON LAG`. These come from the insights layer over a
-24-hour window.
+24-hour window. Doctor also reports retiring queues with their blocker
+breakdowns and the CLI remedies; those findings are read-only.
 
 | Finding | Meaning | Fix |
 |---|---|---|

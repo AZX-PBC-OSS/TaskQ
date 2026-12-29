@@ -210,6 +210,10 @@ _TRUNCATE_TABLES: tuple[str, ...] = (
     "workers",
     "actor_config",
     "queues",
+    # The placement-fence marker table is FK-less (a probe must not need a
+    # queues row), so truncating queues does not reach it without this entry;
+    # a leftover marker would fence a recreated queue in the next test.
+    "queue_retirement_fences",
     # The admin audit trail is test data like any other: a suite that
     # asserts "exactly one row" after one mutation must not see the
     # previous test's rows. Truncating it is also the per-test story an

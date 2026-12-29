@@ -127,29 +127,48 @@ link. That satisfies the WCAG pause requirement without JavaScript.
 
 `GET /admin/queues` lists every queue with active jobs and every queue with a
 stored row. For each it shows pending, scheduled, running, and failed counts,
-live workers, stranded count, pause state, and the stored cap with held and
-draining slots. The roll-up is capped at 200 queues.
+live workers, stranded count, pause state, retirement state, and the stored cap
+with held and draining slots. The roll-up is capped at 200 queues. Pending and
+scheduled counts are attributed to their effective routing queue: a durable
+`queue_override` first, then an unpinned re-pended row's actor assignment, then
+the placement label. Running and failed counts keep the recorded placement
+label.
+
+The **Retirement** column shows `Not retiring` for an open queue, or a retiring
+badge with its age beside either `N blockers` (plus `(capped)` when a category
+saturated the bounded read) or `Safe to stop consumers` when the blocker total
+is zero.
 
 `GET /admin/queues/{queue}` lists jobs by status (`pending` by default,
-paginated 100 rows) and carries the capacity editor and the active partition
-table. The capacity section is on the detail page because that page suppresses
-auto-refresh, so typing in the editor is not wiped.
+paginated 100 rows) and carries the capacity editor, the read-only retirement
+section, and the active partition table. The capacity section is on the detail
+page because that page suppresses auto-refresh, so typing in the editor is not
+wiped. The retirement section shows `retiring_at`, the blocker total, and each
+category: actor assignments, override pending or scheduled, override running,
+override terminal retryable, non-override producer pending or scheduled,
+assignment-routed pending or scheduled, assignment running, and active routed
+rows. When blockers remain it prints the CLI remedies (`taskq actor-config
+move-queue`, `taskq queues retarget-overrides`, and `taskq queues
+retirement-status`).
 
 The **Live Workers** column uses the same liveness window as the leader's
 sampler (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`). The **Stranded** column counts
-the two routing reasons only: no actor config, or no live worker on the routing
-queue.
+the two routing reasons only: no actor config, or no live worker on the
+effective routing queue, including a durable `queue_override` target.
 
 The orphan warning banner names at most 200 queues with pending or scheduled
 work that no live worker subscribes to, sorted by name (reading one extra row
-to detect overflow). Above 200, it lists the first 200 and appends an explicit
-notice that more orphaned queues exist, so a partial list never reads as
-complete.
+to detect overflow). Orphan detection uses the effective routing queue. Above
+200, it lists the first 200 and appends an explicit notice that more orphaned
+queues exist, so a partial list never reads as complete.
 
-All seven overview reads (queue roll-up, configured queues, stored queue state,
-cap-slot occupancy, orphaned queues, live workers, and stranded work) run on one
-connection checkout, each inside its own `READ ONLY` transaction with a
-transaction-local `statement_timeout = '2000ms'` under a 6 s aggregate deadline.
+All eight overview reads (queue roll-up, configured queues, stored queue state,
+cap-slot occupancy, retirement statuses, orphaned queues, live workers, and
+stranded work) run on one connection checkout, each inside its own `READ ONLY`
+transaction with a transaction-local `statement_timeout = '2000ms'` under a 6 s
+aggregate deadline. The retirement read is one grouped bounded call for the
+rendered queue set, so the query count does not grow with the number of retiring
+queues.
 A statement or aggregate overrun answers `503` with `Retry-After: 5` (the
 branded non-retrying timeout page on browser navigation, or the `role="alert"`
 stale-data notice on an htmx poll tick); ordinary SQL errors stay `500`.
@@ -167,6 +186,11 @@ A repeated pause keeps the original pause instant, so the reported pause age
 does not reset. A cap shrink or clear marks surplus slots as draining; those
 slots retire as their holders finish. Setting a cap to `0` is refused; a
 per-actor drain uses `taskq actor-config set --max-concurrent 0`.
+
+Retirement state is read-only in the Admin UI. Retiring or unretiring a queue
+and retargeting or clearing durable overrides stay on the CLI operator verbs
+(`taskq queues retire`, `unretire`, `retirement-status`, `retarget-overrides`).
+No Admin mutation route changes retirement state.
 
 ### Jobs
 
@@ -192,8 +216,9 @@ their own `READ ONLY` transaction with a transaction-local `statement_timeout =
 
 `GET /admin/jobs/{job_id}` shows the job, its lineage (parent, root, and direct
 children links with incomplete or truncated lineage named), its recorded
-decisions, its attempts, and its event log. Tracebacks are truncated at 2000
-characters. An archived job loads from `jobs_archive` and `job_attempts_archive`
+decisions, its attempts, and its event log. It shows the recorded `Queue`
+placement label and, when set, a separate `Queue override` field for the durable
+routing target. Tracebacks are truncated at 2000 characters. An archived job loads from `jobs_archive` and `job_attempts_archive`
 and shows an archived banner. Its lineage section names the archived state. Its
 event and decision logs are empty because the archive move cascades those rows,
 and the page says so rather than claiming none were recorded.

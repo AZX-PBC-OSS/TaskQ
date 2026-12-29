@@ -119,7 +119,8 @@ class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 para
 
     ``queue`` is an optional durable queue override for this item; an
     explicit value pins the job to that queue for its life while ``None``
-    keeps the actor's assignment.
+    leaves the item unpinned and uses the actor's declared queue for first
+    placement.
 
     ``metadata`` is merged with the library-injected ``batch_id`` key
     before the row is written; callers MUST not set ``metadata.batch_id``

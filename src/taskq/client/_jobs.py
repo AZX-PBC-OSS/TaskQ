@@ -806,7 +806,8 @@ class JobsClient:
           (the default) writes ``queue_override`` so the job stays pinned to
           that queue for its life; ``durable=False`` keeps the legacy
           first-placement-only behavior. Omitting ``queue`` ignores
-          ``durable`` and routes by the actor's assignment. Must be a
+          ``durable``, uses ``ref.queue`` for first placement with no override,
+          and follows the actor's stored assignment after a re-pend. Must be a
           ``bool``; any other value raises ``TypeError`` before backend I/O.
 
         **allow_unregistered:**

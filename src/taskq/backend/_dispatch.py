@@ -1044,8 +1044,11 @@ async def set_queue_retiring(
     Returns the stored queue row. UPSERT for the same reason every queue setter
     is one: nothing in TaskQ seeds the ``queues`` table. A repeated retirement
     preserves the original instant so the retirement age never resets under a
-    controller that re-asserts the state; unretiring clears it. Invalidates
-    every live queue-state cache in this process.
+    controller that re-asserts the state; unretiring clears it. The queue sync
+    trigger takes the lifecycle lock exclusively during the UPSERT, after the
+    queue row lock, matching raw SQL writers. An already-accepted transactional
+    placement therefore commits or rolls back before retirement can complete.
+    Invalidates every live queue-state cache in this process.
     """
     _validate_queue_name(name)
     require_schema(schema)

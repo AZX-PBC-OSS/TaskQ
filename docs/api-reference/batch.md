@@ -7,6 +7,16 @@ and snooze-interval bounds. `taskq.batch_policy` defines the failure policies
 that abort a batch after consecutive failures: `BatchFailurePolicy` and
 `AbortBatchAfter`.
 
+`EnqueueItem.queue` carries a durable queue override for one item or finalizer:
+an explicit value writes `queue` and `queue_override` and pins the job for its
+life across retries, reclaims, snoozes, operator retries, and dead-letter
+redrive, while `None` leaves the item unpinned and uses the actor's declared
+queue for first placement. There is no per-item opt-out for a set `queue`;
+scalar `enqueue(..., durable=False)` is the first-placement-only form. An item
+or finalizer targeting a retiring queue raises
+`QueueRetiringError`, and `SubJobEnqueuer` rejects any queued `EnqueueItem` with
+`ValueError` before backend I/O or buffer mutation.
+
 The [Batch enqueue guide](../guides/jobs/batches.md) covers `enqueue_batch()`,
 `enqueue_batch_streaming()`, `enqueue_batch_fast()`, failure policies,
 finalizers, `get_batch()`, `lookup_batch()`, `wait_for_batch()`, and

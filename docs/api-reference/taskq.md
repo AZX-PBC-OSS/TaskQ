@@ -37,6 +37,25 @@ recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
 `validate_cron_overlap` are exported on `taskq` and `taskq.cron`. See the
 [Cron scheduling guide](../guides/cron.md#cron-overlap-suppression).
 
+## Durable queue overrides and queue retirement
+
+`taskq` re-exports the public queue-retirement errors `QueueRetiringError` (a
+placement, retarget, or actor move targets a queue with `queues.retiring_at`
+set) and `QueueRetirementBlockedError` (`retire_queue` refused because actors
+are still assigned to the queue). `JobRow.queue_override` is the durable routing
+target, `EnqueueItem.queue` is the per-item durable override, and
+`enqueue(..., queue=..., durable=False)` keeps first-placement-only routing.
+`JobHandle.queue` and `JobContext.queue` remain the recorded placement label,
+not the effective route. The HTTP enqueue surface maps `QueueRetiringError` to
+`409 queue_retiring`.
+
+Operator writes, the bounded retirement-status reads, and override retargeting
+live in `taskq.worker.queue_ops` with value types in `taskq.queue_retirement`.
+See the [Clients guide](../guides/jobs-clients.md#durable-queue-overrides), the
+[Capacity and queue controls reference](capacity.md), the
+[Exceptions reference](exceptions.md), and the [Migration notes for
+01.00.61](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
+
 ## Error contracts at a glance
 
 The client answers "is this target there?" in several different ways. Mixing

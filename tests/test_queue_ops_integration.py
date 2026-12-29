@@ -809,6 +809,223 @@ async def test_retire_queue_refuses_actor_assignments_preserves_instant_and_unre
     assert cleared.retiring_at is None
 
 
+async def test_retire_queue_and_raw_writer_use_the_same_lock_order(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A raw queue transaction and the operator verb must not lock inversely."""
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "Q", "strict_fifo", schema=schema)
+    retirement: asyncio.Task[object] | None = None
+    async with module_pg_pool.acquire() as raw_conn, module_pg_pool.acquire() as operator_conn:
+        try:
+            async with raw_conn.transaction():
+                await raw_conn.execute(
+                    f'UPDATE "{schema}".queues SET paused_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema from module fixture; queue is $1-bound.
+                    "Q",
+                )
+                retirement = asyncio.create_task(retire_queue(operator_conn, "Q", schema=schema))
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment=f'INSERT INTO "{schema}".queues (name, retiring_at)',
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+                await raw_conn.execute(
+                    f'UPDATE "{schema}".queues SET retiring_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema from module fixture; queue is $1-bound.
+                    "Q",
+                )
+            await retirement
+        finally:
+            if retirement is not None and not retirement.done():
+                retirement.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await retirement
+
+    row = await get_queue(clean_pg_conn, "Q", schema=schema)
+    assert row is not None and row.retiring_at is not None
+
+
+async def test_retirement_waits_for_an_inflight_placement_before_marking_the_queue(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A placement must not commit behind a completed retirement and zero proof.
+
+    Transactional enqueue makes the interleaving ordinary: its trigger has
+    accepted the placement, but the row is still invisible while the caller's
+    transaction is open. Retirement must serialize with that trigger rather
+    than announcing the queue closed and reporting zero blockers before the
+    placement commits.
+    """
+    schema = module_pg_schema.schema_name
+    retirement: asyncio.Task[object] | None = None
+    async with module_pg_pool.acquire() as producer, module_pg_pool.acquire() as retiring_conn:
+        try:
+            async with producer.transaction():
+                await _enqueue_one(
+                    producer,
+                    schema,
+                    actor="home_actor",
+                    queue="Q",
+                    queue_override="Q",
+                )
+                retirement = asyncio.create_task(
+                    set_queue_retiring(retiring_conn, "Q", True, schema=schema)
+                )
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment=f'INSERT INTO "{schema}".queues (name, retiring_at)',
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+            await retirement
+        finally:
+            if retirement is not None and not retirement.done():
+                retirement.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await retirement
+
+    status = await queue_retirement_status(clean_pg_conn, "Q", schema=schema)
+    assert status.retiring_at is not None
+    assert status.override_pending_scheduled == 1
+    assert status.blocking == 1
+
+
+@pytest.mark.parametrize("isolation", ["repeatable_read", "serializable"])
+@pytest.mark.parametrize(
+    "queue_row_exists", [False, True], ids=["upsert-created-row", "preexisting-row"]
+)
+async def test_retirement_fences_a_placement_from_a_snapshot_isolated_transaction(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    queue_row_exists: bool,
+    isolation: str,
+) -> None:
+    """A caller transaction's old snapshot must not hide a committed retirement."""
+    schema = module_pg_schema.schema_name
+    if queue_row_exists:
+        await set_queue_mode(clean_pg_conn, "Q", "strict_fifo", schema=schema)
+    async with (
+        module_pg_pool.acquire() as producer,
+        module_pg_pool.acquire() as retiring_conn,
+        producer.transaction(isolation=isolation),
+    ):
+        # Establish the transaction snapshot before retirement commits. Cover
+        # both an existing queue row and the UPSERT-created-row case, which a
+        # locking read alone cannot repair.
+        assert await producer.fetchval("SELECT 1") == 1
+        await set_queue_retiring(retiring_conn, "Q", True, schema=schema)
+
+        with pytest.raises(QueueRetiringError):
+            await _enqueue_one(
+                producer,
+                schema,
+                actor="home_actor",
+                queue="Q",
+                queue_override="Q",
+            )
+
+
+async def test_raw_sql_queue_retirement_fences_an_old_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A raw SQL retirement writer goes through the same queue sync trigger."""
+    schema = module_pg_schema.schema_name
+    async with (
+        module_pg_pool.acquire() as producer,
+        module_pg_pool.acquire() as retiring_conn,
+        producer.transaction(isolation="repeatable_read"),
+    ):
+        assert await producer.fetchval("SELECT 1") == 1
+        await retiring_conn.execute(
+            f'INSERT INTO "{schema}".queues (name, retiring_at) '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+            "VALUES ($1, clock_timestamp()) "
+            "ON CONFLICT (name) DO UPDATE SET retiring_at = EXCLUDED.retiring_at",
+            "Q",
+        )
+
+        with pytest.raises(QueueRetiringError):
+            await _enqueue_one(
+                producer,
+                schema,
+                actor="home_actor",
+                queue="Q",
+                queue_override="Q",
+            )
+
+
+async def test_unretire_clears_the_snapshot_safe_fence_for_an_old_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Retire then unretire must leave a snapshot-isolated producer unblocked."""
+    schema = module_pg_schema.schema_name
+    async with (
+        module_pg_pool.acquire() as producer,
+        module_pg_pool.acquire() as retiring_conn,
+        producer.transaction(isolation="repeatable_read"),
+    ):
+        assert await producer.fetchval("SELECT 1") == 1
+        await set_queue_retiring(retiring_conn, "Q", True, schema=schema)
+        await set_queue_retiring(retiring_conn, "Q", False, schema=schema)
+
+        await _enqueue_one(
+            producer,
+            schema,
+            actor="home_actor",
+            queue="Q",
+            queue_override="Q",
+        )
+
+    status = await queue_retirement_status(clean_pg_conn, "Q", schema=schema)
+    assert status.retiring_at is None
+    assert status.override_pending_scheduled == 1
+
+
+@pytest.mark.parametrize("isolation", ["repeatable_read", "serializable"])
+async def test_unretire_allows_a_snapshot_that_observed_the_retirement(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    isolation: str,
+) -> None:
+    """A stale retirement observation must not override a committed reopen."""
+    schema = module_pg_schema.schema_name
+    await set_queue_retiring(clean_pg_conn, "Q", True, schema=schema)
+    async with (
+        module_pg_pool.acquire() as producer,
+        module_pg_pool.acquire() as retiring_conn,
+        producer.transaction(isolation=isolation),
+    ):
+        assert (
+            await producer.fetchval(
+                f'SELECT retiring_at FROM "{schema}".queues WHERE name = $1',  # noqa: S608  # Why: schema from module fixture; queue is $1-bound.
+                "Q",
+            )
+            is not None
+        )
+        await set_queue_retiring(retiring_conn, "Q", False, schema=schema)
+
+        await _enqueue_one(
+            producer,
+            schema,
+            actor="home_actor",
+            queue="Q",
+            queue_override="Q",
+        )
+
+    status = await queue_retirement_status(clean_pg_conn, "Q", schema=schema)
+    assert status.retiring_at is None
+    assert status.override_pending_scheduled == 1
+
+
 async def test_retirement_status_reports_every_blocker_class_pg(
     clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
 ) -> None:
@@ -1070,8 +1287,7 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
     cursor: JobId | None = None
     for _ in range(20):
         plan_rows = await conn.fetch(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
-            + _RETARGET_BATCH_SQL.format(schema=schema),
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _RETARGET_BATCH_SQL.format(schema=schema),
             "old",
             "new",
             1000,
@@ -1095,8 +1311,7 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
         )
         assert matching is not None
         matching_buffers.append(
-            int(matching.get("Shared Hit Blocks", 0))
-            + int(matching.get("Shared Read Blocks", 0))
+            int(matching.get("Shared Hit Blocks", 0)) + int(matching.get("Shared Read Blocks", 0))
         )
         cursor = await conn.fetchval(
             f'SELECT id FROM "{schema}".jobs WHERE queue_override = $1 '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.

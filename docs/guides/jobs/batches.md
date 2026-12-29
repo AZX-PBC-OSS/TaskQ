@@ -104,6 +104,7 @@ EnqueueItem(
     payload=MyPayload(...),  # validated against actor.payload_type
     scheduled_at=None,
     priority=None,
+    queue=None,  # durable queue override for this item
     fairness_key=None,
     idempotency_key=None,  # at most 1024 UTF-8 bytes by default
     idempotency_scope=None,
@@ -120,6 +121,7 @@ EnqueueItem(
 | `payload` | `BaseModel` | required | Validated against `actor_ref.payload_type` before any INSERT |
 | `scheduled_at` | `datetime \| None` | `None` | Deferred execution time |
 | `priority` | `int \| None` | `None` | Dispatch priority inside the queue. An explicit value wins over the actor's effective default. See [Actor defaults](../jobs-clients.md#actor-defaults-priority-and-tags). |
+| `queue` | `QueueName \| None` | `None` | Durable queue override for this item. An explicit value writes `queue` and `queue_override`, pinning the job to that queue for its life across retries, reclaims, snoozes, operator retries, and DLQ redrive; `None` leaves the item unpinned and uses the actor's declared queue for first placement. There is no per-item opt-out equivalent to scalar `durable=False`. See [Durable queue overrides](../jobs-clients.md#durable-queue-overrides). |
 | `fairness_key` | `str \| None` | `None` | Fairness grouping key; only affects a `round_robin` queue |
 | `idempotency_key` | `IdempotencyKey \| str \| None` | `None` | Per-item idempotency token |
 | `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope. A non-empty scope requires `idempotency_key`. |
@@ -127,6 +129,15 @@ EnqueueItem(
 | `metadata` | `dict[str, object]` | `{}` | Per-job metadata. Do not set `batch_id`; the library overwrites it. |
 | `tags` | `list[str] \| None` | `None` | Per-job tags, unioned after the actor's default tags. See [Tags](../jobs-clients.md#tags). |
 | `start_to_close` | `timedelta \| None` | `None` | Per-item per-attempt timeout, with the same meaning as `enqueue()`'s |
+
+`EnqueueItem.queue` is a durable override on every batch mode and on the
+finalizer. It passes the same queue-name and strict-queue validation as a scalar
+enqueue. An item or finalizer whose target queue is retiring raises
+`QueueRetiringError`: an atomic or single-statement batch writes nothing, while a
+plain streaming call fails at the offending chunk, so earlier chunks may already
+be committed (see [Plain streams commit chunk by chunk](#enqueue_batch_streaming)).
+`SubJobEnqueuer.enqueue_batch()` rejects any item or finalizer carrying `queue`
+with `ValueError` before any backend write or buffer mutation.
 
 ### `unique_for` does not apply to bulk batch enqueue
 

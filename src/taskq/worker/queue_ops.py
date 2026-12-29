@@ -23,8 +23,9 @@ The `queues` table drives five features that are otherwise unreachable:
   heard the queue-control notification.
 * ``retiring_at`` fences new job placements into the queue while existing
   rows drain (``NULL`` = accepting placements, non-``NULL`` = retiring since
-  that instant). The database placement fence trigger reads the column itself,
-  so retirement holds for raw SQL and rolling-deploy writers too.
+  that instant). The placement fence reads the column under READ COMMITTED
+  and its transactionally synchronized marker under snapshot isolation, so
+  retirement holds for raw SQL and rolling-deploy writers too.
 
 Pause scope, stated honestly: it gates the **fleet dispatch path**. Work
 claimed through :meth:`Backend.dispatch_batch` -- an ordinary worker's
@@ -98,11 +99,9 @@ from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
 from taskq.obs import get_logger
 from taskq.queue_retirement import (
     QUEUE_RETIREMENT_BLOCKER_CAP,
-    QUEUE_RETIREMENT_LOCK_SQL,
     OverrideRetargetResult,
     QueueRetirementStatus,
     normalize_status_queue_filter,
-    queue_retirement_lock_key,
     queue_retiring_error_from,
     validate_retarget_arguments,
 )
@@ -550,24 +549,28 @@ async def queue_retirement_status(
 async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> QueueRow:
     """Mark a queue retiring after proving no actor is still assigned there.
 
-    The actor-assignment preflight and the retiring write share one short
-    transaction and one queue-lifecycle advisory lock with
-    ``move_actor_queue``, so a concurrent move onto the queue cannot slip an
-    assignment past the check. A repeated retirement preserves the original
-    ``retiring_at`` instant; ``unretire_queue`` clears it.
+    An early actor-assignment read refuses before any write. The retiring
+    write then takes the queue-lifecycle advisory lock through its queue sync
+    trigger, and a second assignment proof shares that transaction and lock
+    with ``move_actor_queue``, so a concurrent move onto the queue cannot slip
+    an assignment past the check. Taking the queue row lock before the
+    advisory lock also matches raw SQL retirement writers. A repeated
+    retirement preserves the original ``retiring_at`` instant;
+    ``unretire_queue`` clears it.
     """
     _check_schema(schema)
     _check_queue_name(name)
+    assigned_sql = f'SELECT count(*)::int FROM "{schema}".actor_config WHERE queue = $1'  # noqa: S608  # Why: schema validated above; queue is $1-bound.
+    assigned = await conn.fetchval(assigned_sql, name)
+    assigned_count = int(assigned or 0)
+    if assigned_count > 0:
+        raise QueueRetirementBlockedError(name, assigned_count)
     async with conn.transaction():
-        await conn.execute(QUEUE_RETIREMENT_LOCK_SQL, queue_retirement_lock_key(schema, name))
-        assigned = await conn.fetchval(
-            f'SELECT count(*)::int FROM "{schema}".actor_config WHERE queue = $1',  # noqa: S608  # Why: schema validated above; queue is $1-bound.
-            name,
-        )
+        row = await _set_queue_retiring_sql(conn, name, True, schema=schema)
+        assigned = await conn.fetchval(assigned_sql, name)
         assigned_count = int(assigned or 0)
         if assigned_count > 0:
             raise QueueRetirementBlockedError(name, assigned_count)
-        row = await _set_queue_retiring_sql(conn, name, True, schema=schema)
     return _row_view(row)
 
 
