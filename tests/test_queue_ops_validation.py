@@ -1051,3 +1051,32 @@ async def test_in_memory_retarget_clear_fences_the_ordinary_routing_target(
     row = await backend.get(args.id)
     assert row is not None
     assert row.queue_override == "old"
+
+
+async def test_in_memory_retarget_abort_reports_committed_batches() -> None:
+    backend = _memory()
+    backend.register_actor_config(actor="home_actor", queue="home")
+    first = _mem_args(actor="home_actor", queue="open", queue_override="old")
+    second = _mem_args(actor="home_actor", queue="retiring", queue_override="old")
+    await backend.enqueue(first)
+    await backend.enqueue(second)
+    await backend.set_queue_retiring("retiring", True)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(QueueRetiringError),
+    ):
+        await backend.retarget_queue_overrides("old", clear=True, batch_size=1)
+
+    aborts = [event for event in logs if event["event"] == "queue-overrides-retarget-aborted"]
+    assert len(aborts) == 1
+    assert aborts[0]["taken"] == 1
+    assert aborts[0]["retargeted"] == 1
+    assert aborts[0]["batches"] == 1
+    assert aborts[0]["error_class"] == "QueueRetiringError"
+    first_row = await backend.get(first.id)
+    assert first_row is not None
+    assert first_row.queue_override is None, "the first committed batch remains durable"
+    second_row = await backend.get(second.id)
+    assert second_row is not None
+    assert second_row.queue_override == "old", "the refused batch did not mutate its row"

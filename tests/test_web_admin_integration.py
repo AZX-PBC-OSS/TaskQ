@@ -9,7 +9,7 @@ import socket
 import subprocess
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -43,6 +43,7 @@ from taskq.web.admin import (
     create_router,
     setup_admin_state,
 )
+from tests.web_admin import queue_overview_row
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
 
@@ -302,27 +303,6 @@ async def _post(app: FastAPI, path: str) -> httpx.Response:
         return await client.post(path)
 
 
-def _queue_overview_row(html: str, queue: str) -> dict[str, str]:
-    """Visible cell text of one queue row, keyed by header label."""
-    headers = [
-        re.sub(r"<[^>]+>", "", h).strip()
-        for h in re.findall(r"<th[^>]*>(.*?)</th>", html, re.DOTALL)
-    ]
-    row = next(
-        (
-            block
-            for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
-            if f"/queues/{queue}" in block
-        ),
-        None,
-    )
-    assert row is not None, f"row for {queue!r} not found"
-    cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
-    return {
-        header: re.sub(r"<[^>]+>", "", cells[index]).strip() for index, header in enumerate(headers)
-    }
-
-
 class _RecordingConnection:
     def __init__(
         self, inner: asyncpg.Connection, calls: list[tuple[str, str, tuple[object, ...]]]
@@ -360,7 +340,7 @@ class _RecordingPool:
         self,
         *,
         timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's timeout parameter.
-    ) -> AsyncIterator[_RecordingConnection]:
+    ) -> AsyncGenerator[_RecordingConnection]:
         async with self._inner.acquire(timeout=timeout) as conn:
             yield _RecordingConnection(conn, self.calls)
 
@@ -506,10 +486,10 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
 
     assert overview.status_code == 200, overview.text
     html = overview.text
-    override_row = _queue_overview_row(html, "override_q")
-    home_row = _queue_overview_row(html, "home_q")
-    retiring_row = _queue_overview_row(html, "retiring_q")
-    failed_row = _queue_overview_row(html, "failed_placement")
+    override_row = queue_overview_row(html, "override_q")
+    home_row = queue_overview_row(html, "home_q")
+    retiring_row = queue_overview_row(html, "retiring_q")
+    failed_row = queue_overview_row(html, "failed_placement")
     assert (override_row["Pending"], override_row["Scheduled"]) == ("1", "1")
     assert override_row["Stranded"] == "2"
     assert home_row["Pending"] == "1"

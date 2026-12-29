@@ -44,6 +44,7 @@ __all__ = [
     "_stub_job_row",
     "bounded",
     "is_bounded_read_setup",
+    "queue_overview_row",
     "revision_memo",
     "script_progress_state",
 ]
@@ -106,6 +107,27 @@ class ServedPage(HTMLParser):
         """One island's text, or a failure naming the island the page owes."""
         assert island_id in self.islands, f"the page must render the #{island_id} JSON island"
         return self.islands[island_id]
+
+
+def queue_overview_row(html: str, queue: str) -> dict[str, str]:
+    """Visible cell text of one queue-overview row, keyed by header label."""
+    headers = [
+        re.sub(r"<[^>]+>", "", header).strip()
+        for header in re.findall(r"<th[^>]*>(.*?)</th>", html, re.DOTALL)
+    ]
+    row = next(
+        (
+            block
+            for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+            if f"/queues/{queue}" in block
+        ),
+        None,
+    )
+    assert row is not None, f"row for queue {queue!r} not found"
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
+    return {
+        header: re.sub(r"<[^>]+>", "", cells[index]).strip() for index, header in enumerate(headers)
+    }
 
 
 def is_bounded_read_setup(query: str) -> bool:

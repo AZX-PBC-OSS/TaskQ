@@ -1129,6 +1129,24 @@ class TestClientBatchItemQueueOverrides:
             assert row is not None
             assert (row.queue, row.queue_override) == (expected_queue, expected_override)
 
+    async def test_managed_batch_rows_keep_the_first_items_placement_queue(
+        self, jobs_app: JobsApp
+    ) -> None:
+        backend = jobs_app.backend
+        client = JobsClient(backend)
+
+        managed = await client.enqueue_batch(
+            [_override_item(1, "gpu")], failure_policy=AbortBatchAfter(1)
+        )
+        streamed = await client.enqueue_batch_streaming(
+            [_override_item(2, "gpu")], failure_policy=AbortBatchAfter(1), chunk_size=1
+        )
+
+        for batch_id in (managed.batch_id, streamed.batch_id):
+            row = await backend.get_batch(batch_id)
+            assert row is not None
+            assert row.queue == "gpu"
+
     async def test_retiring_item_queue_override_refused_on_every_batch_mode(
         self, jobs_app: JobsApp
     ) -> None:

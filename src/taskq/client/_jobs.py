@@ -1163,7 +1163,7 @@ class JobsClient:
             allow_queue_override=True,
         )
 
-        queue = items[0].actor_ref.queue
+        queue = items[0].queue if items[0].queue is not None else items[0].actor_ref.queue
         has_batch_extras = failure_policy is not None or finalizer is not None
 
         # Build finalizer EnqueueArgs (without batch_id stamping, deadlock prevention).
@@ -1509,8 +1509,8 @@ class JobsClient:
                     item_meta.append((ref, args.id))
                     yield args
 
-        # Determine queue from the first item.
-        queue = first_item.actor_ref.queue
+        # Determine the batch row's placement label from the first item.
+        queue = first_item.queue if first_item.queue is not None else first_item.actor_ref.queue
 
         # Build BatchRow when failure_policy or finalizer is set (the class law:
         # finalizer-only batches also need a row for list_batches
