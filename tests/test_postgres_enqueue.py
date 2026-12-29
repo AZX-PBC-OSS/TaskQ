@@ -13,6 +13,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.constants import wake_channel
+from taskq.exceptions import QueueRetiringError
 from taskq.testing.assertions import assert_job_status
 from taskq.testing.fixtures import JobsApp
 from taskq.testing.jobs import make_enqueue_args
@@ -278,3 +279,170 @@ class TestEnqueueNoKey:
         row2 = await backend.enqueue(args2)
 
         assert row1.id != row2.id
+
+
+# ── queue_override persistence and placement fence ─────────────────────
+
+
+async def test_enqueue_persists_queue_override_on_every_path(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    pinned = f"pinned_{new_uuid().hex[:8]}"
+    label = f"label_{new_uuid().hex[:8]}"
+
+    single_args = make_enqueue_args(queue=label, queue_override=pinned)
+    single = await backend.enqueue(single_args)
+    assert single.queue == label and single.queue_override == pinned
+
+    batch_args = make_enqueue_args(queue=label, queue_override=pinned)
+    batch_rows = await backend.enqueue_batch([batch_args])
+    assert len(batch_rows) == 1
+    assert batch_rows[0].queue_override == pinned
+
+    fast_args = make_enqueue_args(queue=label, queue_override=pinned)
+    assert await backend.enqueue_batch_fast([fast_args]) == 1
+    fast_row = await backend.get(fast_args.id)
+    assert fast_row is not None and fast_row.queue_override == pinned
+
+    atomic_args = make_enqueue_args(queue=label, queue_override=pinned)
+    atomic_rows = await backend.enqueue_batch_atomic(
+        [atomic_args],
+        batch_id=new_uuid(),
+        batch_row=None,
+        finalizer_args=None,
+    )
+    assert len(atomic_rows) == 1
+    assert atomic_rows[0].queue_override == pinned
+
+
+async def test_every_enqueue_path_refuses_a_retiring_target_with_typed_error(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    retiring = f"retiring_{new_uuid().hex[:8]}"
+    label = f"label_{new_uuid().hex[:8]}"
+    await backend.set_queue_retiring(retiring, True)
+
+    single_args = make_enqueue_args(queue=label, queue_override=retiring)
+    with pytest.raises(QueueRetiringError) as exc_info:
+        await backend.enqueue(single_args)
+    assert exc_info.value.queue == retiring
+    assert await backend.get(single_args.id) is None
+
+    deps = clean_jobs_app.deps
+    async with deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: the integration fixture supplies a real worker pool.
+        with_conn_args = make_enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_with_conn(conn, with_conn_args)
+        assert await backend.get(with_conn_args.id) is None
+
+        batch_args = make_enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch([batch_args])
+        assert await backend.get(batch_args.id) is None
+
+        fast_args = make_enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch_fast([fast_args])
+        assert await backend.get(fast_args.id) is None
+
+    atomic_args = make_enqueue_args(queue=retiring)
+    with pytest.raises(QueueRetiringError):
+        await backend.enqueue_batch_atomic(
+            [atomic_args],
+            batch_id=new_uuid(),
+            batch_row=None,
+            finalizer_args=None,
+        )
+    assert await backend.get(atomic_args.id) is None
+
+    # The queue's retirement state is readable through the backend seam.
+    assert await backend.retiring_queues([retiring, label]) == {retiring}
+
+
+async def test_placement_fence_refuses_sql_insert_and_queue_updates(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    schema = clean_jobs_app.deps.settings.schema_name
+    retiring = f"retiring_sql_{new_uuid().hex[:8]}"
+    drain = f"drain_{new_uuid().hex[:8]}"
+
+    drained = await backend.enqueue(make_enqueue_args(queue=drain))
+    await backend.set_queue_retiring(retiring, True)
+
+    deps = clean_jobs_app.deps
+    async with deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: the integration fixture supplies a real worker pool.
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs '
+                "(actor, queue, payload, max_attempts, retry_kind) "
+                "VALUES ('fence_actor', $1, '{}'::jsonb, 3, 'transient')",
+                retiring,
+            )
+        assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+        assert exc_info.value.sqlstate == "23514"
+
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET queue = $1 WHERE id = $2',
+                retiring,
+                drained.id,
+            )
+        assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET queue_override = $1 WHERE id = $2',
+                retiring,
+                drained.id,
+            )
+        assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+
+    # Re-pend updates that do not touch queue/queue_override drain freely.
+    await backend.set_queue_retiring(drain, True)
+    async with deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: the integration fixture supplies a real worker pool.
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() WHERE id = $1',
+            drained.id,
+        )
+
+
+async def test_clearing_override_on_routed_row_uses_actor_queue_at_the_fence(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    schema = clean_jobs_app.deps.settings.schema_name
+    home = f"home_{new_uuid().hex[:8]}"
+    pinned = f"pinned_{new_uuid().hex[:8]}"
+    actor = f"routed_actor_{new_uuid().hex[:8]}"
+
+    deps = clean_jobs_app.deps
+    async with deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: the integration fixture supplies a real worker pool.
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+            actor,
+            home,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, queue_override, assignment_routed, payload, "
+            "max_attempts, retry_kind) "
+            "VALUES ($1, $2, $3, $4, true, '{}'::jsonb, 3, 'transient')",
+            new_uuid(),
+            actor,
+            "label_q",
+            pinned,
+        )
+        # While pinned to a non-retiring override the row is not blocked.
+        assert await backend.retiring_queues([home]) == set()
+        await backend.set_queue_retiring(home, True)
+        row = await conn.fetchrow(f'SELECT id FROM "{schema}".jobs WHERE actor = $1', actor)
+        assert row is not None
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET queue_override = NULL WHERE id = $1',
+                row["id"],
+            )
+        assert exc_info.value.constraint_name == "jobs_queue_not_retiring"

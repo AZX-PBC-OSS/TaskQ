@@ -66,6 +66,7 @@ _NEW_EXPORTS = [
     "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
+    "QueueRetiringError",
     "QueueSummary",
     "RateLimitSynchronizationError",
     "RedriveBatchResult",
@@ -122,6 +123,21 @@ def test_progress_tree_too_large_error_carries_its_bound() -> None:
     error = taskq.ProgressTreeTooLargeError(root_job_id, limit=4096, tracked=4096)
     assert (error.root_job_id, error.limit, error.tracked) == (root_job_id, 4096, 4096)
     assert "4096" in str(error)
+
+
+def test_queue_retiring_error_is_one_public_surface() -> None:
+    """The placement-fence error resolves to one class from both public homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetiringError is exc_mod.QueueRetiringError
+    assert "QueueRetiringError" in exc_mod.__all__
+    assert "QueueRetiringError" in taskq.__all__
+    assert issubclass(taskq.QueueRetiringError, taskq.TaskQError)
+
+    error = taskq.QueueRetiringError("retiring_q")
+    assert error.queue == "retiring_q"
+    assert error.constraint_name == "jobs_queue_not_retiring"
+    assert "retiring_q" in str(error)
 
 
 def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:

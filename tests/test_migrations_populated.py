@@ -897,6 +897,54 @@ async def _check_jobs_archive_batch_id_index_pre(conn: asyncpg.Connection, schem
     )
 
 
+async def _check_queue_override_columns_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.61_01:pre``: every PRE-EXISTING job and archived job reads
+    ``queue_override IS NULL`` (no backfill, no default)."""
+    for table in ("jobs", "jobs_archive"):
+        total = await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"')
+        assert total > 0, f"precondition: earlier slices must have seeded {table} rows"
+        non_null = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}"."{table}" WHERE queue_override IS NOT NULL'
+        )
+        assert non_null == 0, (
+            f"{table}: pre-existing rows must read queue_override IS NULL after "
+            f"01.00.61_01:pre - {non_null}/{total} rows were backfilled"
+        )
+
+
+async def _check_queues_retiring_at_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.61_02:pre``: every PRE-EXISTING queue row reads
+    ``retiring_at IS NULL``."""
+    total = await conn.fetchval(f'SELECT count(*) FROM "{schema}".queues')
+    assert total > 0, "precondition: earlier slices must have seeded queues rows"
+    non_null = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".queues WHERE retiring_at IS NOT NULL'
+    )
+    assert non_null == 0, (
+        f"queues: pre-existing rows must read retiring_at IS NULL after "
+        f"01.00.61_02:pre - {non_null}/{total} rows arrived retiring"
+    )
+
+
+async def _check_queue_retiring_trigger_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.61_03:pre``: the jobs placement fence trigger exists."""
+    trigger = await conn.fetchval(
+        """
+        SELECT tg.tgname
+        FROM pg_catalog.pg_trigger tg
+        JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = 'jobs'
+          AND tg.tgname = 'jobs_queue_not_retiring'
+          AND NOT tg.tgisinternal
+        """,
+        schema,
+    )
+    assert trigger == "jobs_queue_not_retiring", (
+        "01.00.61_03:pre must install the jobs_queue_not_retiring trigger on jobs"
+    )
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
@@ -905,6 +953,9 @@ _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.59_01:pre": _check_cron_overlap_pre,
     "01.00.59_02:pre": _check_jobs_active_cron_schedule_index_pre,
     "01.00.60_01:pre": _check_jobs_archive_batch_id_index_pre,
+    "01.00.61_01:pre": _check_queue_override_columns_pre,
+    "01.00.61_02:pre": _check_queues_retiring_at_pre,
+    "01.00.61_03:pre": _check_queue_retiring_trigger_pre,
 }
 
 

@@ -57,6 +57,7 @@ from taskq.backend._dlq_read import (
 )
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import parse_rowcount
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
     CheckoutPool,
@@ -81,6 +82,7 @@ from taskq.dlq import (
     classify_redrive_refusal,
     validate_redrive_arguments,
 )
+from taskq.exceptions import QueueRetiringError
 from taskq.obs import get_logger, record_dead_letter_classified
 
 __all__ = [
@@ -146,7 +148,7 @@ INSERT INTO "{schema}".jobs (
     status, priority, attempt, max_attempts, retry_kind, schedule_to_close, start_to_close,
     heartbeat_timeout, scheduled_at, idempotency_scope, idempotency_key,
     metadata, tags, retry_base_seconds, retry_cap_seconds, retry_backoff,
-    retry_jitter, assignment_routed
+    retry_jitter, queue_override, assignment_routed
 )
 SELECT
     pg_catalog.uuidv7(),
@@ -186,6 +188,7 @@ SELECT
     src.retry_cap_seconds,
     src.retry_backoff,
     src.retry_jitter,
+    src.queue_override,
     true
 FROM "{schema}".{table} AS src
 WHERE src.id = $1
@@ -348,6 +351,11 @@ async def _redrive_locked(
                 dead_letter_id=entry.dead_letter_id,
                 status="skipped_singleton_active",
             )
+        raise
+    except asyncpg.CheckViolationError as exc:
+        if exc.constraint_name == QueueRetiringError.constraint_name:
+            target = effective_routing_queue(source["queue"], source["queue_override"])
+            raise QueueRetiringError(target, message=str(getattr(exc, "message", exc))) from exc
         raise
 
     # The clone INSERT wakes its retained source queue on commit. Because the

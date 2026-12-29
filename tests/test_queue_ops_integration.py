@@ -30,6 +30,7 @@ from taskq.worker.queue_ops import (
     set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
+    set_queue_retiring,
 )
 from tests._pg_locks import wait_for_lock_waiter
 
@@ -270,6 +271,39 @@ async def test_resume_on_a_queue_with_no_row_is_harmless(
     schema = module_pg_schema.schema_name
     row = await set_queue_paused(clean_pg_conn, "never-seen", False, schema=schema)
     assert row.paused_at is None
+
+
+async def test_set_queue_retiring_upserts_and_preserves_the_first_instant(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    assert await get_queue(clean_pg_conn, "retire_me", schema=schema) is None
+
+    first = await set_queue_retiring(clean_pg_conn, "retire_me", True, schema=schema)
+    assert first.retiring_at is not None
+    stored = await get_queue(clean_pg_conn, "retire_me", schema=schema)
+    assert stored is not None and stored.retiring_at == first.retiring_at
+
+    again = await set_queue_retiring(clean_pg_conn, "retire_me", True, schema=schema)
+    assert again.retiring_at == first.retiring_at
+
+    listed = [r for r in await list_queues(clean_pg_conn, schema=schema) if r.name == "retire_me"]
+    assert len(listed) == 1 and listed[0].retiring_at == first.retiring_at
+
+    cleared = await set_queue_retiring(clean_pg_conn, "retire_me", False, schema=schema)
+    assert cleared.retiring_at is None
+    assert await get_queue(clean_pg_conn, "retire_me", schema=schema) is not None
+
+
+async def test_set_queue_retiring_rejects_an_invalid_queue_name_without_writing(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    with pytest.raises(ValueError, match="invalid queue name"):
+        await set_queue_retiring(clean_pg_conn, "foo:eu", True, schema=schema)
+    assert await get_queue(clean_pg_conn, "foo:eu", schema=schema) is None
 
 
 async def test_pause_validation_rejects_a_reserved_queue_name(

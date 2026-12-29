@@ -763,6 +763,22 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
                     event.set()
 
 
+def set_queue_retiring(backend: "InMemoryBackend", queue_name: str, retiring: bool) -> None:
+    """Mark a queue retiring or clear its retirement (test-only).
+
+    The twin of ``queues.retiring_at`` and the operator
+    ``set_queue_retiring`` seam: validates the queue name through the same
+    rule PostgreSQL applies and records the queue as configured, exactly as
+    the UPSERT leaves a ``queues`` row in place.
+    """
+    _validate_queue_name(queue_name)
+    backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a retirement write upserts the `queues` row and unretiring leaves it in place.
+    if retiring:
+        backend._retiring_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+    else:
+        backend._retiring_queues.discard(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+
+
 def set_queue_max_concurrent(
     backend: "InMemoryBackend", queue_name: str, max_concurrent: int | None
 ) -> None:

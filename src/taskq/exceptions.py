@@ -59,6 +59,7 @@ __all__ = [
     "PgCapabilityProbeError",
     "ProgressTooLarge",
     "ProgressTreeTooLargeError",
+    "QueueRetiringError",
     "RateLimitBucketKindConflictError",
     "RateLimitCostError",
     "RateLimitCostExceededError",
@@ -1881,6 +1882,35 @@ class ActorQueueResolutionUnavailableError(TaskQError):
         self.actor = actor
         self.reason = reason
         super().__init__(f"cannot resolve stored queue for actor {actor!r}: {reason}")
+
+
+class QueueRetiringError(TaskQError):
+    """Raised when a job placement targets a queue that is retiring.
+
+    The database placement fence refuses the insert or queue/queue_override
+    update with SQLSTATE 23514 constraint ``jobs_queue_not_retiring``; every
+    backend enqueue path and the in-memory mirror translate that refusal into
+    this typed error. ``queue`` is the effective target queue when the caller
+    can attribute it; a mixed-queue batch leaves it ``None`` and carries the
+    trigger's bounded message instead.
+    """
+
+    constraint_name = "jobs_queue_not_retiring"
+
+    def __init__(self, queue: str | None = None, *, message: str | None = None) -> None:
+        self.queue = queue
+        if message is None:
+            if queue is not None:
+                message = (
+                    f"queue {queue!r} is retiring and refuses new job placements; "
+                    "unretire the queue or choose another queue"
+                )
+            else:
+                message = (
+                    "queue is retiring and refuses new job placements; "
+                    "unretire the queue or choose another queue"
+                )
+        super().__init__(message)
 
 
 class UnknownQueueError(TaskQError):

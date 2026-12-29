@@ -1615,4 +1615,5 @@ class SubJobEnqueuer:
             # transaction commits, a parent_id it omits would make the
             # ledger lie on the transactional sub-enqueue path.
             parent_id=args.parent_id,
+            queue_override=args.queue_override,
         )

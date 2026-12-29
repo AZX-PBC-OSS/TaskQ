@@ -1103,7 +1103,7 @@ async def test_jobs_archive_batch_id_index_shape_and_reapply(
         "z" * 36,
     )
 
-    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.60_01")
     assert [migration.key for migration in applied] == ["01.00.60_01:pre"]
 
     row = await pg_conn.fetchrow(
@@ -1130,7 +1130,7 @@ async def test_jobs_archive_batch_id_index_shape_and_reapply(
         f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
         "01.00.60_01:pre",
     )
-    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.60_01")
     assert [migration.key for migration in applied] == ["01.00.60_01:pre"]
     still_valid = await pg_conn.fetchval(
         "SELECT ix.indisvalid FROM pg_class c "
@@ -1140,6 +1140,80 @@ async def test_jobs_archive_batch_id_index_shape_and_reapply(
         schema,
     )
     assert still_valid is True
+
+
+async def test_queue_override_and_retiring_columns_added_without_backfill(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.60_01")
+
+    job_id = new_uuid()
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(id, actor, queue, payload, max_attempts, retry_kind) "
+        "VALUES ($1, 'pre_061_actor', 'pre_061_q', '{}'::jsonb, 3, 'transient')",
+        job_id,
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+    assert [migration.key for migration in applied] == [f"01.00.61_0{i}:pre" for i in range(1, 10)]
+
+    columns = await pg_conn.fetch(
+        """
+        SELECT table_name, column_name, data_type, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = $1
+          AND (table_name, column_name) IN (
+              ('jobs', 'queue_override'),
+              ('jobs_archive', 'queue_override'),
+              ('queues', 'retiring_at')
+          )
+        ORDER BY table_name, column_name
+        """,
+        schema,
+    )
+    assert len(columns) == 3
+    for col in columns:
+        assert col["is_nullable"] == "YES"
+        assert col["column_default"] is None
+        expected_type = (
+            "timestamp with time zone" if col["column_name"] == "retiring_at" else "text"
+        )
+        assert col["data_type"] == expected_type
+
+    existing = await pg_conn.fetchrow(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        job_id,
+    )
+    assert existing is not None and existing["queue_override"] is None
+
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, retiring_at) '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "VALUES ('pre_061_retiring', now())"
+    )
+    with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+        await pg_conn.execute(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier.
+            "(actor, queue, payload, max_attempts, retry_kind) "
+            "VALUES ('fence_insert', 'pre_061_retiring', '{}'::jsonb, 3, 'transient')"
+        )
+    assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+    assert exc_info.value.sqlstate == "23514"
+
+    with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+        await pg_conn.execute(
+            f'UPDATE "{schema}".jobs SET queue = $1 WHERE id = $2',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+            "pre_061_retiring",
+            job_id,
+        )
+    assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+
+    # Re-pend updates that do not touch queue/queue_override drain freely.
+    await pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        job_id,
+    )
 
 
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────

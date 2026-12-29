@@ -80,11 +80,13 @@ __all__ = [
     "_dispatch_budgeted",
     "_paused_queues",
     "_resolve_queue_modes",
+    "_retiring_queues",
     "invalidate_queue_state_caches",
     "set_queue_max_concurrent",
     "set_queue_max_concurrent_per_key",
     "set_queue_mode",
     "set_queue_paused",
+    "set_queue_retiring",
 ]
 
 
@@ -905,7 +907,9 @@ async def _fail_corrupt_claimed_row(
     )
 
 
-_QUEUE_ROW_RETURNING: Final[str] = "name, mode, max_concurrent, paused_at, max_concurrent_per_key"
+_QUEUE_ROW_RETURNING: Final[str] = (
+    "name, mode, max_concurrent, paused_at, max_concurrent_per_key, retiring_at"
+)
 """The column list every queue setter returns, the projection
 ``worker.queue_ops.QueueRow`` reads. One spelling so a column added to the row
 view cannot be returned by some setters and missed by others."""
@@ -1017,6 +1021,41 @@ async def set_queue_paused(
         f"RETURNING {_QUEUE_ROW_RETURNING}",
         name,
         paused,
+    )
+    assert row is not None  # RETURNING on an upsert always yields a row
+    invalidate_queue_state_caches()
+    return row
+
+
+async def set_queue_retiring(
+    conn: ConnLike,
+    name: str,
+    retiring: bool,
+    *,
+    schema: str,
+) -> asyncpg.Record:
+    """Mark (or unmark) *name*'s queue retiring, creating its row if absent.
+
+    Returns the stored queue row. UPSERT for the same reason every queue setter
+    is one: nothing in TaskQ seeds the ``queues`` table. A repeated retirement
+    preserves the original instant so the retirement age never resets under a
+    controller that re-asserts the state; unretiring clears it. Invalidates
+    every live queue-state cache in this process.
+    """
+    _validate_queue_name(name)
+    require_schema(schema)
+    row = await conn.fetchrow(
+        f'INSERT INTO "{schema}".queues (name, retiring_at) VALUES '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+        "($1, CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END) "
+        "ON CONFLICT (name) DO UPDATE SET "
+        "retiring_at = CASE "
+        "WHEN $2::boolean AND queues.retiring_at IS NOT NULL THEN queues.retiring_at "
+        "WHEN $2::boolean THEN clock_timestamp() "
+        "ELSE NULL END, "
+        "updated_at = clock_timestamp() "
+        f"RETURNING {_QUEUE_ROW_RETURNING}",
+        name,
+        retiring,
     )
     assert row is not None  # RETURNING on an upsert always yields a row
     invalidate_queue_state_caches()
@@ -1205,6 +1244,32 @@ async def set_queue_max_concurrent_per_key(
         raise ValueError(msg)
     invalidate_queue_state_caches()
     return row
+
+
+async def _retiring_queues(
+    dispatcher_pool: "asyncpg.Pool",
+    queues: list[str],
+    schema: str,
+    *,
+    acquire_timeout: float | None = None,
+) -> set[str]:
+    """The subset of *queues* currently retiring, read authoritatively.
+
+    Same contract as :func:`_paused_queues`: never served from a cache, and
+    a resolve failure propagates rather than guessing an empty set.
+    """
+    if not queues:
+        return set()
+    async with _bounded_checkout(
+        dispatcher_pool, "retiring_queues", acquire_timeout=acquire_timeout
+    ) as conn:
+        require_schema(schema)
+        rows = await conn.fetch(
+            f'SELECT name FROM "{schema}".queues '  # Why: schema re-validated against _IDENT_RE immediately above; asyncpg cannot bind identifiers as parameters.
+            "WHERE name = ANY($1) AND retiring_at IS NOT NULL",
+            queues,
+        )
+    return {str(row["name"]) for row in rows}
 
 
 async def _resolve_queue_states_by_queue(

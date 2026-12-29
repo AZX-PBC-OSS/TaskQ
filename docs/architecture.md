@@ -232,11 +232,24 @@ silently misbehave, returning wrong rows or ignoring inputs, instead of failing
 loudly. Purely additive changes that an old implementation can ignore without
 producing incorrect behavior do not require a bump.
 
-Version 5 changes the three success/cancel terminal writes to return the
-`JobRow` their statement produced, or `None` when fenced out. A v4 backend's
-`True` would otherwise reach a lifecycle hook as though it were the terminal
-row, which is exactly the silent contract drift the version guard exists to
-prevent.
+Version 5 adds durable queue overrides, queue retirement, and terminal-row
+returns:
+
+- The three success/cancel terminal writes return the `JobRow` their statement
+  produced, or `None` when fenced out. A v4 backend's `True` would otherwise
+  reach a lifecycle hook as though it were the terminal row, which is exactly
+  the silent contract drift the version guard exists to prevent.
+- `EnqueueArgs` gained the trailing defaulted `queue_override`, persisted by
+  the single, batch, COPY, archive mirror, and DLQ clone write paths. A v4
+  backend accepts the same args object but ignores `queue_override`, silently
+  routing a durable override by the actor's assignment instead of the pinned
+  target.
+- The `jobs` placement fence refuses inserts and `queue`/`queue_override`
+  updates into a queue with `queues.retiring_at` set, and backend enqueue
+  paths translate the check violation into `QueueRetiringError`.
+- `set_queue_retiring` and `retiring_queues` are required methods, the
+  per-queue retirement write and read halves mirroring `set_queue_paused` and
+  `paused_queues`.
 
 Version 4 adds the per-schedule overlap setting and the bounded batch lookup read:
 
@@ -322,7 +335,7 @@ schema, and nothing is in `public`.
 | `workers` | Worker liveness and membership: hostname, pid, queues, `worker_label`, `workgroup_instance`, `last_seen_at`. | Worker heartbeat, `cleanup_stale_workers` |
 | `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election. | The leader connection's claim, renew, and resign |
 | `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural metadata, and the worker-synced `default_priority` / `actor_tags`. Under `capacity_owner="operator"`, stored capacity values win over decorator literals; the retry contract and the two enqueue defaults are code-owned and converge on every boot. | `sync_actor_config`, `taskq actor-config` |
-| `queues` | Registered queue names and their `mode` (`strict_fifo` or `round_robin`), `max_concurrent`, `max_concurrent_per_key`, and `paused_at`. | Dispatch registration, `taskq queues`, Admin UI |
+| `queues` | Registered queue names and their `mode` (`strict_fifo` or `round_robin`), `max_concurrent`, `max_concurrent_per_key`, `paused_at`, and `retiring_at`. | Dispatch registration, `taskq queues`, Admin UI |
 | `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, overlap policy, `next_fire_at`, enable state, and failure strikes. | Worker registration and tick, client schedule CRUD, Admin UI |
 | `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder job id, worker id, lease, and the `keyed` and `draining` markers. This table is the cap's authority, never an in-process counter. | Slot sync, acquire and release, lease sweeps |
 | `rate_limit_buckets`, `rate_limit_window_entries` | Postgres-backed token-bucket and sliding-window state, whether Postgres is the declared backend or the Redis fallback. | Limiter backends, keyed-bucket publication, admin reset |
@@ -376,6 +389,9 @@ enum. The columns that matter most when reading a row:
   parent's context. It deliberately has no foreign key: an FK would key-share-lock
   the parent row per child insert and block a retention purge while children were
   pending, and a dangling `parent_id` is a defined, harmless state.
+- `queue_override` is the durable routing target. NULL keeps the two-way
+  label/assignment rule; a non-NULL value takes precedence over both for the job's
+  life while `queue` remains the first-placement label.
 
 `job_attempts` records every execution attempt with `started_at`, `finished_at`,
 `outcome`, error fields, `duration_ms`, `worker_id`, and `due_at`, and is pruned
@@ -404,8 +420,9 @@ row into `jobs_archive` plus two columns: `archived_at`, the time of the move, a
 archive_retention_period` with a one-year default.
 
 "Identical" includes every later `jobs` column, because the archive insert builds
-both column lists from the same explicit tuple, so `parent_id` rides along and a
-fan-out child's lineage survives its archive. `job_attempts_archive` mirrors
+both column lists from the same explicit tuple, so `parent_id` and `queue_override`
+ride along and a fan-out child's lineage and durable routing target survive its
+archive. `job_attempts_archive` mirrors
 `job_attempts` with a foreign key to `jobs_archive`. Both sweeps are batched
 atomic statements, so the two tiers stay in step by construction.
 

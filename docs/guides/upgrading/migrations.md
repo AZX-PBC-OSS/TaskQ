@@ -1550,6 +1550,105 @@ DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_batch_id_idx;
 On a converted hypertable use plain `DROP INDEX` instead, because the
 concurrent form is refused there.
 
+### Durable queue overrides and retirement fence (01.00.61)
+
+`01.00.61_01_pre_jobs_queue_override_column.sql` adds nullable
+`queue_override text` columns to `jobs` and `jobs_archive` with no default and
+no backfill. Existing rows read `NULL`, which keeps the two-way routing rule,
+and older writers that omit the column also land on `NULL`.
+
+`01.00.61_02_pre_queues_retiring_at.sql` adds nullable
+`queues.retiring_at timestamptz` with no default. A non-`NULL` value closes the
+queue to new placements; existing rows continue to dispatch.
+
+`01.00.61_03_pre_jobs_queue_not_retiring_trigger.sql` installs the
+`jobs_queue_not_retiring` `BEFORE INSERT OR UPDATE OF queue, queue_override`
+trigger on `jobs`. It refuses placements into a retiring queue with SQLSTATE
+`23514`, constraint name `jobs_queue_not_retiring`, and a bounded message naming
+the queue and remedy. Inserts and queue updates resolve
+`COALESCE(NEW.queue_override, NEW.queue)`. Clearing `queue_override` on an
+`assignment_routed` row resolves through the actor's current
+`actor_config.queue`, falling back to `NEW.queue`. Re-pend updates do not name
+`queue` or `queue_override`, so rows already placed drain freely. The function
+is schema-qualified and `pg_catalog`-qualified throughout, and its trigger
+installation takes a brief `SHARE ROW EXCLUSIVE` lock on `jobs`.
+
+The six index files each contain one `CREATE INDEX CONCURRENTLY` statement under
+`-- taskq:no-transaction` with `-- taskq:hypertable-fallback=blocking`:
+
+- `01.00.61_04_pre_jobs_row_routed_actor_dispatch_idx.sql` builds
+  `jobs_row_routed_actor_dispatch_idx` on `(actor, COALESCE(queue_override, queue), priority DESC, scheduled_at, id)` over pending rows where `queue_override IS NOT NULL OR NOT assignment_routed`.
+- `01.00.61_05_pre_jobs_row_routed_round_robin_probe_idx.sql` builds
+  `jobs_row_routed_round_robin_probe_idx` with the same key plus
+  `COALESCE(fairness_key, '__null__')` and the same predicate.
+- `01.00.61_06_pre_jobs_row_routed_queue_actor_dispatch_idx.sql` builds
+  `jobs_row_routed_queue_actor_dispatch_idx` on `(COALESCE(queue_override, queue), actor)` with the same predicate.
+- `01.00.61_07_pre_jobs_assignment_routed_unpinned_probe_idx.sql` builds
+  `jobs_assignment_routed_unpinned_probe_idx` on `(actor, COALESCE(fairness_key, '__null__'), priority DESC, scheduled_at, id)` over pending `assignment_routed` rows with `queue_override IS NULL`.
+- `01.00.61_08_pre_jobs_queue_override_retarget_idx.sql` builds
+  `jobs_queue_override_retarget_idx` on `(queue_override, id)` over all statuses where `queue_override IS NOT NULL`.
+- `01.00.61_09_pre_jobs_unpinned_actor_queue_backlog_idx.sql` builds
+  `jobs_unpinned_actor_queue_backlog_idx` on `(actor, queue, id)` over pending and scheduled rows with `queue_override IS NULL`.
+
+The four legacy dispatch indexes stay in place in this pre phase. The post
+phase that drops them ships separately after the worker rollout.
+
+Rollout: apply the pre phase before deploying code that writes or reads
+`queue_override` or `retiring_at`. Older workers keep dispatching unchanged.
+Each concurrent index build takes `ShareUpdateExclusive` on `jobs`, so reads
+and writes proceed while it builds. On a converted hypertable the runner
+downgrades the build to a lock-bounded plain `CREATE INDEX`.
+
+Verify the new columns, trigger, and indexes:
+
+```sql
+SELECT table_name, column_name, is_nullable, column_default
+FROM information_schema.columns
+WHERE table_schema = '{schema}'
+  AND ((table_name IN ('jobs', 'jobs_archive') AND column_name = 'queue_override')
+       OR (table_name = 'queues' AND column_name = 'retiring_at'));
+
+SELECT tg.tgname
+FROM pg_catalog.pg_trigger tg
+JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}' AND c.relname = 'jobs'
+  AND tg.tgname = 'jobs_queue_not_retiring' AND NOT tg.tgisinternal;
+
+SELECT c.relname, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname IN (
+    'jobs_row_routed_actor_dispatch_idx',
+    'jobs_row_routed_round_robin_probe_idx',
+    'jobs_row_routed_queue_actor_dispatch_idx',
+    'jobs_assignment_routed_unpinned_probe_idx',
+    'jobs_queue_override_retarget_idx',
+    'jobs_unpinned_actor_queue_backlog_idx'
+  );
+```
+
+Revert (forward-only, restore from backup when the data is in use):
+
+```sql
+DROP TRIGGER IF EXISTS jobs_queue_not_retiring ON "{schema}".jobs;
+DROP FUNCTION IF EXISTS "{schema}".guard_jobs_queue_not_retiring();
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_actor_dispatch_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_round_robin_probe_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_queue_actor_dispatch_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_assignment_routed_unpinned_probe_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_override_retarget_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unpinned_actor_queue_backlog_idx;
+ALTER TABLE "{schema}".queues DROP COLUMN IF EXISTS retiring_at;
+ALTER TABLE "{schema}".jobs DROP COLUMN IF EXISTS queue_override;
+ALTER TABLE "{schema}".jobs_archive DROP COLUMN IF EXISTS queue_override;
+```
+
+On a converted hypertable use plain `DROP INDEX` for the indexes, because the
+concurrent form is refused there.
+
 ### `BackendSettings.lock_lease`
 
 The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim

@@ -222,6 +222,18 @@ def test_boundary_values_inside_the_domain_are_accepted() -> None:
     assert expired.schedule_to_close == _START - timedelta(minutes=1)
 
 
+def test_queue_override_goes_through_the_existing_queue_domain_funnels() -> None:
+    """The durable override is a queue name: charset and NUL guards match path."""
+    with pytest.raises(ValueError, match="invalid queue name"):
+        _args(queue_override="foo:eu")
+
+    with pytest.raises(ValueError, match="queue_override"):
+        _args(queue_override="bad\x00name")
+
+    assert _args(queue_override="2024-backfill.eu").queue_override == "2024-backfill.eu"
+    assert _args().queue_override is None
+
+
 # ── Integration control: a valid enqueue still lands on both backends ──
 
 

@@ -61,6 +61,7 @@ def make_job_row(
     job_id: JobId | UUID | None = None,
     locked_by_worker: UUID | _UnsetType | None = _UNSET,
     last_heartbeat_at: datetime | None = None,
+    queue_override: str | None = None,
 ) -> JobRow:
     """Build a JobRow with sensible defaults.
 
@@ -126,6 +127,7 @@ def make_job_row(
         span_id=span_id,
         metadata={},
         tags=(),
+        queue_override=queue_override,
     )
 
 
@@ -147,6 +149,7 @@ def make_enqueue_args(
     metadata: dict[str, object] | None = None,
     tags: tuple[str, ...] | None = None,
     retry_jitter: float | None = None,
+    queue_override: str | None = None,
 ) -> EnqueueArgs:
     """Build EnqueueArgs with sensible defaults.
 
@@ -179,6 +182,7 @@ def make_enqueue_args(
         unique_states=unique_states,
         metadata=metadata or {},
         tags=tags if tags is not None else (),
+        queue_override=queue_override,
     )
     if retry_jitter is None:
         return base

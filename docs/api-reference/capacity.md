@@ -6,7 +6,7 @@ reading and tuning `actor_config` rows, deregistering actors, and moving actors
 between queues. `taskq.queue_capacity` implements per-queue worker capacity
 budgets and the deficit round-robin planner. `taskq.worker.queue_ops` is the
 operator surface for `queues` rows: dispatch mode, queue and partition caps,
-and pause state.
+pause state, and retirement state.
 
 The [Concurrency and fairness guide](../guides/concurrency-and-fairness.md)
 maps each control to the problem it solves. The [Rate limiting
@@ -73,3 +73,4 @@ explains capacity ownership.
         - set_queue_max_concurrent_per_key
         - set_queue_mode
         - set_queue_paused
+        - set_queue_retiring

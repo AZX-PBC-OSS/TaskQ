@@ -186,6 +186,7 @@ from taskq.testing._dispatch import (
     _set_queue_max_concurrent_per_key,
     _set_queue_mode,
     _set_queue_paused,
+    _set_queue_retiring,
 )
 from taskq.testing._dlq import (
     _dead_letter_summary,
@@ -522,6 +523,10 @@ class InMemoryBackend:
         # nothing on the claim path reads a pause's age (the age belongs to
         # the admin UI and the gauge, both PG reads).
         self._paused_queues: set[str] = set()
+        # The retiring queue set: the mirror of `queues.retiring_at IS NOT NULL`.
+        # Placement is fenced eagerly against it; dispatch remains open for
+        # rows already placed.
+        self._retiring_queues: set[str] = set()
         # The mirror of `queues.max_concurrent_per_key`: a queue absent from
         # this map has no per-partition cap. Keyed by queue name because the
         # column lives on the queue row; partition slot rows live in the slot
@@ -959,6 +964,20 @@ class InMemoryBackend:
 
     async def paused_queues(self, queues: Sequence[str]) -> set[str]:
         return {queue for queue in queues if queue in self._paused_queues}
+
+    async def set_queue_retiring(self, name: str, retiring: bool) -> None:
+        """Mark a queue retiring or clear its retirement (the mirror of
+        ``queues.retiring_at``).
+
+        Validates the queue name through the same rule the PostgreSQL
+        operator seam applies. Once retiring, every enqueue path refuses new
+        placements into the queue with :class:`QueueRetiringError`; existing
+        rows keep draining.
+        """
+        _set_queue_retiring(self, name, retiring)
+
+    async def retiring_queues(self, queues: Sequence[str]) -> set[str]:
+        return {queue for queue in queues if queue in self._retiring_queues}
 
     def set_queue_max_concurrent(self, queue_name: str, max_concurrent: int | None) -> None:
         """Set or clear a queue's concurrency cap (test-only).

@@ -214,6 +214,7 @@ def _job_record(*, job_id: UUID | None = None, actor: str = "test_actor") -> _Re
             "assignment_routed": False,
             "claim_epoch": 0,
             "parent_id": None,
+            "queue_override": None,
         }
     )
 

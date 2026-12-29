@@ -31,6 +31,7 @@ from taskq.worker.queue_ops import (
     set_queue_max_concurrent,
     set_queue_max_concurrent_per_key,
     set_queue_mode,
+    set_queue_retiring,
 )
 
 runner = CliRunner()
@@ -69,6 +70,7 @@ class _RecordingConn:
             "max_concurrent": 0,
             "paused_at": None,
             "max_concurrent_per_key": None,
+            "retiring_at": None,
         }
 
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
@@ -248,6 +250,13 @@ async def test_queue_name_rejection_names_the_character_and_the_allowed_set() ->
     message = str(excinfo.value)
     assert "':'" in message, message
     assert "A-Za-z0-9_.-" in message, message
+
+
+async def test_set_queue_retiring_rejects_a_colon_name_without_writing() -> None:
+    conn = _RecordingConn()
+    with pytest.raises(ValueError, match="invalid queue name"):
+        await set_queue_retiring(conn, "foo:eu", True)
+    assert conn.statements == []
 
 
 async def test_relaxed_charset_still_passes() -> None:

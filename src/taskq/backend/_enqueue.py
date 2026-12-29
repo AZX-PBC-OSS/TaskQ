@@ -7,7 +7,7 @@
 wrappers that delegate.
 """
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,6 +17,7 @@ from uuid import UUID
 
 import structlog
 from asyncpg.exceptions import (
+    CheckViolationError,
     InternalClientError,
     LockNotAvailableError,
     ProtocolViolationError,
@@ -46,6 +47,7 @@ from taskq.backend._records import (
     metadata_jsonb_param,
     payload_jsonb_param,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend._sql_templates import COPY_ENQUEUE_STATUS, SqlTemplates
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -66,6 +68,7 @@ from taskq.exceptions import (
     IdempotencyKeyLockTimeoutError,
     MaxPendingExceededError,
     MaxPendingLockTimeoutError,
+    QueueRetiringError,
     ScopedIdempotencyMigrationPendingError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
@@ -88,6 +91,23 @@ __all__ = [
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+def _raise_queue_retiring_error(
+    exc: CheckViolationError, args_list: Sequence[EnqueueArgs]
+) -> NoReturn:
+    """Translate the placement-fence check violation to QueueRetiringError.
+
+    The mapping decision reads only constraint_name, never the server's
+    message text. An enqueue is an insert, so its placement target is the
+    queue_override/queue label pair without actor-assignment routing.
+    """
+    candidates = {effective_routing_queue(args.queue, args.queue_override) for args in args_list}
+    if len(candidates) == 1:
+        raise QueueRetiringError(candidates.pop()) from exc
+    # A multi-queue batch cannot attribute the refused queue from the args
+    # alone; forward the trigger's own bounded message naming it.
+    raise QueueRetiringError(message=str(getattr(exc, "message", exc))) from exc
 
 
 class _StaleCopySchemaError(Exception):
@@ -1295,6 +1315,7 @@ async def _enqueue_on_conn(
                 args.retry_cap.total_seconds(),
                 args.retry_backoff,
                 args.retry_jitter,
+                args.queue_override,
                 args.parent_id,
             )
 
@@ -1376,6 +1397,10 @@ async def _enqueue_on_conn(
                 idempotency_scope=args.idempotency_scope,
                 original=exc,
             ) from exc
+        raise
+    except CheckViolationError as exc:
+        if exc.constraint_name == QueueRetiringError.constraint_name:
+            _raise_queue_retiring_error(exc, [args])
         raise
     if rec is not None:
         # The row the statement returned says which arm served it (see
@@ -1772,6 +1797,7 @@ async def _enqueue_batch(
     retry_caps: list[float] = []
     retry_backoffs: list[str] = []
     retry_jitters: list[float] = []
+    queue_overrides: list[str | None] = []
     parent_ids: list[UUID | None] = []
 
     # Why annotate per item during the build: this loop serializes every
@@ -1838,6 +1864,7 @@ async def _enqueue_batch(
         retry_caps.append(args.retry_cap.total_seconds())
         retry_backoffs.append(args.retry_backoff)
         retry_jitters.append(args.retry_jitter)
+        queue_overrides.append(args.queue_override)
         parent_ids.append(args.parent_id)
 
     async def _insert_on_conn(
@@ -1938,8 +1965,9 @@ async def _enqueue_batch(
             retry_caps,
             retry_backoffs,
             retry_jitters,
-            # Trailing, matching enqueue_batch's $27::uuid[] (the
-            # fan-out ledger stamp, one column per item).
+            # Trailing pair, matching enqueue_batch's $27::text[] (durable
+            # override) and $28::uuid[] (the fan-out ledger stamp).
+            queue_overrides,
             parent_ids,
         ]
         if refusals:
@@ -2156,6 +2184,10 @@ async def _enqueue_batch(
                     blocking_job_id=None,
                     retry_after=None,
                 ) from exc
+            raise
+        except CheckViolationError as exc:
+            if exc.constraint_name == QueueRetiringError.constraint_name:
+                _raise_queue_retiring_error(exc, admitted_args)
             raise
 
         return result, refusals, refused_indices
@@ -2376,6 +2408,9 @@ async def _enqueue_batch_fast(
                 False,
                 # Vanilla COPY has no run incarnation; the nullable mirror stays NULL.
                 None,
+                # The durable routing target, immediately before the
+                # fan-out ledger in COPY_ENQUEUE_COLUMNS.
+                args.queue_override,
                 # The fan-out ledger, COPY_ENQUEUE_COLUMNS' trailing
                 # member (COPY_FROM_COLUMNS carries parent_id last and the
                 # enqueue omit-list does not drop it).
@@ -2565,6 +2600,10 @@ async def _enqueue_batch_fast(
                     blocking_job_id=None,
                     retry_after=None,
                 ) from exc
+            raise
+        except CheckViolationError as exc:
+            if exc.constraint_name == QueueRetiringError.constraint_name:
+                _raise_queue_retiring_error(exc, admitted_args)
             raise
         count = int(result.split()[-1])
         await conn.execute(

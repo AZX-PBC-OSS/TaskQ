@@ -84,6 +84,7 @@ def _stored(
     cap: int | None = None,
     paused_at: datetime | None = None,
     cap_per_key: int | None = None,
+    retiring_at: datetime | None = None,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -91,6 +92,7 @@ def _stored(
         "max_concurrent": cap,
         "paused_at": paused_at,
         "max_concurrent_per_key": cap_per_key,
+        "retiring_at": retiring_at,
     }
 
 

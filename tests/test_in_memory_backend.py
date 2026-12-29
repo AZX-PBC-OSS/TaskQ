@@ -36,6 +36,7 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.exceptions import (
     BackpressureError,
     MaxPendingExceededError,
+    QueueRetiringError,
     WorkerOwnershipMismatch,
 )
 from taskq.testing.clock import FakeClock
@@ -75,6 +76,7 @@ def _enqueue_args(
     retry_kind: RetryKind = "transient",
     priority: int = 0,
     schedule_to_close: datetime | None = None,
+    queue_override: str | None = None,
 ) -> EnqueueArgs:
     """Build minimal EnqueueArgs for testing."""
     return make_enqueue_args(
@@ -86,6 +88,7 @@ def _enqueue_args(
         retry_kind=retry_kind,
         priority=priority,
         schedule_to_close=schedule_to_close,
+        queue_override=queue_override,
     )
 
 
@@ -2134,3 +2137,136 @@ async def test_prune_invariant_archives_old_keeps_recent(
         assert result.archived == 0
         assert await backend.get(row.id) is not None
         assert await backend.get_archived(row.id) is None
+
+
+# ── queue_override storage and placement fence ─────────────────────────
+
+
+class TestQueueOverrideAndRetirement:
+    async def test_enqueue_stores_queue_override(self) -> None:
+        backend = _make_backend()
+        row = await backend.enqueue(_enqueue_args(queue="label", queue_override="pinned"))
+        assert row.queue == "label"
+        assert row.queue_override == "pinned"
+        stored = await backend.get(row.id)
+        assert stored is not None and stored.queue_override == "pinned"
+
+    async def test_retiring_queues_seam_and_unretire(self) -> None:
+        backend = _make_backend()
+        retiring = "retiring_q"
+        other = "other_q"
+
+        assert await backend.retiring_queues([retiring, other]) == set()
+        await backend.set_queue_retiring(retiring, True)
+        assert await backend.retiring_queues([retiring, other]) == {retiring}
+        await backend.set_queue_retiring(retiring, False)
+        assert await backend.retiring_queues([retiring, other]) == set()
+        await backend.set_queue_retiring(retiring, True)
+        assert await backend.retiring_queues([retiring]) == {retiring}
+
+    async def test_set_queue_retiring_rejects_invalid_queue_name(self) -> None:
+        backend = _make_backend()
+        with pytest.raises(ValueError, match="invalid queue name"):
+            await backend.set_queue_retiring("bad:name", True)
+
+    async def test_retiring_target_refused_on_every_enqueue_path(self) -> None:
+        backend = _make_backend()
+        retiring = "retiring_q"
+        await backend.set_queue_retiring(retiring, True)
+
+        single = _enqueue_args(queue="label", queue_override=retiring)
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await backend.enqueue(single)
+        assert exc_info.value.queue == retiring
+        assert await backend.get(single.id) is None
+
+        with_conn_args = _enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_with_conn(None, with_conn_args)
+        assert await backend.get(with_conn_args.id) is None
+
+        batch_args = _enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch([batch_args])
+        assert await backend.get(batch_args.id) is None
+
+        fast_args = _enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch_fast([fast_args])
+        assert await backend.get(fast_args.id) is None
+
+        atomic_args = _enqueue_args(queue=retiring)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch_atomic(
+                [atomic_args],
+                batch_id=new_uuid(),
+                batch_row=None,
+                finalizer_args=None,
+            )
+        assert await backend.get(atomic_args.id) is None
+
+    async def test_batch_refuses_whole_batch_before_storing_any_item(self) -> None:
+        backend = _make_backend()
+        retiring = "retiring_q"
+        await backend.set_queue_retiring(retiring, True)
+        good = _enqueue_args(actor="good_actor", queue="good_q")
+        bad = _enqueue_args(actor="bad_actor", queue=retiring)
+
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch([good, bad])
+        assert await backend.get(good.id) is None
+        assert await backend.get(bad.id) is None
+
+    async def test_atomic_batch_rolls_back_earlier_chunks_on_retiring_refusal(self) -> None:
+        backend = _make_backend()
+        retiring = "retiring_q"
+        await backend.set_queue_retiring(retiring, True)
+        good = _enqueue_args(actor="good_actor", queue="good_q")
+        bad = _enqueue_args(actor="bad_actor", queue=retiring)
+        batch_id = new_uuid()
+
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue_batch_atomic(
+                [good, bad],
+                batch_id=batch_id,
+                batch_row=None,
+                finalizer_args=None,
+                chunk_size=1,
+            )
+
+        assert await backend.get(good.id) is None
+        assert await backend.get(bad.id) is None
+        assert batch_id not in backend._batches  # type: ignore[reportPrivateUsage]  # Why: asserting the atomic rollback withdrew the batch row.
+
+    async def test_unretire_reopens_placements(self) -> None:
+        backend = _make_backend()
+        queue = "reopen_q"
+        await backend.set_queue_retiring(queue, True)
+        with pytest.raises(QueueRetiringError):
+            await backend.enqueue(_enqueue_args(queue=queue))
+
+        await backend.set_queue_retiring(queue, False)
+        row = await backend.enqueue(_enqueue_args(queue=queue))
+        assert row.queue == queue
+
+    async def test_unique_for_dedup_returns_the_existing_row_after_retirement(self) -> None:
+        backend = _make_backend()
+        original_args = make_enqueue_args(
+            queue="dedup_q",
+            identity_key="same-identity",
+            unique_for=timedelta(minutes=5),
+            scheduled_at=_START,
+        )
+        original = await backend.enqueue(original_args)
+        await backend.set_queue_retiring("dedup_q", True)
+        retry_args = make_enqueue_args(
+            queue="dedup_q",
+            identity_key="same-identity",
+            unique_for=timedelta(minutes=5),
+            scheduled_at=_START,
+        )
+
+        deduped = await backend.enqueue(retry_args)
+
+        assert deduped.id == original.id
+        assert await backend.get(retry_args.id) is None

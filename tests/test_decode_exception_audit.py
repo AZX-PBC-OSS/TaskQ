@@ -159,6 +159,7 @@ def _record(**overrides: object) -> dict[str, object]:
         "assignment_routed": False,
         "claim_epoch": 7,
         "parent_id": None,
+        "queue_override": None,
     }
     base.update(overrides)
     return base

@@ -1026,7 +1026,8 @@ _BUDGET_ERA_JOBS_COLUMNS = frozenset({"budget_deadline", "budget_paused", "budge
 _JOBS_PRE_BUDGET_COLUMNS = tuple(
     c
     for c in COPY_FROM_COLUMNS
-    if c not in _BUDGET_ERA_JOBS_COLUMNS and c not in {"required_worker_schema", "run_epoch"}
+    if c not in _BUDGET_ERA_JOBS_COLUMNS
+    and c not in {"required_worker_schema", "run_epoch", "queue_override"}
 )
 
 #: The archive write's pre-budget variant (the rolling-deploy tolerance's

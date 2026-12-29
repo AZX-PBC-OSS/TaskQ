@@ -37,6 +37,7 @@ __all__ = [
     "_set_queue_max_concurrent_per_key",
     "_set_queue_mode",
     "_set_queue_paused",
+    "_set_queue_retiring",
 ]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
@@ -723,6 +724,12 @@ def _set_queue_paused(self: "InMemoryBackend", queue_name: str, paused: bool) ->
     from taskq.testing._runner import set_queue_paused as _set_queue_paused_impl
 
     _set_queue_paused_impl(self, queue_name, paused)
+
+
+def _set_queue_retiring(self: "InMemoryBackend", queue_name: str, retiring: bool) -> None:
+    from taskq.testing._runner import set_queue_retiring as _set_queue_retiring_impl
+
+    _set_queue_retiring_impl(self, queue_name, retiring)
 
 
 def _set_queue_max_concurrent(

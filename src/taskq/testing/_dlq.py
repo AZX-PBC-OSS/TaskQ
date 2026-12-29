@@ -32,6 +32,7 @@ from taskq.backend._protocol import (
     JobRow,
     validate_dead_letter_summary_bounds,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import validate_positive
 from taskq.dlq import (
@@ -50,6 +51,7 @@ from taskq.dlq import (
     encode_dead_letter_cursor,
     validate_redrive_arguments,
 )
+from taskq.exceptions import QueueRetiringError
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
@@ -355,6 +357,12 @@ def _redrive_entry(
         return refusal
     if dry_run:
         return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="would_redrive")
+
+    # A clone is an INSERT: the fence checks COALESCE(queue_override, queue),
+    # the same target the jobs placement trigger resolves for an insert.
+    target_queue = effective_routing_queue(source.queue, source.queue_override)
+    if target_queue in self._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: co-located mirror of queues.retiring_at (see _runner.set_queue_retiring).
+        raise QueueRetiringError(target_queue)
 
     clone = _build_clone(
         self,

@@ -56,6 +56,7 @@ async def enqueue_and_claim(
     idempotency_scope: str = "",
     priority: int = 0,
     tags: tuple[str, ...] = (),
+    queue_override: str | None = None,
 ) -> JobId:
     """Enqueue one job and claim it through the real dispatch path."""
     args = EnqueueArgs(
@@ -74,10 +75,12 @@ async def enqueue_and_claim(
         idempotency_scope=idempotency_scope,
         priority=priority,
         tags=tags,
+        queue_override=queue_override,
     )
     row = await backend.enqueue(args)
+    claim_queues = [queue] if queue_override is None else [queue, queue_override]
     claimed = await backend.dispatch_batch(
-        worker_id, [queue], limit=1, lock_lease=timedelta(seconds=60)
+        worker_id, claim_queues, limit=1, lock_lease=timedelta(seconds=60)
     )
     assert [r.id for r in claimed] == [row.id], "dispatch claimed an unexpected row"
     return row.id
@@ -119,6 +122,7 @@ async def failed_job(
     idempotency_scope: str = "",
     priority: int = 0,
     tags: tuple[str, ...] = (),
+    queue_override: str | None = None,
 ) -> JobId:
     """Enqueue, claim, and terminalise one job through the real writers."""
     job_id = await enqueue_and_claim(
@@ -135,6 +139,7 @@ async def failed_job(
         idempotency_scope=idempotency_scope,
         priority=priority,
         tags=tags,
+        queue_override=queue_override,
     )
     await fail_running_job(
         backend, job_id, worker_id, error_class=error_class, error_message=error_message

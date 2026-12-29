@@ -269,6 +269,19 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # ORDER BY id LIMIT 1 probe stops at the oldest blocker without a
         # sort or a terminal-history scan.
         "jobs_active_cron_schedule_idx",
+        # 01.00.61 (pre): the override-aware routing and retirement family,
+        # one concurrent build per file: the three row-routed access paths
+        # (override rows plus producer-placed rows keyed by
+        # COALESCE(queue_override, queue)), the narrowed assignment-routed
+        # unpinned probe, the all-statuses override retarget lookup, and the
+        # unpinned move-backlog drain. The four legacy dispatch indexes stay
+        # intact in the pre phase (the post-phase drops are a later slice).
+        "jobs_row_routed_actor_dispatch_idx",
+        "jobs_row_routed_round_robin_probe_idx",
+        "jobs_row_routed_queue_actor_dispatch_idx",
+        "jobs_assignment_routed_unpinned_probe_idx",
+        "jobs_queue_override_retarget_idx",
+        "jobs_unpinned_actor_queue_backlog_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

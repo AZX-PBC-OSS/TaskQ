@@ -434,7 +434,7 @@ async def _seed_fully_distinctive_terminal_job(
             cancel_requested_at, cancel_phase, error_class, error_message,
             error_traceback, progress_state, progress_seq, result,
             result_size_bytes, result_expires_at, idempotency_scope, idempotency_key,
-            trace_id, span_id, metadata, tags
+            trace_id, span_id, metadata, tags, queue_override
         ) VALUES (
             $1, 'archive_actor', 'archive_q', 'ident-1', 'fair-1',
             $2::jsonb, 2, 'succeeded'::{schema}.job_status, 7, 2,
@@ -444,7 +444,7 @@ async def _seed_fully_distinctive_terminal_job(
             NULL, 1, 'ValueError', 'boom',
             'tb-line', $8::jsonb, 9, $9::jsonb,
             123, $10, $11, 'archive-key',
-            'trace-1', 'span-1', $12::jsonb, $13::text[]
+            'trace-1', 'span-1', $12::jsonb, $13::text[], 'archive_override_q'
         )""",  # noqa: S608
         jid,
         '{"v": 42}',
@@ -498,6 +498,7 @@ async def test_archive_move_preserves_every_mirrored_column(
     after = await _fetch_single(pg_conn, schema, "jobs_archive", jid)
     for col in COPY_FROM_COLUMNS:
         assert after[col] == before[col], f"column {col!r} diverged during archive"
+    assert after["queue_override"] == "archive_override_q"
 
     # The two archive-only trailing columns must be genuine timestamps --
     # the canary that catches positional misalignment.

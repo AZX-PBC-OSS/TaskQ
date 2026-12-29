@@ -1,6 +1,6 @@
 """Operator surface for reading and configuring `{schema}.queues` rows.
 
-The `queues` table drives four features that are otherwise unreachable:
+The `queues` table drives five features that are otherwise unreachable:
 
 * ``mode`` selects the dispatch ordering. It defaults to ``strict_fifo``,
   and round-robin fairness engages only when it is ``round_robin`` -- so
@@ -21,6 +21,10 @@ The `queues` table drives four features that are otherwise unreachable:
   instant). The dispatch statement reads the column itself, so a pause is
   honoured by the next round in every worker whether or not its listener
   heard the queue-control notification.
+* ``retiring_at`` fences new job placements into the queue while existing
+  rows drain (``NULL`` = accepting placements, non-``NULL`` = retiring since
+  that instant). The database placement fence trigger reads the column itself,
+  so retirement holds for raw SQL and rolling-deploy writers too.
 
 Pause scope, stated honestly: it gates the **fleet dispatch path**. Work
 claimed through :meth:`Backend.dispatch_batch` -- an ordinary worker's
@@ -41,9 +45,9 @@ silently affects **zero rows** when the row does not exist, which it
 never does by default. That is why configuring fairness appeared to
 succeed and then did nothing.
 
-:func:`set_queue_mode`, :func:`set_queue_max_concurrent` and
-:func:`set_queue_paused` therefore UPSERT rather than UPDATE, so configuring
-a queue works on a fresh deployment.
+:func:`set_queue_mode`, :func:`set_queue_max_concurrent`,
+:func:`set_queue_paused` and :func:`set_queue_retiring` therefore UPSERT
+rather than UPDATE, so configuring a queue works on a fresh deployment.
 
 :func:`set_queue_max_concurrent_per_key` is the deliberate exception: a
 per-partition budget only means anything on a queue that already exists in
@@ -68,6 +72,9 @@ from taskq.backend._dispatch import (
 from taskq.backend._dispatch import (
     set_queue_paused as _set_queue_paused_sql,
 )
+from taskq.backend._dispatch import (
+    set_queue_retiring as _set_queue_retiring_sql,
+)
 from taskq.backend._protocol import (
     DEFAULT_QUEUE_MODE,
     QUEUE_MODES,
@@ -91,6 +98,7 @@ __all__ = [
     "set_queue_max_concurrent_per_key",
     "set_queue_mode",
     "set_queue_paused",
+    "set_queue_retiring",
 ]
 
 # ``DEFAULT_QUEUE_MODE`` and ``QUEUE_MODES`` are re-exported from
@@ -103,8 +111,9 @@ class QueueRow:
     """One stored `{schema}.queues` row.
 
     ``max_concurrent_per_key`` is the queue's per-partition budget (NULL when
-    the queue has none). It is the last field and defaulted so positional
-    constructions written against the earlier four-column row keep compiling.
+    the queue has none); ``retiring_at`` is the retirement instant (NULL when
+    the queue still accepts placements). Both are trailing defaulted fields so
+    positional constructions written against the earlier row keep compiling.
     """
 
     name: str
@@ -112,9 +121,10 @@ class QueueRow:
     max_concurrent: int | None
     paused_at: datetime | None
     max_concurrent_per_key: int | None = None
+    retiring_at: datetime | None = None
 
 
-_QUEUE_SELECT_COLS = "name, mode, max_concurrent, paused_at, max_concurrent_per_key"
+_QUEUE_SELECT_COLS = "name, mode, max_concurrent, paused_at, max_concurrent_per_key, retiring_at"
 
 
 def _absent_queue_view(name: str) -> QueueRow:
@@ -125,6 +135,7 @@ def _absent_queue_view(name: str) -> QueueRow:
         max_concurrent=None,
         paused_at=None,
         max_concurrent_per_key=None,
+        retiring_at=None,
     )
 
 
@@ -136,6 +147,7 @@ def _row_view(record: "asyncpg.Record") -> QueueRow:
         max_concurrent=cast("int | None", record["max_concurrent"]),
         paused_at=cast("datetime | None", record["paused_at"]),
         max_concurrent_per_key=cast("int | None", record["max_concurrent_per_key"]),
+        retiring_at=cast("datetime | None", record["retiring_at"]),
     )
 
 
@@ -173,7 +185,7 @@ async def get_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Queu
 
     ``None`` is not "the queue does not exist" -- queues are implicit, created
     by enqueueing onto them. It means the queue runs on the defaults
-    (``strict_fifo``, no concurrency cap, not paused).
+    (``strict_fifo``, no concurrency cap, neither paused nor retiring).
     """
     _check_schema(schema)
     row = await conn.fetchrow(
@@ -308,4 +320,21 @@ async def set_queue_paused(
     # the admin UI and the protocol seam all write one shape of row and none
     # of them can forget to empty its own dispatch loop's cache.
     row = await _set_queue_paused_sql(conn, name, paused, schema=schema)
+    return _row_view(row)
+
+
+async def set_queue_retiring(
+    conn: ConnLike, name: str, retiring: bool, *, schema: str = "taskq"
+) -> QueueRow:
+    """Mark a queue retiring (or clear its retirement), creating the row if absent.
+
+    Retirement closes new placements into the queue while existing rows drain.
+    The database placement fence trigger enforces it for every insert and
+    queue/queue_override update, including raw SQL; re-pend updates that do not
+    touch those columns keep succeeding. A repeated retirement preserves the
+    original instant; unretiring clears it.
+    """
+    _check_schema(schema)
+    _check_queue_name(name)
+    row = await _set_queue_retiring_sql(conn, name, retiring, schema=schema)
     return _row_view(row)

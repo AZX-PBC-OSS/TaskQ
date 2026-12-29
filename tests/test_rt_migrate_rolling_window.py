@@ -174,6 +174,35 @@ async def test_prior_release_prune_cte_runs_clean_on_current_schema(pg_dsn: str)
         await conn.close()
 
 
+async def test_prune_falls_back_on_pre_queue_override_schema(pg_dsn: str) -> None:
+    """New leader, pre-01.00.61 schema: the archive write names
+    queue_override, so the first attempt fails UndefinedColumnError and the
+    rolling-deploy fallback retries the pre-budget mirror write without it
+    rather than stranding terminal rows."""
+    schema = f"tmg_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema, target="01.00.60_01")
+        job_id = new_job_id()
+        await conn.execute(_INSERT_TERMINAL_JOB_SQL.format(schema=schema), job_id)
+
+        result = await prune_terminal_jobs(
+            conn,
+            retention_per_status={"succeeded": timedelta(days=30)},
+            archive_retention=timedelta(days=365),
+            schema=schema,
+        )
+        assert result.archived == 1
+        archived = await conn.fetchrow(
+            f'SELECT id FROM "{schema}".jobs_archive WHERE id = $1', job_id
+        )
+        assert archived is not None
+    finally:
+        await _drop(conn, schema)
+        await conn.close()
+
+
 async def test_prune_fails_loud_and_non_destructive_on_pre_counters_schema(
     pg_dsn: str,
 ) -> None:

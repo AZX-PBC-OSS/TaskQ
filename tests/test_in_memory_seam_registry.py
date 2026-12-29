@@ -304,6 +304,11 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "set_queue_max_concurrent": "returns None; scalar arguments",
     "set_queue_max_concurrent_per_key": "returns None; scalar arguments",
     "set_queue_paused": "returns None; scalar arguments",
+    "set_queue_retiring": "returns None; scalar arguments",
+    "retiring_queues": (
+        "returns a fresh set of queue names derived from the retirement set - "
+        "strings, never stored objects, so mutating it cannot reach storage"
+    ),
     "paused_queues": (
         "returns a fresh set of queue names derived from the pause set - "
         "strings, never stored objects, so mutating it cannot reach storage"

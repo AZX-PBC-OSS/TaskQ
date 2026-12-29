@@ -878,6 +878,34 @@ async def test_paused_queues_seam_answers_identically_on_both_backends(
     assert await mem_backend.paused_queues(queues) == set()
 
 
+async def test_retiring_queues_seam_answers_identically_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``retiring_queues`` selects a subset of the caller's list, so both
+    backends owe the same answer: exactly the queues whose retirement state
+    each write seam recorded."""
+    pg_backend = clean_jobs_app.backend
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    retiring = "rq_retiring"
+    running = "rq_running"
+    unconfigured = "rq_unconfigured"
+
+    await pg_backend.set_queue_retiring(retiring, True)
+    await mem_backend.set_queue_retiring(retiring, True)
+
+    queues = [retiring, running, unconfigured]
+    pg_retiring = await pg_backend.retiring_queues(queues)
+    mem_retiring = await mem_backend.retiring_queues(queues)
+    assert pg_retiring == {retiring}
+    assert mem_retiring == pg_retiring
+
+    await pg_backend.set_queue_retiring(retiring, False)
+    await mem_backend.set_queue_retiring(retiring, False)
+    assert await pg_backend.retiring_queues(queues) == set()
+    assert await mem_backend.retiring_queues(queues) == set()
+
+
 async def test_in_memory_resume_wakes_exactly_the_resumed_queues_subscribers() -> None:
     """The twin's resume sets the wake event of the subscribers polling that
     queue - the wake half PostgreSQL emits through the queue-control

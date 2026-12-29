@@ -142,9 +142,12 @@ COPY_FROM_COLUMNS: Final[tuple[str, ...]] = (
     # (test_copy_from_columns_match_jobs_table_exactly) needs them here; the
     # workflow-aware pruner defines their retention. THE TRAILING LAW
     # (93b255ff's restoration, carried): parent_id is the LIST'S LAST member —
-    # the record builder writes it last (the ARITY pin's coherence: 40-wide
-    # records against 40 columns), the pin
+    # the record builder writes it last (the ARITY pin's coherence), the pin
     # test_copy_from_columns_carries_parent_id holds the position.
+    # queue_override (01.00.61_01) sits immediately before parent_id so the
+    # archive mirror carries the durable routing target and parent_id stays
+    # the trailing column.
+    "queue_override",
     "parent_id",
 )
 
@@ -404,8 +407,9 @@ INSERT INTO "{s}".jobs
  schedule_to_close, start_to_close, heartbeat_timeout,
  scheduled_at,
  idempotency_scope, idempotency_key, trace_id, span_id, metadata, result_expires_at, tags,
- retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id)
-VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27)
+ retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter,
+ queue_override, parent_id)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27, $28)
 {on_conflict}"""
 
 
@@ -424,7 +428,8 @@ INSERT INTO "{s}".jobs (
     schedule_to_close, start_to_close, heartbeat_timeout,
     scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
     result_expires_at, tags,
-    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id
+    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter,
+    queue_override, parent_id
 )
 SELECT
     t.id,
@@ -468,6 +473,7 @@ SELECT
     t.retry_cap,
     t.retry_backoff,
     t.retry_jitter,
+    t.queue_override,
     t.parent_id
 FROM unnest(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
@@ -476,14 +482,15 @@ FROM unnest(
     $11::interval[], $12::interval[], $13::interval[],
     $14::timestamptz[], $15::jsonb[], $16::text[], $17::text[], $18::text[], $19::text[],
     $20::interval[], $21::jsonb[], $22::timestamptz[],
-    $23::float[], $24::float[], $25::text[], $26::float[], $27::uuid[]
+    $23::float[], $24::float[], $25::text[], $26::float[],
+    $27::text[], $28::uuid[]
 ) AS t(id, actor, queue, identity_key, fairness_key,
     payload, payload_schema_ver,
     priority, max_attempts, retry_kind,
     stc_interval, start_to_close, heartbeat_timeout,
     scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
     result_ttl, tags_jsonb, stc_raw,
-    retry_base, retry_cap, retry_backoff, retry_jitter, parent_id)
+    retry_base, retry_cap, retry_backoff, retry_jitter, queue_override, parent_id)
 {on_conflict}"""
 
 

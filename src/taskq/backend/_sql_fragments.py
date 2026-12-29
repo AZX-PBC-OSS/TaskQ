@@ -27,6 +27,7 @@ __all__ = [
     "CALLER_EMIT_HOLD_ROW_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
     "DEADLINE_RETRY_EXCEEDED_MESSAGE",
+    "EFFECTIVE_ROUTING_QUEUE_SQL",
     "JOB_FENCE_BOUND_SQL",
     "JOB_FENCE_SQL",
     "LEASE_CLEAR_SQL",
@@ -37,6 +38,8 @@ __all__ = [
     "WORKFLOW_NODE_ROW_SQL",
     "WORKFLOW_RETRY_EXCLUDED_ROW_SQL",
     "double_braces",
+    "effective_routing_queue",
+    "effective_routing_queue_sql",
     "emit_park_marker_core",
     "emit_park_predicate",
     "emit_park_predicate_qualified",
@@ -463,6 +466,50 @@ def queue_cap_slot_counts_sql(
         f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL) AS {held_as}, "
         f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL AND {prefix}draining) AS {draining_as}"
     )
+
+
+def effective_routing_queue_sql(job_alias: str = "j", actor_config_alias: str = "ac") -> str:
+    """Render the single-source effective routing expression for a job row.
+
+    The precedence is the durable override first, then the assignment-routed
+    actor's current queue falling back to the row's label, then the row's own
+    placement label. Downstream live dispatch, wake, read, and diagnostic
+    surfaces must use this expression verbatim so the two backends and the SQL
+    statements cannot drift on where a job routes.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    ac = f"{actor_config_alias}." if actor_config_alias else ""
+    return (
+        f"COALESCE({j}queue_override, CASE WHEN {j}assignment_routed "
+        f"THEN COALESCE({ac}queue, {j}queue) ELSE {j}queue END)"
+    )
+
+
+#: The canonical default-alias spelling of the effective routing
+#: expression: ``COALESCE(j.queue_override, CASE WHEN j.assignment_routed THEN
+#: COALESCE(ac.queue, j.queue) ELSE j.queue END)``. Kept as a module constant
+#: so every SQL consumer splices the identical expression the partial indexes
+#: are built on.
+EFFECTIVE_ROUTING_QUEUE_SQL: Final[str] = effective_routing_queue_sql()
+
+
+def effective_routing_queue(
+    queue: str,
+    queue_override: str | None = None,
+    *,
+    assignment_routed: bool = False,
+    actor_queue: str | None = None,
+) -> str:
+    """Pure-Python projection of :data:`EFFECTIVE_ROUTING_QUEUE_SQL`.
+
+    The in-memory twin and placement fence resolve routing through this
+    function so the Python and SQL spellings share one precedence rule.
+    """
+    if queue_override is not None:
+        return queue_override
+    if assignment_routed and actor_queue is not None:
+        return actor_queue
+    return queue
 
 
 def double_braces(text: str) -> str:
