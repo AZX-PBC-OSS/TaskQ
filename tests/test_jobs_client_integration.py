@@ -30,7 +30,7 @@ from taskq.auth import LEASE_RELOAD_FRACTION, PgCredential, ReloadSchedule, relo
 from taskq.backend._protocol import Backend, EnqueueArgs, JobRow, JobStatus
 from taskq.client import JobHandle, JobsClient, NotFinished
 from taskq.connections import PoolLifecycleKwargs
-from taskq.exceptions import JobFailed, ResultUnavailable
+from taskq.exceptions import JobFailed, QueueRetiringError, ResultUnavailable
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -96,6 +96,37 @@ class TestJobsClientIntegration:
         row = await backend.get(handle.job_id)
         assert row is not None
         assert row.id == handle.job_id
+
+    async def test_enqueue_durable_queue_overrides_persist_on_pg(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        backend = clean_jobs_app.backend
+        client = JobsClient(backend)
+
+        pinned = await client.enqueue(_order_actor, _OrderPayload(), queue="gpu")
+        first_placement = await client.enqueue(
+            _order_actor, _OrderPayload(), queue="gpu", durable=False
+        )
+        omitted_default = await client.enqueue(_order_actor, _OrderPayload())
+        omitted_durable_false = await client.enqueue(_order_actor, _OrderPayload(), durable=False)
+
+        expected = [
+            (pinned, "gpu", "gpu"),
+            (first_placement, "gpu", None),
+            (omitted_default, _order_actor.queue, None),
+            (omitted_durable_false, _order_actor.queue, None),
+        ]
+        for handle, expected_queue, expected_override in expected:
+            row = await backend.get(handle.job_id)
+            assert row is not None
+            assert (row.queue, row.queue_override) == (expected_queue, expected_override)
+
+        await backend.set_queue_retiring("retiring", True)
+        for durable in (True, False):
+            with pytest.raises(QueueRetiringError):
+                await client.enqueue(
+                    _order_actor, _OrderPayload(), queue="retiring", durable=durable
+                )
 
 
 # ── Shared seeding for the poll-outcome pins ─────────────────────────

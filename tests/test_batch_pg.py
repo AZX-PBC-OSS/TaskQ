@@ -17,10 +17,20 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from taskq import actor
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._protocol import BatchFilter, BatchRow, EnqueueArgs
-from taskq.exceptions import BatchIdExistsError, MaxPendingExceededError, SingletonCollisionError
+from taskq.backend._protocol import BatchFilter, BatchRow, EnqueueArgs, JobFilter
+from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
+from taskq.client import JobsClient
+from taskq.exceptions import (
+    BatchIdExistsError,
+    MaxPendingExceededError,
+    QueueRetiringError,
+    SingletonCollisionError,
+)
 from taskq.testing.fixtures import JobsApp
 from taskq.testing.jobs import make_enqueue_args
 
@@ -32,6 +42,15 @@ else:
     type _Conn = object  # pyright: ignore[reportInvalidTypeForm]  # Why: runtime fallback - asyncpg is TYPE_CHECKING-only to avoid transitive import
 
 pytestmark = pytest.mark.integration
+
+
+class _BatchOverridePayload(BaseModel):
+    value: int = 0
+
+
+@actor(name="batch_pg_override_actor")
+async def _batch_override_actor(_payload: _BatchOverridePayload) -> None:
+    pass
 
 
 async def _insert_test_job(
@@ -1042,3 +1061,95 @@ class TestPostgresAbortSetsCancelColumns:
         assert row is not None
         assert row.status == "aborted"
         assert row.completed_at is not None
+
+
+# ── Client batch item queue overrides ─────────────────────────────
+
+
+def _override_item(value: int, queue: str | None = None) -> EnqueueItem[None]:
+    return EnqueueItem(
+        actor_ref=_batch_override_actor,
+        payload=_BatchOverridePayload(value=value),
+        queue=queue,
+    )
+
+
+class TestClientBatchItemQueueOverrides:
+    async def test_item_queue_override_written_on_every_batch_mode(self, jobs_app: JobsApp) -> None:
+        backend = jobs_app.backend
+        client = JobsClient(backend)
+
+        plain = await client.enqueue_batch([_override_item(1, "gpu"), _override_item(2)])
+        managed = await client.enqueue_batch(
+            [_override_item(3, "gpu"), _override_item(4)],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=_override_item(5, "final_gpu"),
+        )
+        streamed = await client.enqueue_batch_streaming(
+            [_override_item(6, "gpu"), _override_item(7)], chunk_size=1
+        )
+        streamed_managed = await client.enqueue_batch_streaming(
+            [_override_item(8, "gpu")],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=_override_item(9, "final_gpu"),
+            chunk_size=1,
+        )
+
+        before_fast = {row.id for row in await backend.list_jobs(JobFilter(limit=200))}
+        assert await client.enqueue_batch_fast([_override_item(10, "gpu"), _override_item(11)]) == 2
+        fast_rows = [
+            row
+            for row in await backend.list_jobs(JobFilter(limit=200))
+            if row.id not in before_fast
+        ]
+
+        expected: list[tuple[UUID, str, str | None]] = [
+            (plain.item_handles[0].job_id, "gpu", "gpu"),
+            (plain.item_handles[1].job_id, _batch_override_actor.queue, None),
+            (managed.item_handles[0].job_id, "gpu", "gpu"),
+            (managed.item_handles[1].job_id, _batch_override_actor.queue, None),
+            (streamed.item_handles[0].job_id, "gpu", "gpu"),
+            (streamed.item_handles[1].job_id, _batch_override_actor.queue, None),
+            (streamed_managed.item_handles[0].job_id, "gpu", "gpu"),
+        ]
+        assert managed.finalizer_handle is not None
+        expected.append((managed.finalizer_handle.job_id, "final_gpu", "final_gpu"))
+        assert streamed_managed.finalizer_handle is not None
+        expected.append((streamed_managed.finalizer_handle.job_id, "final_gpu", "final_gpu"))
+        fast_rows.sort(key=lambda row: int(row.payload["value"]))  # type: ignore[arg-type]  # Why: payload values are test-controlled ints.
+        expected.extend(
+            [
+                (fast_rows[0].id, "gpu", "gpu"),
+                (fast_rows[1].id, _batch_override_actor.queue, None),
+            ]
+        )
+
+        for job_id, expected_queue, expected_override in expected:
+            row = await backend.get(job_id)
+            assert row is not None
+            assert (row.queue, row.queue_override) == (expected_queue, expected_override)
+
+    async def test_retiring_item_queue_override_refused_on_every_batch_mode(
+        self, jobs_app: JobsApp
+    ) -> None:
+        backend = jobs_app.backend
+        client = JobsClient(backend)
+        await backend.set_queue_retiring("retiring", True)
+        retired_item = _override_item(1, "retiring")
+        ordinary_item = _override_item(2)
+
+        with pytest.raises(QueueRetiringError):
+            await client.enqueue_batch([retired_item])
+        with pytest.raises(QueueRetiringError):
+            await client.enqueue_batch([ordinary_item], finalizer=retired_item)
+        with pytest.raises(QueueRetiringError):
+            await client.enqueue_batch_fast([retired_item])
+        with pytest.raises(QueueRetiringError):
+            await client.enqueue_batch_streaming([retired_item], chunk_size=1)
+        with pytest.raises(QueueRetiringError):
+            await client.enqueue_batch_streaming(
+                [ordinary_item], finalizer=retired_item, chunk_size=1
+            )
+
+        assert await backend.list_jobs(JobFilter(limit=200)) == []
+        assert await backend.list_batches(BatchFilter(limit=200)) == []

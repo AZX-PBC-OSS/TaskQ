@@ -41,7 +41,9 @@ Design notes
   is configured. Malformed headers are ignored per the W3C specification.
 - When ``queue`` is omitted the router calls ``client.resolve_actor_queue``
   strictly and maps an unavailable resolution to ``503
-  actor_queue_unavailable``. An explicit ``queue`` bypasses the resolver.
+  actor_queue_unavailable``; the resolved queue is enqueued with
+  ``durable=False`` so it never becomes a pinned override. An explicit
+  ``queue`` bypasses the resolver and writes a durable override.
 """
 
 import asyncio
@@ -77,6 +79,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     MaxPendingLockTimeoutError,
     PayloadValidationError,
+    QueueRetiringError,
     SchemaNotMigratedError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
@@ -455,6 +458,12 @@ def _client_error_http(exc: Exception) -> HTTPException | None:
             "idempotency_key_actor_mismatch",
             "idempotency_key belongs to a different actor",
         )
+    if isinstance(exc, QueueRetiringError):
+        return _http_error(
+            409,
+            "queue_retiring",
+            "target queue is retiring and refuses new job placements",
+        )
     if isinstance(exc, MaxPendingExceededError):
         return _http_error(
             429,
@@ -722,7 +731,13 @@ def create_router(
             400: {"model": EnqueueErrorResponse},
             401: {"model": EnqueueErrorResponse},
             404: {"model": EnqueueErrorResponse},
-            409: {"model": EnqueueErrorResponse},
+            409: {
+                "model": EnqueueErrorResponse,
+                "description": (
+                    "Queue conflict: singleton_collision, "
+                    "idempotency_key_actor_mismatch, or queue_retiring"
+                ),
+            },
             413: {"model": EnqueueErrorResponse},
             415: {"model": EnqueueErrorResponse},
             422: {"model": EnqueueErrorResponse},
@@ -806,6 +821,7 @@ def create_router(
                 _sanitized_validation_errors(exc.errors(), prefix=("body", "payload")),
             ) from exc
 
+        explicit_queue = body.queue is not None
         if body.queue is None:
             try:
                 async with asyncio.timeout(acquire_timeout):
@@ -855,6 +871,7 @@ def create_router(
                 actor_schema.ref,
                 payload,
                 queue=queue,
+                durable=explicit_queue,
                 scheduled_at=body.scheduled_at,
                 priority=body.priority,
                 start_to_close=start_to_close,

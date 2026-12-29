@@ -40,6 +40,7 @@ from taskq.exceptions import (
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
+from tests._actor_defaults import SnapshotCountingBackend
 
 _SENTINEL_POOL = object()
 
@@ -1104,6 +1105,90 @@ def _finalizer_item() -> EnqueueItem[_Result]:
 def _written_ids(batch: BatchHandle[_Result]) -> set[object]:
     """Every job the batch wrote: members, plus the finalizer when it has one."""
     return {handle.job_id for handle in batch.job_handles}
+
+
+async def test_accepted_sub_jobs_stay_unpinned_across_scalar_and_batches() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    scalar = await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    plain = await enqueuer.enqueue_batch([_item(ref, "plain")])
+    managed = await enqueuer.enqueue_batch(
+        [_item(ref, "managed")],
+        failure_policy=AbortBatchAfter(1),
+        finalizer=_finalizer_item(),
+    )
+
+    ids = {scalar.job_id, *(h.job_id for h in plain.job_handles), *_written_ids(managed)}
+    rows = [await backend.get(job_id) for job_id in ids]
+    assert all(row is not None for row in rows)
+    assert {row.queue_override for row in rows if row is not None} == {None}
+
+
+async def test_buffered_and_replayed_sub_jobs_stay_unpinned() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    await enqueuer.enqueue_batch([_item(ref, "plain")])
+    await enqueuer.enqueue_batch(
+        [_item(ref, "managed")],
+        failure_policy=AbortBatchAfter(1),
+        finalizer=_finalizer_item(),
+    )
+
+    assert {args.queue_override for args in enqueuer.pending_items} == {None}
+    operations = enqueuer.drain_for_re_enqueue()
+    replay_backend = _make_backend()
+    assert await replay_pending_operations(replay_backend, operations) == []
+    assert {row.queue_override for row in replay_backend._jobs.values()} == {None}  # type: ignore[reportPrivateUsage]  # Why: replay writes directly to the mirror's store; the mirrored rows expose the same field through the public API.
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["plain-member", "managed-member", "managed-finalizer"],
+    ids=["plain-member", "managed-member", "managed-finalizer"],
+)
+@pytest.mark.parametrize("buffered", [False, True], ids=["autonomous", "buffered"])
+async def test_enqueue_batch_rejects_item_queue_before_backend_io_or_buffer(
+    case: str, buffered: bool
+) -> None:
+    managed = case != "plain-member"
+    member_queue = "gpu" if case.endswith("member") else None
+    finalizer_queue = "gpu" if case == "managed-finalizer" else None
+    backend = SnapshotCountingBackend(FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()} if buffered else None,
+        worker_pool=None if buffered else _SENTINEL_POOL,
+        backend=backend,
+    )
+    ref = _make_actor_ref()
+    member = EnqueueItem(actor_ref=ref, payload=_Payload(value="m"), queue=member_queue)
+    finalizer = (
+        EnqueueItem(
+            actor_ref=_make_actor_ref(name="batch_finalizer"),
+            payload=_Payload(value="finalizer"),
+            queue=finalizer_queue,
+        )
+        if finalizer_queue is not None
+        else None
+    )
+
+    with pytest.raises(ValueError, match=r"EnqueueItem\.queue is not supported"):
+        await enqueuer.enqueue_batch(
+            [member],
+            failure_policy=AbortBatchAfter(1) if managed else None,
+            finalizer=finalizer,
+        )
+
+    assert backend.snapshot_reads == 0
+    assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refusal must write nothing.
+    assert enqueuer.pending_count == 0
+    assert enqueuer.drain_for_re_enqueue() == []
 
 
 def _force_terminal(backend: InMemoryBackend, job_id: object) -> None:

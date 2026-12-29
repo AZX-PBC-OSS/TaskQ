@@ -13,7 +13,8 @@ from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._args import build_enqueue_args
 from taskq.client._jobs import JobsClient
-from taskq.exceptions import BatchMaxPendingExceededError
+from taskq.exceptions import BatchMaxPendingExceededError, QueueRetiringError, UnknownQueueError
+from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -310,6 +311,101 @@ async def test_no_conn_chunk_failure_commits_prefix_and_raises_typed_error() -> 
     assert healthy_stored == 3
     # The capped actor admitted nothing past its single stored slot.
     assert capped_stored == 1
+
+
+class TestStreamingItemQueueOverrides:
+    async def test_plain_streaming_item_queue_pins_and_none_stays_unpinned(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = [
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), queue="gpu"),
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=2)),
+        ]
+
+        handle = await client.enqueue_batch_streaming(items, chunk_size=1)
+
+        rows = []
+        for item_handle in handle.item_handles:
+            row = await backend.get(item_handle.job_id)
+            assert row is not None
+            rows.append(row)
+        rows.sort(key=lambda row: int(row.payload["value"]))  # type: ignore[arg-type]  # Why: payload values are test-controlled ints.
+        assert [(row.queue, row.queue_override) for row in rows] == [
+            ("gpu", "gpu"),
+            (_test_actor.queue, None),
+        ]
+
+    async def test_atomic_streaming_finalizer_queue_is_a_durable_override(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        finalizer = EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=9), queue="final_gpu")
+
+        handle = await client.enqueue_batch_streaming(
+            [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), queue="gpu")],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=finalizer,
+            chunk_size=1,
+        )
+
+        member = await backend.get(handle.item_handles[0].job_id)
+        assert member is not None
+        assert (member.queue, member.queue_override) == ("gpu", "gpu")
+        assert handle.finalizer_handle is not None
+        finalizer_row = await backend.get(handle.finalizer_handle.job_id)
+        assert finalizer_row is not None
+        assert (finalizer_row.queue, finalizer_row.queue_override) == ("final_gpu", "final_gpu")
+
+    @pytest.mark.parametrize(
+        "location",
+        ["plain-member", "atomic-member", "atomic-finalizer"],
+        ids=["plain-member", "atomic-member", "atomic-finalizer"],
+    )
+    async def test_retiring_override_refused(self, location: str) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        await backend.set_queue_retiring("retiring", True)
+        member_queue = "retiring" if location.endswith("member") else None
+        finalizer = (
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=9), queue="retiring")
+            if location == "atomic-finalizer"
+            else None
+        )
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await client.enqueue_batch_streaming(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), queue=member_queue)],
+                failure_policy=(AbortBatchAfter(1) if location.startswith("atomic") else None),
+                finalizer=finalizer,
+                chunk_size=1,
+            )
+
+        assert exc_info.value.queue == "retiring"
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refusal writes no rows.
+        assert backend._batches == {}  # type: ignore[reportPrivateUsage]  # Why: atomic refusal writes no batch row.
+
+    @pytest.mark.parametrize("atomic", [False, True], ids=["plain", "atomic"])
+    async def test_invalid_and_strict_item_queue_validation(self, atomic: bool) -> None:
+        backend = _make_backend()
+        plain_client = _make_client(backend)
+        failure_policy = AbortBatchAfter(1) if atomic else None
+        with pytest.raises(ValueError, match="invalid queue name"):
+            await plain_client.enqueue_batch_streaming(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="bad:queue")],
+                failure_policy=failure_policy,
+            )
+
+        backend.register_actor_config(actor=_test_actor.name, queue="served_queue")
+        strict_client = JobsClient(
+            backend=backend,
+            clock=FakeClock(start=_START),
+            settings=TaskQSettings.load_from_dict({"TASKQ_QUEUES_STRICT": "true"}),
+        )
+        with pytest.raises(UnknownQueueError):
+            await strict_client.enqueue_batch_streaming(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="ghost_queue")],
+                failure_policy=failure_policy,
+            )
+
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refused input writes no rows.
 
 
 @pytest.mark.integration

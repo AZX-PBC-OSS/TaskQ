@@ -102,6 +102,7 @@ class TaskQClient(Protocol):
         payload: P,
         *,
         queue: QueueName | None = None,
+        durable: bool = True,
         allow_unregistered: bool = False,
         scheduled_at: datetime | None = None,
         priority: int | None = None,

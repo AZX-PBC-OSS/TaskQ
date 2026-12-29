@@ -2654,6 +2654,7 @@ class TaskQ:
         payload: P,
         *,
         queue: QueueName | None = None,
+        durable: bool = True,
         allow_unregistered: bool = False,
         scheduled_at: datetime | None = None,
         priority: int | None = None,
@@ -2683,6 +2684,11 @@ class TaskQ:
         :meth:`JobsClient.enqueue` for the full enqueue contract:
         dedup, ``max_pending``, and idempotency semantics.
 
+        Pass ``durable=False`` with an explicit ``queue=`` to keep
+        first-placement-only semantics instead of a durable queue override.
+        Passing a non-``bool`` ``durable`` raises ``TypeError`` before any
+        backend I/O; omitting ``queue`` ignores ``durable``.
+
         Pass ``allow_unregistered=True`` to bypass ``TASKQ_QUEUES_STRICT``
         for a genuinely dynamic queue name on this call (the unserved-queue
         diagnostic warning still fires).
@@ -2710,6 +2716,7 @@ class TaskQ:
             ref,
             payload,
             queue=queue,
+            durable=durable,
             allow_unregistered=allow_unregistered,
             scheduled_at=scheduled_at,
             priority=priority,

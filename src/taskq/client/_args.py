@@ -14,8 +14,8 @@ extras carries — takes ``created_at`` from its caller.
 import contextlib
 import inspect
 import warnings
-from collections.abc import Generator, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import FrameType
 from typing import TYPE_CHECKING, Any
@@ -56,8 +56,10 @@ if TYPE_CHECKING:
     from taskq.client._capacity import ActorCapacityCache
 
 __all__ = [
+    "BatchCapRef",
     "UniqueForNoIdentityWarner",
     "apply_actor_snapshot_overrides",
+    "batch_cap_refs",
     "build_batch_args",
     "build_enqueue_args",
     "build_extras_batch_row",
@@ -67,6 +69,33 @@ __all__ = [
 ]
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchCapRef:
+    """One batch item's effective actor-cap resolution key.
+
+    ``queue`` is the item's effective placement queue (an explicit
+    ``EnqueueItem.queue`` override, otherwise the actor declaration), so the
+    unserved-queue verdict checks the queue the job will actually occupy
+    rather than the actor's declared one.
+    """
+
+    name: str
+    queue: str
+    max_pending: int | None
+
+
+def batch_cap_refs(items: Iterable["EnqueueItem[Any]"]) -> list[BatchCapRef]:
+    """Build the per-item cap/queue resolution keys for a batch."""
+    return [
+        BatchCapRef(
+            name=item.actor_ref.name,
+            queue=item.queue if item.queue is not None else item.actor_ref.queue,
+            max_pending=item.actor_ref.max_pending,
+        )
+        for item in items
+    ]
 
 
 class UniqueForNoIdentityWarner:
@@ -240,6 +269,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     parent_id: JobId | None = None,
     stamp_root_job_id: JobId | None = None,
     item_index: int | None = None,
+    queue_override: QueueName | None = None,
 ) -> EnqueueArgs:
     """Validate inputs and construct :class:`EnqueueArgs`.
 
@@ -454,6 +484,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         id=new_job_id(),
         actor=ref.name,
         queue=resolved_queue,
+        queue_override=queue_override,
         payload=payload_dict,
         max_attempts=ref.retry.max_attempts,
         retry_kind=ref.retry.kind,
@@ -502,6 +533,7 @@ def build_batch_args(
     stamp_root_job_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index_base: int | None = 0,
+    allow_queue_override: bool = False,
 ) -> list[EnqueueArgs]:
     """Build EnqueueArgs for every item in a batch, merging ``batch_id`` into metadata.
 
@@ -529,13 +561,27 @@ def build_batch_args(
     root-lineage stamp: the caller read the ambient parent context once per
     call and passed both here, every item carries them. Pure like the rest
     of the module — no contextvar read inside.
+
+    ``allow_queue_override`` gates forwarding ``EnqueueItem.queue`` into
+    ``EnqueueArgs.queue_override``: only producer-facing clients may pass
+    ``True``; sub-job fan-out keeps the shared builder unpinned and refuses a
+    queued item rather than silently ignoring or pinning it.
     """
     args_list: list[EnqueueArgs] = []
     batch_id_str = str(batch_id)
     for i, item in enumerate(items):
+        item_index = item_index_base + i if item_index_base is not None else None
+        if item.queue is not None and not allow_queue_override:
+            where = f" for item {item_index}" if item_index is not None else ""
+            raise ValueError(
+                f"EnqueueItem.queue is not supported{where}: this enqueue path keeps "
+                "jobs routed by the actor's queue"
+            )
         args = build_enqueue_args(
             item.actor_ref,
             item.payload,
+            queue=item.queue,
+            queue_override=item.queue,
             scheduled_at=item.scheduled_at,
             priority=item.priority,
             fairness_key=item.fairness_key,
@@ -546,7 +592,7 @@ def build_batch_args(
             start_to_close=item.start_to_close,
             tags=item.tags,
             idempotency_max_bytes=idempotency_max_bytes,
-            item_index=item_index_base + i if item_index_base is not None else None,
+            item_index=item_index,
             # The strip-then-stamp boundary runs inside
             # build_enqueue_args: any batch_id on item.metadata is stripped
             # before the library's own batch_id is stamped.
@@ -613,6 +659,7 @@ def build_finalizer_args(
     stamp_root_job_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index: int | None = None,
+    allow_queue_override: bool = False,
 ) -> EnqueueArgs:
     """Build the args for the finalizer job of a batch that has extras.
 
@@ -639,10 +686,21 @@ def build_finalizer_args(
     ``parent_id`` and ``stamp_root_job_id`` ride every member *and* the
     finalizer: the finalizer is no batch member, but it is still the
     parent's child in the fan-out tree.
+
+    ``allow_queue_override`` has the same gate as :func:`build_batch_args`:
+    producer-facing clients forward the finalizer's ``queue`` override, while
+    sub-job fan-out refuses one instead of silently pinning or dropping it.
     """
+    if finalizer.queue is not None and not allow_queue_override:
+        raise ValueError(
+            "EnqueueItem.queue is not supported for a batch finalizer: this enqueue "
+            "path keeps jobs routed by the actor's queue"
+        )
     return build_enqueue_args(
         finalizer.actor_ref,
         finalizer.payload,
+        queue=finalizer.queue,
+        queue_override=finalizer.queue,
         scheduled_at=finalizer.scheduled_at,
         priority=finalizer.priority,
         fairness_key=finalizer.fairness_key,
