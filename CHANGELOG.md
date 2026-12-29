@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.11.4...v0.12.0) (2026-12-29)
+
+
+### Features
+
+* **batch:** add explicit lookup_batch API for unambiguous batch results ([74b7baf](https://github.com/AZX-PBC-OSS/TaskQ/commit/74b7bafe1b1ee4a96acd454b10e8db52966d2935))
+
 ## [0.11.4](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.11.3...v0.11.4) (2026-12-25)
 
 
