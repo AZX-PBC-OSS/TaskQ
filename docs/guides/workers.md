@@ -1330,7 +1330,10 @@ exit_code = worker_main(settings, actor_registry=registry, until_idle=True)
 The worker polls its queues every `idle_poll_interval` (default 1 s). When no
 pending, scheduled, or running jobs remain for the settle window
 (`idle_settle_window`, default 2 s), it triggers a normal graceful shutdown.
-`--idle-max-runtime` (or `TASKQ_IDLE_MAX_RUNTIME`) forces exit code 4 if the drain
+The count is by effective routing queue: a durable override or a re-pended
+row following a moved actor counts under the queue that will dispatch it, so
+the drain neither exits while routed work is still waiting nor waits on rows
+those queues will never serve. `--idle-max-runtime` (or `TASKQ_IDLE_MAX_RUNTIME`) forces exit code 4 if the drain
 takes too long.
 
 Scheduled jobs count as active: the worker waits for them to become due and processes

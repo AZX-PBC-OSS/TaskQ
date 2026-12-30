@@ -320,7 +320,9 @@ async def test_every_enqueue_path_refuses_a_retiring_target_with_typed_error(
     clean_jobs_app: JobsApp,
 ) -> None:
     backend = clean_jobs_app.backend
-    retiring = f"retiring_{new_uuid().hex[:8]}"
+    # The structured fence detail must preserve every valid queue-name byte;
+    # the human-readable message may stay bounded independently.
+    retiring = f"retiring_{'q' * 246}"  # 255 characters: the public maximum.
     label = f"label_{new_uuid().hex[:8]}"
     await backend.set_queue_retiring(retiring, True)
 

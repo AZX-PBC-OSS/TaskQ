@@ -78,6 +78,11 @@ from taskq.backend._dispatch import (
 from taskq.backend._dispatch import (
     set_queue_retiring as _set_queue_retiring_sql,
 )
+from taskq.backend._fence_probes import (
+    committed_assignment_exists,
+    committed_retiring_queue,
+    snapshot_isolated,
+)
 from taskq.backend._protocol import (
     DEFAULT_QUEUE_MODE,
     QUEUE_MODES,
@@ -85,7 +90,6 @@ from taskq.backend._protocol import (
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
 )
 from taskq.backend._sql import WAKE_NOTIFY_QUEUES_SQL, WAKE_NOTIFY_SQL
-from taskq.backend._sql_fragments import effective_routing_queue_sql
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
@@ -392,23 +396,17 @@ _RETIREMENT_STATUS_COUNT_FIELDS: tuple[str, ...] = (
 )
 
 
-def _render_retirement_status_sql(*, schema: str, by_names: bool) -> str:
-    """Render the one retirement-status SQL core for either target shape."""
-    cap_limit = "$2" if by_names else "$1"
-    terminal_bind = "$3" if by_names else "$2"
-    if by_names:
-        targets = (
-            "SELECT r.name AS name, q.retiring_at AS retiring_at "
-            "FROM unnest($1::text[]) AS r(name) "
-            'LEFT JOIN "{schema}".queues AS q ON q.name = r.name'
-        ).replace("{schema}", schema)
-    else:
-        targets = (
-            "SELECT q.name AS name, q.retiring_at AS retiring_at "
-            'FROM "{schema}".queues AS q '
-            "WHERE q.retiring_at IS NOT NULL"
-        ).replace("{schema}", schema)
-    effective = effective_routing_queue_sql("j", "ac")
+def _render_retirement_status_sql(*, schema: str) -> str:
+    """Render the grouped status read over the bound target-name array."""
+    targets = (
+        "SELECT r.name AS name, q.retiring_at AS retiring_at "
+        "FROM unnest($1::text[]) AS r(name) "
+        'LEFT JOIN "{schema}".queues AS q ON q.name = r.name'
+    ).replace("{schema}", schema)
+    # The bound target array gives every queue-keyed jobs arm an index-level
+    # access condition; s.name then attributes the row to this target. Each
+    # union arm is independently capped so the outer cap never requires an
+    # unbounded scan of another arm.
     body = (
         "WITH targets AS (__TARGETS__) "
         "SELECT s.name AS queue, s.retiring_at AS retiring_at, "
@@ -418,47 +416,94 @@ def _render_retirement_status_sql(*, schema: str, by_names: bool) -> str:
         "(SELECT count(*)::int FROM (SELECT 1 FROM "
         '"{schema}".jobs AS j WHERE j.queue_override = s.name '
         "AND j.status IN ('pending', 'scheduled') "
-        "LIMIT __CAP_LIMIT__) AS bounded) AS override_pending_scheduled, "
+        "ORDER BY j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_pending_scheduled, "
         "(SELECT count(*)::int FROM (SELECT 1 FROM "
         '"{schema}".jobs AS j WHERE j.queue_override = s.name '
         "AND j.status = 'running' "
-        "LIMIT __CAP_LIMIT__) AS bounded) AS override_running, "
+        "ORDER BY j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_running, "
         "(SELECT count(*)::int FROM (SELECT 1 FROM "
         '"{schema}".jobs AS j WHERE j.queue_override = s.name '
         'AND j.status = ANY(__TERMINAL_BIND__::"{schema}".job_status[]) '
-        "LIMIT __CAP_LIMIT__) AS bounded) AS override_terminal_retryable, "
+        "ORDER BY j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_terminal_retryable, "
         "(SELECT count(*)::int FROM (SELECT 1 FROM "
-        '"{schema}".jobs AS j WHERE j.queue_override IS NULL '
-        "AND NOT j.assignment_routed AND j.queue = s.name "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
         "AND j.status IN ('pending', 'scheduled') "
         "LIMIT __CAP_LIMIT__) AS bounded) AS producer_pending_scheduled, "
-        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL AND j.status IN ('pending', 'scheduled') "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
         '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
-        "ON ac.actor = j.actor "
-        "WHERE j.queue_override IS NULL AND j.assignment_routed "
-        "AND j.status IN ('pending', 'scheduled') "
-        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) "
-        "AS assignment_pending_scheduled, "
-        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status IN ('pending', 'scheduled') LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS assignment_pending_scheduled, "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL AND j.status = 'running' "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
         '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
-        "ON ac.actor = j.actor "
-        "WHERE j.queue_override IS NULL AND j.assignment_routed "
-        "AND j.status = 'running' "
-        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) AS assignment_running, "
-        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status = 'running' LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS assignment_running, "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.status IN ('pending', 'scheduled', 'running') LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+        "AND j.status IN ('pending', 'scheduled') LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+        "AND j.status = 'running' LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL "
+        "AND j.status IN ('pending', 'scheduled', 'running') "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
         '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
-        "ON ac.actor = j.actor "
-        "WHERE j.status IN ('pending', 'scheduled', 'running') "
-        "AND __EFFECTIVE__ = s.name LIMIT __CAP_LIMIT__) AS bounded) "
-        "AS active_routed_rows "
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status IN ('pending', 'scheduled') LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status = 'running' LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS active_routed_rows "
         "FROM targets AS s ORDER BY s.name"
     )
     return (
         body.replace("__TARGETS__", targets)
         .replace("{schema}", schema)
-        .replace("__CAP_LIMIT__", cap_limit)
-        .replace("__TERMINAL_BIND__", terminal_bind)
-        .replace("__EFFECTIVE__", effective)
+        .replace("__CAP_LIMIT__", "$2")
+        .replace("__TERMINAL_BIND__", "$3")
+        .replace(
+            "j.queue = ANY(ARRAY[s.name]::text[])",
+            "(j.queue = ANY($1::text[]) AND j.queue = s.name)",
+        )
     )
 
 
@@ -502,8 +547,9 @@ async def queue_retirement_statuses(
     ``queues=None`` reports every stored queue with ``retiring_at`` set;
     an explicit sequence reports exactly those queues (including absent ones,
     which read as never-retiring with their current live counts). All counts
-    arrive in one grouped SQL statement, so the query count does not grow with
-    the number of queues. Archived rows are excluded: only ``jobs`` is read.
+    arrive in one grouped SQL statement after at most one constant target-list
+    read, so the query count does not grow with the number of queues. Archived
+    rows are excluded: only ``jobs`` is read.
     """
     _check_schema(schema)
     validate_positive("cap", cap)
@@ -512,16 +558,20 @@ async def queue_retirement_statuses(
     if names is not None and not names:
         return {}
     fetch_limit = cap + 1
-    if names is None:
-        sql = _render_retirement_status_sql(schema=schema, by_names=False)
-        params: tuple[object, ...] = (fetch_limit, list(TERMINAL_STATUSES))
-    else:
-        sql = _render_retirement_status_sql(schema=schema, by_names=True)
-        params = (names, fetch_limit, list(TERMINAL_STATUSES))
+    sql = _render_retirement_status_sql(schema=schema)
     async with bounded_batch_gucs(
-        conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+        conn,
+        statement_timeout_ms=statement_timeout_ms,
+        statement_count=2 if names is None else 1,
     ):
-        rows = await conn.fetch(sql, *params)
+        if names is None:
+            target_rows = await conn.fetch(
+                f'SELECT name FROM "{schema}".queues WHERE retiring_at IS NOT NULL ORDER BY name'  # noqa: S608  # Why: schema is validated above; no values are interpolated.
+            )
+            names = [cast("str", row["name"]) for row in target_rows]
+            if not names:
+                return {}
+        rows = await conn.fetch(sql, names, fetch_limit, list(TERMINAL_STATUSES))
     return {cast("str", row["queue"]): _status_from_record(row, cap=cap) for row in rows}
 
 
@@ -549,28 +599,63 @@ async def queue_retirement_status(
 async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> QueueRow:
     """Mark a queue retiring after proving no actor is still assigned there.
 
-    An early actor-assignment read refuses before any write. The retiring
-    write then takes the queue-lifecycle advisory lock through its queue sync
-    trigger, and a second assignment proof shares that transaction and lock
-    with ``move_actor_queue``, so a concurrent move onto the queue cannot slip
-    an assignment past the check. Taking the queue row lock before the
-    advisory lock also matches raw SQL retirement writers. A repeated
-    retirement preserves the original ``retiring_at`` instant;
-    ``unretire_queue`` clears it.
+    An early actor-assignment read refuses a ``READ COMMITTED`` caller before
+    any write. A snapshot-isolated caller instead defers both the early and
+    in-transaction visible counts to the committed-marker proof, because its
+    visible assignment may already have moved away. The retiring write takes
+    the queue-lifecycle advisory lock through its queue sync trigger, and the
+    in-transaction proof splits by the caller's isolation,
+    the database fence trigger's own split: a ``READ COMMITTED`` caller's
+    count is a fresh statement read under that lock and is authoritative,
+    while a ``REPEATABLE READ`` or ``SERIALIZABLE`` caller's count reads the
+    transaction's fixed snapshot and can miss an assignment committed after
+    it, so the count is backed by a committed-state probe of the
+    assignment-fence marker (a unique-index conflict is checked against
+    committed rows, not the caller's snapshot). ``actor_assignments``
+    reports the visible count, and at least one when only the committed
+    probe found the assignment — the lower bound a snapshot-isolated caller
+    can prove. Taking the queue row lock before the advisory lock also
+    matches raw SQL retirement writers. A repeated retirement preserves the
+    original ``retiring_at`` instant; ``unretire_queue`` clears it.
     """
     _check_schema(schema)
     _check_queue_name(name)
     assigned_sql = f'SELECT count(*)::int FROM "{schema}".actor_config WHERE queue = $1'  # noqa: S608  # Why: schema validated above; queue is $1-bound.
     assigned = await conn.fetchval(assigned_sql, name)
     assigned_count = int(assigned or 0)
-    if assigned_count > 0:
+    if assigned_count > 0 and not await snapshot_isolated(conn):
         raise QueueRetirementBlockedError(name, assigned_count)
     async with conn.transaction():
         row = await _set_queue_retiring_sql(conn, name, True, schema=schema)
         assigned = await conn.fetchval(assigned_sql, name)
         assigned_count = int(assigned or 0)
-        if assigned_count > 0:
-            raise QueueRetirementBlockedError(name, assigned_count)
+        if not await snapshot_isolated(conn):
+            if assigned_count > 0:
+                raise QueueRetirementBlockedError(name, assigned_count)
+            # READ COMMITTED: the count above is a fresh statement read
+            # taken while holding the queue's exclusive lifecycle lock, so
+            # it is the whole proof.
+            return _row_view(row)
+        # Why: imported here rather than at module level so importing
+        # taskq.worker stays asyncpg-free (the lean-import invariant); the
+        # probe's degradation is this function's only driver dependency.
+        from asyncpg.exceptions import UndefinedTableError
+
+        try:
+            assignment_committed = await committed_assignment_exists(conn, name, schema=schema)
+        except UndefinedTableError:
+            # Pre-01.00.61_12 schema: no assignment marker to probe; the
+            # visible count is the best proof that schema can offer. It may
+            # be stale in either direction, but it must not be discarded.
+            assignment_committed = assigned_count > 0
+        if assignment_committed:
+            # The marker is committed and this caller's count cannot see
+            # past its own snapshot, so the assignment it names may be
+            # invisible here: refuse with the lower bound. (A marker left
+            # stale by a snapshot-isolated assignment removal refuses the
+            # same way; a READ COMMITTED retry, which the count proves
+            # authoritatively, then retires.)
+            raise QueueRetirementBlockedError(name, max(assigned_count, 1))
     return _row_view(row)
 
 
@@ -667,7 +752,20 @@ async def retarget_queue_overrides(
             _SELECT_QUEUE_RETIRING_AT_SQL.format(schema=schema), to_queue
         )
         if retiring_at is not None:
-            raise QueueRetiringError(to_queue)
+            if not await snapshot_isolated(conn):
+                raise QueueRetiringError(to_queue)
+            # The visible row can predate a committed unretire. This early
+            # probe avoids refusing that reopened target; each batch's jobs
+            # trigger remains the locked authority if retirement races later.
+            from asyncpg.exceptions import UndefinedTableError
+
+            try:
+                committed_retiring = await committed_retiring_queue(conn, [to_queue], schema=schema)
+            except UndefinedTableError:
+                # Pre-01.00.61_03 schema: the visible read is the best proof.
+                committed_retiring = to_queue
+            if committed_retiring is not None:
+                raise QueueRetiringError(to_queue)
 
     target_override = None if clear else to_queue
     batch_sql = _RETARGET_BATCH_SQL.format(schema=schema)

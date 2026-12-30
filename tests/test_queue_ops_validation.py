@@ -535,6 +535,8 @@ class _RetireConn:
 
     async def fetchval(self, query: str, *args: object) -> object:
         self.calls.append(("fetchval", query, args))
+        if "transaction_isolation" in query:
+            return "read committed"
         return self.assigned
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
@@ -567,7 +569,8 @@ async def test_retire_queue_refuses_while_actors_are_assigned() -> None:
         await retire_queue(conn, "q")
     assert excinfo.value.queue == "q"
     assert excinfo.value.actor_assignments == 2
-    assert [kind for kind, _q, _a in conn.calls] == ["fetchval"]
+    assert [kind for kind, _q, _a in conn.calls] == ["fetchval", "fetchval"]
+    assert "transaction_isolation" in conn.calls[1][1]
 
 
 async def test_retire_queue_marks_retiring_after_the_guard_passes() -> None:
@@ -742,6 +745,8 @@ class _RetargetConn:
         self.statements.append((query, args))
         if "retiring_at" in query and "queues" in query:
             return self.retiring_at
+        if "transaction_isolation" in query:
+            return "read committed"
         if "queue_override" in query:
             return self.remaining
         return None
@@ -797,7 +802,8 @@ async def test_retarget_refuses_a_retiring_target_before_updating() -> None:
     with pytest.raises(QueueRetiringError) as excinfo:
         await retarget_queue_overrides(conn, "old", to_queue="new")
     assert excinfo.value.queue == "new"
-    assert len(conn.statements) == 1, "only the retiring-target preflight read may run"
+    assert len(conn.statements) == 2, "only the target read and isolation check may run"
+    assert "transaction_isolation" in conn.statements[1][0]
 
 
 async def test_retarget_batches_reports_counts_and_wakes_the_target() -> None:

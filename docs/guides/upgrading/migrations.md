@@ -1575,13 +1575,16 @@ trigger on `jobs` refuses placements into a retiring queue with SQLSTATE
 `23514`, constraint name `jobs_queue_not_retiring`, and a bounded message naming
 the queue and remedy. Inserts and queue updates resolve
 `COALESCE(NEW.queue_override, NEW.queue)`. Clearing `queue_override` on an
-`assignment_routed` row resolves through the actor's current
-`actor_config.queue`, falling back to `NEW.queue`. Re-pend updates do not name
-`queue` or `queue_override`, so rows already placed drain freely. The functions
+`assignment_routed` row resolves the actor's committed current assignment
+through `01.00.61_13`, falling back to `NEW.queue` when no assignment exists.
+Before `01.00.61_13`, it uses the transaction-visible `actor_config.queue`.
+Re-pend updates do not name `queue` or `queue_override`, so rows already placed
+drain freely. The functions
 and marker table are schema-qualified and `pg_catalog`-qualified throughout.
-Installing the triggers takes a brief `SHARE ROW EXCLUSIVE` lock on `jobs` and
-on `queues`; the queue trigger is installed before the marker seed so its
-transaction-held lock excludes writers between the seed and trigger activation.
+Each `DROP TRIGGER` takes a brief `ACCESS EXCLUSIVE` lock on its table, and each
+`CREATE TRIGGER` takes a brief `SHARE ROW EXCLUSIVE` one. The queue trigger is
+dropped and re-created before the marker seed, so its transaction-held locks
+exclude writers between the seed and trigger activation.
 
 Under `READ COMMITTED`, the jobs trigger reads the committed
 `queues.retiring_at` after taking the advisory lock. Under `REPEATABLE READ`
@@ -1604,6 +1607,123 @@ needs `INSERT` and `DELETE` on the marker table so the sync trigger can
 maintain it. A producer that only uses `READ COMMITTED` needs no marker-table
 privilege.
 
+`01.00.61_12_pre_queue_assignment_fence.sql` adds the internal
+`queue_assignment_fences` marker table and the `actor_config_assignment_fence_sync`
+trigger on `actor_config`, the assignment-side twin of the `queues` fence. The
+trigger maintains one marker row per queue that at least one `actor_config`
+row still assigns an actor to, in the same transaction as every insert,
+queue update, or delete, including raw SQL writes. It is
+`AFTER INSERT OR UPDATE OF queue OR DELETE`, so the startup upsert's conflict
+arm (whose `DO UPDATE SET` never names `queue`) and capacity-only updates
+fire nothing. An assignment add takes the queue's shared lifecycle advisory
+lock (an assignment is a placement of an actor onto a queue, the jobs fence's
+own level); a removal takes it exclusively and deletes the marker only when
+no other `actor_config` row still assigns the queue, so two concurrent
+deregistrations of the last two actors cannot both keep the marker, and a
+concurrent add can never slip past a removal decision. The move arm takes
+both queues' locks in advisory-key order, giving opposite raw-SQL single-row
+moves one lock order; the Python move and startup verbs pre-acquire their
+queue locks in sorted queue order before writing.
+
+The operator and startup guards read this marker the same way the jobs
+trigger reads its own: under `READ COMMITTED` their fresh statement reads
+under the lifecycle advisory lock are authoritative, while under
+`REPEATABLE READ` or `SERIALIZABLE` the caller's fixed snapshot can hide a
+retirement or assignment committed after it began, so those guards probe
+the committed marker tables through a rolled-back savepoint insert and
+refuse on the unique-index conflict. The same committed proofs override a
+stale visible assignment after a move-away and a stale visible retirement
+after an unretire, including the move and retarget preflights.
+`retire_queue`'s `QueueRetirementBlockedError` then reports the lower bound
+its snapshot can prove, and `sync_actor_config` and `move_actor_queue` refuse
+the typed `QueueRetiringError` naming the committed retiring queue. A marker left
+behind by a snapshot-isolated assignment removal that a later
+snapshot-isolated caller cannot prove gone refuses that caller fail-closed;
+the `READ COMMITTED` retry (the CLI) retires, because its fresh count under
+the lifecycle lock is authoritative. Because the
+trigger runs with invoker rights, a role that inserts `actor_config` rows or
+changes their queue needs `INSERT` on `queue_assignment_fences` (the add arm
+runs for the startup upsert's created rows), and a role that removes
+assignments (`move-queue`, deregistration) needs `DELETE` too for the removal
+arm. Capacity-only updates fire no trigger and need no marker privilege. A
+`REPEATABLE READ` or `SERIALIZABLE` caller of `retire_queue` needs
+`INSERT` on it for the rolled-back probe. Snapshot-isolated move, retarget,
+and worker-startup callers likewise need `INSERT` on
+`queue_retirement_fences` for their rolled-back retirement probes. The same
+grant applies to a snapshot-isolated DLQ redrive role, whose unpinned clone
+preflight checks retirement of the actor's committed current assignment
+(see `01.00.61_13` below) through that marker.
+
+`01.00.61_13_pre_actor_assignment_fence.sql` adds the internal
+`actor_assignment_fences` marker table and replaces the bodies of the two
+fence functions, closing the last class of stale-selection races: a guard
+that resolves a job's effective target through an actor's assignment
+selected that queue with a snapshot-visible read, so a move committed after
+the caller's snapshot began left the selection naming the wrong queue while
+every probe of the old queue came back clean. The table carries one marker
+row per actor, maintained by the same `actor_config` trigger inside the
+lock scopes its queue-keyed arms already take, with two indexes that answer
+three ways from one probe: a `UNIQUE (actor, queue)` conflict proves the
+committed assignment is exactly the probed queue; the
+`EXCLUDE (actor WITH =, queue WITH <>)` conflict proves it is a different
+queue and names it in the violation's detail — the one channel PostgreSQL
+offers for committed-invisible *values*, since no read and no unique-index
+conflict can report which different key holds under a fixed MVCC snapshot;
+a clean insert (rolled back through the sentinel savepoint) means the actor
+has no committed row at all and the guard falls back to the row's own
+placement label. The jobs fence is the authority at the write itself: its
+cleared-override branch — and, new here, its assignment-routed unpinned
+INSERT arm — resolves the committed current assignment lock-free first,
+then takes the resolved queue's shared lifecycle lock and the
+actor-scoped shared assignment lock, and re-proves under both (a bounded
+re-resolution loop for a move committing between the resolution and its
+locks; a `READ COMMITTED` caller resolves with a fresh read and re-reads
+under the same locks). The DLQ redrive's clone is the one shipped INSERT
+that stamps `assignment_routed`; producer-placed enqueues (workflow child
+emits included) leave it false and route by their label, and the other
+assignment-following writers are re-pend `UPDATE`s, which do not re-place
+the row — their live routing is owned by the retire path's assignment
+refusal — so the arm guards the clone today and any future or raw-SQL
+insert of the same shape. Under the actor lock the re-proof — including
+a proved *absence*, which no queue-keyed lock can freeze, since a
+created assignment may name any queue — is held through the row write
+and the caller's commit, and every arm of the `actor_config` sync
+trigger takes that lock's exclusive twin after its queue lifecycle locks
+(the one order every reader and writer of both lock families takes, so
+no reader/writer pair can interleave its two locks into a cycle), so an
+assignment cannot be created or moved under a guard's standing proof.
+The DLQ redrive's unpinned preflight keeps an advisory resolution and
+refuses early; the insert re-proves, then redrive resolves once more under
+the insert's held actor lock to wake the assignment the fence accepted. The
+refusal names the discovered queue (through a structured `DETAIL`
+channel the redrive maps to its typed error, since the discovered queue
+can differ from every stored label), or reports honestly that the
+committed queue could not be attributed (an exotic raw-SQL queue name
+the detail parse refuses) with the `READ COMMITTED` retry as the
+remedy. An assignment-routed unpinned insert whose caller's snapshot
+predates a move onto a retiring queue — or whose actor is registered
+only after the caller's own proof — now refuses at the write instead of
+publishing a row that would dispatch through a closed queue.
+Producer-placed rows (fresh enqueues, which carry `assignment_routed`
+false and route by their label) and pinned rows (an override) keep the
+plain label check: the label is their effective target, so there is no
+selection to prove.
+
+This file has one prerequisite the earlier `01.00.61` files do not: the
+exclusion constraint's gist operator classes for `text` come from the
+`btree_gist` extension, which the migration installs with
+`CREATE EXTENSION IF NOT EXISTS`. It is a trusted extension, so creating it
+needs `CREATE` privilege on the current database — the database owner has
+that; a migration role limited to the TaskQ schema needs the DBA to install
+it once, the same class of prerequisite as creating the schema itself. Both
+official PostgreSQL packages and the TimescaleDB images ship it. Because
+the extended trigger maintains the per-actor mirror too, the
+`actor_config` grants above now also cover `actor_assignment_fences`: a
+role that inserts `actor_config` rows or changes their queue needs
+`INSERT` on it, a role that removes assignments needs `DELETE` too, and a
+snapshot-isolated DLQ redrive or override-clear role needs `INSERT` for
+the rolled-back probe.
+
 Placement and retirement also serialize on a per-queue advisory lock. The
 operator verbs and the `queues` sync trigger take it exclusively; the jobs
 trigger takes it shared. A transactional producer whose trigger already
@@ -1613,7 +1733,7 @@ invisible. A producer racing with retirement waits and then sees the committed
 fence, through the queue read under `READ COMMITTED` or through the committed
 marker probe under snapshot isolation.
 
-The six `04` through `09` pre-phase files each contain one `CREATE INDEX
+The `04` through `09`, `11`, and `14` pre-phase files each contain one `CREATE INDEX
 CONCURRENTLY` statement under `-- taskq:no-transaction` with `--
 taskq:hypertable-fallback=blocking`. The `01.00.61_10_pre` file creates an
 expression statistics object and analyzes the table:
@@ -1636,6 +1756,28 @@ expression statistics object and analyzes the table:
   `(COALESCE(queue_override, queue))` and analyzes `jobs`, so the planner prices
   the row-routed dispatch probes at their real range instead of the default
   expression selectivity.
+- `01.00.61_11_pre_jobs_queue_running_idx.sql` builds
+  `jobs_queue_running_idx` on `(queue, id)` over running rows, the running-status
+  counterpart of `jobs_queue_active_idx`, so the admin queue pages' running
+  listings seek their queue instead of walking the table.
+- `01.00.61_12_pre_queue_assignment_fence.sql` adds the internal
+  `queue_assignment_fences` marker table and its `actor_config` sync trigger
+  (described above), the committed-assignment proof `retire_queue` probes
+  under snapshot isolation.
+- `01.00.61_13_pre_actor_assignment_fence.sql` adds the internal
+  `actor_assignment_fences` marker table (described above), extends the same
+  `actor_config` sync trigger to maintain it and to take the actor-scoped
+  exclusive assignment lock each arm already documents, installs the
+  `btree_gist` extension its exclusion constraint needs, and replaces the
+  `guard_jobs_queue_not_retiring` body so the cleared-override branch and
+  the new assignment-routed unpinned INSERT arm resolve the actor's
+  committed current assignment under the queue and actor-scoped shared
+  locks at the write itself, instead of the snapshot-visible one.
+- `01.00.61_14_pre_jobs_unpinned_queue_backlog_idx.sql` builds
+  `jobs_unpinned_queue_backlog_idx` on `(queue, assignment_routed, id)` over
+  pending and scheduled rows with `queue_override IS NULL`, so the
+  producer-placed and assignment-routed status arms each seek their own
+  capped population instead of filtering the other arm's backlog.
 
 The four legacy dispatch indexes stay in place in this pre phase, so old workers
 keep dispatching against them. Four post-phase files drop them after the worker
@@ -1670,7 +1812,14 @@ WHERE table_schema = '{schema}'
 SELECT c.relname
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = '{schema}' AND c.relname = 'queue_retirement_fences';
+WHERE n.nspname = '{schema}'
+  AND c.relname IN (
+    'queue_retirement_fences', 'queue_assignment_fences',
+    'actor_assignment_fences');
+
+SELECT extname
+FROM pg_catalog.pg_extension
+WHERE extname = 'btree_gist';
 
 SELECT tg.tgname
 FROM pg_catalog.pg_trigger tg
@@ -1678,7 +1827,9 @@ JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = '{schema}'
   AND ((c.relname = 'jobs' AND tg.tgname = 'jobs_queue_not_retiring')
-       OR (c.relname = 'queues' AND tg.tgname = 'queues_retirement_fence_sync'))
+       OR (c.relname = 'queues' AND tg.tgname = 'queues_retirement_fence_sync')
+       OR (c.relname = 'actor_config'
+           AND tg.tgname = 'actor_config_assignment_fence_sync'))
   AND NOT tg.tgisinternal;
 
 SELECT c.relname, i.indisvalid
@@ -1692,7 +1843,9 @@ WHERE n.nspname = '{schema}'
     'jobs_row_routed_queue_actor_dispatch_idx',
     'jobs_assignment_routed_unpinned_probe_idx',
     'jobs_queue_override_retarget_idx',
-    'jobs_unpinned_actor_queue_backlog_idx'
+    'jobs_unpinned_actor_queue_backlog_idx',
+    'jobs_queue_running_idx',
+    'jobs_unpinned_queue_backlog_idx'
   );
 ```
 
@@ -1716,6 +1869,10 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_assignment_routed_probe_idx
     ON "{schema}".jobs (actor, COALESCE(fairness_key, '__null__'),
                         priority DESC, scheduled_at, id)
     WHERE status = 'pending' AND assignment_routed;
+DROP TRIGGER IF EXISTS actor_config_assignment_fence_sync ON "{schema}".actor_config;
+DROP FUNCTION IF EXISTS "{schema}".sync_queue_assignment_fence();
+DROP TABLE IF EXISTS "{schema}".queue_assignment_fences;
+DROP TABLE IF EXISTS "{schema}".actor_assignment_fences;
 DROP TRIGGER IF EXISTS jobs_queue_not_retiring ON "{schema}".jobs;
 DROP FUNCTION IF EXISTS "{schema}".guard_jobs_queue_not_retiring();
 DROP TRIGGER IF EXISTS queues_retirement_fence_sync ON "{schema}".queues;
@@ -1727,6 +1884,8 @@ DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_row_routed_queue_actor_dispatc
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_assignment_routed_unpinned_probe_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_override_retarget_idx;
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unpinned_actor_queue_backlog_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_running_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unpinned_queue_backlog_idx;
 DROP STATISTICS IF EXISTS "{schema}".jobs_row_routed_effective_queue_stats;
 ALTER TABLE "{schema}".queues DROP COLUMN IF EXISTS retiring_at;
 ALTER TABLE "{schema}".jobs DROP COLUMN IF EXISTS queue_override;

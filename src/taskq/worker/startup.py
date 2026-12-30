@@ -17,12 +17,17 @@ from taskq.actor_config import (
     Unset,
     encode_actor_tags_json,
 )
+from taskq.backend._fence_probes import (
+    committed_retiring_queue,
+    snapshot_isolated,
+)
 from taskq.backend._protocol import ConnLike
 from taskq.constants import (
     require_schema,
 )
-from taskq.exceptions import ActorConfigDriftError, ActorConfigDriftList
+from taskq.exceptions import ActorConfigDriftError, ActorConfigDriftList, QueueRetiringError
 from taskq.obs import get_logger
+from taskq.queue_retirement import QUEUE_RETIREMENT_LOCK_SQL, queue_retirement_lock_key
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -339,6 +344,54 @@ async def sync_actor_config(
         stored: dict[str, asyncpg.Record] = {}
         for row in rows:
             stored[row["actor"]] = row
+
+        effective_queues = {
+            stored[cfg.actor]["queue"] if cfg.actor in stored else cfg.queue
+            for cfg in actor_configs
+        }
+        # Serialize assignment with retirement. A boot that wins the lock
+        # first makes retirement's guard see the new assignment and refuse;
+        # a queue already retired is refused here instead of being assigned
+        # after the guard completed. Check only the queue that will actually
+        # be stored, so a stale literal cannot veto a healthy stored queue.
+        for queue in sorted(effective_queues):
+            await conn.execute(
+                QUEUE_RETIREMENT_LOCK_SQL,
+                queue_retirement_lock_key(schema, queue),
+            )
+        try:
+            async with conn.transaction():
+                retiring_rows = await conn.fetch(
+                    f'SELECT name, retiring_at FROM "{schema}".queues WHERE name = ANY($1)',  # noqa: S608  # Why: schema is require_schema-validated and double-quoted; the queue names are $1-bound.
+                    sorted(effective_queues),
+                )
+        except asyncpg.UndefinedColumnError:
+            # A pre-01.00.61_02 schema has no retirement concept, so every
+            # assignment is admissible and the upsert below keeps its old shape.
+            retiring_rows = []
+        if await snapshot_isolated(conn):
+            # The boot transaction's fixed snapshot can hide a retirement
+            # that committed after it began (the read above cannot see it)
+            # and can equally show one a committed unretire already
+            # cleared, so the committed-marker probe decides instead, the
+            # database fence trigger's own split: a unique-index conflict
+            # is checked against committed rows, not the caller's snapshot.
+            try:
+                retiring = await committed_retiring_queue(
+                    conn, sorted(effective_queues), schema=schema
+                )
+            except asyncpg.UndefinedTableError:
+                # Pre-01.00.61_03 schema: no marker to probe; the read
+                # above is the best fence that schema can offer.
+                retiring = None
+            if retiring is not None:
+                raise QueueRetiringError(retiring)
+        else:
+            # READ COMMITTED: the read above is a fresh statement read
+            # taken while holding each queue's exclusive lifecycle lock.
+            for row in retiring_rows:
+                if row["retiring_at"] is not None:
+                    raise QueueRetiringError(row["name"])
 
         drifts: list[ActorConfigDriftError] = []
 

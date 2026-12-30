@@ -23,23 +23,30 @@ from uuid import UUID
 import asyncpg
 import pytest
 
+import taskq.backend._dlq as dlq_mod
 from taskq import WorkflowRetryRequiredError
 from taskq._ids import new_base62, new_uuid
+from taskq.actor_config import ActorConfig
+from taskq.actor_config_ops import deregister_actor, move_actor_queue
 from taskq.backend._dlq import (
     _classify_unverified_redriven_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pins explain the production statement, never a copy that could drift from it.
     _delete_unverified_redriven_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _prune_closed_dead_letters,
     _prune_ready_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _redrive_dead_letters,
+    _redrive_locked,  # pyright: ignore[reportPrivateUsage]  # Why: the snapshot must be established between entry loading and the production redrive core.
 )
-from taskq.backend._dlq_read import _list_dead_letters
+from taskq.backend._dlq_read import _list_dead_letters, _load_entry_for_update
 from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import wake_channel
 from taskq.dlq import DeadLetterEntry, DeadLetterFilter
+from taskq.exceptions import QueueRetiringError
 from taskq.migrate import apply_pending, list_applied
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.worker._leader_shared import prune_terminal_jobs
+from taskq.worker.queue_ops import retire_queue, set_queue_retiring
+from taskq.worker.startup import sync_actor_config
 from tests._fleet import open_fleet
 
 from ._dlq_fixtures import (
@@ -58,6 +65,23 @@ from ._dlq_fixtures import (
 )
 
 pytestmark = pytest.mark.integration
+
+
+def _pause_assignment_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    resolved = asyncio.Event()
+    resume = asyncio.Event()
+    original_resolver = dlq_mod.stable_current_assignment
+
+    async def pause_after_resolution(*args: Any, **kwargs: Any) -> str | None:
+        result = await original_resolver(*args, **kwargs)
+        resolved.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(dlq_mod, "stable_current_assignment", pause_after_resolution)
+    return resolved, resume
 
 
 async def _open_entry(
@@ -269,6 +293,476 @@ async def test_redrive_after_actor_queue_move_wakes_the_current_assignment(
         worker_id, ["moved"], limit=1, lock_lease=timedelta(seconds=60)
     )
     assert [job.id for job in claimed] == [outcome.redriven_job_id]
+
+
+async def test_snapshot_isolated_redrive_sees_retirement_of_the_current_assignment(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The actor-assignment preflight must not trust an old queue snapshot."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await move_actor_queue(
+        clean_pg_conn,
+        DEFAULT_ACTOR,
+        "retiring_assignment",
+        schema=schema,
+    )
+
+    retiring_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            await set_queue_retiring(retiring_conn, "retiring_assignment", True, schema=schema)
+
+            with pytest.raises(QueueRetiringError) as exc_info:
+                await _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+            assert exc_info.value.queue == "retiring_assignment"
+    finally:
+        await retiring_conn.close()
+
+    assert (await _open_entry(backend)).state == "open"
+
+
+async def test_snapshot_isolated_redrive_follows_an_assignment_moved_after_its_snapshot(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The fence must cover the committed assignment, not a stale queue read."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await move_actor_queue(clean_pg_conn, DEFAULT_ACTOR, "old_assignment", schema=schema)
+
+    moving_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            await move_actor_queue(moving_conn, DEFAULT_ACTOR, "retiring_assignment", schema=schema)
+            await set_queue_retiring(moving_conn, "retiring_assignment", True, schema=schema)
+
+            with pytest.raises(QueueRetiringError) as exc_info:
+                await _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+            assert exc_info.value.queue == "retiring_assignment"
+    finally:
+        await moving_conn.close()
+
+    assert (await _open_entry(backend)).state == "open"
+
+
+async def test_snapshot_isolated_redrive_follows_an_assignment_created_after_its_snapshot(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An actor absent from the snapshot still needs a current-target proof."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await deregister_actor(clean_pg_conn, DEFAULT_ACTOR, schema=schema)
+
+    assigning_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            await sync_actor_config(
+                assigning_conn,
+                [
+                    ActorConfig(
+                        actor=DEFAULT_ACTOR, max_concurrent=None, queue="retiring_assignment"
+                    )
+                ],
+                schema=schema,
+            )
+            await set_queue_retiring(assigning_conn, "retiring_assignment", True, schema=schema)
+
+            with pytest.raises(QueueRetiringError) as exc_info:
+                await _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+            assert exc_info.value.queue == "retiring_assignment"
+    finally:
+        await assigning_conn.close()
+
+    assert (await _open_entry(backend)).state == "open"
+
+
+async def test_snapshot_isolated_redrive_fences_an_assignment_created_after_target_proof(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The no-assignment answer must stay current through the clone insert."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await deregister_actor(clean_pg_conn, DEFAULT_ACTOR, schema=schema)
+    retiring = f"late_retiring_{'q' * 241}"  # 255 characters: the public maximum.
+
+    resolved, resume = _pause_assignment_resolution(monkeypatch)
+    assigning_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            redrive_task = asyncio.create_task(
+                _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+            )
+            await asyncio.wait_for(resolved.wait(), timeout=2)
+            await sync_actor_config(
+                assigning_conn,
+                [
+                    ActorConfig(
+                        actor=DEFAULT_ACTOR,
+                        max_concurrent=None,
+                        queue=retiring,
+                    )
+                ],
+                schema=schema,
+            )
+            await set_queue_retiring(assigning_conn, retiring, True, schema=schema)
+            resume.set()
+
+            with pytest.raises(QueueRetiringError) as exc_info:
+                await redrive_task
+            assert exc_info.value.queue == retiring
+    finally:
+        resume.set()
+        if redrive_task is not None and not redrive_task.done():
+            redrive_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await redrive_task
+        await assigning_conn.close()
+
+    assert (await _open_entry(backend)).state == "open"
+
+
+async def test_snapshot_isolated_redrive_wakes_an_assignment_created_after_target_proof(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The final assignment proof must also select the clone's wake queue."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await deregister_actor(clean_pg_conn, DEFAULT_ACTOR, schema=schema)
+
+    resolved, resume = _pause_assignment_resolution(monkeypatch)
+    assigning_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    listener = await asyncpg.connect(module_pg_schema.pg_dsn)
+    target_wake = asyncio.Event()
+
+    def on_notify(_conn: asyncpg.Connection, _pid: int, _channel: str, payload: str) -> None:
+        if payload == "late_open_assignment":
+            target_wake.set()
+
+    redrive_task: asyncio.Task[Any] | None = None
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            redrive_task = asyncio.create_task(
+                _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+            )
+            await asyncio.wait_for(resolved.wait(), timeout=2)
+            await sync_actor_config(
+                assigning_conn,
+                [
+                    ActorConfig(
+                        actor=DEFAULT_ACTOR,
+                        max_concurrent=None,
+                        queue="late_open_assignment",
+                    )
+                ],
+                schema=schema,
+            )
+            resume.set()
+            outcome = await redrive_task
+            assert outcome.status == "redriven"
+
+        # The clone insert wakes its stored label. The effective assignment
+        # selected by the insert-side fence needs its own notification too.
+        await asyncio.wait_for(target_wake.wait(), timeout=2)
+    finally:
+        resume.set()
+        if redrive_task is not None and not redrive_task.done():
+            redrive_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await redrive_task
+        await listener.close()
+        await assigning_conn.close()
+
+
+async def test_snapshot_isolated_redrive_holds_the_assignment_fence_through_the_clone_write(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The clone insert's no-assignment proof must be held through the write.
+
+    The insert-side fence proves the actor's committed current assignment
+    under the actor-scoped shared lock and holds it through the redrive
+    transaction's commit: a registration that starts after the proof
+    waits for that commit, so the clone can never land beside a later
+    assignment that re-routes it to a queue nobody proved. Without the
+    held fence the redrive would publish an assignment-routed clone whose
+    actor was concurrently being placed on an unproved queue.
+    """
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await deregister_actor(clean_pg_conn, DEFAULT_ACTOR, schema=schema)
+
+    assigning_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    registering: asyncio.Task[object] | None = None
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            outcome = await _redrive_locked(
+                clean_pg_conn,
+                schema,
+                locked_entry,
+                request_id=None,
+                actor_by=None,
+                max_attempts=None,
+                time_budget=None,
+                dry_run=False,
+            )
+            assert outcome.status == "redriven"
+
+            registering = asyncio.create_task(
+                sync_actor_config(
+                    assigning_conn,
+                    [ActorConfig(actor=DEFAULT_ACTOR, max_concurrent=None, queue="q")],
+                    schema=schema,
+                )
+            )
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(registering), timeout=1.0)
+        await registering
+    finally:
+        if registering is not None and not registering.done():
+            registering.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await registering
+        await assigning_conn.close()
+
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT state FROM "{schema}".dead_letter_entries WHERE dead_letter_id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is bound.
+            entry.dead_letter_id,
+        )
+        == "redriven"
+    )
+
+
+async def test_snapshot_isolated_redrive_follows_an_assignment_moved_to_an_open_queue(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The currency proof must not over-refuse a move to a live queue.
+
+    A stale selection is wrong in both directions: after a committed move
+    to an OPEN queue, the redrive must still publish (the effective target
+    is that queue, and it is open), while the old queue's post-snapshot
+    retirement must not be probed against the clone. Without the committed
+    current-assignment resolution the preflight would probe the retired old
+    queue and refuse a perfectly safe redrive.
+    """
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    await move_actor_queue(clean_pg_conn, DEFAULT_ACTOR, "old_assignment", schema=schema)
+
+    moving_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    listener = await asyncpg.connect(module_pg_schema.pg_dsn)
+    target_wake = asyncio.Event()
+
+    def on_notify(_conn: asyncpg.Connection, _pid: int, _channel: str, payload: str) -> None:
+        if payload == "q":
+            target_wake.set()
+
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        try:
+            async with clean_pg_conn.transaction(isolation="repeatable_read"):
+                locked_entry = await _load_entry_for_update(
+                    clean_pg_conn, schema, entry.dead_letter_id
+                )
+                assert locked_entry is not None
+                await move_actor_queue(moving_conn, DEFAULT_ACTOR, "q", schema=schema)
+                await retire_queue(moving_conn, "old_assignment", schema=schema)
+
+                outcome = await _redrive_locked(
+                    clean_pg_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+                assert outcome.status == "redriven"
+                assert outcome.redriven_job_id is not None
+        finally:
+            await moving_conn.close()
+
+        # NOTIFY is delivered on the outer transaction's commit, not on the
+        # redrive core's nested savepoint release.
+        await asyncio.wait_for(target_wake.wait(), timeout=2)
+    finally:
+        await listener.close()
+
+    # Read through a fresh statement snapshot: inside the caller's fixed
+    # snapshot the join's actor_config leg is the stale assignment, which is
+    # exactly the blindness this test pins the repair of.
+    effective = await clean_pg_conn.fetchval(
+        f"SELECT COALESCE(ac.queue, j.queue) "  # noqa: S608  # Why: fixture-owned schema identifier; ids are bound.
+        f'FROM "{schema}".jobs AS j '
+        f'LEFT JOIN "{schema}".actor_config AS ac ON ac.actor = j.actor '
+        "WHERE j.id = $1",
+        outcome.redriven_job_id,
+    )
+    assert effective == "q"
+    assert (await open_entries(backend)).entries == []
+
+
+async def test_snapshot_isolated_redrive_falls_back_to_the_label_once_the_actor_is_deregistered(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A deregistered actor's committed answer is "no assignment", not a ghost.
+
+    The three-way probe's clean arm (no committed marker row) must fall
+    back to the clone's stored label exactly the way a visible absent
+    assignment always has. A stale-visible implementation instead probes
+    the ghost queue — visible in the snapshot, deregistered after it — and
+    refuses once that queue retires, so the committed "no assignment"
+    answer keeps the redrive publishable on the row's own label.
+    """
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    schema = module_pg_schema.schema_name
+    stored_label = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; id is bound.
+        job_id,
+    )
+    await move_actor_queue(clean_pg_conn, DEFAULT_ACTOR, "moved_then_gone", schema=schema)
+
+    moving_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with clean_pg_conn.transaction(isolation="repeatable_read"):
+            locked_entry = await _load_entry_for_update(clean_pg_conn, schema, entry.dead_letter_id)
+            assert locked_entry is not None
+            await deregister_actor(moving_conn, DEFAULT_ACTOR, schema=schema)
+            await retire_queue(moving_conn, "moved_then_gone", schema=schema)
+
+            outcome = await _redrive_locked(
+                clean_pg_conn,
+                schema,
+                locked_entry,
+                request_id=None,
+                actor_by=None,
+                max_attempts=None,
+                time_budget=None,
+                dry_run=False,
+            )
+            assert outcome.status == "redriven"
+            assert outcome.redriven_job_id is not None
+    finally:
+        await moving_conn.close()
+
+    effective = await clean_pg_conn.fetchval(
+        f"SELECT COALESCE(ac.queue, j.queue) "  # noqa: S608  # Why: fixture-owned schema identifier; ids are bound.
+        f'FROM "{schema}".jobs AS j '
+        f'LEFT JOIN "{schema}".actor_config AS ac ON ac.actor = j.actor '
+        "WHERE j.id = $1",
+        outcome.redriven_job_id,
+    )
+    assert effective == stored_label
+    assert (await open_entries(backend)).entries == []
 
 
 async def test_redrive_wakes_a_retargeted_override_target(

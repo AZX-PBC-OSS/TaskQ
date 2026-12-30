@@ -737,10 +737,10 @@ Each read keeps the same properties:
 - **One snapshot.** `queue_summary` and `list_workers` run in a single repeatable
   read-only transaction, so totals, the page, and the liveness classification
   describe one server-clock instant. `dead_letter_summary` answers depth and oldest
-  age in one statement. In `queue_summary`, pending and scheduled rows are
-  attributed to their effective routing queue (durable override, then actor
-  assignment for an unpinned re-pended row, then placement label); running rows
-  keep the recorded placement label.
+  age in one statement. In `queue_summary`, every live status (pending,
+  scheduled, and running) is attributed to its effective routing queue (durable
+  override, then actor assignment for an unpinned re-pended row, then placement
+  label), so one queue row's counts describe the same routing population.
 - **Bounded by live state, never by history.** No statement reads a terminal job, an
   archived row, or an attempt. The reads walk the per-status partial indexes, the
   worker liveness index, the running-by-worker index, the one-row leader primary

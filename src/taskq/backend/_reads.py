@@ -179,12 +179,14 @@ async def _count_pending_jobs_by_queue(
     sql: SqlTemplates,
     queues: list[str],
 ) -> dict[str, int]:
-    """Grouped pending+scheduled counts per queue (the admission count the
-    max_pending cap governs), the backpressure read's DEPTH half.
+    """Grouped pending+scheduled counts per effective routing queue (the
+    admission count the max_pending cap governs), the backpressure read's
+    DEPTH half.
 
-    One indexed aggregate per call (``jobs_queue_status``-served, the
-    count_active_jobs pattern); a queue with no pending/scheduled rows
-    is absent from the result and reads 0 client-side. An empty queues
+    One grouped aggregate per call, with disjoint provenance arms keeping
+    the requested queues as index-level queue/actor conditions rather than
+    walking every queue's live backlog. A queue with no pending/scheduled
+    rows is absent from the result and reads 0 client-side. An empty queues
     list is zero round trips.
     """
     if not queues:
@@ -199,10 +201,11 @@ async def _count_pending_children_by_queue(
     sql: SqlTemplates,
     parent_id: JobId,
 ) -> dict[str, int]:
-    """The parent's pending children, exact and grouped by queue (the
-    backpressure read's FAN-out half), served by the partial index
-    ``jobs_parent_pending_idx`` whose predicate the count's quals repeat
-    verbatim.
+    """The parent's pending children, exact and grouped by each child's
+    effective routing queue (the backpressure read's FAN-out half), served
+    by the partial index ``jobs_parent_pending_idx`` whose predicate the
+    count's quals repeat verbatim, with the actor_config join a per-row
+    primary-key lookup.
 
     ``parent_id`` is a plain column, no foreign key (see
     01.00.23_01_pre_jobs_parent_id.sql): a purged or never-existed

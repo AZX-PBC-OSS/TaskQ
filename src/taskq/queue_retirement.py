@@ -9,6 +9,7 @@ surface's backend imports.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,11 +24,13 @@ from taskq.exceptions import QueueRetiringError
 __all__ = [
     "QUEUE_RETIREMENT_BLOCKER_CAP",
     "QUEUE_RETIREMENT_LOCK_SQL",
+    "QUEUE_RETIREMENT_SHARED_LOCK_SQL",
     "OverrideRetargetResult",
     "QueueRetirementStatus",
     "normalize_status_queue_filter",
     "queue_retirement_lock_key",
     "queue_retiring_error_from",
+    "retiring_queue_from_detail",
     "validate_retarget_arguments",
 ]
 
@@ -56,10 +59,31 @@ flows can always take. Operator locks are held only for the short
 preflight/flip transaction, never across a backlog drain.
 """
 
+QUEUE_RETIREMENT_SHARED_LOCK_SQL: Final[str] = (
+    "SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended($1, 0))"
+)
+"""Transaction-scoped shared advisory lock held across a placement preflight.
+
+Callers whose effective target depends on actor assignment take this before
+reading retirement state and hold it through the insert, so retirement cannot
+move the target between the check and the write.
+"""
+
 
 def queue_retirement_lock_key(schema: str, queue: str) -> str:
     """The advisory-lock key for one schema's queue lifecycle."""
     return f"taskq:queue_retirement:{schema}:{queue}"
+
+
+_RETIRING_QUEUE_DETAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"queue: ([A-Za-z0-9_][A-Za-z0-9_.-]*)"
+)
+"""Fullmatch read of the fence's structured queue channel.
+
+The queue token accepts exactly the charset every enqueue path validates,
+mirroring the exclusion-detail oracle's parse discipline, so a value that
+does not match refuses attribution instead of naming the wrong queue.
+"""
 
 
 def normalize_status_queue_filter(queues: Sequence[str] | None) -> list[str] | None:
@@ -75,6 +99,25 @@ def normalize_status_queue_filter(queues: Sequence[str] | None) -> list[str] | N
     return names
 
 
+def retiring_queue_from_detail(exc: BaseException) -> str | None:
+    """The queue named by the placement fence's structured DETAIL, if any.
+
+    The ``01.00.61_13`` fence raises its refusal with
+    ``DETAIL = 'queue: <name>'`` — a machine-readable field the trigger
+    sets, never the human-facing message prose — so a caller can attribute
+    the queue the trigger *actually proved*, which an assignment created
+    or moved after the caller's own selection can have moved off the
+    stored label. The value is accepted only when it matches the
+    queue-name charset every enqueue path validates, so an exotic raw-SQL
+    label yields ``None`` and the caller keeps its own attribution.
+    """
+    detail = str(getattr(exc, "detail", "") or "")
+    matched = _RETIRING_QUEUE_DETAIL_RE.fullmatch(detail)
+    if matched is None:
+        return None
+    return matched.group(1)
+
+
 def queue_retiring_error_from(
     exc: BaseException, *, queue: str | None = None
 ) -> QueueRetiringError | None:
@@ -83,6 +126,11 @@ def queue_retiring_error_from(
     The trigger's constraint name is the only signal read; server message text
     is never parsed. Callers that know the target queue pass it so the typed
     error attributes it; otherwise the bounded trigger message is carried.
+    The single-row write paths that need the fence's own — possibly
+    discovered — target attribute it with :func:`retiring_queue_from_detail`
+    before falling back here; a multi-row operator verb (an override clear)
+    deliberately leaves the attribution unset, so this helper never reads
+    the detail channel.
     """
     if getattr(exc, "constraint_name", None) != QueueRetiringError.constraint_name:
         return None

@@ -1600,10 +1600,10 @@ async def test_queue_imbalance_carries_the_trailing_verdict_facts(
     assert idle_uncapped_q not in by_queue
 
 
-async def test_live_queue_arms_route_pending_and_scheduled_by_effective_queue(
+async def test_live_queue_arms_route_live_statuses_by_effective_queue(
     matrix: tuple[asyncpg.Connection, str],
 ) -> None:
-    """Every live queue arm attributes pending/scheduled override and
+    """Every live queue arm attributes pending/scheduled/running override and
     assignment-routed rows to their effective routing target, never to the
     recorded placement label."""
     conn, schema = matrix
@@ -1645,6 +1645,24 @@ async def test_live_queue_arms_route_pending_and_scheduled_by_effective_queue(
         scheduled_age_s=None,
         assignment_routed=True,
     )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="running",
+        scheduled_age_s=30.0,
+        queue_override="override_q",
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="running",
+        scheduled_age_s=40.0,
+        assignment_routed=True,
+    )
 
     imbalance = {r["queue"]: r for r in await fetch_queue_imbalance(conn, schema=schema)}
     assert imbalance["override_q"]["depth"] == 1
@@ -1657,11 +1675,13 @@ async def test_live_queue_arms_route_pending_and_scheduled_by_effective_queue(
     assert (
         status_rows["override_q"]["pending_count"],
         status_rows["override_q"]["scheduled_count"],
-    ) == (1, 1)
+        status_rows["override_q"]["running_count"],
+    ) == (1, 1, 1)
     assert (
         status_rows["home_q"]["pending_count"],
         status_rows["home_q"]["scheduled_count"],
-    ) == (1, 1)
+        status_rows["home_q"]["running_count"],
+    ) == (1, 1, 1)
     assert "placed_q" not in status_rows
 
     drain = {

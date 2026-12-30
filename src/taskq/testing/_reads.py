@@ -361,13 +361,14 @@ async def _queue_summary(
 ) -> QueueSummary:
     """The twin of ``Backend.queue_summary`` over the in-memory stores.
 
-    The same live-status set, the same due/expiry predicates against this
-    backend's clock, and the same paused-first ordering and ``limit``
-    truncation as the SQL: ``paused DESC, queue ASC``. Terminal rows do
-    not contribute to any count or queue row; this simple test twin scans
-    its job store linearly rather than maintaining PostgreSQL-style indexes.
-    ``timeout`` is validated and ignored: no network round trip exists to
-    bound.
+    The same live-status set, each attributed to its effective routing
+    queue (the shared expression, override first), the same due/expiry
+    predicates against this backend's clock, and the same paused-first
+    ordering and ``limit`` truncation as the SQL: ``paused DESC, queue
+    ASC``. Terminal rows do not contribute to any count or queue row; this
+    simple test twin scans its job store linearly rather than maintaining
+    PostgreSQL-style indexes. ``timeout`` is validated and ignored: no
+    network round trip exists to bound.
     """
     validate_queue_summary_bounds(limit=limit, timeout=timeout)
     now = self._clock.now()
@@ -378,7 +379,11 @@ async def _queue_summary(
     oldest_due: datetime | None = None
     per_queue: dict[str, list[int]] = {}
     for row in self._jobs.values():  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; _jobs is this backend's own store.
-        if row.status in ("pending", "scheduled"):
+        if row.status in ("pending", "scheduled", "running"):
+            # Every live status resolves the shared effective routing
+            # expression (the twin of the SQL's three UNION legs), so one
+            # queue row's pending, scheduled, and running buckets describe
+            # the same routing population.
             config = self._actor_configs_meta.get(row.actor)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; actor_config rows are this backend's own store.
             eff_queue = effective_routing_queue(
                 row.queue,
@@ -389,18 +394,18 @@ async def _queue_summary(
             if row.status == "pending":
                 pending_jobs += 1
                 per_queue.setdefault(eff_queue, [0, 0, 0])[0] += 1
-            else:
+            elif row.status == "scheduled":
                 scheduled_jobs += 1
                 per_queue.setdefault(eff_queue, [0, 0, 0])[1] += 1
                 if row.scheduled_at <= now and (
                     oldest_due is None or row.scheduled_at < oldest_due
                 ):
                     oldest_due = row.scheduled_at
-        elif row.status == "running":
-            running_jobs += 1
-            per_queue.setdefault(row.queue, [0, 0, 0])[2] += 1
-            if row.lock_expires_at is not None and row.lock_expires_at < now:
-                expired_lease_jobs += 1
+            else:
+                running_jobs += 1
+                per_queue.setdefault(eff_queue, [0, 0, 0])[2] += 1
+                if row.lock_expires_at is not None and row.lock_expires_at < now:
+                    expired_lease_jobs += 1
 
     paused_queues = self._paused_queues  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the pause set is this backend's own state.
     slot_table = self._slot_table  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; queue caps live in _slot_table as a single source of truth.

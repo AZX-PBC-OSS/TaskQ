@@ -77,9 +77,8 @@ _QUEUE_PARTITIONS_PAGE_SIZE: int = 20
 # the same cap: high queue-label cardinality is unbounded otherwise.
 _QUEUE_ROW_CAP: int = 200
 
-# The shared live routing target for pending/scheduled rows on every admin
-# queue projection. Running rows and terminal history stay keyed on the
-# recorded ``jobs.queue`` placement label.
+# The shared live routing target on every admin queue projection. Terminal
+# history stays keyed on the recorded ``jobs.queue`` placement label.
 _ROUTED_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
 
 # The configured-queue census: one row per CONFIGURED queue, paused first.
@@ -131,9 +130,10 @@ _QUEUE_CAP_SLOTS_SQL = (
     "GROUP BY bucket_name"
 )
 
-# Live pending/scheduled counts resolve the effective target. Running and
-# failed placement-label counts stay in a separate arm so terminal history
-# never joins current actor configuration.
+# Live pending/scheduled/running counts resolve the effective target (the
+# queue whose workers serve the row); only the terminal failed arm keeps
+# the placement label, so terminal history never joins current actor
+# configuration.
 _QUEUE_OVERVIEW_SQL = (
     "SELECT queue, "
     "count(*) FILTER (WHERE status = 'pending') AS pending_count, "
@@ -144,11 +144,11 @@ _QUEUE_OVERVIEW_SQL = (
     "SELECT __ROUTED_QUEUE__ AS queue, j.status "
     'FROM "{schema}".jobs j '
     'LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor '
-    "WHERE j.status IN ('pending', 'scheduled') "
+    "WHERE j.status IN ('pending', 'scheduled', 'running') "
     "UNION ALL "
     "SELECT j.queue, j.status FROM "
     '"{schema}".jobs j '
-    "WHERE j.status IN ('running', 'failed')"
+    "WHERE j.status IN ('failed')"
     ") routed "
     "GROUP BY queue ORDER BY queue "
     f"LIMIT {_QUEUE_ROW_CAP}"
@@ -251,7 +251,11 @@ _QUEUE_DETAIL_COL_NAMES = (
 )
 _QUEUE_DETAIL_COLS = ", ".join(_QUEUE_DETAIL_COL_NAMES)
 _QUEUE_DETAIL_JOB_COLS = ", ".join(f"j.{name}" for name in _QUEUE_DETAIL_COL_NAMES)
-_LIVE_ROUTE_STATUSES_SQL = "('pending', 'scheduled')"
+#: The statuses whose rows route through the provenance arms (the page's
+#: live population). Running rides with them so a queue's running tab
+#: lists the rows its workers serve, agreeing with the overview's running
+#: count; every other status is terminal history and keeps the label arm.
+_LIVE_ROUTE_STATUSES_SQL = "('pending', 'scheduled', 'running')"
 _ROW_ROUTED_QUEUE_SQL = row_routed_queue_sql("j")
 _ASSIGNMENT_ROUTED_UNPINNED_SQL = assignment_routed_unpinned_predicate_sql("j")
 

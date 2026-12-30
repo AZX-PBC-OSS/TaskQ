@@ -61,6 +61,10 @@ from uuid import UUID
 
 from taskq._json import loads
 from taskq.actor_config import UNSET, Unset
+from taskq.backend._fence_probes import (
+    committed_retiring_queue,
+    snapshot_isolated,
+)
 from taskq.backend._protocol import (
     ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
@@ -548,9 +552,13 @@ async def move_actor_queue(
       the carry is a no-op the second time), and the abort itself is
       observable, the ``actor-queue-move-aborted`` event carries the
       committed-so-far count.
-    * **The flip** lands in one final transaction: the assignment row is
-      locked (``FOR UPDATE``), the actor's running count and the
-      producer-side residual are read, and the stored assignment is
+    * **The flip** lands in one final transaction: both queues' exclusive
+      lifecycle locks are taken in sorted order, the target's retirement is
+      re-checked inside the transaction (a fresh read for ``READ
+      COMMITTED`` callers, the committed-marker probe for snapshot-isolated
+      ones, so a snapshot that predates a retirement cannot hide it), the
+      assignment row is locked (``FOR UPDATE``), the actor's running count
+      and the producer-side residual are read, and the stored assignment is
       rewritten. Capacity fields, ``max_attempts``/``retry_kind``, and
       metadata are untouched. The cron leader's fires follow the stored
       queue, so they land on the target from the flip on.
@@ -621,7 +629,22 @@ async def move_actor_queue(
         _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema), new_queue
     )
     if target_retiring_at is not None:
-        raise QueueRetiringError(new_queue)
+        if not await snapshot_isolated(conn):
+            raise QueueRetiringError(new_queue)
+        # A fixed snapshot can still show a retirement that a committed
+        # unretire already cleared. Use the committed marker for this early
+        # refusal too; the final flip repeats it under the lifecycle locks.
+        # This preflight probe only avoids partial progress, so a retirement
+        # that commits after it is still caught by that final locked proof.
+        from asyncpg.exceptions import UndefinedTableError
+
+        try:
+            committed_retiring = await committed_retiring_queue(conn, [new_queue], schema=schema)
+        except UndefinedTableError:
+            # Pre-01.00.61_03 schema: the visible read is the best proof.
+            committed_retiring = new_queue
+        if committed_retiring is not None:
+            raise QueueRetiringError(new_queue)
 
     # The carry, the drain, and the flip run under one abort reporter: every
     # failure after the first committed write leaves durable partial progress
@@ -677,19 +700,48 @@ async def move_actor_queue(
 
         # Step 3, the flip, in one transaction.
         async with conn.transaction():
-            # Serialize with retire_queue's preflight/write and re-check the
-            # target inside the transaction: a retirement that landed after
-            # the preflight must refuse the flip rather than leave an actor
-            # assigned to a retiring queue.
-            await conn.execute(
-                QUEUE_RETIREMENT_LOCK_SQL,
-                queue_retirement_lock_key(schema, new_queue),
-            )
+            # Serialize with retire_queue's guard and with the assignment
+            # marker maintenance for both endpoints. Both queues' exclusive
+            # locks are taken in sorted order (the boot sync's discipline)
+            # so opposite moves cannot deadlock, and the marker trigger's
+            # own lock requests inside the UPDATE below are re-entrant
+            # under them.
+            for lock_queue in sorted({new_queue, from_queue}):
+                await conn.execute(
+                    QUEUE_RETIREMENT_LOCK_SQL,
+                    queue_retirement_lock_key(schema, lock_queue),
+                )
             locked_retiring_at = await conn.fetchval(
                 _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema),
                 new_queue,
             )
-            if locked_retiring_at is not None:
+            if await snapshot_isolated(conn):
+                # The caller's fixed snapshot can hide a retirement that
+                # committed after it began (the read above cannot see it)
+                # and can equally show one a committed unretire already
+                # cleared, so the committed-marker probe decides instead,
+                # the database fence trigger's own split. A unique-index
+                # conflict is checked against committed rows, not the
+                # caller's snapshot.
+                # Why: imported here rather than at module level so
+                # importing taskq.worker stays asyncpg-free (the
+                # lean-import invariant); the probe's degradation is this
+                # flip's only driver dependency.
+                from asyncpg.exceptions import UndefinedTableError
+
+                try:
+                    committed_retiring = await committed_retiring_queue(
+                        conn, [new_queue], schema=schema
+                    )
+                except UndefinedTableError:
+                    # Pre-01.00.61_03 schema: no marker to probe; the read
+                    # above is the best fence that schema can offer.
+                    committed_retiring = None
+                if committed_retiring is not None:
+                    raise QueueRetiringError(new_queue)
+            elif locked_retiring_at is not None:
+                # READ COMMITTED: the read above is a fresh statement read
+                # taken while holding the queue's exclusive lifecycle lock.
                 raise QueueRetiringError(new_queue)
             locked_from: str | None = await conn.fetchval(
                 _MOVE_LOCK_ASSIGNMENT_SQL.format(schema=schema),

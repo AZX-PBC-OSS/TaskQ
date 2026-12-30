@@ -128,11 +128,12 @@ link. That satisfies the WCAG pause requirement without JavaScript.
 `GET /admin/queues` lists every queue with active jobs and every queue with a
 stored row. For each it shows pending, scheduled, running, and failed counts,
 live workers, stranded count, pause state, retirement state, and the stored cap
-with held and draining slots. The roll-up is capped at 200 queues. Pending and
-scheduled counts are attributed to their effective routing queue: a durable
+with held and draining slots. The roll-up is capped at 200 queues. Pending,
+scheduled, and running counts are attributed to their effective routing queue:
+a durable
 `queue_override` first, then an unpinned re-pended row's actor assignment, then
-the placement label. Running and failed counts keep the recorded placement
-label.
+the placement label. Failed counts keep the recorded placement label, so
+terminal history never reads current actor assignments.
 
 The **Retirement** column shows `Not retiring` for an open queue, or a retiring
 badge with its age beside either `N blockers` (plus `(capped)` when a category

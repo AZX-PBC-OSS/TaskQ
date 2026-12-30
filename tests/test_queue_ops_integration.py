@@ -30,6 +30,7 @@ from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend._protocol import EnqueueArgs, JobId
 from taskq.backend._sql_templates import render
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, wake_channel
 from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
 from taskq.queue_retirement import OverrideRetargetResult, QueueRetirementStatus
@@ -38,6 +39,7 @@ from taskq.testing.pg import prune_terminal_jobs
 from taskq.worker.queue_ops import (
     _RETARGET_BATCH_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the shipped batch statement is the subject of this real-engine plan check.
     DEFAULT_QUEUE_MODE,
+    _render_retirement_status_sql,  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must inspect the production read, not a copied query.
     get_queue,
     list_queues,
     queue_retirement_status,
@@ -54,6 +56,7 @@ from taskq.worker.queue_ops import (
 from taskq.worker.startup import sync_actor_config
 from tests._pg_locks import wait_for_lock_waiter
 
+from ._read_bounds import assert_selective_jobs_access, plan_index_usage, seed_terminal_jobs
 from .test_rt_cron_harness import cron_settings, make_backend
 
 pytestmark = pytest.mark.integration
@@ -809,6 +812,243 @@ async def test_retire_queue_refuses_actor_assignments_preserves_instant_and_unre
     assert cleared.retiring_at is None
 
 
+async def test_retire_queue_sees_an_assignment_committed_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The assignment proof must not trust a repeatable-read snapshot.
+
+    Operator callers can already own a transaction. If another connection
+    commits a move onto the queue after that snapshot begins, the advisory
+    lock serializes the writes but cannot make the new assignment visible
+    to the second COUNT; retirement must still refuse rather than leave an
+    actor assigned to a queue it just closed.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_NEW_QUEUE)],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        module_pg_pool.acquire() as moving_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        await move_actor_queue(moving_conn, _RETIRE_ACTOR, _RETIRE_QUEUE, schema=schema)
+
+        with pytest.raises(QueueRetirementBlockedError) as excinfo:
+            await retire_queue(retiring_conn, _RETIRE_QUEUE, schema=schema)
+        assert excinfo.value.actor_assignments == 1
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.actor_assignments == 1
+    assert status.retiring_at is None
+
+
+async def test_snapshot_isolated_retire_allows_an_assignment_that_moved_away_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A stale visible assignment must not veto a committed move-away."""
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_RETIRE_QUEUE)],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        module_pg_pool.acquire() as moving_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        await move_actor_queue(moving_conn, _RETIRE_ACTOR, _NEW_QUEUE, schema=schema)
+
+        row = await retire_queue(retiring_conn, _RETIRE_QUEUE, schema=schema)
+        assert row.retiring_at is not None
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.actor_assignments == 0
+    assert status.retiring_at is not None
+
+
+async def test_snapshot_isolated_retire_succeeds_once_the_last_assignment_moves_away(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The assignment marker follows removals, not just additions.
+
+    The committed probe that refuses a snapshot-isolated retirement reads
+    the marker table, so a marker the move-away arm failed to delete would
+    fail-close every REPEATABLE READ retire of the queue forever while
+    READ COMMITTED callers retire fine — an invisible divergence. The move
+    off the queue commits before this caller's snapshot begins, so the
+    count and the committed probe must agree the queue is free.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_RETIRE_QUEUE)],
+        schema=schema,
+    )
+    await move_actor_queue(clean_pg_conn, _RETIRE_ACTOR, _NEW_QUEUE, schema=schema)
+
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        row = await retire_queue(retiring_conn, _RETIRE_QUEUE, schema=schema)
+        assert row.retiring_at is not None
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.retiring_at is not None
+
+
+async def test_snapshot_isolated_retire_succeeds_once_the_last_assignment_is_deregistered(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The deregistration path removes the assignment marker the same way.
+
+    The trigger's DELETE arm is a separate code path from the move arm but
+    owns the same contract: the queue's marker dies with its last
+    ``actor_config`` row, so a snapshot-isolated retirement is not left
+    refusing a queue no actor is assigned to.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_RETIRE_QUEUE)],
+        schema=schema,
+    )
+    await deregister_actor(clean_pg_conn, _RETIRE_ACTOR, schema=schema)
+
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        row = await retire_queue(retiring_conn, _RETIRE_QUEUE, schema=schema)
+        assert row.retiring_at is not None
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.retiring_at is not None
+
+
+async def test_sync_actor_config_refuses_a_retiring_assignment(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A worker boot must not assign an actor after retirement completed."""
+    schema = module_pg_schema.schema_name
+    await retire_queue(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor="late_actor", max_concurrent=None, queue=_RETIRE_QUEUE)],
+            schema=schema,
+        )
+    assert excinfo.value.queue == _RETIRE_QUEUE
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.actor_assignments == 0
+
+
+async def test_move_actor_queue_sees_retirement_committed_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The final move flip must not trust its caller's old queue snapshot."""
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_NEW_QUEUE)],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as move_conn,
+        move_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await move_conn.fetchval("SELECT 1") == 1
+        await retire_queue(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+
+        with pytest.raises(QueueRetiringError) as excinfo:
+            await move_actor_queue(move_conn, _RETIRE_ACTOR, _RETIRE_QUEUE, schema=schema)
+        assert excinfo.value.queue == _RETIRE_QUEUE
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.actor_assignments == 0
+
+
+async def test_snapshot_isolated_move_allows_a_target_reopened_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A stale visible retirement must not veto a committed unretire."""
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=_RETIRE_ACTOR, max_concurrent=None, queue=_NEW_QUEUE)],
+        schema=schema,
+    )
+    await retire_queue(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    async with (
+        module_pg_pool.acquire() as move_conn,
+        move_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await move_conn.fetchval("SELECT 1") == 1
+        await unretire_queue(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+
+        result = await move_actor_queue(move_conn, _RETIRE_ACTOR, _RETIRE_QUEUE, schema=schema)
+        assert result.to_queue == _RETIRE_QUEUE
+
+    stored_queue = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+        _RETIRE_ACTOR,
+    )
+    assert stored_queue == _RETIRE_QUEUE
+
+
+async def test_sync_actor_config_sees_retirement_committed_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A worker boot's old snapshot must not hide a committed retirement.
+
+    This uses only guarded operator calls: retirement legitimately succeeds
+    while no actor is assigned, then the boot must refuse to create the first
+    assignment rather than trusting the queue row visible to its old snapshot.
+    """
+    schema = module_pg_schema.schema_name
+    async with (
+        module_pg_pool.acquire() as sync_conn,
+        sync_conn.transaction(isolation="repeatable_read"),
+    ):
+        # Establish the snapshot before retirement commits; its queue row is
+        # therefore invisible to every later read in this transaction.
+        assert await sync_conn.fetchval("SELECT 1") == 1
+        await retire_queue(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+        with pytest.raises(QueueRetiringError) as excinfo:
+            await sync_actor_config(
+                sync_conn,
+                [ActorConfig(actor="late_actor", max_concurrent=None, queue=_RETIRE_QUEUE)],
+                schema=schema,
+            )
+        assert excinfo.value.queue == _RETIRE_QUEUE
+
+    status = await queue_retirement_status(clean_pg_conn, _RETIRE_QUEUE, schema=schema)
+    assert status.actor_assignments == 0
+
+
 async def test_retire_queue_and_raw_writer_use_the_same_lock_order(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -1085,6 +1325,59 @@ async def test_retirement_status_reports_every_blocker_class_pg(
     assert "Q" in retire_rows
 
 
+async def test_retirement_status_uses_selective_effective_routing_access(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """An empty retiring queue must not walk every other queue's backlog."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    backend = make_backend(cron_settings(schema))
+    await backend.enqueue_batch_fast(
+        [
+            EnqueueArgs(
+                id=new_job_id(),
+                actor="other_actor",
+                queue="other",
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=_DUE,
+            )
+            for _ in range(20_000)
+        ],
+        connection=conn,
+    )
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    await set_queue_retiring(conn, "other", True, schema=schema)
+    await seed_terminal_jobs(conn, schema, 50_000)
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+    raw = await conn.fetchval(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _render_retirement_status_sql(schema=schema),
+        ["Q", "other"],
+        1001,
+        list(TERMINAL_STATUSES),
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    plan = parsed[0]["Plan"]
+    usage = plan_index_usage(plan)
+    assert not any(node == "Seq Scan" and relation == "jobs" for node, relation, _, _ in usage), (
+        f"retirement status sequential-scans jobs: {usage}"
+    )
+    assert_selective_jobs_access(plan, allow_running_only=True)
+    stack = [plan]
+    filtered: list[dict[str, object]] = []
+    while stack:
+        node = stack.pop()
+        if (
+            node.get("Relation Name") == "jobs"
+            and int(node.get("Rows Removed by Filter", 0)) > 1001
+        ):
+            filtered.append(node)
+        stack.extend(node.get("Plans") or [])
+    assert not filtered, f"one target's read filters another target's backlog: {filtered}"
+
+
 async def test_retirement_status_caps_and_excludes_archived_rows_pg(
     clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
 ) -> None:
@@ -1258,6 +1551,193 @@ async def test_retarget_clear_refuses_a_retiring_ordinary_routing_target(
     assert row["queue_override"] == "old"
 
 
+async def test_snapshot_isolated_retarget_clear_follows_an_assignment_moved_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Clearing a pin must fence the committed assignment, not a stale read."""
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="old_assignment")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        clean_pg_conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _make_assignment_routed(clean_pg_conn, schema, job_id=job_id)
+
+    async with (
+        module_pg_pool.acquire() as retarget_conn,
+        module_pg_pool.acquire() as moving_conn,
+        retarget_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retarget_conn.fetchval("SELECT 1") == 1
+        await move_actor_queue(moving_conn, "home_actor", "retiring_assignment", schema=schema)
+        await set_queue_retiring(moving_conn, "retiring_assignment", True, schema=schema)
+
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await retarget_queue_overrides(retarget_conn, "old", clear=True, schema=schema)
+        assert "retiring_assignment" in str(exc_info.value)
+
+    stored_override = await clean_pg_conn.fetchval(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        job_id,
+    )
+    assert stored_override == "old"
+
+
+async def test_snapshot_isolated_retarget_clear_follows_an_assignment_created_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An actor absent from the snapshot still needs a current-target proof."""
+    schema = module_pg_schema.schema_name
+    job_id = await _enqueue_one(
+        clean_pg_conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _make_assignment_routed(clean_pg_conn, schema, job_id=job_id)
+
+    async with (
+        module_pg_pool.acquire() as retarget_conn,
+        module_pg_pool.acquire() as assigning_conn,
+        retarget_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retarget_conn.fetchval("SELECT 1") == 1
+        await sync_actor_config(
+            assigning_conn,
+            [ActorConfig(actor="home_actor", max_concurrent=None, queue="retiring_assignment")],
+            schema=schema,
+        )
+        await set_queue_retiring(assigning_conn, "retiring_assignment", True, schema=schema)
+
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await retarget_queue_overrides(retarget_conn, "old", clear=True, schema=schema)
+        assert "retiring_assignment" in str(exc_info.value)
+
+    stored_override = await clean_pg_conn.fetchval(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        job_id,
+    )
+    assert stored_override == "old"
+
+
+async def test_snapshot_isolated_retarget_clear_follows_an_assignment_moved_to_an_open_queue(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A committed move to a live queue must not make the clear refuse.
+
+    The cleared pin returns the row to assignment routing, so the fence
+    resolves the actor's committed queue. A stale-visible resolution names
+    the old queue, and the old queue's post-snapshot retirement then
+    refuses a clear whose effective target — the open queue the actor
+    actually moved to — is perfectly safe. The committed resolution must
+    follow the move and let the clear through.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="old_assignment")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        clean_pg_conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _make_assignment_routed(clean_pg_conn, schema, job_id=job_id)
+
+    async with (
+        module_pg_pool.acquire() as retarget_conn,
+        module_pg_pool.acquire() as moving_conn,
+        retarget_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retarget_conn.fetchval("SELECT 1") == 1
+        await move_actor_queue(moving_conn, "home_actor", "q", schema=schema)
+        await retire_queue(moving_conn, "old_assignment", schema=schema)
+
+        result = await retarget_queue_overrides(retarget_conn, "old", clear=True, schema=schema)
+        assert result.retargeted == 1
+
+    effective = await clean_pg_conn.fetchval(
+        f"SELECT COALESCE(ac.queue, j.queue) "  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        f'FROM "{schema}".jobs AS j '
+        f'LEFT JOIN "{schema}".actor_config AS ac ON ac.actor = j.actor '
+        "WHERE j.id = $1",
+        job_id,
+    )
+    assert effective == "q"
+
+    stored_override = await clean_pg_conn.fetchval(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        job_id,
+    )
+    assert stored_override is None
+
+
+async def test_retarget_clear_holds_the_assignment_fence_through_its_write(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The clear's no-assignment proof must be held through the write.
+
+    The cleared row returns to assignment routing, so the jobs fence
+    proves the actor's committed current assignment under the
+    actor-scoped shared lock and holds that lock through the clearing
+    transaction's commit. A registration for the same actor that starts
+    after the proof must therefore wait for the commit: without a held
+    fence, the clear could commit beside a later assignment that
+    re-routes the row it just published to a queue nobody proved.
+    """
+    schema = module_pg_schema.schema_name
+    job_id = await _enqueue_one(
+        clean_pg_conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await _make_assignment_routed(clean_pg_conn, schema, job_id=job_id)
+
+    async with (
+        module_pg_pool.acquire() as retarget_conn,
+        module_pg_pool.acquire() as assigning_conn,
+    ):
+        registering: asyncio.Task[object] | None = None
+        try:
+            async with retarget_conn.transaction():
+                result = await retarget_queue_overrides(
+                    retarget_conn, "old", clear=True, schema=schema
+                )
+                assert result.retargeted == 1
+
+                registering = asyncio.create_task(
+                    sync_actor_config(
+                        assigning_conn,
+                        [ActorConfig(actor="home_actor", max_concurrent=None, queue="q")],
+                        schema=schema,
+                    )
+                )
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(registering), timeout=1.0)
+            await registering
+        finally:
+            if registering is not None and not registering.done():
+                registering.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await registering
+
+    stored_override = await clean_pg_conn.fetchval(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        job_id,
+    )
+    assert stored_override is None
+    assigned = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+        "home_actor",
+    )
+    assert assigned == "q"
+
+
 async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
     clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
 ) -> None:
@@ -1404,6 +1884,40 @@ async def test_retarget_refuses_a_retiring_target_without_writing(
         job_id,
     )
     assert row is not None and row["queue_override"] == "old"
+
+
+async def test_snapshot_isolated_retarget_allows_a_target_reopened_after_its_snapshot(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Retarget preflight must not refuse on a stale retirement row."""
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor="home_actor", max_concurrent=None, queue="home")],
+        schema=schema,
+    )
+    job_id = await _enqueue_one(
+        clean_pg_conn, schema, actor="home_actor", queue="origin", queue_override="old"
+    )
+    await set_queue_retiring(clean_pg_conn, "new", True, schema=schema)
+
+    async with (
+        module_pg_pool.acquire() as retarget_conn,
+        retarget_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retarget_conn.fetchval("SELECT 1") == 1
+        await unretire_queue(clean_pg_conn, "new", schema=schema)
+
+        result = await retarget_queue_overrides(retarget_conn, "old", to_queue="new", schema=schema)
+        assert result.retargeted == 1
+
+    stored_override = await clean_pg_conn.fetchval(
+        f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+        job_id,
+    )
+    assert stored_override == "new"
 
 
 async def test_deregister_purge_queue_refuses_pinned_and_effectively_routed_hot_jobs(

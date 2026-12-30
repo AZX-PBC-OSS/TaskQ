@@ -146,9 +146,18 @@ class _FakeConn:
             return [
                 _FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
             ]
+        if "SELECT name, retiring_at FROM" in query:
+            # The retirement check reads queues, not the actor_config rows
+            # this double was seeded with. No stored queue is retiring in
+            # these boot-consistency cases.
+            return []
         return list(self._select_rows)
 
     async def fetchval(self, query: str, *params: Any) -> object:
+        if "transaction_isolation" in query:
+            # Every unit-tier boot here runs READ COMMITTED, the level the
+            # fresh-read half of the retirement check decides by.
+            return "read committed"
         if "retiring_at" in query:
             return None
         if "SELECT queue FROM" in query and "actor_config" in query:
@@ -247,11 +256,15 @@ async def test_mid_transition_boot_succeeds_and_preserves_assignment() -> None:
             force=False,
         )
 
-    # Booted: the upsert ran (no refusal, no force flag needed).
-    assert len(fake_conn.execute_calls) == 1
+    # Booted: the upsert ran (no refusal, no force flag needed). The
+    # retirement preflight's advisory lock is a separate expected call.
+    upsert_calls = [
+        call for call in fake_conn.execute_calls if call[0].lstrip().startswith("INSERT")
+    ]
+    assert len(upsert_calls) == 1
     # The assignment is preserved: the conflict clause never rewrites the
     # stored queue, so a stale-literal worker cannot undo the move.
-    sql, _params = fake_conn.execute_calls[0]
+    sql, _params = upsert_calls[0]
     on_conflict = sql.split("DO UPDATE SET", 1)[1]
     assert "queue" not in on_conflict
     # Relocated detection: the mismatch is a named, warn-level event.
@@ -273,7 +286,10 @@ async def test_queue_only_mismatch_never_refuses_but_metadata_drift_still_does()
         [_config(_ACTOR, queue=_OLD_QUEUE)],
         force=False,
     )
-    assert len(fake_conn.execute_calls) == 1
+    upsert_calls = [
+        call for call in fake_conn.execute_calls if call[0].lstrip().startswith("INSERT")
+    ]
+    assert len(upsert_calls) == 1
 
     fake_conn = _FakeConn()
     fake_conn.set_select_rows([_stored_row(_ACTOR, queue=_NEW_QUEUE, metadata={"team": "ops"})])

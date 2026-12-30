@@ -1077,6 +1077,11 @@ class _FakeConn:
     async def fetchrow(self, *args: object, **kwargs: object) -> None:
         return None
 
+    async def fetchval(self, *args: object, **kwargs: object) -> object:
+        # None reads as "not snapshot-isolated" to the retirement check's
+        # isolation read, so a stubbed boot takes the fresh-read half.
+        return None
+
     def transaction(self) -> "_FakeConnCtx":
         return _FakeConnCtx(self)
 

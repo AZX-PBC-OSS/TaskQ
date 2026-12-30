@@ -200,9 +200,10 @@ Live queue labels on `taskq_queue_depth`, `taskq_queue_depth_by_status`,
 `taskq_jobs_actor_backlog`, and `taskq_jobs_oldest_pending_age_seconds` use the
 effective routing queue for pending and scheduled rows: durable `queue_override`
 first, then the actor's stored assignment for an unpinned re-pended row, then
-the placement label.
-Wait metrics and running-only reads keep the recorded `jobs.queue` placement
-label; failure metrics count terminal outcomes without regrouping them by queue.
+the placement label. Wait metrics keep the recorded `jobs.queue` placement
+label; failure metrics count terminal outcomes without regrouping them by
+queue; running gauges are labeled per actor (the actor holds the slot), never
+by queue.
 
 ### Dispatch and consumption
 

@@ -126,6 +126,7 @@ from taskq.backend._protocol import (
     validate_list_workers_bounds,
     validate_schedule_key,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
@@ -1643,36 +1644,60 @@ class InMemoryBackend:
     async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
         return await _count_pending_jobs(self, actors)
 
+    def _effective_routing_queue(self, row: JobRow) -> str:
+        """The row's effective routing queue from this backend's stores.
+
+        The Python twin of the shared SQL expression: the durable override
+        first, then the assignment-routed actor's stored queue, then the
+        placement label. One spelling for every in-memory read that needs a
+        routing answer, so the twin cannot hand-roll a second formula.
+        """
+        config = self._actor_configs_meta.get(row.actor)
+        return effective_routing_queue(
+            row.queue,
+            row.queue_override,
+            assignment_routed=row.assignment_routed,
+            actor_queue=config.queue if config is not None else None,
+        )
+
     async def count_active_jobs(self, queues: list[str]) -> int:
+        """Non-terminal rows whose effective routing queue is one of
+        *queues* (the drain monitor's occupancy read, the twin of
+        ``sql.count_active_jobs``)."""
         if not queues:
             return 0
         queue_set = set(queues)
         return sum(
-            1 for r in self._jobs.values() if r.queue in queue_set and r.status in ACTIVE_STATUSES
+            1
+            for r in self._jobs.values()
+            if self._effective_routing_queue(r) in queue_set and r.status in ACTIVE_STATUSES
         )
 
     async def count_pending_jobs_by_queue(self, queues: list[str]) -> dict[str, int]:
-        """Grouped pending+scheduled counts per queue, the admission count the
-        max_pending cap governs (the backpressure read's DEPTH half).
+        """Grouped pending+scheduled counts per effective routing queue, the
+        admission count the max_pending cap governs (the backpressure read's
+        DEPTH half).
 
         The in-memory twin of ``sql.count_pending_jobs_by_queue``: same
         statuses (pending + scheduled, exactly what
-        ``enqueue_max_pending_count`` counts), grouped per queue, absent
-        queues read 0 client-side.
+        ``enqueue_max_pending_count`` counts), grouped per queue that will
+        dispatch each row, absent queues read 0 client-side.
         """
         if not queues:
             return {}
         queue_set = set(queues)
         counts: dict[str, int] = {}
         for r in self._jobs.values():
-            if r.queue in queue_set and r.status in ("pending", "scheduled"):
-                counts[r.queue] = counts.get(r.queue, 0) + 1
+            if r.status in ("pending", "scheduled"):
+                effective = self._effective_routing_queue(r)
+                if effective in queue_set:
+                    counts[effective] = counts.get(effective, 0) + 1
         return counts
 
     async def count_pending_children_by_queue(self, parent_id: JobId) -> dict[str, int]:
-        """The parent's pending children, exact and grouped by queue (the
-        backpressure read's FAN-out half), the in-memory twin of
-        ``sql.count_pending_children_by_queue``.
+        """The parent's pending children, exact and grouped by each child's
+        effective routing queue (the backpressure read's FAN-out half), the
+        in-memory twin of ``sql.count_pending_children_by_queue``.
 
         ``parent_id`` is a plain column, no FK: a purged or never-existed
         parent is the same defined-empty result.
@@ -1680,7 +1705,8 @@ class InMemoryBackend:
         counts: dict[str, int] = {}
         for r in self._jobs.values():
             if r.parent_id == parent_id and r.status in ("pending", "scheduled"):
-                counts[r.queue] = counts.get(r.queue, 0) + 1
+                effective = self._effective_routing_queue(r)
+                counts[effective] = counts.get(effective, 0) + 1
         return counts
 
     async def get_actor_max_pending(self) -> dict[str, int | None]:

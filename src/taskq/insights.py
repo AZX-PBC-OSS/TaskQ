@@ -227,10 +227,10 @@ _FAILURE_IN = "'failed', 'crashed'"
 # jobs_dispatch_idx (queue, priority desc, scheduled_at).
 _DUE_NOW = "j.scheduled_at <= statement_timestamp()"
 
-# The single-source live routing target for pending/scheduled queue arms.
-# Every live queue projection below resolves pending/scheduled work through
-# this expression; terminal-history arms stay keyed on the recorded
-# ``jobs.queue`` placement label.
+# The single-source live routing target for the queue arms. Every live
+# queue projection below resolves pending, scheduled, and running work
+# through this expression; terminal-history arms stay keyed on the
+# recorded ``jobs.queue`` placement label.
 _LIVE_ROUTING_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
 
 # The per-queue CTE arms the three queue-shaped statements compose. The
@@ -1237,10 +1237,12 @@ scheduled AS (
     GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 running AS (
-    SELECT j.queue, count(*) AS running_count
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
+           count(*) AS running_count
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'running'
-    GROUP BY j.queue
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 cap AS (
     SELECT ql.name AS queue,
@@ -1321,7 +1323,9 @@ async def fetch_queue_status_counts(
     * ``scheduled_count`` / ``due_scheduled_count`` /
       ``oldest_due_scheduled_age_s``: armed rows, and the subset already
       past its ``scheduled_at`` whose promotion the sweep has not run.
-    * ``running_count``: in-flight rows.
+    * ``running_count``: in-flight rows, attributed to their effective
+      routing queue like every live status (a claimed override row counts
+      under the target its worker serves, not its placement label).
     * ``mode`` / ``paused_at`` / ``paused_age_s`` / ``max_concurrent`` /
       ``max_concurrent_per_key``: the queue's stored configuration, NULL
       throughout when the queue has no ``queues`` row and runs on the

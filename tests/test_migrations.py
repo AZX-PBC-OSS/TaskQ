@@ -14,8 +14,11 @@ import pytest
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
+from taskq.backend._fence_probes import committed_current_assignment
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
+from taskq.exceptions import QueueRetirementBlockedError
 from taskq.settings import TaskQSettings
+from taskq.worker.queue_ops import retire_queue
 from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
@@ -1175,6 +1178,10 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
         "01.00.61_08:pre",
         "01.00.61_09:pre",
         "01.00.61_10:pre",
+        "01.00.61_11:pre",
+        "01.00.61_12:pre",
+        "01.00.61_13:pre",
+        "01.00.61_14:pre",
     ]
 
     columns = await pg_conn.fetch(
@@ -1282,6 +1289,128 @@ async def test_retirement_fence_seed_includes_a_writer_that_commits_during_insta
                 queue,
             )
         assert exc_info.value.constraint_name == "jobs_queue_not_retiring"
+
+
+async def test_assignment_fence_seed_includes_a_writer_that_commits_during_install(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The assignment-marker seed and trigger install exclude intervening writes.
+
+    A writer committing an assignment while 01.00.61_12 installs must land
+    in the seed (the CREATE TRIGGER table lock excludes it from the gap
+    between the seed and trigger activation, exactly the retirement fence's
+    install discipline), and the seeded marker must then serve the guard it
+    exists for: a snapshot-isolated retirement whose count cannot see the
+    writer's row still refuses on the committed marker.
+    """
+    schema = settings.schema_name
+    queue = "migration_assignment_q"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_11")
+
+    settings_dsn = str(settings.pg_dsn)
+    retiring = await asyncpg.connect(settings_dsn)
+    writer = await asyncpg.connect(settings_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        # The retirement caller's snapshot is fixed before the writer's row
+        # commits, so its count cannot see the assignment the marker names.
+        async with retiring.transaction(isolation="repeatable_read"):
+            assert await retiring.fetchval("SELECT 1") == 1
+
+            async with writer.transaction():
+                await writer.execute(
+                    f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is a fixture-provided identifier; values are $N-bound.
+                    "VALUES ('migration_seed_actor', $1)",
+                    queue,
+                )
+                migration = asyncio.create_task(
+                    migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_12")
+                )
+                await wait_for_lock_waiter(
+                    writer,
+                    query_fragment="actor_config_assignment_fence_sync",
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+            await migration
+
+            with pytest.raises(QueueRetirementBlockedError) as exc_info:
+                await retire_queue(retiring, queue, schema=schema)
+            assert exc_info.value.actor_assignments == 1
+    finally:
+        if migration is not None and not migration.done():
+            migration.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await migration
+        await writer.close()
+        await retiring.close()
+
+    markers = await pg_conn.fetch(
+        f'SELECT queue FROM "{schema}".queue_assignment_fences'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+    )
+    assert {row["queue"] for row in markers} == {queue}
+
+
+async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The per-actor marker seed and trigger re-install exclude intervening writes.
+
+    A writer committing an assignment while 01.00.61_13 installs must land
+    in the seed (the re-created trigger's table lock excludes it from the
+    gap between the seed and the extended body activating), and the seeded
+    marker must then serve the guard it exists for: a snapshot-isolated
+    current-assignment probe whose caller cannot see the writer's row still
+    resolves the committed queue through the seeded marker.
+    """
+    schema = settings.schema_name
+    queue = "migration_actor_fence_q"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_12")
+
+    settings_dsn = str(settings.pg_dsn)
+    probing = await asyncpg.connect(settings_dsn)
+    writer = await asyncpg.connect(settings_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        # The probing caller's snapshot is fixed before the writer's row
+        # commits, so no read of actor_config can see the assignment the
+        # marker names.
+        async with probing.transaction(isolation="repeatable_read"):
+            assert await probing.fetchval("SELECT 1") == 1
+
+            async with writer.transaction():
+                await writer.execute(
+                    f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is a fixture-provided identifier; values are $N-bound.
+                    "VALUES ('migration_actor_seed', $1)",
+                    queue,
+                )
+                migration = asyncio.create_task(
+                    migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_13")
+                )
+                await wait_for_lock_waiter(
+                    writer,
+                    query_fragment="actor_config_assignment_fence_sync",
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+            await migration
+
+            resolved = await committed_current_assignment(
+                probing, "migration_actor_seed", candidate=queue, schema=schema
+            )
+            assert resolved == queue
+    finally:
+        if migration is not None and not migration.done():
+            migration.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await migration
+        await writer.close()
+        await probing.close()
+
+    markers = await pg_conn.fetch(
+        f'SELECT actor, queue FROM "{schema}".actor_assignment_fences'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+    )
+    assert {(row["actor"], row["queue"]) for row in markers} == {("migration_actor_seed", queue)}
 
 
 async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(

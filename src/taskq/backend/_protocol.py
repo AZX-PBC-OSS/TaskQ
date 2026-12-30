@@ -4305,11 +4305,15 @@ class Backend(Protocol):
         ...
 
     async def count_active_jobs(self, queues: list[str]) -> int:
-        """Count non-terminal jobs (pending, scheduled, running) in the given queues.
+        """Count non-terminal jobs (pending, scheduled, running) whose
+        effective routing queue is one of the given queues.
 
-        Returns the total count across all specified queues. Used by the
-        drain monitor to detect when queues are empty. An empty queues
-        list returns 0.
+        The effective routing queue is the durable override first, then the
+        assignment-routed actor's stored queue, then the placement label,
+        so a row counts under the queue that will dispatch it, never under
+        its historical label. Returns the total count across all specified
+        queues. Used by the drain monitor to detect when queues are empty.
+        An empty queues list returns 0.
         """
         ...
 

@@ -91,10 +91,11 @@ async def test_queue_summary_reports_live_depths_and_due_age() -> None:
     )
 
 
-async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue() -> None:
-    """Pending and scheduled rows are attributed to their effective routing
-    queue (durable override first, then the actor's current assignment),
-    never to the recorded placement label."""
+async def test_queue_summary_routes_live_statuses_by_effective_queue() -> None:
+    """Pending, scheduled, and running rows are attributed to their effective
+    routing queue (durable override first, then the actor's current
+    assignment), never to the recorded placement label. Only terminal
+    history keeps the label."""
     backend = _memory_backend()
     backend.register_actor_config(actor="home_actor", queue="home_q")
     future = _NOW + timedelta(hours=2)
@@ -115,6 +116,20 @@ async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue() -
             scheduled_at=future,
         )
     )
+    # A claimed override row keeps its pin through the attempt: while it
+    # runs, the target queue stays occupied, not the placement label.
+    await backend.enqueue(
+        make_enqueue_args(
+            actor="test_actor",
+            queue="placed_q",
+            queue_override="override_q",
+            scheduled_at=_NOW,
+        )
+    )
+    [claimed] = await backend.dispatch_batch(
+        backend.worker_id, ["override_q"], 1, timedelta(seconds=60)
+    )
+    assert claimed.queue_override == "override_q"
 
     error = ErrorInfo(error_class="TransientError", error_message="boom", error_traceback=None)
     for delay in (timedelta(seconds=1), timedelta(hours=5)):
@@ -139,10 +154,11 @@ async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue() -
 
     assert counts == {
         "home_q": (1, 1, 0),
-        "override_q": (1, 1, 0),
+        "override_q": (1, 1, 1),
     }
     assert summary.pending_jobs == 2
     assert summary.scheduled_jobs == 2
+    assert summary.running_jobs == 1
 
 
 async def test_queue_summary_orders_paused_queues_first_and_truncates() -> None:

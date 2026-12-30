@@ -403,9 +403,10 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
     pool: asyncpg.Pool, conn: asyncpg.Connection
 ) -> None:
     """Overview, orphan banner, stranded counts, detail listings and job
-    detail all use the effective routing target for pending/scheduled rows,
-    while terminal history stays on the placement label; the retiring queue
-    renders its read-only badge, blockers and full detail."""
+    detail all use the effective routing target for live rows
+    (pending/scheduled/running), while terminal history stays on the
+    placement label; the retiring queue renders its read-only badge,
+    blockers and full detail."""
     now = datetime.now(UTC)
     await conn.execute(
         f"INSERT INTO {_SCHEMA_LABEL}.actor_config (actor, max_concurrent, max_pending, queue) "
@@ -461,6 +462,20 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
         status="scheduled",
         scheduled_at=now + timedelta(hours=1),
     )
+    override_running_job = await _insert_job(
+        label="placement_label",
+        override="override_q",
+        assignment_routed=False,
+        status="running",
+        scheduled_at=now - timedelta(minutes=1),
+    )
+    assignment_running_job = await _insert_job(
+        label="placement_label",
+        override=None,
+        assignment_routed=True,
+        status="running",
+        scheduled_at=now - timedelta(minutes=1),
+    )
     retiring_job = await _insert_job(
         label="placement_label",
         override="retiring_q",
@@ -490,9 +505,13 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
     home_row = queue_overview_row(html, "home_q")
     retiring_row = queue_overview_row(html, "retiring_q")
     failed_row = queue_overview_row(html, "failed_placement")
-    assert (override_row["Pending"], override_row["Scheduled"]) == ("1", "1")
+    assert (override_row["Pending"], override_row["Scheduled"], override_row["Running"]) == (
+        "1",
+        "1",
+        "1",
+    )
     assert override_row["Stranded"] == "2"
-    assert home_row["Pending"] == "1"
+    assert (home_row["Pending"], home_row["Running"]) == ("1", "1")
     assert (retiring_row["Pending"], retiring_row["Stranded"]) == ("1", "1")
     assert "Retiring" in retiring_row["Retirement"]
     assert "1 blocker" in retiring_row["Retirement"]
@@ -510,6 +529,19 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
     assert str(override_job) not in home_detail.text
     assert str(override_job) not in placement_detail.text
     assert str(assignment_job) not in placement_detail.text
+
+    # The running tab agrees with the overview's running count: the override
+    # row runs under its target, the assignment-routed row under the actor's
+    # stored queue, and neither appears under the placement label.
+    override_running = await _get(app, "/admin/queues/override_q?status=running")
+    home_running = await _get(app, "/admin/queues/home_q?status=running")
+    placement_running = await _get(app, "/admin/queues/placement_label?status=running")
+    assert str(override_running_job) in override_running.text
+    assert str(assignment_running_job) not in override_running.text
+    assert str(assignment_running_job) in home_running.text
+    assert str(override_running_job) not in home_running.text
+    assert str(override_running_job) not in placement_running.text
+    assert str(assignment_running_job) not in placement_running.text
 
     retiring_detail = await _get(app, "/admin/queues/retiring_q")
     assert retiring_detail.status_code == 200, retiring_detail.text

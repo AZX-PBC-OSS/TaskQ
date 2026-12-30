@@ -28,6 +28,7 @@ inside one process, a noise band asserted):
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -35,17 +36,23 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
+from taskq.backend._sql_templates import render
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 
 if TYPE_CHECKING:
-    from taskq.backend._protocol import JobId
+    from taskq.backend._protocol import EnqueueArgs, JobId
     from taskq.backend.postgres import PostgresBackend
     from taskq.testing.fixtures import JobsApp
+
+from ._read_bounds import assert_selective_jobs_access
+from ._read_bounds import plan_index_usage as _plan_index_usage
+from ._read_bounds import seed_terminal_jobs as _seed_terminal
 
 pytestmark = pytest.mark.integration
 
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
+_LEASE = timedelta(seconds=60)
 
 
 async def _seed_children(
@@ -62,6 +69,21 @@ async def _seed_children(
                 scheduled_at=_NOW + timedelta(hours=1) if scheduled_future else None,
             )
             await backend.enqueue(replace(args, parent_id=parent_id))
+
+
+async def _repend_on_placement_label(
+    backend: PostgresBackend | InMemoryBackend,
+    args: EnqueueArgs,
+) -> None:
+    """Hand one enqueued row back through the production re-pend seam,
+    leaving a pending ``assignment_routed`` row that dispatch will serve
+    from the actor's stored queue while the label stays put."""
+    worker = new_uuid()
+    [claimed] = await backend.dispatch_batch(worker, [args.queue], 1, _LEASE)
+    outcome = await backend.mark_retry_after(
+        args.id, worker, timedelta(0), attempt=claimed.attempt, claim_epoch=claimed.claim_epoch
+    )
+    assert outcome == "scheduled", "setup: the hand-back must reschedule the row"
 
 
 async def test_parity_children_count_matches_pg(clean_jobs_app: JobsApp) -> None:
@@ -96,16 +118,128 @@ async def test_parity_depth_count_matches_pg(clean_jobs_app: JobsApp) -> None:
     """count_pending_jobs_by_queue: grouped pending+scheduled counts, missing
     queues read 0, both backends agree."""
     memory = InMemoryBackend(FakeClock(_NOW))
+    memory.register_actor_config(actor="empty_actor", queue="empty_assigned")
     pg_backend = clean_jobs_app.backend
+    await _ensure_actor_config(clean_jobs_app, actor="empty_actor", queue="empty_assigned")
     for backend in (memory, pg_backend):
         for queue, n in (("a", 2), ("b", 1)):
             for _ in range(n):
                 await backend.enqueue(make_enqueue_args(queue=queue))
 
-    pg_map = await pg_backend.count_pending_jobs_by_queue(["a", "b", "empty"])
+    requested = ["a", "b", "empty", "empty_assigned"]
+    pg_map = await pg_backend.count_pending_jobs_by_queue(requested)
     assert pg_map == {"a": 2, "b": 1}
-    assert await memory.count_pending_jobs_by_queue(["a", "b", "empty"]) == pg_map
+    assert await memory.count_pending_jobs_by_queue(requested) == pg_map
     assert await pg_backend.count_pending_jobs_by_queue([]) == {}
+
+
+async def _ensure_actor_config(clean_jobs_app: JobsApp, *, actor: str, queue: str) -> None:
+    """The stored assignment the re-pend route resolves through, on the PG
+    side (the in-memory twin registers the same row via
+    ``register_actor_config``)."""
+    schema = clean_jobs_app.deps.settings.schema_name  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING shim; WorkerDeps carries settings at runtime.
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: same shim.
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, max_concurrent, max_pending, queue) '
+            "VALUES ($1, NULL, NULL, $2)",
+            actor,
+            queue,
+        )
+
+
+async def test_parity_depth_routes_overrides_and_repends_by_effective_queue(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The depth half attributes rows to the queue that will dispatch them:
+    a durable override counts under its target and a re-pended
+    assignment-routed row under the actor's stored queue, so a queried
+    target reads its real occupancy and the placement label reads zero."""
+    actor = "depth_routing_actor"
+    memory = InMemoryBackend(FakeClock(_NOW))
+    memory.register_actor_config(actor=actor, queue="eff_home")
+    pg_backend = clean_jobs_app.backend
+    await _ensure_actor_config(clean_jobs_app, actor=actor, queue="eff_home")
+
+    for backend in (memory, pg_backend):
+        await backend.enqueue(
+            make_enqueue_args(actor=actor, queue="placed_a", queue_override="eff_target")
+        )
+        repend_args = make_enqueue_args(actor=actor, queue="placed_b", scheduled_at=_NOW)
+        await backend.enqueue(repend_args)
+        await _repend_on_placement_label(backend, repend_args)
+        await backend.enqueue(make_enqueue_args(actor=actor, queue="plain_q"))
+
+    expected = {"eff_target": 1, "eff_home": 1, "plain_q": 1}
+    pg_map = await pg_backend.count_pending_jobs_by_queue(
+        ["eff_target", "eff_home", "plain_q", "placed_a", "placed_b"]
+    )
+    assert pg_map == expected, pg_map
+    assert (
+        await memory.count_pending_jobs_by_queue(
+            ["eff_target", "eff_home", "plain_q", "placed_a", "placed_b"]
+        )
+        == expected
+    )
+
+
+async def test_depth_count_falls_back_to_the_label_without_actor_config(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Deregistering an actor leaves its re-pended row with no assignment
+    lookup. The depth read must keep that row under its placement label
+    rather than dropping the fallback arm or moving it to the deleted home."""
+    pg_backend = clean_jobs_app.backend
+    schema = clean_jobs_app.deps.settings.schema_name  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING shim; WorkerDeps carries settings at runtime.
+    actor = "departed_depth_actor"
+    await _ensure_actor_config(clean_jobs_app, actor=actor, queue="former_home")
+    args = make_enqueue_args(actor=actor, queue="placement_label", scheduled_at=_NOW)
+    await pg_backend.enqueue(args)
+    await _repend_on_placement_label(pg_backend, args)
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: same shim.
+        await conn.execute(
+            f'DELETE FROM "{schema}".actor_config WHERE actor = $1',
+            actor,
+        )
+
+    assert await pg_backend.count_pending_jobs_by_queue(["placement_label", "former_home"]) == {
+        "placement_label": 1
+    }
+
+
+async def test_parity_children_count_routes_overrides_and_repends_by_effective_queue(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The fan-out half attributes each pending child to the queue that will
+    dispatch it, so a parent's per-queue children buckets (and the client's
+    children_depth subtraction over them) follow the effective route."""
+    actor = "children_routing_actor"
+    memory = InMemoryBackend(FakeClock(_NOW))
+    memory.register_actor_config(actor=actor, queue="eff_home")
+    pg_backend = clean_jobs_app.backend
+    await _ensure_actor_config(clean_jobs_app, actor=actor, queue="eff_home")
+
+    parent_id = new_job_id()
+    for backend in (memory, pg_backend):
+        await backend.enqueue(
+            replace(
+                make_enqueue_args(actor=actor, queue="placed_a", queue_override="eff_target"),
+                parent_id=parent_id,
+            )
+        )
+        repend_args = replace(
+            make_enqueue_args(actor=actor, queue="placed_b", scheduled_at=_NOW),
+            parent_id=parent_id,
+        )
+        await backend.enqueue(repend_args)
+        await _repend_on_placement_label(backend, repend_args)
+        await backend.enqueue(
+            replace(make_enqueue_args(actor=actor, queue="plain_q"), parent_id=parent_id)
+        )
+
+    expected = {"eff_target": 1, "eff_home": 1, "plain_q": 1}
+    pg_map = await pg_backend.count_pending_children_by_queue(parent_id)
+    assert pg_map == expected, pg_map
+    assert await memory.count_pending_children_by_queue(parent_id) == expected
 
 
 async def test_stamp_readback_via_get_parity(clean_jobs_app: JobsApp) -> None:
@@ -167,11 +301,16 @@ async def test_stamp_readback_via_get_parity(clean_jobs_app: JobsApp) -> None:
 
 
 async def test_children_count_is_index_served(clean_jobs_app: JobsApp) -> None:
-    """The plan must walk jobs_parent_pending_idx, never a Seq Scan.
+    """The jobs walk must ride jobs_parent_pending_idx, never a sequential
+    scan of ``jobs``. The actor_config join may seq-scan its own tiny
+    operator-sized table; that is the correct plan for it and the same
+    shape every effective-routing projection joins.
 
     Seeded hot table: 100k unparented rows + 10k pending children. The
-    mutation check: drop the index, this pin reds (the plan flips to a
-    Seq Scan over the hot table).
+    mutation check: drop the index, this pin reds (the jobs walk flips to
+    a Seq Scan over the hot table). The pinned statement is the production
+    template itself, so an edit to the rendered SQL cannot silently drift
+    the plan pin away from what the backend actually executes.
     """
     pg_backend = clean_jobs_app.backend
     schema = clean_jobs_app.deps.settings.schema_name
@@ -181,18 +320,54 @@ async def test_children_count_is_index_served(clean_jobs_app: JobsApp) -> None:
     await pg_backend.enqueue_batch_fast(bulk)
     await _seed_children(pg_backend, parent_id, queues={"fan": 10_000})
 
-    plan = await pg_backend._worker_pool.fetchval(
-        f"""
-        EXPLAIN (FORMAT JSON)
-        SELECT queue, count(*)::int FROM "{schema}".jobs
-        WHERE parent_id = $1 AND status IN ('pending', 'scheduled')
-        GROUP BY queue
-        """,
+    statement = render(schema).count_pending_children_by_queue
+    raw = await pg_backend._worker_pool.fetchval(
+        f"EXPLAIN (FORMAT JSON) {statement}",
         parent_id,
     )
-    plan_text = str(plan)
-    assert "jobs_parent_pending_idx" in plan_text, plan_text
-    assert "Seq Scan" not in plan_text, plan_text
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    usage = _plan_index_usage(parsed[0]["Plan"])
+    assert any(name == "jobs_parent_pending_idx" for _, _, name, _ in usage), usage
+    assert not any(node == "Seq Scan" and relation == "jobs" for node, relation, _, _ in usage), (
+        f"the children aggregate sequential-scans jobs: {usage}"
+    )
+
+
+async def test_depth_count_is_served_from_the_requested_live_queues(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A one-queue backpressure read must not walk every queue's live rows.
+
+    The effective-routing join has to preserve selective queue/actor access
+    paths on a hot table with both terminal history and a large unrelated
+    live backlog, not merely avoid a sequential scan.
+    """
+    pg_backend = clean_jobs_app.backend
+    schema = clean_jobs_app.deps.settings.schema_name
+
+    await pg_backend.enqueue(make_enqueue_args(queue="live_0"))
+    await pg_backend.enqueue_batch_fast([make_enqueue_args(queue="other") for _ in range(20_000)])
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING shim; WorkerDeps carries settings at runtime.
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) '
+            "VALUES ('assigned_actor', 'live_0')"
+        )
+        await _seed_terminal(conn, schema, 50_000)
+        await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+        statement = render(schema).count_pending_jobs_by_queue
+        raw = await conn.fetchval(
+            f"EXPLAIN (FORMAT JSON) {statement}",
+            ["live_0"],
+        )
+
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    usage = _plan_index_usage(parsed[0]["Plan"])
+    assert not any(node == "Seq Scan" and relation == "jobs" for node, relation, _, _ in usage), (
+        f"the depth aggregate sequential-scans jobs: {usage}"
+    )
+
+    assert_selective_jobs_access(parsed[0]["Plan"])
 
 
 async def test_children_count_band_at_scale(clean_jobs_app: JobsApp) -> None:

@@ -1495,10 +1495,10 @@ types are importable from `taskq`.
 nothing is due), `expired_lease_jobs`, `queues` (at most `limit`
 `QueueDepthSummary` rows, paused queues first), and `truncated`. Each
 `QueueDepthSummary` carries the queue name, live `pending`, `scheduled`, and
-`running` counts, and its stored `paused` and `max_concurrent`. Pending and
-scheduled rows are attributed to their effective routing queue (durable override,
-then actor assignment for an unpinned re-pended row, then placement label);
-running rows stay keyed on the recorded placement label.
+`running` counts, and its stored `paused` and `max_concurrent`. Every live
+status is attributed to its effective routing queue (durable override, then
+actor assignment for an unpinned re-pended row, then placement label), so one
+queue row's three counts describe the same routing population.
 
 `WorkerFleetSummary` carries `captured_at`, `workers`, `active_count`,
 `stale_count`, `has_live_leader`, `liveness_window_seconds`, and `truncated`.
@@ -1697,15 +1697,15 @@ Each `QueueBackpressure` entry reports three things:
 
 | Field | Meaning |
 | --- | --- |
-| `depth` | Jobs holding a pending slot in this queue (`pending` plus `scheduled`) by recorded placement label (`jobs.queue`), not by effective route. This is the queue-local ops view, reported and not verdict-bearing; use `queue_summary()` or `taskq queues depth` for effective pending and scheduled counts. |
+| `depth` | Jobs holding a pending slot in this queue (`pending` plus `scheduled`), grouped by effective routing queue so a durable override or a re-pended assignment-routed row counts under the queue that will dispatch it. This is the queue-local ops view, reported and not verdict-bearing. |
 | `binding_actor`, `admission_load`, `effective_max_pending` | The verdict's basis. The cap is per actor and governs that actor's `pending + scheduled` count across every queue. The binding actor is the queue's routing actor with the least headroom, `admission_load` is its count, and `effective_max_pending` is its stored cap from the client's capacity cache. |
-| `children_depth` | The fan-out parent's pending children outside this queue, keyed on the recorded placement label like `depth`. Reported, not verdict-bearing: every pending child already counts toward its own actor's cap. |
+| `children_depth` | The fan-out parent's pending children outside this queue, grouped by effective routing queue like `depth`. Reported, not verdict-bearing: every pending child already counts toward its own actor's cap. |
 
-`backpressure()` reads stored actor assignments and placement-label counts. It
-does not credit a queue with actors assigned elsewhere. A retargeted override
-stays counted under its recorded placement label rather than its new target; use
-`queue_summary()` or `taskq queues depth` for effective pending and scheduled
-counts.
+`backpressure()` reads stored actor assignments and routes every reported
+count through the effective routing queue, so a retargeted override counts
+under its new target and a queue never reports occupancy for work its
+workers will never serve. It does not credit a queue with actors assigned
+elsewhere.
 
 `state` is `"over"` when any routing actor's all-queue count is at or over its
 stored cap, so the next enqueue for that actor will probably be refused with

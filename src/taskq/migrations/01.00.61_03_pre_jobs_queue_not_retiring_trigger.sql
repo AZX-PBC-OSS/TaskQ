@@ -55,12 +55,11 @@
 --
 -- LOCK SCOPE. CREATE TABLE, CREATE OR REPLACE FUNCTION, CREATE TRIGGER, and
 -- seeding the marker table from queues are catalog and small-table writes in
--- the runner's single transaction. Installing the jobs trigger takes a brief
--- SHARE ROW EXCLUSIVE lock on "{schema}".jobs; installing the queue sync
--- trigger takes the same brief lock on "{schema}".queues. The queue trigger
--- is installed before the seed so its transaction-held table lock excludes
--- every writer between the seed snapshot and trigger activation. No jobs
--- backfill, scan, or rewrite.
+-- the runner's single transaction. Each DROP TRIGGER takes a brief ACCESS
+-- EXCLUSIVE lock on its table; each CREATE TRIGGER takes a brief SHARE ROW
+-- EXCLUSIVE one. The queue trigger is dropped and re-created before the seed,
+-- so its transaction-held table locks exclude every writer between the seed
+-- snapshot and trigger activation. No jobs backfill, scan, or rewrite.
 --
 -- SEARCH_PATH SAFETY. Every function runs with invoker rights, so every
 -- operator is OPERATOR(pg_catalog.<op>), every built-in is pg_catalog-qualified,

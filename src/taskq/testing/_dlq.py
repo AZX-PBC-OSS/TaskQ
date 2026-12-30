@@ -358,9 +358,16 @@ def _redrive_entry(
     if dry_run:
         return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="would_redrive")
 
-    # A clone is an INSERT: the fence checks COALESCE(queue_override, queue),
-    # the same target the jobs placement trigger resolves for an insert.
-    target_queue = effective_routing_queue(source.queue, source.queue_override)
+    # A clone is assignment-routed on INSERT, so its effective target is the
+    # actor's current queue when no durable override pins it. The placement
+    # fence must refuse that target, not merely the source placement label.
+    config = self._actor_configs_meta.get(source.actor)  # pyright: ignore[reportPrivateUsage]
+    target_queue = effective_routing_queue(
+        source.queue,
+        source.queue_override,
+        assignment_routed=True,
+        actor_queue=config.queue if config is not None else None,
+    )
     if target_queue in self._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: co-located mirror of queues.retiring_at (see _runner.set_queue_retiring).
         raise QueueRetiringError(target_queue)
 

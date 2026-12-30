@@ -78,6 +78,7 @@ from taskq.obs import (
     record_backpressure_error,
     record_enqueue_dedup,
 )
+from taskq.queue_retirement import retiring_queue_from_detail
 
 if TYPE_CHECKING:
     import asyncpg
@@ -99,9 +100,16 @@ def _raise_queue_retiring_error(
     """Translate the placement-fence check violation to QueueRetiringError.
 
     The mapping decision reads only constraint_name, never the server's
-    message text. An enqueue is an insert, so its placement target is the
-    queue_override/queue label pair without actor-assignment routing.
+    message prose. The queue it attributes comes from the fence's
+    structured ``queue: <name>`` DETAIL first — the insert-side fence
+    re-proves an assignment-routed row's effective target, which a stale
+    selection can have moved off the enqueuer's own label — then from the
+    requested label pair when the whole batch agrees, and the bounded
+    trigger message otherwise.
     """
+    detailed = retiring_queue_from_detail(exc)
+    if detailed is not None:
+        raise QueueRetiringError(detailed) from exc
     candidates = {effective_routing_queue(args.queue, args.queue_override) for args in args_list}
     if len(candidates) == 1:
         raise QueueRetiringError(candidates.pop()) from exc

@@ -31,6 +31,7 @@ __all__ = [
     "INVALID_TIMEOUT_BOUND_IDS",
     "AcquireTimeoutPool",
     "RefusingPool",
+    "assert_selective_jobs_access",
     "plan_index_usage",
     "postgres_backend",
     "queue_summary_projection",
@@ -151,6 +152,44 @@ def plan_index_usage(plan: dict[str, Any]) -> list[tuple[str, str | None, str | 
         )
         stack.extend(node.get("Plans") or [])
     return out
+
+
+def assert_selective_jobs_access(plan: dict[str, Any], *, allow_running_only: bool = False) -> None:
+    """Reject jobs access paths that walk an unbounded live population.
+
+    A bitmap heap carries its condition on the bitmap index child rather
+    than on itself. Running-only indexes may optionally walk their whole
+    population because fleet concurrency, not backlog or terminal history,
+    bounds that status.
+    """
+    usage = plan_index_usage(plan)
+
+    def visit(node: dict[str, Any]) -> None:
+        children = node.get("Plans") or []
+        if node.get("Relation Name") == "jobs" and not node.get("Index Cond"):
+            index_names = {
+                str(candidate.get("Index Name"))
+                for candidate in (node, *children)
+                if candidate.get("Index Name") is not None
+            }
+            running_only = (
+                allow_running_only
+                and bool(index_names)
+                and index_names
+                <= {
+                    "jobs_actor_running_idx",
+                    "jobs_locked_by_worker_running_idx",
+                    "jobs_queue_running_idx",
+                    "jobs_running_lock_expires_idx",
+                }
+            )
+            assert running_only or any(child.get("Index Cond") for child in children), (
+                f"unselective jobs access in {node}; full plan usage: {usage}"
+            )
+        for child in children:
+            visit(child)
+
+    visit(plan)
 
 
 async def seed_terminal_jobs(conn: asyncpg.Connection, schema: str, count: int) -> None:

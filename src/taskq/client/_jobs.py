@@ -1977,16 +1977,20 @@ class JobsClient:
         Per queue (see :class:`~taskq.types.QueueBackpressure`):
 
         * ``depth`` — jobs holding a pending slot IN THIS QUEUE
-          (pending + scheduled), the queue-local ops view, one indexed
-          aggregate for the whole call
-          (``count_pending_jobs_by_queue``, the ``count_active_jobs``
-          pattern). The worker-side leader sampler's cache is
-          in-process on the worker and not readable cross-process; the
-          depth here is a real count, not a pretense. REPORTED, not
-          verdict-bearing — the admission cap is per-ACTOR and governs
-          the actor's count across ALL queues, so a queue-local count
-          against an actor cap would false-OK exactly when an actor's
-          traffic splits across queues.
+          (pending + scheduled), attributed to the queue that will
+          dispatch each row (the effective routing queue: a durable
+          override or a re-pended assignment-routed row counts under
+          its target, never its placement label), the queue-local ops
+          view, one grouped aggregate for the whole call
+          (``count_pending_jobs_by_queue``, with selective queue/actor
+          access paths). The worker-side leader
+          sampler's cache is in-process on the worker and not readable
+          cross-process; the depth here is a real count, not a
+          pretense. REPORTED, not verdict-bearing — the admission cap
+          is per-ACTOR and governs the actor's count across ALL
+          queues, so a queue-local count against an actor cap would
+          false-OK exactly when an actor's traffic splits across
+          queues.
         * ``binding_actor`` / ``admission_load`` /
           ``effective_max_pending`` — the VERDICT's basis: the routing
           actor with the smallest headroom (its own pending+scheduled
@@ -1999,13 +2003,15 @@ class JobsClient:
           (*parent_id*, or the ambient worker context
           ``current_parent_id()``), the parent's pending children
           OUTSIDE the queue, exact via the ``parent_id`` ledger stamp
-          (01.00.23_01). REPORTED, not verdict-bearing: every pending
-          child already counts toward its own actor's cap (wherever it
-          sits), which is the number admission enforces — the fan-out
-          pressure reaches the verdict through the routing actors'
-          admission loads, and this field is the parent-attributed
-          ledger view of the same rows. Children already in the queue
-          are in its ``depth`` and never counted twice.
+          (01.00.23_01) and attributed, like ``depth``, to each child's
+          effective routing queue. REPORTED, not verdict-bearing: every
+          pending child already counts toward its own actor's cap
+          (wherever it sits), which is the number admission enforces —
+          the fan-out pressure reaches the verdict through the routing
+          actors' admission loads, and this field is the
+          parent-attributed ledger view of the same rows. Children
+          already in the queue are in its ``depth`` and never counted
+          twice.
         * ``state`` — ``over`` when any routing actor's own count is at
           or over its cap (the next enqueue for that actor is likely
           refused with ``MaxPendingExceededError``), ``ok`` only when

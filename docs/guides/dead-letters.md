@@ -166,9 +166,24 @@ same non-idempotent work can therefore never be pending twice.
 
 A redriven clone is an ordinary job and wakes the queue it will actually route
 through: the copied `queue_override` target when set, otherwise the actor's
-current assignment. If the clone's effective target queue is retiring, the
-database placement fence refuses the clone and the redrive raises
-`QueueRetiringError`; the episode stays open and the clone is rolled back. A
+current assignment. The redrive's preflight proves that effective target
+against committed state before cloning: a pinned target against its committed
+retirement, an unpinned target against the actor's committed current
+assignment (resolved through the `actor_assignment_fences` marker, so even a
+`REPEATABLE READ` operator whose snapshot predates an actor move follows the
+moved-to queue, and refuses only when that queue is actually retiring). That
+preflight is advisory and refuses early, while the insert itself is the final
+authority: the database placement fence re-proves an unpinned clone's
+effective target under the resolved queue's lifecycle lock and the
+actor-scoped assignment lock at the write, and holds both through the commit.
+An assignment created or moved after the preflight is discovered there (and
+refuses, naming the discovered queue) rather than landing the clone on an
+unproved target. After the insert, redrive re-resolves the assignment under
+that held actor lock and wakes the queue the fence actually accepted. When
+the target is
+retiring the redrive raises `QueueRetiringError` naming it, and
+the clone insert would be refused by the database placement fence regardless;
+the episode stays open and the clone is rolled back. A
 bulk redrive stops at that error. Earlier batches stay committed, but the
 failing batch rolls back, including any clones it had already processed.
 

@@ -160,6 +160,9 @@ The two arms ride the `01.00.61` partial indexes:
 `jobs_assignment_routed_unpinned_probe_idx` for unpinned re-pended rows.
 `jobs_queue_override_retarget_idx` serves override retargeting and retirement
 counts, and `jobs_unpinned_actor_queue_backlog_idx` serves the actor-move drain.
+`jobs_queue_running_idx` gives the admin queue pages' running listings the same
+queue-keyed seek `jobs_queue_active_idx` gives their pending and scheduled
+listings.
 The same version's post phase drops the four superseded pre-`01.00.61` dispatch
 indexes. See the [migration notes](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061)
 for rollout and revert DDL.

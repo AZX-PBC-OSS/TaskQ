@@ -61,7 +61,12 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   label, exposed as `JobHandle.queue` and `JobContext.queue`. Live dispatch,
   pause, cap, partition, round-robin, wake, queue-depth, stranded, and Admin
   queue reads use the effective routing target: `queue_override` first, then an
-  unpinned re-pended row's actor assignment, then `jobs.queue`.
+  unpinned re-pended row's actor assignment, then `jobs.queue`. The same
+  applies to every reported per-queue count: `backpressure()` depth and
+  children depth, `queue_summary()` pending, scheduled, and running columns,
+  insight status counts, and the drain monitor behind `--until-idle`, which
+  now waits on work routed to the drained queues and stops waiting on rows
+  those queues will never serve.
 - **Live versus historical analytics:** terminal histories, wait distributions,
   failure trends, and event `queues` filters stay keyed on the recorded
   `jobs.queue` placement label and never join current `actor_config`. Insight
@@ -75,6 +80,12 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   The database placement fence refuses every insert and `queue`/`queue_override`
   update into a retiring queue with `QueueRetiringError` (constraint
   `jobs_queue_not_retiring`), while re-pend updates keep draining existing rows.
+  For an assignment-routed unpinned row the fence refuses on the actor's
+  committed current assignment — the queue the row will actually dispatch
+  through — proven under the actor-scoped assignment lock and held through
+  the write (`01.00.61_13`), so a stale selection cannot place work onto a
+  queue retired behind its snapshot, and an assignment created after the
+  caller's own proof is discovered at the write itself.
   `retire_queue` refuses with `QueueRetirementBlockedError` while actors remain
   assigned. New CLI verbs are `taskq queues retire`, `unretire`,
   `retirement-status`, and `retarget-overrides`; `queues list` and `get` show

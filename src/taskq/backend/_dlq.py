@@ -55,9 +55,14 @@ from taskq.backend._dlq_read import (
     _load_entry_for_update,
     _page_query,
 )
+from taskq.backend._fence_probes import (
+    committed_retiring_queue,
+    snapshot_isolated,
+    stable_current_assignment,
+)
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import parse_rowcount
-from taskq.backend._sql_fragments import effective_routing_queue, effective_routing_queue_sql
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
     CheckoutPool,
@@ -84,6 +89,11 @@ from taskq.dlq import (
 )
 from taskq.exceptions import QueueRetiringError
 from taskq.obs import get_logger, record_dead_letter_classified
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_SHARED_LOCK_SQL,
+    queue_retirement_lock_key,
+    retiring_queue_from_detail,
+)
 
 __all__ = [
     "_discard_dead_letters",
@@ -255,21 +265,20 @@ def _close_redriven_sql(schema: str) -> str:
     )
 
 
-async def _wake_moved_clone(conn: ConnLike, schema: str, redriven_job_id: UUID) -> None:
-    """Wake the effective route when it differs from the insert trigger's queue."""
-    await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), redriven_job_id)
+async def _wake_moved_clone(
+    conn: ConnLike, schema: str, redriven_job_id: UUID, target: str
+) -> None:
+    """Wake the proved effective route when it differs from the insert trigger's queue."""
+    await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), target, redriven_job_id)
 
 
 @lru_cache(maxsize=64)
 def _wake_moved_clone_sql(schema: str) -> str:
-    effective = effective_routing_queue_sql("clone", "ac")
     return f"""\
-SELECT pg_catalog.pg_notify($1, {effective})
+SELECT pg_catalog.pg_notify($1, $2)
 FROM "{schema}".jobs AS clone
-LEFT JOIN "{schema}".actor_config AS ac
-  ON clone.actor OPERATOR(pg_catalog.=) ac.actor
-WHERE clone.id OPERATOR(pg_catalog.=) $2
-  AND {effective} OPERATOR(pg_catalog.<>) clone.queue"""
+WHERE clone.id OPERATOR(pg_catalog.=) $3
+  AND clone.queue OPERATOR(pg_catalog.<>) $2"""
 
 
 async def _redrive_locked(
@@ -315,6 +324,77 @@ async def _redrive_locked(
 
     try:
         async with conn.transaction():
+            actor_queue: str | None = None
+            if source["queue_override"] is None:
+                actor_queue = await conn.fetchval(
+                    f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',
+                    source["actor"],
+                )
+                # The effective target of an unpinned clone follows the actor's
+                # assignment, so the selection itself needs the committed
+                # current-assignment proof, not only the selected queue's
+                # retirement: a move committed after this transaction's
+                # snapshot began leaves the visible selection naming the
+                # wrong queue. The resolver locks the resolved queue's
+                # shared lifecycle lock and re-proves under it, discovering
+                # the moved-to queue's name through the per-actor marker's
+                # exclusion oracle; pre-01.00.61_13 schemas keep this
+                # visible read (the shipped proof).
+                actor_queue = await stable_current_assignment(
+                    conn,
+                    source["actor"],
+                    actor_queue,
+                    fallback=source["queue"],
+                    schema=schema,
+                )
+            target = effective_routing_queue(
+                source["queue"],
+                source["queue_override"],
+                assignment_routed=True,
+                actor_queue=actor_queue,
+            )
+            # The insert-side fence re-proves an unpinned clone's effective
+            # target under its own queue and actor-scoped locks at the write
+            # itself, so this preflight is advisory: it selects the initial
+            # target and refuses early when that target is retiring. The
+            # post-insert resolution below selects the final wake target.
+            # Hold the target's shared lifecycle lock
+            # across this preflight and the clone insert so retirement
+            # cannot move the selected target between them; the insert's
+            # own proof covers an assignment created or moved after this
+            # one.
+            await conn.execute(
+                QUEUE_RETIREMENT_SHARED_LOCK_SQL,
+                queue_retirement_lock_key(schema, target),
+            )
+            try:
+                async with conn.transaction():
+                    retiring_at = await conn.fetchval(
+                        f'SELECT retiring_at FROM "{schema}".queues WHERE name = $1',
+                        target,
+                    )
+            except asyncpg.UndefinedColumnError:
+                # A pre-01.00.61_02 schema has no retirement concept. The
+                # placement fence itself is absent there, so the clone keeps
+                # the rolling-deploy behavior it had before this preflight.
+                retiring_at = None
+            if await snapshot_isolated(conn):
+                # The insert trigger checks the clone's stored labels, not the
+                # actor assignment selected above. Prove that target against
+                # committed retirement too: the fixed snapshot can hide a
+                # retirement or retain one that a committed unretire cleared.
+                try:
+                    committed_retiring = await committed_retiring_queue(
+                        conn, [target], schema=schema
+                    )
+                except asyncpg.UndefinedTableError:
+                    # Pre-01.00.61_03 schema: the visible read is the best
+                    # fence that schema offers (and pre-61_02 has no fence).
+                    committed_retiring = target if retiring_at is not None else None
+                if committed_retiring is not None:
+                    raise QueueRetiringError(target)
+            elif retiring_at is not None:
+                raise QueueRetiringError(target)
             redriven_job_id = await _insert_clone(
                 conn,
                 schema,
@@ -328,6 +408,24 @@ async def _redrive_locked(
                 return RedriveOutcome(
                     dead_letter_id=entry.dead_letter_id,
                     status="source_unavailable",
+                )
+            if source["queue_override"] is None:
+                # The insert fence holds the actor-scoped shared lock through
+                # this transaction, so its accepted assignment is now stable.
+                # Re-resolve for the wake: an assignment created or moved
+                # after the advisory preflight can differ from its target.
+                actor_queue = await stable_current_assignment(
+                    conn,
+                    source["actor"],
+                    actor_queue,
+                    fallback=source["queue"],
+                    schema=schema,
+                )
+                target = effective_routing_queue(
+                    source["queue"],
+                    None,
+                    assignment_routed=True,
+                    actor_queue=actor_queue,
                 )
             closed = await _close_redriven(
                 conn,
@@ -345,7 +443,7 @@ async def _redrive_locked(
                     f"redrive lost its open dead letter {entry.dead_letter_id} "
                     f"while holding its row lock"
                 )
-            await _wake_moved_clone(conn, schema, redriven_job_id)
+            await _wake_moved_clone(conn, schema, redriven_job_id, target)
     except asyncpg.UniqueViolationError as exc:
         if exc.constraint_name == "jobs_singleton_uniq":
             return RedriveOutcome(
@@ -355,13 +453,24 @@ async def _redrive_locked(
         raise
     except asyncpg.CheckViolationError as exc:
         if exc.constraint_name == QueueRetiringError.constraint_name:
-            target = effective_routing_queue(source["queue"], source["queue_override"])
-            raise QueueRetiringError(target, message=str(getattr(exc, "message", exc))) from exc
+            # The insert-side fence re-proved this one row's effective
+            # target under its locks, so its structured detail names the
+            # queue it refused — which an assignment created or moved
+            # after the preflight can have moved off the stored label.
+            # The label pair is the fallback for fence bodies that raise
+            # no detail channel.
+            detailed = retiring_queue_from_detail(exc)
+            if detailed is not None:
+                raise QueueRetiringError(detailed) from exc
+            label_target = effective_routing_queue(source["queue"], source["queue_override"])
+            raise QueueRetiringError(
+                label_target, message=str(getattr(exc, "message", exc))
+            ) from exc
         raise
 
     # The clone INSERT wakes its retained source queue on commit.
-    # _wake_moved_clone also wakes the effective route (override target, or
-    # the actor's current assignment for an unpinned clone) when it differs;
+    # _wake_moved_clone also wakes the effective route proved above (override
+    # target, or the actor's current assignment for an unpinned clone) when it differs;
     # its predicate suppresses a duplicate when both queues are the same.
     return RedriveOutcome(
         dead_letter_id=entry.dead_letter_id,

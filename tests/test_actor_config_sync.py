@@ -38,6 +38,7 @@ class FakeAsyncpgConnection:
     def __init__(self) -> None:
         self._select_rows: list[FakeRecord] = []
         self._transaction_count: int = 0
+        self._transaction_depth: int = 0
         self._fetch_calls: list[tuple[str, list[Any]]] = []
         self._execute_calls: list[tuple[str, list[Any]]] = []
 
@@ -50,6 +51,11 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *params: Any) -> list[FakeRecord]:
         self._fetch_calls.append((query, list(params)))
+        if "SELECT name, retiring_at FROM" in query:
+            # The retirement check reads queues, not the actor_config rows
+            # this double was seeded with; no stored queue is retiring in
+            # these boot cases.
+            return []
         if query.lstrip().startswith("INSERT"):
             # The upsert, whose RETURNING reports one row per registered
             # actor. Recorded in ``_execute_calls`` — that list is "the
@@ -86,28 +92,47 @@ class FakeAsyncpgConnection:
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
-        self._execute_calls.append((query, list(params)))
+        if "pg_advisory_xact_lock" not in query:
+            # The retirement preflight's advisory lock is a lifecycle
+            # statement, not one of "the upsert statements this boot ran".
+            self._execute_calls.append((query, list(params)))
         return "OK"
+
+    async def fetchval(self, query: str, *params: Any) -> object:
+        if "transaction_isolation" in query:
+            # Every unit-tier boot here runs READ COMMITTED, the level the
+            # fresh-read half of the retirement check decides by.
+            return "read committed"
+        raise AssertionError(f"unexpected fetchval: {query}")
 
     def transaction(self) -> "FakeTransaction":
         return FakeTransaction(self)
 
 
 class FakeTransaction:
-    """Async context manager that records enter/exit and can fail."""
+    """Async context manager that records enter/exit and can fail.
+
+    ``transaction_count`` counts top-level transactions only: a context
+    entered while another is open is a savepoint inside it, exactly as
+    asyncpg models nesting, so the retirement check's own savepoint does
+    not read as a second boot transaction.
+    """
 
     def __init__(self, fake_conn: FakeAsyncpgConnection) -> None:
         self._conn = fake_conn
         self._entered = False
 
     async def __aenter__(self) -> "FakeTransaction":
-        self._conn._transaction_count += 1
+        self._conn._transaction_depth += 1
+        if self._conn._transaction_depth == 1:
+            self._conn._transaction_count += 1
         self._entered = True
         return self
 
     async def __aexit__(self, *args: object) -> None:
         if not self._entered:
             raise RuntimeError("transaction exited without entering")
+        self._conn._transaction_depth -= 1
 
 
 def _make_record(

@@ -52,21 +52,27 @@ hypertables; on hypertables, chunk pruning supplies the window bounds.
 writes the same queue into `jobs.queue` and `jobs.queue_override`; `durable=False`
 leaves the override NULL. Retargeting changes
 only `queue_override`, so the placement label survives as history. Live
-pending and scheduled projections resolve the effective routing target first:
+pending, scheduled, and running projections resolve the effective routing
+target first:
 `queue_override` when set, otherwise the actor's stored `actor_config.queue` for
 an unpinned re-pended row, otherwise `jobs.queue`. That applies to
 `fetch_queue_imbalance` depth, scheduled wave, due counts, and oldest due age,
-to `fetch_queue_status_counts` pending and scheduled columns, to the routing
-queue in `fetch_stranded_jobs`, and to the live queue gauges.
+to every `fetch_queue_status_counts` live column including `running_count`, to
+the routing
+queue in `fetch_stranded_jobs`, and to the live queue gauges. A queue's
+pending, scheduled, and running numbers therefore describe the same routing
+population, and a claimed override row counts under the queue whose workers
+serve it.
 
 Historical and terminal reads never join current `actor_config`: grouped
 terminal reads stay keyed on the recorded `jobs.queue` placement label. That
 covers `fetch_wait_distribution`, the terminalisation arms of
 `fetch_queue_imbalance`, `fetch_overprovisioning`, and
-`fetch_drain_estimates`, and `fetch_queue_status_counts.running_count`.
+`fetch_drain_estimates`, and `fetch_queue_status_counts` terminal inputs.
 `fetch_failure_summary` and `fetch_failure_trend` count terminal rows across
 both tiers without regrouping them by queue. Retargeting an override moves live
-pending and scheduled counts to its new target immediately, while jobs that
+pending, scheduled, and running counts to its new target immediately, while
+jobs that
 already finished remain in their placement label's history.
 `fetch_overprovisioning` and `fetch_drain_estimates` mix the two definitions on
 purpose: their due depth is effective-routed while their terminalisation rate
@@ -184,7 +190,7 @@ scheduled), `running`, `max_concurrent`, `saturation` (`running / cap`), and
 `unservable_backlog` (work still waiting after the next full claim wave). The
 `queue` column is the actor's stored `actor_config.queue` assignment, not the
 effective target of each row; use `fetch_queue_imbalance` or
-`fetch_queue_status_counts` for effective per-queue pending and scheduled depth.
+`fetch_queue_status_counts` for effective per-queue live depth.
 
 On `wf`, `running` includes each live workflow run's root row, which holds no
 dispatch slot. A `wf` row can read saturated while dispatch still admits its
@@ -313,8 +319,8 @@ queues_truncated = len(rows) > 200
 
 One bounded page of per-queue live state, ordered so a cap never hides an
 actionable queue: paused queues first, then queues carrying work, then the rest
-by name. Pending and scheduled counts use the effective routing queue; the
-`running_count` column stays keyed on the recorded placement label.
+by name. Pending, scheduled, and running counts all use the effective routing
+queue, so one row describes the routing population its workers actually serve.
 
 Each row carries:
 

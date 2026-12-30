@@ -201,12 +201,13 @@ async def test_queue_summary_matches_in_memory_across_counts_ordering_and_limit(
     assert abs(pg_age - memory_age) < 5
 
 
-async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue(
+async def test_queue_summary_routes_live_statuses_by_effective_queue(
     clean_jobs_app: JobsApp,
 ) -> None:
-    """Pending and scheduled rows count under their effective routing queue:
-    a durable override wins, an assignment-routed row follows the actor's
-    stored queue, and the raw placement label gets no phantom queue row."""
+    """Every live status counts under its effective routing queue: a durable
+    override wins (pending, scheduled, and running alike), an
+    assignment-routed row follows the actor's stored queue, and the raw
+    placement label gets no phantom queue row."""
     pg_backend = clean_jobs_app.backend
     schema = clean_jobs_app.deps.settings.schema_name  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING shim.
     now = datetime.now(UTC)
@@ -254,6 +255,12 @@ async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue(
             scheduled_at=now + timedelta(hours=1),
         )
         await _insert(
+            override="override_q",
+            assignment_routed=False,
+            status="running",
+            scheduled_at=now - timedelta(minutes=1),
+        )
+        await _insert(
             override=None,
             assignment_routed=True,
             status="pending",
@@ -265,15 +272,22 @@ async def test_queue_summary_routes_pending_and_scheduled_by_effective_queue(
             status="scheduled",
             scheduled_at=now + timedelta(hours=1),
         )
+        await _insert(
+            override=None,
+            assignment_routed=True,
+            status="running",
+            scheduled_at=now - timedelta(minutes=1),
+        )
 
     summary = await pg_backend.queue_summary()
     counts = {row.queue: (row.pending, row.scheduled, row.running) for row in summary.queues}
     assert counts == {
-        "home_q": (1, 1, 0),
-        "override_q": (1, 1, 0),
+        "home_q": (1, 1, 1),
+        "override_q": (1, 1, 1),
     }
     assert summary.pending_jobs == 2
     assert summary.scheduled_jobs == 2
+    assert summary.running_jobs == 2
 
 
 async def test_queue_summary_accepts_sys_maxsize_as_the_page_limit(

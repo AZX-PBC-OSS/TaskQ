@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq.actor import actor
 from taskq.actor_config import actor_config_from_ref
+from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import ErrorInfo
 from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import DeadLetterFilter
@@ -222,6 +223,41 @@ async def test_redrive_refuses_a_retiring_override_target_on_both_backends(
         await pg_backend.set_queue_retiring("pinned_retiring", False)
         await memory_backend.set_queue_retiring("pinned_retiring", False)
     assert pg_exc.value.queue == memory_exc.value.queue == "pinned_retiring"
+
+
+async def test_redrive_refuses_a_retiring_actor_assignment_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """An unpinned clone follows the actor's new queue, so that queue fences it."""
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    await _pg_failed_job(pg_backend, worker_id)
+    await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    async with pg_backend._worker_pool.acquire() as move_conn:
+        await move_actor_queue(
+            move_conn,
+            "test_actor",
+            "retiring_assignment",
+            schema=pg_backend._schema_name,
+        )
+    memory_backend.register_actor_config(actor="test_actor", queue="retiring_assignment")
+    await pg_backend.set_queue_retiring("retiring_assignment", True)
+    await memory_backend.set_queue_retiring("retiring_assignment", True)
+    try:
+        with pytest.raises(QueueRetiringError) as pg_exc:
+            await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+        with pytest.raises(QueueRetiringError) as memory_exc:
+            await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+    finally:
+        await pg_backend.set_queue_retiring("retiring_assignment", False)
+        await memory_backend.set_queue_retiring("retiring_assignment", False)
+    assert pg_exc.value.queue == memory_exc.value.queue == "retiring_assignment"
 
 
 async def test_memory_redrive_wakes_override_target_not_actor_queue() -> None:
