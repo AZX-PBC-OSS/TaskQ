@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.12.2...v0.12.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **backend:** deliver the persisted terminal row to lifecycle hooks ([e83da63](https://github.com/AZX-PBC-OSS/TaskQ/commit/e83da638289689e45f5fcd8f965d35eb94ffd4b2))
+
 ## [0.12.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.12.1...v0.12.2) (2026-12-30)
 
 
