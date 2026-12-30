@@ -290,12 +290,32 @@ _SINGLETON_DETAIL_TEMPLATE = "Key (actor)=({actor}) already exists."
 _UNATTRIBUTED_SINGLETON_ACTOR: Final[str] = "<unattributed>"
 
 
+_MISSING_DRIVER_STATE = object()
+_ENQUEUE_SAVEPOINT = "_taskq_enqueue_savepoint"
+
+
 @asynccontextmanager
 async def _optional_savepoint(conn: ConnLike, *, enabled: bool) -> AsyncGenerator[None, None]:
-    if enabled:
-        async with conn.transaction():
+    if not enabled:
+        yield
+        return
+    # asyncpg refuses Connection.transaction() when the caller started the
+    # transaction with raw BEGIN (_top_xact is None, the protocol reports an
+    # open transaction). A SQL savepoint is valid in that same transaction and
+    # gives the caller the same refusal isolation; test doubles without the
+    # driver attribute keep using transaction().
+    if getattr(conn, "_top_xact", _MISSING_DRIVER_STATE) is None:
+        await conn.execute(f"SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+        try:
             yield
-    else:
+        except BaseException:
+            await conn.execute(f"ROLLBACK TO SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+            await conn.execute(f"RELEASE SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+            raise
+        else:
+            await conn.execute(f"RELEASE SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+        return
+    async with conn.transaction():
         yield
 
 

@@ -351,3 +351,47 @@ async def test_retiring_refusal_keeps_caller_transaction_usable(
         fallback = make_enqueue_args(queue="default")
         await _bounded(backend.enqueue_with_conn(conn, fallback))
     assert await _bounded(backend.get(fallback.id)) is not None
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_retiring_refusal_keeps_manual_transaction_usable(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """A caller transaction started with raw BEGIN gets the same refusal
+    isolation: asyncpg cannot nest transaction() there, so the savepoint is
+    explicit SQL and the fallback write still commits."""
+    backend = clean_jobs_app.backend
+    await backend.set_queue_retiring("retiring_q", True)
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    async with pool.acquire() as conn:
+        await conn.execute("BEGIN")
+        try:
+            with pytest.raises(QueueRetiringError):
+                if path == "scalar":
+                    await _bounded(
+                        backend.enqueue_with_conn(conn, make_enqueue_args(queue="retiring_q"))
+                    )
+                elif path == "batch":
+                    await _bounded(
+                        backend.enqueue_batch(
+                            [make_enqueue_args(queue="retiring_q")], connection=conn
+                        )
+                    )
+                else:
+                    await _bounded(
+                        backend.enqueue_batch_fast(
+                            [make_enqueue_args(queue="retiring_q")], connection=conn
+                        )
+                    )
+            await _assert_caller_tx_usable(
+                conn, f"retiring refusal on {path} path in a manually started transaction"
+            )
+            fallback = make_enqueue_args(queue="default")
+            await _bounded(backend.enqueue_with_conn(conn, fallback))
+            await conn.execute("COMMIT")
+        except BaseException:
+            await conn.execute("ROLLBACK")
+            raise
+    assert await _bounded(backend.get(fallback.id)) is not None
