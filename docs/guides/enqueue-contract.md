@@ -79,6 +79,25 @@ control characters are rejected. Outside dev, an unset token still fails
 router startup unless an `auth_dependency` is configured or authentication is
 explicitly disabled.
 
+Authentication precedes the router's request-body validation. The
+`Content-Type`, `Content-Length`, body-size, and JSON validation described
+below run only after the credential check succeeds, so a missing or wrong
+token answers `401` without the request body being read or parsed. A host
+application can also configure its own, tighter request-body limit (for
+example `FastAPI(max_body_size=...)` on FastAPI versions that support the
+option); that limit applies alongside the router's. The framework enforces a
+host limit differently for declared and streamed bodies:
+
+- A declared `Content-Length` over the host limit does not refuse the request
+  before authentication. The router's auth dependency still runs, and when
+  the response starts the framework replaces it with a plain-text
+  `413 Content Too Large` response, so such a request can answer plain-text
+  `413` instead of `401` or the router error envelope.
+- A body without a declared length is bounded as it is read. An
+  unauthenticated chunked request is never read and remains `401`, while an
+  authenticated chunked request over the host limit can surface through the
+  router as `413 http_error`.
+
 ## Request body
 
 `POST /jobs` takes a JSON object. Field names are snake_case; unknown fields
@@ -185,7 +204,10 @@ Every error handled by the enqueue router uses the same envelope,
 `{"error": ..., "detail": ...}` with optional context fields, so clients
 dispatch on `error`, not on prose. Framework-level unmatched-path `404` and
 method-not-allowed `405` responses keep Starlette's standard `{"detail": ...}`
-shape.
+shape. A host-configured `FastAPI(max_body_size=...)` limit can also replace
+the response at response start with the framework's plain-text
+`413 Content Too Large` for a declared oversized body, bypassing this envelope
+(see [Authenticate](#authenticate)).
 
 Strict omitted-queue resolution and storage checkout on `POST /jobs` are
 bounded by `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` seconds). This setting

@@ -29,6 +29,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from taskq._token_auth import ascii_tokens_match
+from taskq.web._body import bounded_body_request, validate_content_length
 from taskq.web.admin._auth_redirect import validate_same_origin_path
 
 __all__ = [
@@ -49,6 +50,16 @@ SESSION_COOKIE_NAME: str = "taskq_session"
 logger = structlog.get_logger("taskq.web.admin.auth")
 
 _LOGOUT_CSRF_PURPOSE: bytes = b"taskq-logout-csrf:"
+
+# Total request-body and form-parser bounds for the shared logout POST. A
+# legitimate logout form is one ~75-byte csrf_token field; 16 KiB leaves two
+# orders of magnitude of headroom while keeping the public POST tightly
+# bounded on both SSO backends. max_files stays a small positive bound (not
+# 0) so a multipart logout still parses and closes deterministically instead
+# of failing before FormData creation; the total byte cap does the bounding.
+_LOGOUT_MAX_BODY_BYTES: int = 16_384
+_LOGOUT_MAX_FIELDS: int = 16
+_LOGOUT_MAX_FILES: int = 10
 
 # Armed by the auth dependency on every authenticated request and read by the
 # Jinja global of the same name in the admin chrome: the base template renders
@@ -90,17 +101,30 @@ async def require_logout_csrf(request: Request, session_manager: "SessionManager
 
     Both SSO backends call this from their ``POST /logout`` handler. Fails
     closed with 403: no session cookie (there is nothing to end, and serving
-    a success shape to an unauthenticated probe teaches nothing), or a
-    missing/mismatched token. The token 403 names the remedy the action
-    doors' CSRF refusals carry (the 403 loop's other
-    carrier: submit → 403 → submit → 403, forever, read as a bug) — the
-    page's token is stale; a fresh page fixes it.
+    a success shape to an unauthenticated probe teaches nothing), a cookie
+    whose signature or expiry does not verify, or a missing/mismatched
+    token. The token 403 names the remedy the action doors' CSRF refusals
+    carry (the 403 loop's other carrier: submit → 403 → submit → 403,
+    forever, read as a bug). The page's token is stale; a fresh page fixes
+    it.
+
+    The credential gate runs before any body work, and the form parse is
+    bounded: a missing, forged, or expired cookie is refused with zero body
+    bytes read, and a body over the logout cap is refused with 413 before
+    the form parser buffers the whole body. The parsed form is closed deterministically
+    on every exit.
     """
     cookie = request.cookies.get(session_manager.cookie_name)
-    if not cookie:
+    if not cookie or session_manager.verify_session_cookie(cookie) is None:
         raise HTTPException(status_code=403, detail="logout requires an active session")
-    form = await request.form()
-    submitted = form.get("csrf_token")
+    validate_content_length(request, _LOGOUT_MAX_BODY_BYTES)
+    bounded_request = bounded_body_request(request, _LOGOUT_MAX_BODY_BYTES)
+    async with bounded_request.form(
+        max_files=_LOGOUT_MAX_FILES,
+        max_fields=_LOGOUT_MAX_FIELDS,
+        max_part_size=_LOGOUT_MAX_BODY_BYTES,
+    ) as form:
+        submitted = form.get("csrf_token")
     expected = logout_csrf_token(session_manager.secret, cookie)
     if not ascii_tokens_match(submitted, expected):
         raise HTTPException(

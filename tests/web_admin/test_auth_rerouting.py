@@ -104,6 +104,18 @@ async def _forbidden_with_a_live_session(_request: Request) -> None:
     )
 
 
+async def _body_limit_refusal(_request: Request) -> None:
+    """A body-limit refusal whose detail carries the router's structured envelope."""
+    raise HTTPException(
+        status_code=413,
+        detail={
+            "error": "payload_too_large",
+            "detail": "request body exceeds the configured limit",
+            "max_body_bytes": 16_384,
+        },
+    )
+
+
 async def _authenticated_with_a_live_session(_request: Request) -> str:
     _sso_session._sso_logout_token.set("session-bound-logout-token")
     return "operator@example.com"
@@ -245,6 +257,18 @@ def test_a_pre_auth_403_renders_branded_minimal_chrome(monkeypatch: pytest.Monke
     assert response.headers["cache-control"] == "no-store"
     assert '<meta http-equiv="refresh"' not in response.text
     assert_branded_minimal_chrome(response.text)
+
+
+def test_a_refusal_page_renders_nested_mapping_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = _client_authenticated_by(_body_limit_refusal, monkeypatch).get(
+        "/queues", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 413
+    assert "request body exceeds the configured limit" in response.text
+    assert "max_body_bytes" not in response.text
+    assert "{'error'" not in response.text
+    assert "{&#39;error&#39;" not in response.text
 
 
 def test_a_machine_401_and_pre_auth_403_are_uncacheable(monkeypatch: pytest.MonkeyPatch) -> None:

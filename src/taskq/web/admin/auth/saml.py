@@ -15,8 +15,10 @@ import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq.constants import require_schema
+from taskq.web._body import bounded_body_request, validate_content_length
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._state import (
     AdminPoolUnavailableError,
@@ -44,6 +46,13 @@ logger = structlog.get_logger("taskq.web.admin.auth.saml")
 
 _REQUEST_COOKIE_NAME: str = "taskq_saml_request"
 _REQUEST_MAX_AGE: int = 300
+# Total request-body and form-parser bounds for the ACS callback POST. 1 MiB
+# matches the enqueue/fork default and comfortably carries enterprise SAML
+# assertions (large group lists, cert chains, base64/URL encoding); the
+# per-field and file-count bounds keep the form itself narrow.
+_SAML_CALLBACK_MAX_BODY_BYTES: int = 1_048_576
+_SAML_MAX_FIELDS: int = 32
+_SAML_MAX_FILES: int = 10
 _REPLAY_CACHE_MAX_ENTRIES: int = 10_000
 _REPLAY_FALLBACK_TTL_SECONDS: int = 3600
 _PENDING_REQUEST_MAX_ENTRIES: int = 10_000
@@ -611,15 +620,40 @@ def create_saml_auth(
                 if request_cookie
                 else None
             )
+            if request_id is None and not config.allow_cookieless_fallback:
+                # Fail closed before any body work: without a usable
+                # correlation cookie and without the opt-in fallback, this
+                # POST can never mint a session, so it is refused without
+                # reading or parsing a single body byte.
+                raise ValueError(
+                    "SAML callback refused: no usable taskq_saml_request "
+                    "correlation cookie and the cookie-less fallback is "
+                    "disabled. The browser must send the correlation cookie "
+                    "(started by /login on this browser, SameSite=None + "
+                    "Secure); operators serving browsers that block it can "
+                    "opt in with allow_cookieless_fallback "
+                    "(TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK=true) and accept "
+                    "the login-CSRF tradeoff documented in docs/guides/sso.md"
+                )
             # Shared when the app carries the admin pool (every replica then
             # reads and writes the same rows), the bundle-local in-process
             # store otherwise.
             replay_store = _replay_store_for(request, in_process_replay_store)
 
-            form = await request.form()
-            post_data: dict[str, str] = {
-                key: value for key, value in form.multi_items() if isinstance(value, str)
-            }
+            # Bounded form parse: an oversized declared or streamed length is
+            # refused with 413 before the parser buffers the whole body, and the parsed
+            # form is closed deterministically on every exit (return, error,
+            # cancellation) so multipart upload handles never leak.
+            validate_content_length(request, _SAML_CALLBACK_MAX_BODY_BYTES)
+            bounded_request = bounded_body_request(request, _SAML_CALLBACK_MAX_BODY_BYTES)
+            async with bounded_request.form(
+                max_files=_SAML_MAX_FILES,
+                max_fields=_SAML_MAX_FIELDS,
+                max_part_size=_SAML_CALLBACK_MAX_BODY_BYTES,
+            ) as form:
+                post_data: dict[str, str] = {
+                    key: value for key, value in form.multi_items() if isinstance(value, str)
+                }
             auth = OneLogin_Saml2_Auth(_request_data(request, post_data=post_data), settings_dict)
             auth.process_response(request_id=request_id)
             if auth.get_errors():
@@ -654,26 +688,16 @@ def create_saml_auth(
                 if await replay_store.already_answered(in_response_to, now=time.time()):
                     raise ValueError("SAML response answers an already-answered AuthnRequest")
                 pending_requests.discard(in_response_to)
-            elif config.allow_cookieless_fallback:
-                # Opt-in fallback: the validated InResponseTo must name an
-                # AuthnRequest this process issued and has not spent -- the
-                # spend is the single-use gate on this path. Nothing binds
-                # the response to the browser posting it (login CSRF)
-                # -- the flag's documentation says so, and the default is
-                # off.
+            else:
+                # Cookie-less fallback path: the gate above guarantees
+                # allow_cookieless_fallback here. The validated InResponseTo
+                # must name an AuthnRequest this process issued and has not
+                # spent -- the spend is the single-use gate on this path.
+                # Nothing binds the response to the browser posting it
+                # (login CSRF) -- the flag's documentation says so, and the
+                # default is off.
                 if not pending_requests.spend(in_response_to, now=time.time()):
                     raise ValueError("SAML response answers no pending AuthnRequest")
-            else:
-                raise ValueError(
-                    "SAML callback refused: no usable taskq_saml_request "
-                    "correlation cookie and the cookie-less fallback is "
-                    "disabled. The browser must send the correlation cookie "
-                    "(started by /login on this browser, SameSite=None + "
-                    "Secure); operators serving browsers that block it can "
-                    "opt in with allow_cookieless_fallback "
-                    "(TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK=true) and accept "
-                    "the login-CSRF tradeoff documented in docs/guides/sso.md"
-                )
             # Whichever gate admitted it, the AuthnRequest ID is now
             # answered: recorded so a second distinct assertion answering it
             # is refused even when the posting party re-supplies a captured
@@ -746,7 +770,16 @@ def create_saml_auth(
             # is the server-side half against a re-supplied captured cookie.
             _clear_request_cookie(response, config.secure_cookie, callback_path)
             return response
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, StarletteHTTPException) and exc.status_code == 413:
+                # A body-limit refusal must surface as 413, not be folded
+                # into the generic error redirect: TaskQ's own bound raises
+                # fastapi.HTTPException, and a host app with a tighter
+                # FastAPI(max_body_size=...) raises Starlette's
+                # _RequestBodyTooLarge on chunked streams, also a 413
+                # HTTPException subclass. Both fail closed with zero further
+                # body bytes read either way.
+                raise
             logger.exception("saml-callback-error")
             resp = error_redirect(base_path)
             _clear_request_cookie(resp, config.secure_cookie, callback_path)
