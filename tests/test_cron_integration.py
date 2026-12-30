@@ -2605,6 +2605,8 @@ async def test_cross_role_worker_leader_stamps_supplied_policy_and_enforces_it(
     capped_policy = ActorFirePolicy(max_pending=2)
     dst_policy = ActorFirePolicy(
         singleton=False,
+        # Keep later historical ticks from adding jobs before the disable lands.
+        max_pending=2,
         priority=6,
         start_to_close=timedelta(minutes=4),
         schedule_to_close_interval=timedelta(hours=2),

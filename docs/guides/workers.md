@@ -1116,9 +1116,7 @@ from taskq import project_actor_fire_policy
 from taskq.worker import worker_main
 
 fleet_actors = {**role_a_actors, **role_b_actors}
-fleet_policies = {
-    name: project_actor_fire_policy(ref) for name, ref in fleet_actors.items()
-}
+fleet_policies = {name: project_actor_fire_policy(ref) for name, ref in fleet_actors.items()}
 exit_code = worker_main(
     settings,
     actor_registry=role_b_actors,
