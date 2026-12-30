@@ -14,7 +14,11 @@ from typer.testing import CliRunner
 from taskq.cli import _CONNECT_TIMEOUT_S, app
 from taskq.testing.assertions import plain_cli_output
 from taskq.worker._watchdog import LoopLiveness
-from taskq.worker.health import HealthServer
+from taskq.worker.health import (
+    HealthServer,
+    register_readiness_check,
+    unregister_readiness_check,
+)
 from taskq.worker.shutdown import ShutdownPhase
 from tests._ns_patch import module_ns_proxy
 
@@ -362,6 +366,50 @@ async def test_health_request_in_process_non_2xx_returns_one(
         assert code == 1
     finally:
         await server.stop()
+
+
+async def test_health_request_ready_scrubs_credentials_from_failing_check(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI /ready output must mask credentials and drop DETAIL row values from a
+    raising readiness check."""
+    import taskq.cli as cli_mod
+    import taskq.obs as obs_mod
+
+    # Route worker logs to stderr so stdout carries only the CLI response body.
+    obs_mod.setup_logging(level="INFO", log_format="json")
+    monkeypatch.setattr(cli_mod, "_CONNECT_TIMEOUT_S", 2.0)
+    secret = "readiness-cli-secret-6633"
+    detail_canary = "readiness-cli-row-7744"
+
+    async def _leaking_check() -> str | None:
+        raise RuntimeError(
+            f"connect failed: postgresql://svc:{secret}@db.internal/taskq\n"
+            f"DETAIL:  Key (idempotency_key)=({detail_canary}) already exists."
+        )
+
+    sock_path = _next_sock_path()
+    deps = _make_deps(settings=_make_settings(sock_path))
+    register_readiness_check("cli_leaking_dep", _leaking_check)
+    server = HealthServer()
+    await server.start(deps)  # pyright: ignore[reportArgumentType] # Why: test fake returns SimpleNamespace duck-type of WorkerDeps.
+    try:
+        capsys.readouterr()
+        settings = _make_settings(sock_path)
+        code = await cli_mod._health_request(settings, "/ready")  # pyright: ignore[reportArgumentType] # Why: test fake duck-types WorkerSettings.
+    finally:
+        await server.stop()
+        unregister_readiness_check("cli_leaking_dep")
+
+    assert code == 1
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert parsed["ready"] is False
+    assert secret not in out
+    assert detail_canary not in out
+    assert "DETAIL" not in out
+    assert any("postgresql://svc:***@db.internal/taskq" in r for r in parsed["reasons"])
 
 
 # ── CLI sub-app registered ─────────────────────────────────────────────

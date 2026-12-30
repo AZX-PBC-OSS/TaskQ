@@ -80,6 +80,7 @@ from taskq.exceptions import (
     Snooze,
     SubEnqueueError,
     SystemExitCarrierError,
+    unwrap_system_exit,
 )
 from taskq.obs import (
     ErrorReporter,
@@ -1871,7 +1872,11 @@ async def consume_one_job(
                                 stacktrace=ScrubbedText(exc.remote_error_traceback),
                             )
                         else:
-                            attempt_text = render_exception(exc)
+                            # Unwrap the SystemExit carrier before rendering so
+                            # the span, logs, and durable row share the actor's
+                            # own exception identity and message, matching the
+                            # transactional and non-recording paths.
+                            attempt_text = render_exception(unwrap_system_exit(exc))
                         record_exception_text(attempt_span, attempt_text)
                     raise
 

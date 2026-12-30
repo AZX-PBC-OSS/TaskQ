@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from taskq.actor_config import UNSET, CapacityOwner, Unset, validate_capacity_owner
 from taskq.backend._protocol import ErrorInfo, JobId, RetryKind
 from taskq.constants import check_max_attempts_domain, check_priority_domain
+from taskq.obs import safe_str
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
@@ -369,7 +370,7 @@ class RetrySpec:
             logger.warning(
                 "workflow-retry-classifier-failed",
                 error_class=type(classifier_error).__name__,
-                error=str(classifier_error)[:500],
+                error=safe_str(classifier_error),
             )
             return None
         if value is not None and not isinstance(value, RetryOverride):  # pyright: ignore[reportUnnecessaryIsInstance]  # hostile hook return boundary

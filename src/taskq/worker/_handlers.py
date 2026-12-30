@@ -768,13 +768,16 @@ async def _handle_timeout(
         text = render_exception(exc)
     # The message and traceback are derived from an uncontrolled exception:
     # rejecting them (the ErrorInfo guard's job for caller-supplied text)
-    # would strand the very job the text describes, the terminal write
-    # must land with the defect visible as an escape sequence. Why
-    # safe_str, not str(): a TimeoutError subclass raised by actor code
-    # can carry a __str__ that raises, and an unguarded str() here would
-    # convert inside this handler, escaping the classification and
-    # stranding the row running until lease expiry.
-    raw_message = safe_str(exc)
+    # would strand the very job the text describes, the terminal write must
+    # land with the defect visible as an escape sequence. The render-once
+    # text is the single scrub every channel shares, and its guarded
+    # safe_str/format calls cannot raise inside this handler (a TimeoutError
+    # subclass raised by actor code can carry a __str__ that raises; an
+    # unguarded conversion here would escape the classification and strand
+    # the row running until lease expiry). Both durable columns get
+    # scrubbed text -- the message DETAIL-dropped and credential-masked, the
+    # traceback credential-masked with DETAIL row values kept inside the
+    # database trust boundary -- and the NUL escape runs after the scrub.
     # The sentinel is the machinery's expiry; the row reports the deadline
     # class, not the private marker's own name. A body-raised TimeoutError
     # never reaches this handler (the dispatcher routes it to the generic
@@ -783,14 +786,19 @@ async def _handle_timeout(
     error_class = (
         "TimeoutError" if isinstance(exc, _StartToCloseExceededError) else safe_type_name(exc)
     )
+    # One emptiness predicate for both channels: an argless
+    # _StartToCloseExceededError() (or a message the scrub strips to nothing)
+    # reports the machinery's own "start_to_close" name in the stored row and
+    # the log line alike, never a bare "name: " with the diagnostic missing.
+    message = text.message
     error_info = ErrorInfo(
         error_class=error_class,
-        error_message=sanitize_nul_str(raw_message or "start_to_close"),
+        error_message=message.nul_escaped() if message else "start_to_close",
         error_traceback=sanitize_nul_str(text.raw_stacktrace),
     )
     # The log channel leaves the trust boundary and carries the scrubbed text;
     # the fallback name is a constant, not exception text, so it needs neither.
-    log_message = text.message.log_escaped() if raw_message else "start_to_close"
+    log_message = message.log_escaped() if message else "start_to_close"
     log_traceback = text.stacktrace.log_escaped()
     log.warning(
         "job_timeout",
@@ -1275,19 +1283,24 @@ async def _handle_generic_exception(
             text = render_exception(e)
         # The message and traceback are derived from an uncontrolled exception:
         # rejecting them (the ErrorInfo guard's job for caller-supplied text)
-        # would strand the very job the text describes, the terminal write
-        # must land with the defect visible as an escape sequence. Why
-        # safe_str, not str(): the actor's exception class is attacker-adjacent
-        # code and its __str__ can raise; an unguarded str() here would convert
-        # inside this handler and defeat the per-attempt capture contract (the
-        # row would stay running until lease expiry instead of recording the
-        # actor's failure). Raw text, not safe_exception_message: the
-        # render-once invariant owns scrubbing (text above), the row keeps the
-        # raw message exactly as before the guard.
+        # would strand the very job the text describes, so the terminal write
+        # must land with the defect visible as an escape sequence. Why the
+        # render-once text and not a fresh safe_str: `render_exception` is the
+        # single scrub every channel shares, and its guarded `safe_str`/format
+        # calls cannot raise inside this handler (an unguarded conversion
+        # would convert here, escaping the classification and stranding the
+        # row running until lease expiry). Both durable columns get scrubbed
+        # text: the message DETAIL-dropped and credential-masked, the
+        # traceback credential-masked with DETAIL row values kept for the
+        # operator inside the database trust boundary. NUL escaping runs
+        # AFTER the scrub (ScrubbedText.nul_escaped's ordering): the
+        # credential mask's keyword boundary is a lookbehind for a non-word
+        # character, and escaping first would let a password behind a NUL
+        # ride the escape's trailing "0".
         error_class = safe_type_name(e)
         error_info = ErrorInfo(
             error_class=error_class,
-            error_message=sanitize_nul_str(safe_str(e)),
+            error_message=text.message.nul_escaped(),
             error_traceback=sanitize_nul_str(text.raw_stacktrace),
         )
         # The log channel leaves the trust boundary and carries the scrubbed text.

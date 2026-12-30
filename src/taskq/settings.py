@@ -3083,7 +3083,8 @@ class WorkerSettings(TaskQSettings):
         default=2000,
         ge=100,
         description="TASKQ_EXCEPTION_MESSAGE_MAX_CHARS. Bound on exception "
-        "message text on spans and logs, after scrubbing. Matches the admin "
+        "message text on spans, logs, durable worker error_message rows, and "
+        "readiness /ready bodies, after scrubbing. Matches the admin "
         "UI's traceback bound so there is one number for how much error text "
         "is kept, not two. Truncation appends the dropped character count, so "
         "an operator can see text was cut and raise this. Raise it when an "
@@ -3094,11 +3095,13 @@ class WorkerSettings(TaskQSettings):
         default=True,
         description="TASKQ_EXCEPTION_REDACTION_ENABLED. When True (the default), "
         "Postgres 'DETAIL:' lines are dropped from exception text before it "
-        "reaches spans and logs, because they quote caller-supplied row values "
+        "reaches spans, logs, durable worker error_message rows, and "
+        "readiness /ready bodies, because they quote caller-supplied row values "
         "(idempotency_key, identity_key, fairness_key routinely hold tenant or "
         "subject identifiers). Set to False for advanced debugging to ship the "
         "raw text, including those row values, to every configured telemetry "
-        "backend; the worker logs a startup WARNING while it is off. "
+        "backend, durable error row, and readiness body; the worker logs a "
+        "startup WARNING while it is off. "
         "Credential and secret masking (scheme://user:***@host, bearer and "
         "Basic/Token header values, Cookie:/Set-Cookie: header values, OAuth "
         "token fields, JWTs, presigned-URL signatures, libpq connection "

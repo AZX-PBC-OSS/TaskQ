@@ -220,11 +220,13 @@ async def test_unencodable_result_is_non_retryable_like_result_too_large() -> No
 
 async def test_mirror_marks_failed_for_surrogate_exception_message() -> None:
     """GREEN pin (in-memory half): an actor raising an exception whose
-    message carries a lone surrogate still lands 'failed' with the
-    message preserved -- the mirror never UTF-8-encodes, so no strand.
-    (The PG twin is RED: the same write raises asyncpg DataError, a
-    PostgresError subclass the terminal-write classification misreads as
-    transient infra -- see test_rt_payload_pg_jsonb.py.)"""
+    message carries a lone surrogate still lands 'failed' with the defect
+    visible. The durable message is the scrubbed render every channel
+    shares, so the surrogate rides it in the visible backslash form -- the
+    same form the PG tier stores (asyncpg would raise DataError on the raw
+    codepoint, a PostgresError the terminal-write classification misreads
+    as transient infra, stranding the job; see test_rt_payload_pg_jsonb.py
+    for the backend-level twin of that write)."""
     backend = InMemoryBackend(clock=FakeClock(datetime(2026, 1, 1, tzinfo=UTC)))
 
     def stub(
@@ -248,8 +250,9 @@ async def test_mirror_marks_failed_for_surrogate_exception_message() -> None:
         f"contract: a surrogate-bearing exception message must still produce a terminal failure; status={stored.status!r}"
     )
     assert stored.error_class == "ValueError"
-    assert stored.error_message is not None and _SURROGATE in stored.error_message, (
-        "contract: the mirror preserves the unencodable message verbatim (the PG tier must sanitize instead of stranding)"
+    assert stored.error_message == "cannot open file \\udcff", (
+        "contract: the row keeps the defect diagnosable in the escaped form every "
+        "encoder accepts -- the raw codepoint would strand the PG write"
     )
 
 
@@ -260,10 +263,10 @@ async def test_failure_log_lines_survive_json_rendering() -> None:
     A lone surrogate in that text makes the render raise inside the
     handler -- before the terminal write -- and the job is left running.
 
-    The durable row keeps the message verbatim (the pin above); the LOG
-    channel's copy is the one that must be made renderable. Under the
-    JSON chain the whole drain must complete and land the same row the
-    tolerant chain lands.
+    The durable row and the log channel share one scrubbed render, whose
+    surrogate escape lands the codepoint in its visible backslash form on
+    both. Under the JSON chain the whole drain must complete and land the
+    same row the tolerant chain lands.
     """
     # The import-time chain is installed only while structlog is
     # unconfigured; the suite's logging guard resets the configuration
@@ -300,8 +303,9 @@ async def test_failure_log_lines_survive_json_rendering() -> None:
         f"contract: a JSON log chain must not strand the failure classification; status={stored.status!r}"
     )
     assert stored.error_class == "ValueError"
-    assert stored.error_message is not None and _SURROGATE in stored.error_message, (
-        "contract: the row keeps the message verbatim; only the log channel's copy is escaped"
+    assert stored.error_message == "cannot open file \\udcff", (
+        "contract: the row keeps the defect diagnosable in the escaped form every "
+        "encoder accepts, the same render the log channel carries"
     )
 
 
@@ -312,8 +316,8 @@ async def test_failure_error_class_survives_hostile_type_name() -> None:
     a non-string, and either defect would kill the failure write and strand
     the job. (A surrogate in the name itself is impossible - CPython
     UTF-8-encodes type names at creation and at rename.) The guarded name
-    is what the row stores per the mirror split: escaped on the log channel
-    and PG-stored, while the message the row keeps stays verbatim."""
+    is what the row stores per the mirror split, while the message uses the
+    same scrubbed, escaped render on the durable and log channels."""
     taskq_obs_structlog._install_default_chain()  # pyright: ignore[reportPrivateUsage]  # Why: reinstalls the import-time default structlog chain without reloading the module and breaking taskq.obs re-export identities.
     assert structlog.is_configured()
     chain_processors = structlog.get_config()["processors"]

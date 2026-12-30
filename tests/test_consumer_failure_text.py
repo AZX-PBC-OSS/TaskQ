@@ -5,9 +5,10 @@ A failed attempt reports its exception on three channels -- the
 ``job_exception`` / ``job-failed`` log lines, and the durable ``ErrorInfo``.
 Rendering a traceback and scrubbing it are the dominant CPU cost of a failed
 job (a 27-frame traceback is ~0.8 ms to render and ~0.4-0.8 ms to scrub, all
-GIL-held), so the contract pinned here is that each happens once per failed
-job and every channel shares the result -- while every channel still emits
-exactly the bytes it always did.
+GIL-held), so the contract pinned here is that rendering happens once per
+failed job and each surface gets its required scrub: one message scrub and
+separate durable and telemetry traceback scrubs. The telemetry pass cannot be
+derived from the durable pass without losing escaped-DETAIL redaction.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ from __future__ import annotations
 import json
 import traceback
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
 import pytest
+from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
@@ -36,6 +38,7 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.testing.otel import ListSpanExporter, setup_tracer
 from taskq.worker._consumer import consume_one_job
+from taskq.worker._handlers import _handle_timeout, _StartToCloseExceededError
 
 from .test_consumer_coverage import _FakeConnection, _TxBackend
 from .test_obs_exception_redaction import _unique_violation
@@ -53,32 +56,47 @@ CANARY = "tenant-4417-SSN-078051120"
 class _RenderCounter:
     """Count the expensive text operations while leaving their output intact.
 
-    Wraps ``traceback.format_exception`` and ``_scrub_text`` in place, so the
-    consumer path runs exactly as in production; the counters are the only
-    observation. Traceback scrubs are told apart from message scrubs by the
-    traceback header, which no exception message carries.
+    Wraps ``traceback.format_exception``, ``_scrub_credentials``, and
+    ``_scrub_text`` in place, so the consumer path runs exactly as in
+    production; the counters are the only observation. The exception's own
+    message and traceback are told
+    apart from the routine boundary scrubs short classification strings pay
+    (``cause=…`` on the state-change lines): only the exception's texts
+    count, so the pin is the per-exception render-once cost, never the
+    volume of log lines the window happens to carry.
     """
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> None:
         self.renders = 0
         self.message_scrubs = 0
         self.traceback_scrubs = 0
+        expected_message = redact_mod.safe_str(exc)  # pyright: ignore[reportPrivateUsage]  # Why: the input _scrub_text receives for the message is exactly this text; comparing it is what keeps the count per-exception.
         real_format: Callable[..., list[str]] = traceback.format_exception
-        real_scrub = redact_mod._scrub_text  # pyright: ignore[reportPrivateUsage]  # Why: the cost contract is about this exact function; wrapping it is the only way to count it without changing what it emits.
+        real_credentials = redact_mod._scrub_credentials  # pyright: ignore[reportPrivateUsage]  # Why: the cost contract is about these exact functions; wrapping them is the only way to count them without changing what they emit.
+        real_scrub_text = redact_mod._scrub_text  # pyright: ignore[reportPrivateUsage]  # Why: as above.
 
         def counting_format(*args: Any, **kwargs: Any) -> list[str]:
             self.renders += 1
             return real_format(*args, **kwargs)
 
-        def counting_scrub(text: str) -> str:
+        def counting_scrub(text: str, real: Callable[[str], str]) -> str:
             if text.startswith("Traceback (most recent call last)"):
                 self.traceback_scrubs += 1
-            else:
+            elif text == expected_message:
                 self.message_scrubs += 1
-            return real_scrub(text)
+            return real(text)
 
         monkeypatch.setattr(traceback, "format_exception", counting_format)
-        monkeypatch.setattr(redact_mod, "_scrub_text", counting_scrub)
+        monkeypatch.setattr(
+            redact_mod,
+            "_scrub_credentials",
+            lambda text: counting_scrub(text, real_credentials),
+        )
+        monkeypatch.setattr(
+            redact_mod,
+            "_scrub_text",
+            lambda text: counting_scrub(text, real_scrub_text),
+        )
 
 
 def _leaky_actor_failure() -> asyncpg.exceptions.UniqueViolationError:
@@ -145,7 +163,7 @@ async def _run_failing_job(
         backend = FakeBackend()
         extra = {}
 
-    counter = _RenderCounter(monkeypatch)
+    counter = _RenderCounter(monkeypatch, exc)
     with _capture_root_json_stream() as buf, tracer.start_as_current_span("consumer"):
         outcome = await consume_one_job(
             as_backend(backend),
@@ -179,9 +197,12 @@ def _assert_channels_share_one_scrubbed_rendering(
     assert warning["error_traceback"] == failed["error_traceback"]
     assert warning["error_message"] == failed["error_message"]
 
-    # The durable row stays inside the trust boundary and keeps the raw text.
+    # The durable row shares the scrubbed rendering: the message is scrubbed
+    # like the log channel (DETAIL dropped, credentials masked), while the
+    # traceback keeps the DETAIL row values the operator needs inside the
+    # database trust boundary.
     stored = _stored_error(backend)
-    assert CANARY in stored.error_message
+    assert CANARY not in stored.error_message
     assert stored.error_traceback is not None
     assert CANARY in stored.error_traceback
 
@@ -204,29 +225,33 @@ def _assert_channels_share_one_scrubbed_rendering(
     assert attributes["exception.stacktrace"] == warning["error_traceback"]
 
 
-async def test_autonomous_failure_renders_and_scrubs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_autonomous_failure_renders_once_and_scrubs_each_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Autonomous path: the exception escapes the attempt span and then reaches
     the terminal handler; span, both log lines and the stored row share one
-    traceback rendering, one message scrub and one traceback scrub."""
+    traceback rendering and one message scrub, while durable and telemetry
+    tracebacks each get their required credential pass."""
     counter, exporter, lines, backend = await _run_failing_job(
         monkeypatch, _leaky_actor_failure(), transactional=False
     )
 
-    assert (counter.renders, counter.message_scrubs, counter.traceback_scrubs) == (1, 1, 1)
+    assert (counter.renders, counter.message_scrubs, counter.traceback_scrubs) == (1, 1, 2)
     _assert_channels_share_one_scrubbed_rendering(exporter, lines, backend, span_carries_error=True)
 
 
-async def test_transactional_failure_renders_and_scrubs_once(
+async def test_transactional_failure_renders_once_and_scrubs_each_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Transactional path: the failure is caught inside the attempt span, so
     only the two log lines and the stored row are fed -- still from one
-    rendering, one message scrub and one traceback scrub."""
+    rendering and one message scrub, with separate durable and telemetry
+    traceback credential passes."""
     counter, exporter, lines, backend = await _run_failing_job(
         monkeypatch, _leaky_actor_failure(), transactional=True
     )
 
-    assert (counter.renders, counter.message_scrubs, counter.traceback_scrubs) == (1, 1, 1)
+    assert (counter.renders, counter.message_scrubs, counter.traceback_scrubs) == (1, 1, 2)
     _assert_channels_share_one_scrubbed_rendering(
         exporter, lines, backend, span_carries_error=False
     )
@@ -242,7 +267,7 @@ async def test_log_channel_masks_a_credential_that_follows_a_nul(
     ``\\x00``, whose trailing ``0`` satisfies the boundary in the wrong
     direction and lets the password through; scrubbing the raw text first
     masks it, and escaping afterwards cannot reassemble anything the scrub
-    removed. The stored row keeps the raw, NUL-escaped text either way.
+    removed. The stored row gets the same scrubbed, NUL-escaped text.
     """
     _, exporter, lines, backend = await _run_failing_job(
         monkeypatch,
@@ -256,7 +281,115 @@ async def test_log_channel_masks_a_credential_that_follows_a_nul(
         assert "\\x00password=***" in message
         assert "hunter2" not in lines[event]["error_traceback"]
     stored = _stored_error(backend)
-    assert stored.error_message == "connect failed: host=db\\x00password=hunter2 user=app"
+    assert stored.error_message == "connect failed: host=db\\x00password=*** user=app"
     attempt = exporter.span_named("attempt.3")
     assert attempt is not None
     assert attempt.status.description == "connect failed: host=db\x00password=*** user=app"
+
+
+async def test_failed_job_persists_scrubbed_error_message_and_credential_masked_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable error_message must be scrubbed and durable error_traceback must
+    mask credentials while keeping Postgres DETAIL lines inside the DB trust
+    boundary."""
+    secret = "hunter2-durable-secret"
+    dsn = f"postgresql://svc:{secret}@db.internal/app"
+    exc = _unique_violation(f"Key (idempotency_key)=({CANARY}) already exists.")
+    exc.args = (f"connect failed {dsn}",)
+
+    _, _, _, backend = await _run_failing_job(monkeypatch, exc, transactional=False)
+
+    stored = _stored_error(backend)
+    assert secret not in stored.error_message
+    assert CANARY not in stored.error_message
+    assert "postgresql://svc:***@db.internal/app" in stored.error_message
+    assert stored.error_traceback is not None
+    assert secret not in stored.error_traceback
+    assert "postgresql://svc:***@db.internal/app" in stored.error_traceback
+    assert CANARY in stored.error_traceback
+
+
+async def test_autonomous_system_exit_failure_uses_actor_message_on_every_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A traced autonomous ``SystemExit`` failure unwraps the carrier before
+    rendering, so the durable row, logs, and attempt span all carry the actor's
+    own message and exception type rather than the synthetic carrier text."""
+    _, exporter = setup_tracer(monkeypatch)
+    obs_mod.setup_logging(level="INFO", log_format="json")
+
+    async def actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+        raise SystemExit("boom")
+
+    backend = FakeBackend()
+    job = make_job_row(
+        attempt=3,
+        max_attempts=3,
+        retry_kind="transient",
+        start_to_close=timedelta(seconds=5),
+    )
+    cfg = StubActorConfig(retry=RetryPolicy(kind="transient", max_attempts=3, jitter=0.0))
+    with _capture_root_json_stream() as buf:
+        outcome = await consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            run_actor=actor,
+            actor_config=cfg,
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+        )
+
+    assert outcome == "failed"
+    stored = _stored_error(backend)
+    assert stored.error_class == "SystemExit"
+    assert stored.error_message == "boom"
+
+    lines = _json_lines(buf.getvalue())
+    for event in ("job_exception", "job-failed"):
+        assert lines[event]["error_class"] == "SystemExit"
+        assert lines[event]["error_message"] == "boom"
+
+    attempt = exporter.span_named("attempt.3")
+    assert attempt is not None
+    assert attempt.status.status_code is StatusCode.ERROR
+    assert attempt.status.description == "boom"
+    events = [event for event in attempt.events if event.name == "exception"]
+    assert len(events) == 1
+    attributes = events[0].attributes
+    assert attributes is not None
+    assert attributes["exception.type"] == "SystemExit"
+    assert attributes["exception.message"] == "boom"
+    stacktrace = attributes["exception.stacktrace"]
+    assert isinstance(stacktrace, str)
+    assert "SystemExitCarrierError" not in stacktrace
+
+
+async def test_start_to_close_timeout_persists_credential_masked_error_fields() -> None:
+    """A start_to_close timeout whose exception carries a credential must mask
+    it in both durable ErrorInfo columns."""
+    backend = FakeBackend()
+    job, cfg = _terminal_job_and_config()
+    secret = "hunter2-timeout-secret"
+    dsn = f"postgresql://svc:{secret}@db.internal/app"
+    exc = _StartToCloseExceededError(f"timed out querying {dsn}")
+
+    outcome = await _handle_timeout(
+        as_backend(backend),
+        job,
+        _WORKER_ID,
+        exc,
+        cfg,
+        timedelta(seconds=60),
+        trace.INVALID_SPAN,
+        obs_mod.get_logger("taskq.test.timeout"),
+    )
+
+    assert outcome == "failed"
+    stored = _stored_error(backend)
+    assert secret not in stored.error_message
+    assert "postgresql://svc:***@db.internal/app" in stored.error_message
+    assert stored.error_traceback is not None
+    assert secret not in stored.error_traceback
+    assert "postgresql://svc:***@db.internal/app" in stored.error_traceback

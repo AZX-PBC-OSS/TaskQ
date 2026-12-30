@@ -1,10 +1,13 @@
-"""Credential- and PII-safe exception text for telemetry spans and logs.
+"""Credential- and PII-safe exception text for telemetry, durable errors, and probes.
 
-Spans and JSON log lines leave the trust boundary for whatever telemetry
+Telemetry spans and JSON log lines leave the trust boundary for whatever
 backend is configured (Azure Monitor / Application Insights, an OTLP
 collector, a vendor SaaS), so exception text must be scrubbed before it goes
 there -- the same discipline :func:`taskq._dsn.dsn_host` already applies to
-logs, which the span path bypassed entirely.
+logs, which the span path bypassed entirely. The same scrubbed text also feeds
+worker durable error rows, readiness ``/ready`` bodies, and admin detail
+views, so every boundary that reports an exception uses the same redaction
+discipline.
 
 Five concrete leaks, all verified by execution rather than assumed:
 
@@ -124,6 +127,7 @@ __all__ = [
     "ScrubbedText",
     "add_exception_event",
     "mask_credentials",
+    "mask_credentials_only",
     "record_exception_safe",
     "record_exception_text",
     "render_exception",
@@ -243,9 +247,12 @@ _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
 #: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
 #: the one credential family TaskQ widens beyond upstream's rules. The quote
 #: modes are disjoint and tors's replacement preserves the lane's framing, so
-#: one rule masks every shape without corrupting quoted text; the
-#: ``=``-delimited quoted form (``aws_secret_access_key='…'``) lands here first
-#: and the conninfo lane then normalizes it to ``aws_secret_access_key=***``.
+#: one rule masks every shape without corrupting quoted text. This lane runs
+#: after ``scrub_log_text``: its unquoted, space-allowing match could otherwise
+#: consume an escaped line break and the following ``Authorization:`` or
+#: ``DETAIL:`` framing, and the native query/conninfo rules already normalize
+#: the ``=``-delimited forms (including ``aws_secret_access_key='…'``) before
+#: this lane masks the remaining unanchored shapes.
 #:
 #: Both ``aws_secret_access_key`` and ``secret_access_key`` are registered with
 #: trailing-segment matching plus camelCase and separator equivalence, so the
@@ -303,15 +310,16 @@ def set_exception_redaction_enabled(enabled: bool) -> None:
     the modules that depend on ``obs``).
 
     Passing ``False`` disables the DETAIL drop on both the span and the log
-    channel -- they share :func:`_scrub_text`, so the toggle cannot be applied
-    to one and not the other. It does not disable any credential mask.
+    channel -- they share :func:`_scrub_with_log_rules`, so the toggle cannot
+    be applied to one and not the other. It does not disable any credential
+    mask.
     """
     global _redaction_enabled
     _redaction_enabled = enabled
 
 
-def _scrub_text(text: str) -> str:
-    """Drop Postgres DETAIL lines and mask every credential family in *text*.
+def _scrub_with_log_rules(text: str, log_rules: tuple[LogRuleName, ...]) -> str:
+    """Run the shared scrub pipeline with *log_rules* as the tors log chain.
 
     Each stage is the identity on text it has nothing to do with, so clean
     text comes back as the caller's own object:
@@ -324,18 +332,21 @@ def _scrub_text(text: str) -> str:
     2. ``tors.scrub_secrets`` rewrites recognized vendor secret-key material
        and marker-scoped bearer JWTs (truncated PEM keys included) into
        ``<head>~<12-hex>`` correlation tokens.
-    3. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
-       shapes no native rule covers -- see
-       :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
-    4. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
-       -- the ``_redaction_enabled`` toggle's only effect -- and masks
-       URI userinfo and libpq credentials, authorization scheme values
-       (including strict fail-closed Digest, Hawk, ApiKey, and AWS4 headers),
-       ``Cookie:``/``Set-Cookie:`` and API-key header values, OAuth token
-       fields (backslash-escaped values included), ``eyJ``-led JWTs and
-       presigned-URL signatures. It runs ``uri_userinfo`` before
-       ``pg_detail_lines`` and then to its own bounded fixed point, so the
-       value returned is fully redacted and needs no reapplication.
+    3. The canonical ``tors.scrub_log_text`` chain runs with *log_rules*:
+       it drops Postgres DETAIL lines when ``pg_detail_lines`` is selected
+       (the ``_redaction_enabled`` toggle's only effect) and masks URI
+       userinfo and libpq credentials, authorization scheme values
+       (including strict fail-closed Digest, Hawk, ApiKey, and AWS4
+       headers), ``Cookie:``/``Set-Cookie:`` and API-key header values,
+       OAuth token fields (backslash-escaped values included), ``eyJ``-led
+       JWTs and presigned-URL signatures. Its combined fixed point is
+       significant: credential rules can rewrite an escaped DETAIL marker,
+       so a separate post-mask DETAIL drop is not equivalent.
+    4. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the
+       unanchored shapes no native rule covers -- see
+       :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`. Running it after the log
+       chain keeps its unquoted, space-allowing match from consuming an
+       escaped line break and the next marker's framing.
 
     All Rust passes run unconditionally without a hand-maintained Python
     prefilter so newly added upstream secret families are never bypassed.
@@ -352,15 +363,37 @@ def _scrub_text(text: str) -> str:
         except UnicodeEncodeError:
             text = sanitize_surrogates(text)
     text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
-    scrubbed = scrub_log_text(
-        text,
-        rules=_TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY,
-    )
+    scrubbed = scrub_log_text(text, rules=log_rules)
+    scrubbed = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(scrubbed)
     # Restore the caller's object when every pass is a no-op. Base str equality
     # is deliberate: a subclass's overridden __eq__ must not be able to vote
     # changed (and possibly still secret-bearing) text back in.
     return original if scrubbed is original or str.__eq__(scrubbed, original) is True else scrubbed
+
+
+def _scrub_credentials(text: str) -> str:
+    """Mask every credential family in *text*, leaving all other text alone.
+
+    The credential half of :func:`_scrub_text`, on its own, for the surfaces
+    that must keep Postgres ``DETAIL:`` row values: the durable
+    ``error_traceback`` column and the authenticated admin traceback view,
+    both inside the trust boundary. It shares :func:`_scrub_with_log_rules`
+    with :func:`_scrub_text`; the only difference is that the
+    ``tors.scrub_log_text`` chain runs with the DETAIL drop switched off
+    (``_TORS_LOG_RULES_CREDS_ONLY``).
+    """
+    return _scrub_with_log_rules(text, _TORS_LOG_RULES_CREDS_ONLY)
+
+
+def _scrub_text(text: str) -> str:
+    """Drop Postgres DETAIL lines and mask every credential family in *text*.
+
+    Runs :func:`_scrub_with_log_rules` with the combined rule tuple while
+    ``_redaction_enabled`` is true, and the credential-only tuple when the
+    toggle is off.
+    """
+    rules = _TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY
+    return _scrub_with_log_rules(text, rules)
 
 
 def mask_credentials(text: str) -> str:
@@ -381,6 +414,20 @@ def mask_credentials(text: str) -> str:
     return _scrub_text(text)
 
 
+def mask_credentials_only(text: str) -> str:
+    """Apply the credential half of :func:`mask_credentials`, keeping DETAIL lines.
+
+    The mask for durable and admin traceback surfaces that stay inside the
+    trust boundary and must keep Postgres ``DETAIL:`` row values for the
+    operator: every credential family :func:`mask_credentials` masks is
+    masked here too (credential masking is not switchable), while the
+    ``DETAIL:`` drop -- the only part of the scrub the
+    ``TASKQ_EXCEPTION_REDACTION_ENABLED`` toggle governs -- is left to
+    :func:`mask_credentials`.
+    """
+    return _scrub_credentials(text)
+
+
 def set_exception_message_max_chars(limit: int) -> None:
     """Set the module-level bound on scrubbed message text.
 
@@ -391,18 +438,49 @@ def set_exception_message_max_chars(limit: int) -> None:
     _max_message_chars = limit
 
 
+def _escaped_char_len(char: str) -> int:
+    """Length of *char* after the NUL and lone-surrogate escapes."""
+    if char == "\x00":
+        return len("\\x00")
+    codepoint = ord(char)
+    if 0xD800 <= codepoint <= 0xDFFF:
+        return len(char.encode("utf-8", "backslashreplace"))
+    return 1
+
+
 def _bound_message(text: str) -> str:
     """Strip and length-bound scrubbed message text.
 
     Reports the dropped character count, matching ``_truncate_traceback`` in
     the admin UI, a bare "...[truncated]" hides how much is missing, so an
     operator cannot tell whether raising the bound would help.
+
+    The retained prefix is measured after the NUL and lone-surrogate escapes
+    that :meth:`ScrubbedText.nul_escaped` and ``log_escaped`` apply, so those
+    expansions cannot push the kept text past the configured limit and leave
+    a later column cap to cut it without this marker. The message itself
+    keeps raw NULs for the span channel; callers that cross a durable or log
+    boundary apply the escape afterwards. The remainder marker is appended
+    after the retained prefix, matching the admin UI's traceback truncation.
     """
     text = str.strip(text)
-    if len(text) <= _max_message_chars:
+    if not text:
         return text
-    remaining = len(text) - _max_message_chars
-    return text[:_max_message_chars] + f"... ({remaining} more characters)"
+    escaped_total = 0
+    for char in text:
+        escaped_total += _escaped_char_len(char)
+    if escaped_total <= _max_message_chars:
+        return text
+    kept = 0
+    used = 0
+    for char in text:
+        width = _escaped_char_len(char)
+        if used + width > _max_message_chars:
+            break
+        used += width
+        kept += 1
+    remaining = len(text) - kept
+    return text[:kept] + f"... ({remaining} more characters)"
 
 
 class ScrubbedText(str):
@@ -460,15 +538,14 @@ class ExceptionText:
     ``ErrorInfo``. Rendering the traceback and scrubbing it are the dominant
     CPU cost of a failed job (a 27-frame traceback is ~0.8 ms to render in
     Python, plus ~10 us GIL-free in Rust to scrub), so :func:`render_exception`
-    does each once and the sinks are handed this value rather than the
+    renders once and hands each sink its surface-specific text rather than the
     exception.
 
-    ``raw_stacktrace`` keeps Postgres DETAIL row values (the durable row lives
-    inside the trust boundary and the operator needs them) but never keeps a
-    validation error's rejected input: ``pydantic.ValidationError`` input
-    values are stripped at any depth in the exception chain and replaced with
-    input-free field diagnostics. Only the telemetry-bound text is scrubbed
-    beyond that.
+    ``raw_stacktrace`` is the durable traceback: validation-input-free and
+    credential-masked, but Postgres DETAIL row values are kept (the durable
+    row lives inside the trust boundary and the operator needs them).
+    ``stacktrace`` is the telemetry rendering of that same exception, with
+    credentials masked and DETAIL lines dropped by the combined scrub.
     """
 
     type_name: str
@@ -477,26 +554,35 @@ class ExceptionText:
     raw_stacktrace: str
     """Rendered traceback: ``traceback.format_exception`` output for ordinary
     exceptions, with ``pydantic.ValidationError`` input values redacted across
-    the whole chain and input-free field diagnostics (``loc``/``type``/``msg``)
-    appended for validation failures."""
+    the whole chain, input-free field diagnostics (``loc``/``type``/``msg``)
+    appended for validation failures, and every credential family masked.
+    Postgres ``DETAIL:`` row values are kept for the durable error row inside
+    the trust boundary -- use ``stacktrace`` for any sink that leaves it."""
 
     message: ScrubbedText
     """``str(exc)`` scrubbed and length-bounded -- see :func:`safe_exception_message`."""
 
     stacktrace: ScrubbedText
-    """``raw_stacktrace`` scrubbed line-wise, never length-bounded, so it stays diagnostic."""
+    """The same original rendering for telemetry, credential-masked and with
+    Postgres DETAIL lines dropped by the combined scrub, never length-bounded."""
 
 
 def render_exception(exc: BaseException) -> ExceptionText:
-    """Render and scrub *exc* once, for every sink that reports it.
+    """Render *exc* once and scrub each reporting surface's text.
 
     A traceback's final line is the exception repr, so the same DETAIL text
-    reappears there if it is not stripped. Chained causes are included, so each
-    of their messages needs the same treatment -- hence scrubbing the rendered
-    string rather than only the head exception. ``pydantic.ValidationError`` is
-    the one class whose repr carries rejected input: ``safe_traceback_text``
-    renders it (and any ``PayloadValidationError``) input-free at every chain
-    depth, keeping the field diagnostics.
+    and credential text reappear there if it is not scrubbed. Chained causes
+    are included, so each of their messages needs the same treatment -- hence
+    scrubbing the rendered string rather than only the head exception.
+    ``pydantic.ValidationError`` is the one class whose repr carries rejected
+    input: ``safe_traceback_text`` renders it (and any
+    ``PayloadValidationError``) input-free at every chain depth, keeping the
+    field diagnostics. The durable traceback gets the credential-only pass.
+    Telemetry gets the combined credential-and-DETAIL fixed-point pass on the
+    original rendering, not on the already-masked durable text: credential
+    rules can rewrite escaped DETAIL markers, so deriving telemetry from the
+    durable text can leave row values behind. The two surfaces therefore pay
+    one credential scan each; correctness requires the separate passes.
 
     Caveat: a traceback also quotes the SOURCE LINE of each
     frame. Those come from TaskQ's own source, not from data, so they carry no
@@ -511,11 +597,13 @@ def render_exception(exc: BaseException) -> ExceptionText:
         # raise on the access itself, and the render is the one conversion
         # every sink of the exception's identity shares.
         type_name=_safe_type_attr(exc, "__qualname__"),
-        raw_stacktrace=raw_stacktrace,
+        raw_stacktrace=_scrub_credentials(raw_stacktrace),
         # Why safe_str: the exception is uncontrolled (an actor raises it);
         # a __str__ that raises must degrade to the constant marker, not
         # convert inside the handler that was classifying it.
         message=ScrubbedText(_bound_message(_scrub_text(safe_str(exc)))),
+        # Why the combined scrub on the original rendering: its fixed point
+        # removes escaped DETAIL payloads that a post-mask drop can miss.
         stacktrace=ScrubbedText(_scrub_text(raw_stacktrace)),
     )
 
@@ -1097,16 +1185,32 @@ def record_exception_safe(span: Span, exc: BaseException) -> None:
 #: Event-dict field names that conventionally carry exception message text on
 #: the log channel. Derived from the log sites in ``src/taskq`` that render
 #: exception text into a field (``error=…``, ``error_message=…``, the
-#: terminal-write log's ``job_error_message``/``infra_error_message`` …),
-#: not an automatically exhaustive set: any new log field whose value carries
-#: rendered exception text (``str(exc)``/``repr(exc)``/
+#: terminal-write log's ``job_error_message``/``infra_error_message``,
+#: dispatch's ``fail_error=…``, and the ``cause=…``/``reason=…`` diagnostics
+#: whose sites interpolate ``str(exc)``/``repr(exc)``), not an automatically
+#: exhaustive set: any new log field whose value carries rendered exception
+#: text (``str(exc)``/``repr(exc)``/
 #: ``traceback.format_exception``) must be registered here (or in
 #: :data:`EXCEPTION_TRACEBACK_FIELDS` for tracebacks) or the log processor
 #: will pass it through unredacted. Short classification strings
 #: ("deadline_exceeded") pass the scrubbers unchanged, so registering an
 #: exception-bearing field only modifies text that carries exception detail.
+#: Call sites pass these fields UNSLICED: the processor masks first and bounds
+#: second (``TASKQ_EXCEPTION_MESSAGE_MAX_CHARS``), and a call-site display cut
+#: applied to the raw text can split a credential's framing -- a URI password
+#: cut from its ``@host`` delimiter -- leaving the mask nothing to recognize.
 EXCEPTION_MESSAGE_FIELDS = frozenset(
-    {"detail", "error", "error_message", "exc", "job_error_message", "infra_error_message"}
+    {
+        "detail",
+        "error",
+        "error_message",
+        "exc",
+        "job_error_message",
+        "infra_error_message",
+        "fail_error",
+        "cause",
+        "reason",
+    }
 )
 
 #: Event-dict field names that conventionally carry rendered traceback text,

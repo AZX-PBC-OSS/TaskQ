@@ -62,7 +62,7 @@ from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, resolve_priority_stamp
 from taskq.context import CancelOrigin
 from taskq.exceptions import settlement_stage_of, tag_settlement_stage
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_exception_message, safe_str
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry, rate_limit_config_diff
 from taskq.ratelimit.reservation import ConcurrencyReservation
@@ -928,13 +928,19 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
                 # refusal, the queue conflict) keep the skip-loudly arm.
                 raise
             except Exception as exc:  # Why: the isolation is the fix — one broken build fn (a raising builder, a validation refusal, the workflow's own queue conflict) must not refuse the worker's whole boot; the failure is the same skip-loudly arm for every shape.
-                failures.append(f"{app_face}.{name}: {type(exc).__name__}: {str(exc)[:200]}")
+                # Why safe_exception_message here: this string's consumer is
+                # the CLI's stderr boot refusal, not a structlog field -- no
+                # boundary scrubber runs after it, so the mask must ride the
+                # composition itself.
+                failures.append(
+                    f"{app_face}.{name}: {type(exc).__name__}: {safe_exception_message(exc)}"
+                )
                 logger.error(
                     "workflow-projection-skipped",
                     app=app_face,
                     workflow=name,
                     error_class=type(exc).__name__,
-                    error=str(exc)[:300],
+                    error=safe_str(exc),
                     remedy=(
                         "this workflow's cohorts are NOT projected and its "
                         "rows will not claim until the declaration is fixed; "
@@ -1861,7 +1867,7 @@ async def _write_cancelled_terminal(
             run_id=str(flow_id),
             node=str(job_id),
             projection=KIND_NODE_TERMINAL,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
     return True
 
@@ -2095,7 +2101,7 @@ async def execute_flow_job(
                     # statement are distinguishable at 3am.
                     stage=settlement_stage_of(exc) or "terminalize_operator_cancelled_claim",
                     acquire_timeout_s=acquire_timeout,
-                    error=str(exc)[:200],
+                    error=safe_str(exc),
                 )
         raise
     except WorkflowRunError as exc:

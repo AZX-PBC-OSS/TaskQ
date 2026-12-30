@@ -965,10 +965,21 @@ encoding have exactly one implementation.
 
 Redaction is `tors`, called from `taskq.obs._redact_exc` for exception messages and
 telemetry-bound tracebacks. Spans and logs receive the scrubbed message and
-stacktrace, and the durable `error_message` is scrubbed too. The durable
-`error_traceback` is a separate surface: it strips rejected validation inputs but,
-for ordinary in-process failures, deliberately keeps Postgres `DETAIL:` row values
-inside the database trust boundary. Do not treat stored tracebacks as secret-free.
+stacktrace, and worker `ErrorInfo` durable `error_message` rows are scrubbed too
+(credentials masked and `DETAIL:` dropped, then NUL-escaped, from the one
+rendering every channel shares). The durable `error_traceback` is a separate
+surface: it strips rejected validation inputs and masks credentials, and for
+ordinary in-process failures deliberately keeps Postgres `DETAIL:` row values
+inside the database trust boundary (a failure raised inside an isolated actor
+process ships its traceback across the process boundary already `DETAIL:`-dropped).
+The credential mask is unconditional. Durable messages and telemetry-bound
+tracebacks drop `DETAIL:`; ordinary in-process durable tracebacks retain it. Do
+not treat stored tracebacks as free of row values.
+
+The pre-existing workflow terminal path is distinct from the worker `ErrorInfo`
+contract: `finalize_node` passes the message and traceback separately through
+`redact_capture`, then slices the terminal message to the fixed 500-character
+`MESSAGE_TERMINAL_MAX` with no remainder marker and no NUL escaping.
 
 On scrubbed surfaces, `scrub_secrets` rewrites recognized vendor secret material
 and marker-scoped JWTs into short correlation tokens, and the canonical

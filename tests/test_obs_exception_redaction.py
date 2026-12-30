@@ -26,6 +26,7 @@ import pytest
 
 from taskq.obs import (
     record_exception_safe,
+    render_exception,
     safe_exception_message,
     safe_exception_parts,
     set_exception_message_max_chars,
@@ -419,6 +420,29 @@ def test_message_bound_is_configurable() -> None:
         set_exception_message_max_chars(4000)
         safe = safe_exception_message(Exception("x" * 5000))
         assert safe.endswith("... (1000 more characters)")
+    finally:
+        set_exception_message_max_chars(2000)
+
+
+def test_message_bound_accounts_for_nul_escape_expansion() -> None:
+    """The retained prefix is bounded after the NUL escape applied by durable
+    and log surfaces, so expansion cannot push the message past the limit and
+    leave a later column cap to cut it without the remainder marker."""
+    from taskq._json import sanitize_nul_str
+
+    try:
+        set_exception_message_max_chars(100)
+        raw = "\x00" * 80
+        safe = safe_exception_message(RuntimeError(raw))
+        prefix, marker = safe.split("... (", 1)
+        assert len(sanitize_nul_str(prefix)) <= 100
+        assert marker == f"{80 - len(prefix)} more characters)"
+
+        rendered = render_exception(RuntimeError(raw))
+        escaped = str(rendered.message.nul_escaped())
+        escaped_prefix = escaped.split("... (", 1)[0]
+        assert len(escaped_prefix) <= 100
+        assert escaped.endswith(f"... ({80 - len(prefix)} more characters)")
     finally:
         set_exception_message_max_chars(2000)
 
@@ -834,6 +858,140 @@ def test_scrub_text_outputs_byte_identical(label: str, raw: str, expected: str) 
     from taskq.obs._redact_exc import _scrub_text
 
     assert _scrub_text(raw) == expected, label
+
+
+_AWS_SECRET_KEY_SPELLINGS = [
+    "aws_secret_access_key",
+    "secret_access_key",
+    "awsSecretAccessKey",
+    "SecretAccessKey",
+    "aws-secret-access-key",
+]
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ("password=hunter2\\nDETAIL: junk\\nret", "hunter2"),
+        ("pg://u:s3cret\\nDETAIL: junk\\nret@h", "s3cret"),
+        ("Authorization: Bearer abc12345\\nDETAIL: junk\\ndef", "abc12345"),
+        ("X-API-Key: xyz67890\\nDETAIL: junk\\ndef", "xyz67890"),
+        ("aws_secret_access_key=AWSSECRET55\\nDETAIL: junk\\nret", "AWSSECRET55"),
+        ("SecretAccessKey: AWSSECRET66\\nDETAIL: junk\\nret", "AWSSECRET66"),
+        ("password=hunter2\nDETAIL: junk\nret", "hunter2"),
+        ("Authorization: Bearer abc12345\nDETAIL: junk\ndef", "abc12345"),
+        ("aws_secret_access_key=AWSSECRET55\nDETAIL: junk\nret", "AWSSECRET55"),
+    ],
+    ids=[
+        "password-repr",
+        "pg-uri-repr",
+        "authorization-repr",
+        "api-key-repr",
+        "aws-snake-repr",
+        "aws-pascal-repr",
+        "password-line",
+        "authorization-line",
+        "aws-snake-line",
+    ],
+)
+def test_telemetry_and_durable_surfaces_redact_credentials_and_split_detail(
+    raw: str, secret: str
+) -> None:
+    """The durable and telemetry tracebacks need different DETAIL retention,
+    but telemetry must still mask every credential and drop the DETAIL payload on
+    both real and repr-flattened lines. Assertions stay on public surfaces so a
+    pipeline refactor cannot drift the observable redaction contract."""
+    from taskq.obs._redact_exc import mask_credentials, mask_credentials_only
+
+    telemetry = mask_credentials(raw)
+    assert secret not in telemetry
+    assert "junk" not in telemetry
+
+    durable = mask_credentials_only(raw)
+    assert secret not in durable
+    assert "junk" in durable
+
+    exc = RuntimeError(raw)
+    rendered = render_exception(exc)
+    assert secret not in str(rendered.message)
+    assert "junk" not in str(rendered.message)
+    assert secret not in str(rendered.stacktrace)
+    assert "junk" not in str(rendered.stacktrace)
+    assert secret not in str(rendered.raw_stacktrace)
+    assert "junk" in str(rendered.raw_stacktrace)
+
+    safe = safe_exception_message(exc)
+    assert secret not in safe
+    assert "junk" not in safe
+
+
+@pytest.mark.parametrize("aws_key", _AWS_SECRET_KEY_SPELLINGS)
+def test_credential_after_aws_secret_on_escaped_newline_is_masked_across_surfaces(
+    aws_key: str,
+) -> None:
+    """An escaped newline after an AWS secret access key must not let the AWS
+    lane swallow the following ``Authorization:`` marker and its bearer token.
+    The same masking holds on every public telemetry and durable surface."""
+    from taskq.obs._redact_exc import mask_credentials, mask_credentials_only, scrub_exception_field
+
+    aws_value = "AWSKEYCANARY123"
+    bearer = "TOPSECRET123"
+    escaped = f"{aws_key}={aws_value}\\nAuthorization: Bearer {bearer}"
+    exc = RuntimeError(escaped)
+    rendered = render_exception(exc)
+    repr_exc = RuntimeError(f"{aws_key}={aws_value}\nAuthorization: Bearer {bearer}")
+
+    surfaces = {
+        "safe_exception_message": safe_exception_message(exc),
+        "mask_credentials": mask_credentials(escaped),
+        "mask_credentials_only": mask_credentials_only(escaped),
+        "render_exception.message": str(rendered.message),
+        "render_exception.stacktrace": str(rendered.stacktrace),
+        "render_exception.raw_stacktrace": str(rendered.raw_stacktrace),
+        "scrub_exception_field": str(scrub_exception_field("error", repr(repr_exc))),
+    }
+    for surface, text in surfaces.items():
+        assert aws_value not in text, f"{surface} leaked the AWS secret"
+        assert bearer not in text, f"{surface} leaked the bearer token after the escaped marker"
+
+
+@pytest.mark.parametrize("aws_key", _AWS_SECRET_KEY_SPELLINGS)
+def test_escaped_detail_after_aws_secret_is_dropped_from_telemetry_surfaces(
+    aws_key: str,
+) -> None:
+    """The AWS secret lane must not consume an escaped ``DETAIL:`` marker: the
+    telemetry surfaces drop the row value, while the credential-only durable
+    surfaces mask the AWS key and keep the DETAIL row value inside the trust
+    boundary."""
+    from taskq.obs._redact_exc import mask_credentials, mask_credentials_only, scrub_exception_field
+
+    canary = "CANARY-98765"
+    aws_value = "AWSKEYCANARY123"
+    escaped = f"head {aws_key}={aws_value}\\nDETAIL:  Key (idempotency_key)=({canary}) exists."
+    exc = RuntimeError(escaped)
+    rendered = render_exception(exc)
+    repr_exc = RuntimeError(
+        f"head {aws_key}={aws_value}\nDETAIL:  Key (idempotency_key)=({canary}) exists."
+    )
+
+    telemetry_surfaces = {
+        "safe_exception_message": safe_exception_message(exc),
+        "mask_credentials": mask_credentials(escaped),
+        "render_exception.message": str(rendered.message),
+        "render_exception.stacktrace": str(rendered.stacktrace),
+        "scrub_exception_field": str(scrub_exception_field("error", repr(repr_exc))),
+    }
+    for surface, text in telemetry_surfaces.items():
+        assert aws_value not in text, f"{surface} leaked the AWS secret"
+        assert canary not in text, f"{surface} leaked the DETAIL row value"
+
+    durable_surfaces = {
+        "mask_credentials_only": mask_credentials_only(escaped),
+        "render_exception.raw_stacktrace": str(rendered.raw_stacktrace),
+    }
+    for surface, text in durable_surfaces.items():
+        assert aws_value not in text, f"{surface} leaked the AWS secret"
+        assert canary in text, f"{surface} dropped the durable DETAIL row value"
 
 
 def test_scrub_text_keeps_detail_but_still_masks_credentials_when_redaction_is_disabled() -> None:

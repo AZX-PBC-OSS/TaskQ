@@ -611,6 +611,187 @@ def test_job_detail_template_truncates_job_error_traceback(
     assert long_tb not in html
 
 
+def test_job_detail_template_masks_credentials_in_legacy_error_columns(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """Admin job detail template masks credentials in legacy job and attempt
+    error_message and error_traceback columns as defense in depth."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("job_detail.html")
+    job_secret = "legacy-job-secret-9911"
+    attempt_secret = "legacy-attempt-secret-8822"
+    job_dsn = f"postgresql://svc:{job_secret}@db.internal/app"
+    attempt_dsn = f"postgresql://svc:{attempt_secret}@db.internal/app"
+    html = template.render(
+        job=_detail_job_data(
+            status="failed",
+            error_class="RuntimeError",
+            error_message=f"connect failed: {job_dsn}",
+            error_traceback=f"Traceback:\nRuntimeError: connect failed: {job_dsn}",
+        ),
+        attempts=[
+            {
+                "attempt": 1,
+                "started_at": "2025-01-01T00:00:01+00:00",
+                "finished_at": "2025-01-01T00:00:10+00:00",
+                "outcome": "failed",
+                "duration_ms": 9000,
+                "worker_id": "00000000-0000-0000-0000-000000000099",
+                "error_class": "RuntimeError",
+                "error_message": f"attempt failed: {attempt_dsn}",
+                "error_traceback": f"Traceback:\nRuntimeError: attempt failed: {attempt_dsn}",
+            }
+        ],
+        events=[],
+    )
+    assert job_secret not in html
+    assert attempt_secret not in html
+    assert "postgresql://svc:***@db.internal/app" in html
+
+
+def test_job_detail_template_masks_keep_xss_escaping_on_masked_output(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The masking filters return plain text, so Jinja autoescape still
+    escapes hostile markup AFTER the mask runs (no Markup escape hatch)."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("job_detail.html")
+    xss_payload = '<script>alert("xss")</script>'
+
+    html = template.render(
+        job=_detail_job_data(
+            status="failed",
+            error_class="Error",
+            error_message=xss_payload,
+            error_traceback=f"Traceback:\nError: {xss_payload}",
+        ),
+        attempts=[],
+        events=[],
+    )
+
+    assert '<script>alert("xss")</script>' not in html
+    assert "&lt;script&gt;" in html
+
+
+def test_job_detail_template_detail_split_between_message_and_traceback(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """A legacy row carrying a credential and a Postgres DETAIL line gets the
+    documented split: error_message drops the DETAIL row value and masks the
+    credential, error_traceback masks the credential and KEEPS the DETAIL line
+    for the operator inside the trust boundary."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("job_detail.html")
+    secret = "legacy-detail-secret-7770"
+    dsn = f"postgresql://svc:{secret}@db.internal/app"
+    row_value = "tenant-9911-SSN-078051120"
+    message = f"connect failed {dsn}\nDETAIL:  Key (idempotency_key)=({row_value}) already exists."
+
+    html = template.render(
+        job=_detail_job_data(
+            status="failed",
+            error_class="RuntimeError",
+            error_message=message,
+            error_traceback=f"Traceback:\nRuntimeError: {message}",
+        ),
+        attempts=[],
+        events=[],
+    )
+
+    assert secret not in html
+    assert "postgresql://svc:***@db.internal/app" in html
+    # The DETAIL row value survives exactly once -- in the traceback surface
+    # that keeps it -- and never in the masked message cell.
+    assert html.count(row_value) == 1
+    message_cell = re.search(r'<dd class="text-sm text-red-600[^"]*">(.*?)</dd>', html, re.DOTALL)
+    assert message_cell is not None
+    assert "DETAIL" not in message_cell.group(1)
+    assert row_value not in message_cell.group(1)
+
+
+def test_job_detail_route_masks_credentials_before_the_traceback_display_cut(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any], stub_pool: _StubPool
+) -> None:
+    """regression: a legacy traceback credential straddling the 2000-character
+    display cut must be masked BEFORE truncation -- the cut alone splits the
+    credential from its '@' delimiter and ships the raw password inside the
+    page, where a post-cut mask can no longer recognize it."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    secret = "straddle-secret-424"
+    dsn = f"postgresql://svc:{secret}@db.internal/app"
+    # The text window _truncate_traceback keeps before its own marker line:
+    # 2000 minus the 27-character "... (NNN more characters)" marker.
+    cut = 1973
+    head = "T" * (cut - len("postgresql://svc:") - len(secret))
+    long_tb = f"{head}{dsn}\n" + "T" * 500
+    # Preconditions, or the test proves nothing: the raw cut falls exactly
+    # between the password and its '@' (an unmasked cut would ship the
+    # password with no delimiter left to mask on), while the masked DSN is
+    # short enough to ride entirely inside the kept window.
+    dsn_start = len(head)
+    assert dsn_start + len("postgresql://svc:") + len(secret) == cut
+    assert secret in long_tb[:cut] and long_tb[:cut].endswith(secret)
+    assert dsn_start + len("postgresql://svc:***@db.internal/app") <= cut
+
+    job_id = "00000000-0000-0000-0000-0000000000d1"
+    stub_pool.scripts['SELECT * FROM "taskq".jobs WHERE id = $1'] = StubRecord(
+        id=job_id,
+        actor="sync_data",
+        queue="default",
+        status="failed",
+        priority=0,
+        attempt=3,
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at="2025-01-01T00:00:00+00:00",
+        started_at="2025-01-01T00:00:01+00:00",
+        finished_at="2025-01-01T00:00:10+00:00",
+        progress_state=None,
+        progress_seq=0,
+        payload=None,
+        metadata=None,
+        result=None,
+        error_class="RuntimeError",
+        error_message="connect failed",
+        error_traceback=long_tb,
+        tags=[],
+        trace_id=None,
+        span_id=None,
+        locked_by_worker=None,
+        lock_expires_at=None,
+        cancel_requested_at=None,
+        cancel_phase=0,
+        step_key=None,
+        idempotency_key=None,
+        idempotency_scope="",
+        payload_schema_ver=1,
+        schedule_to_close=None,
+        start_to_close=None,
+        heartbeat_timeout=None,
+        last_heartbeat_at=None,
+        result_size_bytes=None,
+        result_expires_at=None,
+        archived_at=None,
+    )
+    stub_pool.scripts['FROM "taskq".job_attempts WHERE job_id'] = []
+    stub_pool.scripts['FROM "taskq".job_events WHERE job_id'] = []
+    stub_pool.scripts["target_type = 'job' AND target_id"] = []
+
+    client = make_app()
+    response = client.get(f"/jobs/{job_id}")  # pyright: ignore[reportUnknownMemberType]  # Why: TestClient.get return type is Any.
+
+    assert response.status_code == 200
+    html = response.text
+    assert secret not in html
+    # The mask ran before the cut, so the masked DSN rides inside the kept
+    # window and the page still reports that truncation happened.
+    assert "postgresql://svc:***@db.internal/app" in html
+    assert "more characters)" in html
+
+
 # ── _normalize_row unit tests ──────────────────────────────────────────────
 
 

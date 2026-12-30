@@ -36,6 +36,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: canonical identifier regex; reusing the shared validation pattern rather than redefining it.
     DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
 )
+from taskq.obs._redact_exc import mask_credentials, mask_credentials_only
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as _rl_singleton
 from taskq.settings import TaskQSettings
@@ -249,6 +250,32 @@ def _iso_attr(ts: Any) -> str:
     if isinstance(ts, str):
         return ts
     return str(ts)
+
+
+def _mask_error_message(value: Any) -> str:
+    """Credential-mask a legacy ``error_message`` column for template render.
+
+    Rows written before the durable error columns were scrubbed (or by an
+    external writer) can still carry raw credentials, and the page renders
+    them: this is the template-side half of that defense in depth. Delegates
+    to the vetted redact chain (:func:`taskq.obs._redact_exc.mask_credentials`),
+    which also drops Postgres ``DETAIL:`` lines -- the durable ``error_message``
+    column's own contract. Returns a plain ``str`` (never ``Markup``) and
+    ``""`` for ``None``, so Jinja autoescaping stays active on the output.
+    """
+    return "" if value is None else mask_credentials(str(value))
+
+
+def _mask_traceback_credentials(value: Any) -> str:
+    """Credential-mask a legacy ``error_traceback`` for render, keeping DETAIL.
+
+    The traceback's twin of :func:`_mask_error_message`, minus the ``DETAIL:``
+    drop: the row values Postgres puts on ``DETAIL:`` lines are the operator's
+    diagnostic on this authenticated page, and the durable traceback's
+    retention policy (reliability-and-storage.md) keeps them inside the trust
+    boundary while credentials stay masked unconditionally.
+    """
+    return "" if value is None else mask_credentials_only(str(value))
 
 
 # ------------------------------------------------------------------
@@ -2345,6 +2372,11 @@ def _build_templates(
     # keeps fresh - the same instance, never a second copy.
     env.filters["time_ago"] = partial(_time_ago, offset=clock_offset)
     env.filters["iso_attr"] = _iso_attr
+    # Legacy-row defense in depth on every template that renders error text:
+    # both return a plain str (never Markup), so autoescape stays active on
+    # the masked output, and both map None to "".
+    env.filters["mask_credentials"] = _mask_error_message
+    env.filters["mask_traceback_credentials"] = _mask_traceback_credentials
     return env
 
 
