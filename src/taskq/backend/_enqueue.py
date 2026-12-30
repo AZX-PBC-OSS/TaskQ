@@ -299,12 +299,12 @@ async def _optional_savepoint(conn: ConnLike, *, enabled: bool) -> AsyncGenerato
     if not enabled:
         yield
         return
-    # asyncpg refuses Connection.transaction() when the caller started the
-    # transaction with raw BEGIN (_top_xact is None, the protocol reports an
-    # open transaction). A SQL savepoint is valid in that same transaction and
-    # gives the caller the same refusal isolation; test doubles without the
-    # driver attribute keep using transaction().
-    if getattr(conn, "_top_xact", _MISSING_DRIVER_STATE) is None:
+    # Only a raw SQL BEGIN needs the explicit path: autocommit and a raw BEGIN
+    # both leave _top_xact None, but only the raw BEGIN has protocol transaction
+    # state, where asyncpg refuses Connection.transaction(). Managed transactions
+    # and stand-ins without the driver attribute keep using transaction(); on
+    # autocommit it opens the transaction that wraps this savepoint scope.
+    if conn.is_in_transaction() and getattr(conn, "_top_xact", _MISSING_DRIVER_STATE) is None:
         await conn.execute(f"SAVEPOINT {_ENQUEUE_SAVEPOINT}")
         try:
             yield

@@ -395,3 +395,38 @@ async def test_retiring_refusal_keeps_manual_transaction_usable(
             await conn.execute("ROLLBACK")
             raise
     assert await _bounded(backend.get(fallback.id)) is not None
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_keyed_autocommit_enqueue_returns_bare_connection_and_persists_row(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """A keyed enqueue on an autocommit caller connection must open a real
+    transaction for its savepoint scope, never emit a bare SAVEPOINT, return
+    the connection bare, and leave the admitted row durable."""
+    backend = clean_jobs_app.backend
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    args = make_enqueue_args(idempotency_key=f"autocommit-{path}-{new_base62()}")
+    async with pool.acquire() as conn:
+        assert conn.is_in_transaction() is False
+        if path == "scalar":
+            row = await _bounded(backend.enqueue_with_conn(conn, args))
+            assert row.id == args.id
+        elif path == "batch":
+            rows = await _bounded(
+                backend.enqueue_batch([args], connection=conn, enforce_max_pending=False)
+            )
+            assert [row.id for row in rows] == [args.id]
+        else:
+            count = await _bounded(
+                backend.enqueue_batch_fast([args], connection=conn, enforce_max_pending=False)
+            )
+            assert count == 1
+        assert conn.is_in_transaction() is False
+        assert await _bounded(conn.fetchval("SELECT 1")) == 1
+
+    stored = await _bounded(backend.get(args.id))
+    assert stored is not None
+    assert stored.idempotency_key == args.idempotency_key
