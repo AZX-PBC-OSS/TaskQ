@@ -291,6 +291,62 @@ def test_snapshot_actor_fire_policies_accepts_a_zero_retry_time_budget() -> None
             "max_pending must be None or a non-negative integer",
             id="string-max-pending",
         ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, priority="3")},
+            TypeError,
+            "priority must be an int",
+            id="non-int-priority",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, priority=40_000)},
+            ValueError,
+            "priority must fit smallint range",
+            id="out-of-range-priority",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, tags=("not a tag",))},
+            ValueError,
+            "invalid tag",
+            id="invalid-tags",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, start_to_close=30)},
+            TypeError,
+            "start_to_close must be a timedelta or None",
+            id="non-timedelta-start-to-close",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False, max_pending=None, start_to_close=timedelta(0)
+                )
+            },
+            ValueError,
+            "start_to_close must be > 0",
+            id="non-positive-start-to-close",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False, max_pending=None, schedule_to_close_interval=60
+                )
+            },
+            TypeError,
+            "schedule_to_close_interval must be a timedelta or None",
+            id="non-timedelta-schedule-to-close-interval",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False,
+                    max_pending=None,
+                    schedule_to_close_interval=timedelta(seconds=-1),
+                )
+            },
+            ValueError,
+            "schedule_to_close_interval must be non-negative",
+            id="negative-schedule-to-close-interval",
+        ),
     ],
 )
 def test_snapshot_actor_fire_policies_rejects_invalid_inputs(
