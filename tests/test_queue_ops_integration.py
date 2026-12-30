@@ -17,8 +17,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
@@ -26,13 +27,25 @@ import structlog
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config import ActorConfig
-from taskq.actor_config_ops import deregister_actor, move_actor_queue
+from taskq.actor_config_ops import (
+    ActorQueueMoveResult,
+    DeregisterResult,
+    deregister_actor,
+    move_actor_queue,
+)
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
+from taskq.backend._dlq import (
+    _one_redrive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: drives one production batch attempt without the retry wrapper masking a deadlock.
+)
 from taskq.backend._protocol import EnqueueArgs, JobId
 from taskq.backend._sql_templates import render
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.connections import (
+    _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch's own retry guard, with a single-connection checkout.
+)
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, wake_channel
+from taskq.dlq import DeadLetterFilter, RedriveOutcome
 from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
 from taskq.queue_retirement import (
     OverrideRetargetResult,
@@ -44,6 +57,7 @@ from taskq.testing.pg import prune_terminal_jobs
 from taskq.worker.queue_ops import (
     _RETARGET_BATCH_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the shipped batch statement is the subject of this real-engine plan check.
     DEFAULT_QUEUE_MODE,
+    QueueRow,
     get_queue,
     list_queues,
     queue_retirement_status,
@@ -60,8 +74,9 @@ from taskq.worker.queue_ops import (
 from taskq.worker.startup import sync_actor_config
 from tests._pg_locks import wait_for_lock_waiter
 
+from ._dlq_fixtures import enqueue_and_claim, ensure_worker, fail_running_job, fresh_worker_id
 from ._read_bounds import assert_selective_jobs_access, plan_index_usage, seed_terminal_jobs
-from .test_rt_cron_harness import cron_settings, make_backend
+from .test_rt_cron_harness import cron_settings, make_backend, pool_backend
 
 pytestmark = pytest.mark.integration
 
@@ -2050,7 +2065,9 @@ async def test_retarget_midrun_timeout_commits_progress_logs_and_reruns(
                 to_queue="new",
                 schema=schema,
                 batch_size=2,
-                statement_timeout_ms=50,
+                # Long enough for the unblocked first batch to commit on a busy
+                # host; the second batch waits on the row lock until it expires.
+                statement_timeout_ms=1000,
             )
         aborts = [e for e in logs if e["event"] == "queue-overrides-retarget-aborted"]
         assert aborts, logs
@@ -2875,11 +2892,10 @@ async def test_concurrent_purge_deregister_and_retire_do_not_deadlock(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """deregister_actor(purge_queue=True) and retire_queue both write the
-    same queue's row and lifecycle state: the purge pre-locks the queues
-    ROW before its DELETE's trigger takes the lifecycle advisory lock —
-    the same row-then-advisory order retire_queue's upsert takes — so the
-    pair serializes on the row lock and never closes a cycle."""
+    """deregister_actor(purge_queue=True) and retire_queue both reach the
+    queue's lifecycle lock. The deregistration is parked while holding its
+    actor and lifecycle locks, the snapshot-isolated retirement queues
+    behind that lock, and the pair serializes instead of deadlocking."""
     schema = module_pg_schema.schema_name
     actor = f"purge_retire_actor_{new_uuid().hex[:8]}"
     queue = f"purge_retire_q_{new_uuid().hex[:8]}"
@@ -2888,26 +2904,69 @@ async def test_concurrent_purge_deregister_and_retire_do_not_deadlock(
         [ActorConfig(actor=actor, max_concurrent=None, queue=queue)],
         schema=schema,
     )
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT actor FROM "{schema}".actor_assignment_fences WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+            actor,
+        )
+        == actor
+    )
 
     async with (
         module_pg_pool.acquire() as dereg_conn,
         module_pg_pool.acquire() as retire_conn,
+        module_pg_pool.acquire() as holder_conn,
+        module_pg_pool.acquire() as monitor_conn,
     ):
-        dereg_task = asyncio.create_task(
-            deregister_actor(dereg_conn, actor, purge_queue=True, schema=schema)
-        )
-        retire_task = asyncio.create_task(retire_queue(retire_conn, queue, schema=schema))
-        done, pending = await asyncio.wait(
-            {dereg_task, retire_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
-        )
-        assert not pending, "neither transaction should stall"
-        errors = [
-            (t, type(t.exception()).__name__)
-            for t in done
-            if t.exception() is not None
-            and not isinstance(t.exception(), QueueRetirementBlockedError)
-        ]
-        assert errors == [], f"concurrent purge/retire deadlocked or aborted: {errors}"
+        dereg_task: asyncio.Task[DeregisterResult] | None = None
+        retire_task: asyncio.Task[QueueRow] | None = None
+        try:
+            async with retire_conn.transaction(isolation="repeatable_read"):
+                assert await retire_conn.fetchval("SELECT 1") == 1
+                async with holder_conn.transaction():
+                    await holder_conn.fetchval(
+                        f'SELECT actor FROM "{schema}".actor_assignment_fences '  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+                        "WHERE actor = $1 FOR UPDATE",
+                        actor,
+                    )
+                    dereg_task = asyncio.create_task(
+                        deregister_actor(dereg_conn, actor, purge_queue=True, schema=schema)
+                    )
+                    # The delete's actor mirror cleanup waits on the held
+                    # marker row, after its L_a and L_q locks are taken.
+                    await wait_for_lock_waiter(
+                        monitor_conn,
+                        query_fragment=["DELETE FROM", schema, "actor_config"],
+                        schema=schema,
+                        timeout_s=5.0,
+                    )
+                    retire_task = asyncio.create_task(
+                        retire_queue(retire_conn, queue, schema=schema)
+                    )
+                    # The retirement's queue upsert waits on the
+                    # deregistration's EXCLUSIVE lifecycle lock.
+                    await wait_for_lock_waiter(
+                        monitor_conn,
+                        query_fragment=["INSERT INTO", '"' + schema + '".queues'],
+                        schema=schema,
+                        timeout_s=5.0,
+                    )
+                _, pending = await asyncio.wait(
+                    {dereg_task, retire_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+                )
+                assert not pending, "neither transaction should stall"
+                assert dereg_task.exception() is None, "the deregistration should complete"
+                assert retire_task.exception() is None, "the retirement should complete"
+                deregued = await dereg_task
+                retired = await retire_task
+                assert deregued.actor_config_deleted is True
+                assert retired.retiring_at is not None
+        finally:
+            for task in (dereg_task, retire_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
 
 
 async def test_opposite_moves_do_not_deadlock(
@@ -2916,9 +2975,8 @@ async def test_opposite_moves_do_not_deadlock(
     module_pg_schema: ModulePgSchema,
 ) -> None:
     """Two actors moving in opposite directions between the same two queues
-    take both endpoint lifecycle locks concurrently (each EXCLUSIVE on its
-    vacated queue, SHARED on its destination). The hashtextextended order
-    both flips use keeps the pair from closing a cycle."""
+    contend on both endpoint lifecycle locks at once. The hashtextextended
+    order both flips use keeps the pair from closing a cycle."""
     schema = module_pg_schema.schema_name
     left = f"opp_q_a_{new_uuid().hex[:8]}"
     right = f"opp_q_b_{new_uuid().hex[:8]}"
@@ -2936,15 +2994,60 @@ async def test_opposite_moves_do_not_deadlock(
     async with (
         module_pg_pool.acquire() as first_conn,
         module_pg_pool.acquire() as second_conn,
+        module_pg_pool.acquire() as holder_conn,
+        module_pg_pool.acquire() as monitor_conn,
     ):
-        first = asyncio.create_task(move_actor_queue(first_conn, actor_a, right, schema=schema))
-        second = asyncio.create_task(move_actor_queue(second_conn, actor_b, left, schema=schema))
-        done, pending = await asyncio.wait(
-            {first, second}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
-        )
-        assert not pending, "neither move should stall"
-        errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
-        assert errors == [], f"opposite moves deadlocked/aborted: {errors}"
+        first_pid = int(await first_conn.fetchval("SELECT pg_backend_pid()"))
+        second_pid = int(await second_conn.fetchval("SELECT pg_backend_pid()"))
+        first: asyncio.Task[ActorQueueMoveResult] | None = None
+        second: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            async with holder_conn.transaction():
+                await holder_conn.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+                    f"taskq:queue_retirement:{schema}:{left}",
+                )
+                first = asyncio.create_task(
+                    move_actor_queue(first_conn, actor_a, right, schema=schema)
+                )
+                second = asyncio.create_task(
+                    move_actor_queue(second_conn, actor_b, left, schema=schema)
+                )
+                # Both flips reach the endpoint lifecycle-lock batch and
+                # wait before the gate is released.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment="pg_advisory_xact_lock",
+                    pid=first_pid,
+                    timeout_s=5.0,
+                )
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment="pg_advisory_xact_lock",
+                    pid=second_pid,
+                    timeout_s=5.0,
+                )
+            done, pending = await asyncio.wait(
+                {first, second}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+            )
+            assert not pending, "neither move should stall"
+            errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
+            assert errors == [], f"opposite moves deadlocked/aborted: {errors}"
+        finally:
+            for task in (first, second):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+    stored = await clean_pg_conn.fetch(
+        f'SELECT actor, queue FROM "{schema}".actor_config WHERE actor = ANY($1::text[])',  # noqa: S608  # Why: schema is a module fixture; actors are bound.
+        [actor_a, actor_b],
+    )
+    assert {str(row["actor"]): str(row["queue"]) for row in stored} == {
+        actor_a: right,
+        actor_b: left,
+    }
 
 
 async def test_multi_actor_retarget_clear_vs_a_concurrent_move_do_not_deadlock(
@@ -2960,32 +3063,292 @@ async def test_multi_actor_retarget_clear_vs_a_concurrent_move_do_not_deadlock(
     actor_a = f"clear_move_a_{new_uuid().hex[:8]}"
     actor_b = f"clear_move_b_{new_uuid().hex[:8]}"
     origin = f"clear_origin_{new_uuid().hex[:8]}"
+    other = f"clear_other_{new_uuid().hex[:8]}"
+    target = f"clear_target_{new_uuid().hex[:8]}"
     await sync_actor_config(
         clean_pg_conn,
         [
             ActorConfig(actor=actor_a, max_concurrent=None, queue=origin),
-            ActorConfig(actor=actor_b, max_concurrent=None, queue="other_clear_q"),
+            ActorConfig(actor=actor_b, max_concurrent=None, queue=other),
         ],
         schema=schema,
     )
     for actor in (actor_a, actor_b):
-        await _enqueue_one(
-            clean_pg_conn, schema, actor=actor, queue="origin", queue_override=origin
-        )
+        await _enqueue_one(clean_pg_conn, schema, actor=actor, queue=origin, queue_override=origin)
 
     async with (
         module_pg_pool.acquire() as clear_conn,
         module_pg_pool.acquire() as move_conn,
+        module_pg_pool.acquire() as holder_conn,
+        module_pg_pool.acquire() as monitor_conn,
     ):
-        clear_task = asyncio.create_task(
-            retarget_queue_overrides(clear_conn, origin, clear=True, schema=schema)
+        clear_pid = int(await clear_conn.fetchval("SELECT pg_backend_pid()"))
+        move_pid = int(await move_conn.fetchval("SELECT pg_backend_pid()"))
+        clear_task: asyncio.Task[OverrideRetargetResult] | None = None
+        move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            async with holder_conn.transaction():
+                await holder_conn.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+                    f"taskq:queue_retirement:{schema}:{origin}",
+                )
+                clear_task = asyncio.create_task(
+                    retarget_queue_overrides(clear_conn, origin, clear=True, schema=schema)
+                )
+                # The clear holds both actor-scoped SHARED locks and waits
+                # on the origin queue lifecycle lock the gate holds.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment="pg_advisory_xact_lock_shared",
+                    pid=clear_pid,
+                    timeout_s=5.0,
+                )
+                move_task = asyncio.create_task(
+                    move_actor_queue(move_conn, actor_a, target, schema=schema)
+                )
+                # The flip waits for the actor's EXCLUSIVE assignment lock
+                # the clear already holds SHARED.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment="pg_advisory_xact_lock",
+                    pid=move_pid,
+                    timeout_s=5.0,
+                )
+            done, pending = await asyncio.wait(
+                {clear_task, move_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+            )
+            assert not pending, "neither transaction should stall"
+            errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
+            assert errors == [], f"concurrent clear/move deadlocked or aborted: {errors}"
+            clear_result = await clear_task
+            move_result = await move_task
+            assert clear_result.cleared is True
+            assert clear_result.retargeted == 2
+            assert move_result.to_queue == target
+        finally:
+            for task in (clear_task, move_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+    remaining = await clean_pg_conn.fetchval(
+        f'SELECT count(*)::int FROM "{schema}".jobs WHERE queue_override = $1',  # noqa: S608  # Why: schema is a module fixture; queue is bound.
+        origin,
+    )
+    assert remaining == 0
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+            actor_a,
         )
-        move_task = asyncio.create_task(
-            move_actor_queue(move_conn, actor_a, "clear_target", schema=schema)
+        == target
+    )
+
+
+class _SingleConnectionPool:
+    """Pool stand-in that hands one already-open connection to a batch op."""
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+
+    @contextlib.asynccontextmanager
+    async def acquire(
+        self, **kwargs: object
+    ) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy, None]:
+        del kwargs
+        yield cast("asyncpg.pool.PoolConnectionProxy", self._conn)
+
+
+async def _retirement_lock_key_hash(conn: asyncpg.Connection, schema: str, queue: str) -> int:
+    return int(
+        await conn.fetchval(
+            "SELECT pg_catalog.hashtextextended($1, 0)",
+            f"taskq:queue_retirement:{schema}:{queue}",
         )
-        done, pending = await asyncio.wait(
-            {clear_task, move_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+    )
+
+
+async def test_override_clear_redrive_and_move_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The override clear and the bulk DLQ redrive lock the same jobs row
+    and the same queue lifecycle lock. Both take the jobs row lock before
+    any advisory lock, so a concurrent actor move serializes instead of
+    closing a three-party waits-for cycle."""
+    schema = module_pg_schema.schema_name
+    suffix = new_uuid().hex[:8]
+    contested = f"override_contested_{suffix}"
+    gate_queue = f"override_gate_{suffix}"
+    clear_actor = f"override_clear_actor_{suffix}"
+    move_actor = f"override_move_actor_{suffix}"
+    clear_actor_queue = f"override_clear_queue_{suffix}"
+    move_target = f"override_move_target_{suffix}"
+
+    contested_hash = await _retirement_lock_key_hash(clean_pg_conn, schema, contested)
+    attempt = 0
+    while await _retirement_lock_key_hash(clean_pg_conn, schema, gate_queue) >= contested_hash:
+        attempt += 1
+        gate_queue = f"override_gate_{suffix}_{attempt}"
+
+    await sync_actor_config(
+        clean_pg_conn,
+        [
+            ActorConfig(actor=clear_actor, max_concurrent=None, queue=clear_actor_queue),
+            ActorConfig(actor=move_actor, max_concurrent=None, queue=contested),
+        ],
+        schema=schema,
+    )
+    backend = pool_backend(cron_settings(schema), module_pg_pool)
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    contested_source = await enqueue_and_claim(
+        backend,
+        worker_id,
+        actor=clear_actor,
+        queue=contested,
+        queue_override=contested,
+    )
+    await fail_running_job(backend, contested_source, worker_id)
+    gate_source = await enqueue_and_claim(
+        backend,
+        worker_id,
+        actor=clear_actor,
+        queue=gate_queue,
+    )
+    await fail_running_job(backend, gate_source, worker_id)
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT count(*)::int FROM "{schema}".dead_letter_entries '  # noqa: S608  # Why: schema is a module fixture; no values are interpolated.
+            "WHERE state = 'open'"
         )
-        assert not pending, "neither transaction should stall"
-        errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
-        assert errors == [], f"concurrent clear/move deadlocked or aborted: {errors}"
+        == 2
+    )
+
+    async with (
+        module_pg_pool.acquire() as gate_conn,
+        module_pg_pool.acquire() as dlq_conn,
+        module_pg_pool.acquire() as clear_conn,
+        module_pg_pool.acquire() as move_conn,
+    ):
+        dlq_pid = int(await dlq_conn.fetchval("SELECT pg_backend_pid()"))
+        clear_pid = int(await clear_conn.fetchval("SELECT pg_backend_pid()"))
+        move_pid = int(await move_conn.fetchval("SELECT pg_backend_pid()"))
+        guard = _RetryGuard(_SingleConnectionPool(dlq_conn), "redrive_dead_letters")
+        dlq_task: (
+            asyncio.Task[tuple[list[RedriveOutcome], tuple[object, ...] | None, bool]] | None
+        ) = None
+        clear_task: asyncio.Task[OverrideRetargetResult] | None = None
+        move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            async with gate_conn.transaction():
+                await gate_conn.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+                    f"taskq:queue_retirement:{schema}:{gate_queue}",
+                )
+                await gate_conn.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock_shared("
+                    "pg_catalog.hashtextextended($1, 0))",
+                    f"taskq:queue_retirement:{schema}:{contested}",
+                )
+                dlq_task = asyncio.create_task(
+                    _one_redrive_batch(
+                        guard,
+                        pool_schema=schema,
+                        filters=DeadLetterFilter(actor=clear_actor),
+                        take=2,
+                        cursor=None,
+                        request_id=None,
+                        actor_by=None,
+                        max_attempts=None,
+                        time_budget=None,
+                        dry_run=False,
+                        statement_timeout_ms=5000,
+                    )
+                )
+                # The batch has locked the contested source row and now
+                # waits on the lower-hashed gate queue's lifecycle lock.
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment="pg_advisory_xact_lock_shared",
+                    pid=dlq_pid,
+                    timeout_s=5.0,
+                )
+                clear_task = asyncio.create_task(
+                    retarget_queue_overrides(clear_conn, contested, clear=True, schema=schema)
+                )
+                # The clear locks the contested jobs row FOR UPDATE and
+                # waits behind the batch's hot-source lock.
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment="queue_override",
+                    schema=schema,
+                    pid=clear_pid,
+                    timeout_s=5.0,
+                )
+                # The clear must reach the jobs row lock with no advisory
+                # lock held yet; holding the queue lifecycle lock here is
+                # the inverted order that forms the three-party cycle.
+                clear_advisory_locks = await clean_pg_conn.fetchval(
+                    "SELECT count(*)::int FROM pg_locks "
+                    "WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                    clear_pid,
+                )
+                assert clear_advisory_locks == 0, (
+                    "the clear must lock its window rows before taking advisory locks"
+                )
+                move_task = asyncio.create_task(
+                    move_actor_queue(move_conn, move_actor, move_target, schema=schema)
+                )
+                # The move's lifecycle-lock batch waits on the gate's SHARED
+                # lock on the contested queue, or on the clear's SHARED lock
+                # when the clear still takes its queue locks before the row.
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment="pg_advisory_xact_lock",
+                    pid=move_pid,
+                    timeout_s=5.0,
+                )
+            done, pending = await asyncio.wait(
+                {dlq_task, clear_task, move_task},
+                timeout=15.0,
+                return_when=asyncio.ALL_COMPLETED,
+            )
+            assert not pending, "none of the three transactions should stall"
+            errors = [
+                (type(t.exception()).__name__, str(t.exception()))
+                for t in done
+                if t.exception() is not None
+            ]
+            assert errors == [], f"clear/redrive/move deadlocked or aborted: {errors}"
+            outcomes, _, _ = await dlq_task
+            assert len(outcomes) == 2
+            assert all(outcome.status == "redriven" for outcome in outcomes)
+            clear_result = await clear_task
+            assert clear_result.cleared is True
+            assert clear_result.retargeted == 1
+            move_result = await move_task
+            assert move_result.to_queue == move_target
+        finally:
+            for task in (dlq_task, clear_task, move_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a module fixture; id is bound.
+            contested_source,
+        )
+        is None
+    )
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+            move_actor,
+        )
+        == move_target
+    )

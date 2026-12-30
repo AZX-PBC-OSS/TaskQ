@@ -129,7 +129,10 @@ UNION
 SELECT queue_override FROM "{schema}".jobs_archive
  WHERE id = ANY($1::uuid[]) AND queue_override IS NOT NULL
 """.strip()
-"""Every durable target, with hot sources locked against mid-batch retargeting."""
+# Every durable target, with hot sources locked against mid-batch
+# retargeting. The hot-source FOR UPDATE runs before any actor or queue
+# advisory lock, the same row-before-advisory order the override clear takes
+# on its window rows.
 
 #: The prune's own statement budget (see ``bounded_batch_gucs``): the ready
 #: delete, the legacy classify, the legacy delete, plus headroom for the
@@ -589,24 +592,30 @@ async def _one_redrive_batch(
             resolved_assignments: dict[str, str | None] = {}
             batch_isolated: bool | None = None
             if not dry_run and records:
-                # The batch's fence pre-acquisitions, in the one global
-                # order every writer takes: the actor-scoped SHARED
-                # assignment locks for every distinct batch actor (sorted,
-                # COLLATE "C" order) freeze each actor's assignment through
-                # the batch transaction's commit — the redrive's successful
-                # per-entry savepoints hold their transaction-level advisory
-                # locks until then — and the queue lifecycle SHARED locks
-                # for every resolved target unioned with every entry label
-                # and every source's durable override (one hash-ordered
-                # statement) freeze their retirement.
-                # Every L_a and L_q request the per-row jobs fence makes
-                # inside the loop's writes is then a zero-wait re-entry,
-                # and a concurrent move, deregister, boot sync, or
-                # retirement can never interleave its locks into a cycle
-                # with this batch.
+                # The batch's fence pre-acquisitions follow the one global
+                # order every writer takes: row locks first, then the
+                # actor-scoped SHARED assignment locks, then the queue
+                # lifecycle SHARED locks. The source jobs rows are locked
+                # FOR UPDATE before any advisory lock so this batch shares
+                # the override clear's row-before-advisory order; the
+                # actor-scoped SHARED assignment locks for every distinct
+                # batch actor (sorted, COLLATE "C" order) freeze each
+                # actor's assignment through the batch transaction's commit,
+                # and the queue lifecycle SHARED locks for every resolved
+                # target unioned with every entry label and every source's
+                # durable override (one hash-ordered statement) freeze their
+                # retirement. Every L_a and L_q request the per-row jobs
+                # fence makes inside the loop's writes is then a zero-wait
+                # re-entry, and a concurrent move, deregister, boot sync, or
+                # retirement serializes instead of closing a cycle.
                 batch_actors = sorted({str(rec["actor"]) for rec in records})
-                await conn.execute(ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL, schema, batch_actors)
                 batch_queues = {str(rec["queue"]) for rec in records}
+                source_ids = [rec["source_job_id"] for rec in records]
+                for row in await conn.fetch(
+                    _BATCH_SOURCE_OVERRIDE_QUEUES_SQL.format(schema=schema), source_ids
+                ):
+                    batch_queues.add(str(row["queue_override"]))
+                await conn.execute(ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL, schema, batch_actors)
                 batch_isolated = await snapshot_isolated(conn)
                 if batch_isolated:
                     batch_labels: dict[str, str] = {}
@@ -641,11 +650,6 @@ async def _one_redrive_batch(
                     ):
                         resolved_assignments[str(row["actor"])] = str(row["queue"])
                         batch_queues.add(str(row["queue"]))
-                source_ids = [rec["source_job_id"] for rec in records]
-                for row in await conn.fetch(
-                    _BATCH_SOURCE_OVERRIDE_QUEUES_SQL.format(schema=schema), source_ids
-                ):
-                    batch_queues.add(str(row["queue_override"]))
                 await conn.execute(QUEUE_RETIREMENT_LOCKS_SQL, schema, [], sorted(batch_queues))
             for rec in records:
                 entry = _entry_from_record(rec)

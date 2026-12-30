@@ -4072,11 +4072,13 @@ def queues_retirement_status(
 
     Prints the bounded blocker breakdown (actor assignments, hot override rows
     by status, non-override producer strays, assignment-routed rows, and the
-    live effective-routed total). Exits 0 — and reports `safe_to_stop_consumers:
-    true` in `--json` — only when the queue is retiring (`retiring_at` set) and
+    live effective-routed total). Exits 0 (and reports `safe_to_stop_consumers:
+    true` in `--json`) only when the queue is retiring (`retiring_at` set) and
     no blocker remains; exits 1 when the queue is not retiring (it is still
     accepting new placements, so stopping consumers would strand them) or while
-    any blocker remains.
+    any blocker remains. Exits 2 on an invalid queue name or a read deadline:
+    the reason goes to stderr, no status document is printed, nothing changed,
+    and the read is safe to re-run.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(

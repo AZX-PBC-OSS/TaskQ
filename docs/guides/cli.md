@@ -283,10 +283,14 @@ taskq queues retarget-overrides --from email --clear
 still assigned to it. It also refuses until the `01.00.61` post phase has
 installed the assignment fence; apply that phase after the previous release's
 workers are gone, then retry. `queues retirement-status` prints the bounded blocker
-breakdown and exits `0` — reporting `safe_to_stop_consumers: true` in `--json`
-— only when the queue is retiring (`retiring_at` set) and no blocker remains;
+breakdown and exits `0` (reporting `safe_to_stop_consumers: true` in `--json`)
+only when the queue is retiring (`retiring_at` set) and no blocker remains;
 it exits `1` when the queue is not retiring (it still accepts new placements,
-so stopping its consumers would strand them) or while any blocker remains.
+so stopping its consumers would strand them) or while any blocker remains. It
+exits `2` on an invalid queue name or a read deadline: the reason goes to
+stderr, no status document is printed (including with `--json`), nothing
+changed, and the read is safe to re-run. Exit `2` is an input or read failure,
+not a drain verdict; only exit `1` is the negative drain verdict.
 `--json` prints the same document, including per-category counts, `blocking`,
 `capped`, `retiring_at`, and `safe_to_stop_consumers`. Blockers are actor
 assignments, hot override rows in any status (pending or scheduled, running,

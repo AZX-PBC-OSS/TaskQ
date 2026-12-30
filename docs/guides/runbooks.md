@@ -292,9 +292,13 @@ transaction deadline. Caller cancellation is excluded and logged with
 `rate(taskq_maintenance_leader_sweep_unexpected_errors_total[5m]) > 0` for
 5 minutes. Prune-family batches (`prune`, `batch_prune`, and `archive_expiry`)
 are aborting with an error outside the deadline family: a constraint violation,
-a connection reset, or another fault that is not a statement cancel. A prune
-stopped by this class otherwise looks healthy, because success-path counters
-do not move on failure.
+a connection reset, or another fault that is not a statement cancel. Expected
+archive compatibility misses (an old archive schema that lacks a column or
+workflow relation) are handled inside compatibility retry selection: the drain
+retries with the compatible shape and the miss increments neither this counter
+nor the batch-size breaker. Real failures still increment both. A prune stopped
+by this class otherwise looks healthy, because success-path counters do not
+move on failure.
 
 **How to confirm.**
 
@@ -302,10 +306,10 @@ do not move on failure.
   `sweep_name` (`prune`, `batch_prune`, or `archive_expiry`). The
   `prune-failed`, `batch-prune-failed`, and `archive-expiry-failed` log lines
   carry the exception `repr`.
-- The counter advances once per aborted batch, and the first abort ends the
-  sweep attempt, so it advances on the retry ladder (60 s doubling to a
-  1800 s cap), not per batch per second.
-- The batch-size breaker counts these failures, so a simultaneous
+- The counter advances once per counted aborted batch, and the first counted
+  abort ends the sweep attempt, so it advances on the retry ladder (60 s
+  doubling to a 1800 s cap), not per batch per second.
+- The batch-size breaker counts the same real failures, so a simultaneous
   [TaskQSweepDegraded](#taskqsweepdegraded) means the worker latched to the
   reduced tier and still failed.
 
@@ -1271,9 +1275,10 @@ stale-worker sweep removes it.
 1. Check whether the queue is retiring: `taskq queues get <q>` shows
    `retiring_at`, and `taskq queues retirement-status <q>` names remaining
    blockers. Retirement refuses new placements but existing rows still need
-   consumers to drain, so keep the queue served while status exits `1` and stop
-   consumers only after it exits `0`. If the work should move elsewhere, retarget
-   or clear pinned overrides or cancel the rows.
+   consumers to drain, so keep the queue served while status exits nonzero
+   (`1` for a negative drain verdict, or `2` for an invalid name or read
+   deadline) and stop consumers only after it exits `0`. If the work should
+   move elsewhere, retarget or clear pinned overrides or cancel the rows.
 2. Otherwise start or scale a worker whose `TASKQ_QUEUES` includes the queue,
    or add the queue to an existing worker's subscription. The backlog drains on
    its own.
@@ -1872,20 +1877,24 @@ exists.
    taskq queues retirement-status email --json
    ```
 
-   Exit `0` — and `safe_to_stop_consumers: true` in `--json` — means the queue
-   is retiring and no blocker remains, and consumers can stop. Exit `1` means
-   the queue is not retiring (it still accepts new placements, so stopping
+   Exit `0` (and `safe_to_stop_consumers: true` in `--json`) means the queue is
+   retiring and no blocker remains, and consumers can stop. Exit `1` means the
+   queue is not retiring (it still accepts new placements, so stopping
    consumers would strand them) or names the blocking categories: actor
    assignments, hot override rows in any status
    (pending or scheduled, running, and terminal retryable), non-override producer
    pending or scheduled rows, and assignment-routed pending or scheduled rows. Counts
    are bounded per category (1000 by default) and `capped` marks a saturated
    category; `blocking == 0` stays exact. `assignment_running` and
-   `active_routed_rows` are context and do not add to the blocker total.
+   `active_routed_rows` are context and do not add to the blocker total. Exit
+   `2` is an input or read failure, not a drain verdict: an invalid queue name
+   or a read deadline writes the reason to stderr and prints no status document
+   (including with `--json`); nothing changed and the read is safe to re-run.
 
 5. **Stop consumers, or reopen.** Stop the queue's workers once status exits
-   `0`. If retirement was a mistake, `taskq queues unretire email` clears
-   `retiring_at` and placements resume.
+   `0`; keep them running on exit `1` or `2` until a later read exits `0`. If
+   retirement was a mistake, `taskq queues unretire email` clears `retiring_at`
+   and placements resume.
 
 `taskq doctor` reports every retiring queue with its blocker breakdown and the
 remedies above. The Admin UI queue pages show retirement state and blocker

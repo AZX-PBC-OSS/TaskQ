@@ -1679,6 +1679,7 @@ def _batch_failure_arms(
     sizer: SweepBatchSizer | None,
     *,
     count_unexpected: bool,
+    ignored_errors: tuple[type[Exception], ...] = (),
 ) -> Generator[None]:
     """The batch-failure accounting arms every bounded-batch runner shares.
 
@@ -1713,10 +1714,18 @@ def _batch_failure_arms(
     for KeyboardInterrupt and SystemExit: they bypass both arms and the
     callers' except Exception handlers alike, and propagate to the
     shutdown chain with the transaction rolled back.
+
+    *ignored_errors* names exception types the caller handles as expected
+    control flow (the archive compatibility retry path's missing relation
+    or column errors).  Those propagate untouched without feeding the
+    breaker or the unexpected-error counter; every other error keeps the
+    policy above.
     """
     try:
         yield
     except Exception as exc:
+        if ignored_errors and isinstance(exc, ignored_errors):
+            raise
         deadline = isinstance(exc, _advisory.DEADLINE_ERRORS) or is_transaction_timeout(exc)
         if deadline or count_unexpected:
             if sizer is not None:
@@ -1735,6 +1744,7 @@ async def _run_bounded_batch[T](
     sweep_name: str,
     sizer: SweepBatchSizer | None,
     force_custom_plan: bool = False,
+    ignored_errors: tuple[type[Exception], ...] = (),
 ) -> T:
     """Run one bounded batch's statements inside the shared batch
     machinery: one short transaction whose ``statement_timeout`` and
@@ -1764,7 +1774,9 @@ async def _run_bounded_batch[T](
     # The failure arms cover the whole batch, not just its body: the
     # cumulative timer can fire during GUC restore or COMMIT, and those aborts
     # must reach the same breaker and deadline classification.
-    with _batch_failure_arms(sweep_name, sizer, count_unexpected=True):
+    with _batch_failure_arms(
+        sweep_name, sizer, count_unexpected=True, ignored_errors=ignored_errors
+    ):
         async with bounded_batch_gucs(
             conn,
             statement_timeout_ms=statement_timeout_ms,

@@ -528,8 +528,12 @@ SELECT count(*)::int
 """.strip()
 
 # The --clear batch window, keyset-selected over the retarget index: the
-# (id, actor, queue) triples name every lock and label the staged clear
-# below must pre-acquire before touching the rows.
+# (id, actor, queue) triples name every advisory lock and label the staged
+# clear below must pre-acquire, and FOR UPDATE locks the window's jobs rows
+# before any advisory lock. That row-before-advisory order is the one global
+# order every writer follows, matching the bulk DLQ redrive's source-row
+# lock and the trigger-driven jobs writes, so the two paths cannot close a
+# waits-for cycle with retirement or an actor move.
 _RETARGET_CLEAR_WINDOW_SQL = """\
 SELECT id, actor, queue
   FROM "{schema}".jobs
@@ -537,6 +541,7 @@ SELECT id, actor, queue
    AND ($3::uuid IS NULL OR id > $3)
  ORDER BY id
  LIMIT $2
+ FOR UPDATE
 """.strip()
 
 # The --clear batch write: the id array is the window the keyset select
@@ -578,14 +583,18 @@ async def retarget_queue_overrides(
     The target queue is refused if it is retiring before any batch runs.
     Each batch commits independently under a per-batch statement timeout and the
     loop terminates on the window count, so an EPQ drop cannot end it early.
-    A ``--clear`` batch is staged: the keyset window is selected first, then
-    the window's actor-scoped and queue-lifecycle locks are pre-acquired in
-    the one global order (actors in ``COLLATE "C"`` order, queues in
-    ``hashtextextended`` order), the actors' committed queues are resolved
-    under the held actor locks, and only then does the UPDATE run — every
-    per-row jobs-fence lock request inside it is a zero-wait re-entry, and
-    the fresh post-lock resolution cannot miss a move that committed while
-    the batch waited. After the batches commit, the target queue is woken
+    A ``--clear`` batch is staged: the keyset window is selected and its
+    jobs rows locked ``FOR UPDATE`` first, then the window's actor-scoped
+    and queue-lifecycle locks are pre-acquired in the one global order
+    (actors in ``COLLATE "C"`` order, queues in ``hashtextextended`` order),
+    the actors' committed queues are resolved under the held actor locks,
+    and only then does the UPDATE run. Every writer takes its row locks
+    before the actor-scoped and queue-lifecycle advisory locks, matching the
+    bulk DLQ redrive's source-row lock, so the two operator paths cannot
+    close a waits-for cycle with a concurrent retirement or actor move.
+    Every per-row jobs-fence lock request inside the UPDATE is a zero-wait
+    re-entry, and the fresh post-lock resolution cannot miss a move that
+    committed while the batch waited. After the batches commit, the target queue is woken
     (or a broadcast wake is sent on clear). A mid-run failure logs
     ``queue-overrides-retarget-aborted`` with the committed count and
     re-raises; a re-run continues from the durable progress.
@@ -633,8 +642,13 @@ async def retarget_queue_overrides(
         while True:
             try:
                 if clear:
-                    # The staged clear: each batch's target resolutions read
-                    # a fresh statement snapshot taken strictly AFTER the
+                    # The staged clear: the window SELECT FOR UPDATE locks
+                    # the batch's jobs rows before any advisory lock, the
+                    # same row-before-advisory order the bulk DLQ redrive's
+                    # source-row lock takes, so neither operator path can
+                    # close a waits-for cycle with retirement or a move.
+                    # Each batch's target resolutions then read a fresh
+                    # statement snapshot taken strictly AFTER the
                     # actor-scoped shared locks are held, so a move that
                     # commits while this batch waits on an actor lock is
                     # visible to the resolution (a single CTE that resolves
@@ -644,9 +658,7 @@ async def retarget_queue_overrides(
                     # fence requests inside the UPDATE is pre-acquired here
                     # in the one global order (actors in COLLATE "C" order,
                     # queues in hashtextextended order), so the trigger's
-                    # requests are zero-wait re-entries and a concurrent
-                    # move/deregister/boot-sync can never interleave its
-                    # locks into a cycle with this batch.
+                    # requests are zero-wait re-entries.
                     async with bounded_batch_gucs(
                         conn,
                         statement_timeout_ms=statement_timeout_ms,

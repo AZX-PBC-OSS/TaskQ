@@ -422,9 +422,17 @@ taskq actor-config diff --actors myapp.actors:registry
 and lock contention.
 
 ```sql
-SELECT actor, queue, status, count(*) AS cnt
-FROM {schema}.jobs WHERE status IN ('pending','scheduled','running')
-GROUP BY actor, queue, status ORDER BY cnt DESC;
+SELECT j.actor,
+       COALESCE(j.queue_override,
+                CASE WHEN j.assignment_routed
+                     THEN COALESCE(ac.queue, j.queue)
+                     ELSE j.queue END) AS queue,
+       j.status,
+       count(*) AS cnt
+FROM {schema}.jobs j
+LEFT JOIN {schema}.actor_config ac ON ac.actor = j.actor
+WHERE j.status IN ('pending','scheduled','running')
+GROUP BY j.actor, 2, j.status ORDER BY cnt DESC;
 
 SELECT j.actor, count(*) AS in_flight, ac.max_concurrent
 FROM {schema}.jobs j JOIN {schema}.actor_config ac ON j.actor = ac.actor

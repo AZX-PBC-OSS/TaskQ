@@ -399,7 +399,7 @@ contract is summarized in the
 | `event-loop-stall-attributed` | warning | the watcher attributed a stall to an actor |
 | `queue-cap-refresh-applied` | info | a queue cap change reached the worker |
 | `queue-partition-denied` | info | a tenant partition was at its cap |
-| `actor-queue-move-aborted` | error | an actor queue move aborted after committed progress; carries `actor`, `from_queue`, `to_queue`, `jobs_moved`, and `error_class`, and a re-run continues from durable progress |
+| `actor-queue-move-aborted` | error | an actor queue move aborted after its preflight; carries `actor`, `from_queue`, `to_queue`, `jobs_moved` (rows this call committed onto the target), `drain_batches` (drain batches this call committed), `queues_row_carried` (whether the target inherited the source queue's configuration because it had no row), and `error_class`; any committed rows or carried queue row stay durable and a re-run continues from that progress |
 | `queue-overrides-retarget-aborted` | error | an override retarget run aborted after committed batches; carries `from_queue`, `to_queue`, `cleared`, `taken`, `retargeted`, `batches`, and `error_class`, and a re-run continues from durable progress |
 | `prune-failed` / `archive-expiry-failed` | error | a prune-family batch aborted |
 | `prune-drain-cut-shutdown` / `archive-expiry-drain-cut-shutdown` | info | a leader drain stopped on a shutdown signal, either the graceful shutdown start (rolling deploys and self-isolation arm it first) or the final worker-wide shutdown; the cut can land between batches or just after the final batch before the completion fence; the day is left unstamped and no retry is armed |

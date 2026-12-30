@@ -42,6 +42,8 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from taskq._ids import new_base62, new_job_id
 from taskq._json import dumps_jsonb_str
@@ -52,12 +54,14 @@ from taskq.actor_config import (
     encode_actor_tags_json,
 )
 from taskq.actor_config_ops import deregister_actor
+from taskq.backend._sweeps import SweepBatchSizer
 from taskq.exceptions import QueueRetirementSchemaError
 from taskq.migrate import apply_pending
 from taskq.queue_retirement import (
     ACTOR_ASSIGNMENT_SHARED_LOCK_SQL,
     actor_assignment_lock_key,
 )
+from taskq.testing.otel import counter_data_points, setup_meter
 from taskq.worker._leader_shared import prune_terminal_jobs
 from taskq.worker.queue_ops import retire_queue
 from tests._pg_locks import wait_for_lock_waiter
@@ -280,16 +284,91 @@ async def test_prior_release_prune_cte_runs_clean_on_current_schema(pg_dsn: str)
         await conn.close()
 
 
-async def test_prune_falls_back_on_pre_queue_override_schema(pg_dsn: str) -> None:
-    """New leader, pre-01.00.61 schema: the archive write names
-    queue_override, so the first attempt fails UndefinedColumnError and the
-    rolling-deploy fallback retries a compatibility mirror without it,
-    preserving every column the older schema already carries."""
+class _RecordingSizer(SweepBatchSizer):
+    def __init__(self) -> None:
+        super().__init__(100, 4, 3, 600.0)
+        self.timeouts = 0
+
+    def on_timeout(self) -> None:
+        self.timeouts += 1
+        super().on_timeout()
+
+
+@pytest.fixture
+def unexpected_error_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+    import taskq.obs._otel as otel_mod
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    return reader
+
+
+def _unexpected_prune_errors(reader: InMemoryMetricReader) -> int:
+    return sum(
+        int(point.value)
+        for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_unexpected_errors")
+        if point.attributes == {"sweep_name": "prune"}
+    )
+
+
+_ERA_OPTIONAL_SEED_SQL: Final[dict[str, str]] = {
+    "budget_deadline": "clock_timestamp() + interval '1 day'",
+    "budget_paused": "true",
+    "budget_remaining_ms": "12345",
+    "required_worker_schema": "7",
+    "run_epoch": "9",
+    "queue_override": "'archive_override_q'",
+}
+_BUDGET_COLUMNS: Final[tuple[str, ...]] = (
+    "budget_deadline",
+    "budget_paused",
+    "budget_remaining_ms",
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "era_columns", "expected_variant"),
+    [
+        ("01.00.24_03", (), "pre-budget"),
+        ("01.00.35_01", _BUDGET_COLUMNS, "pre-required-worker-schema"),
+        (
+            "01.00.38_01",
+            (*_BUDGET_COLUMNS, "required_worker_schema"),
+            "pre-run-epoch",
+        ),
+        (
+            "01.00.41_01",
+            (*_BUDGET_COLUMNS, "required_worker_schema", "run_epoch"),
+            "pre-queue-override",
+        ),
+        (
+            "01.00.60_01",
+            (*_BUDGET_COLUMNS, "required_worker_schema", "run_epoch"),
+            "pre-queue-override",
+        ),
+        (
+            "01.00.61_01",
+            (*_BUDGET_COLUMNS, "required_worker_schema", "run_epoch", "queue_override"),
+            "current",
+        ),
+    ],
+    ids=["pre-budget", "budget", "capability", "run-epoch", "pre-override", "override"],
+)
+async def test_prune_archives_era_columns_across_supported_schemas(
+    pg_dsn: str,
+    unexpected_error_reader: InMemoryMetricReader,
+    target: str,
+    era_columns: tuple[str, ...],
+    expected_variant: str,
+) -> None:
+    """The catalog-selected archive write preserves every era column both
+    tables carry, on healthy rolling-deploy batches without feeding the
+    unexpected-error counter or the batch breaker."""
     schema = f"tmg_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
     try:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema, target="01.00.60_01")
+        await apply_pending(conn, schema=schema, target=target)
 
         async def _round_trip(
             actor: str,
@@ -298,37 +377,85 @@ async def test_prune_falls_back_on_pre_queue_override_schema(pg_dsn: str) -> Non
             actor_overrides: dict[str, timedelta] | None = None,
         ) -> None:
             job_id = new_job_id()
+            columns = [
+                "id",
+                "actor",
+                "queue",
+                "payload",
+                "status",
+                "max_attempts",
+                "retry_kind",
+                "finished_at",
+                "idempotency_scope",
+            ]
+            values = [
+                "$1",
+                "$2",
+                "'q'",
+                "'{}'::jsonb",
+                "'succeeded'",
+                "3",
+                "'transient'",
+                "clock_timestamp() - interval '40 days'",
+                "'scope'",
+            ]
+            for column in era_columns:
+                columns.append(column)
+                values.append(_ERA_OPTIONAL_SEED_SQL[column])
             await conn.execute(
-                f'INSERT INTO "{schema}".jobs '
-                "(id, actor, queue, payload, status, max_attempts, retry_kind, finished_at, "
-                "budget_deadline, budget_paused, budget_remaining_ms, "
-                "required_worker_schema, run_epoch) "
-                "VALUES ($1, $2, 'q', '{}'::jsonb, 'succeeded', 3, "
-                "'transient', clock_timestamp() - interval '40 days', "
-                "clock_timestamp() + interval '1 day', true, 12345, 7, 9)",
+                f'INSERT INTO "{schema}".jobs ({", ".join(columns)}) VALUES ({", ".join(values)})',
                 job_id,
                 actor,
             )
 
-            result = await prune_terminal_jobs(
-                conn,
-                retention_per_status={"succeeded": default_retention},
-                archive_retention=timedelta(days=365),
-                schema=schema,
-                actor_overrides=actor_overrides,
-            )
+            sizer = _RecordingSizer()
+            unexpected_before = _unexpected_prune_errors(unexpected_error_reader)
+            with structlog.testing.capture_logs() as captured:
+                result = await prune_terminal_jobs(
+                    conn,
+                    retention_per_status={"succeeded": default_retention},
+                    archive_retention=timedelta(days=365),
+                    schema=schema,
+                    actor_overrides=actor_overrides,
+                    sizer=sizer,
+                )
             assert result.archived == 1
+            assert sizer.timeouts == 0, (
+                "a healthy old-schema batch must not arm the breaker through an "
+                "expected compatibility miss"
+            )
+            assert _unexpected_prune_errors(unexpected_error_reader) == unexpected_before, (
+                "a healthy old-schema batch must not increment the unexpected-error counter"
+            )
+            variant_logs = [
+                entry for entry in captured if entry.get("event") == "prune-archive-variant"
+            ]
+            assert len(variant_logs) == 1, (
+                f"expected one selected-variant log for target {target}, got {variant_logs!r}"
+            )
+            assert variant_logs[0]["variant"] == expected_variant
+
             archived = await conn.fetchrow(
-                f"SELECT id, budget_deadline, budget_paused, budget_remaining_ms, "
-                f'required_worker_schema, run_epoch FROM "{schema}".jobs_archive WHERE id = $1',
+                f"SELECT id, idempotency_scope, {', '.join(era_columns)} "
+                f'FROM "{schema}".jobs_archive WHERE id = $1'
+                if era_columns
+                else f'SELECT id, idempotency_scope FROM "{schema}".jobs_archive WHERE id = $1',
                 job_id,
             )
             assert archived is not None
-            assert archived["budget_deadline"] is not None
-            assert archived["budget_paused"] is True
-            assert archived["budget_remaining_ms"] == 12345
-            assert archived["required_worker_schema"] == 7
-            assert archived["run_epoch"] == 9
+            assert archived["idempotency_scope"] == "scope"
+            if "budget_deadline" in era_columns:
+                assert archived["budget_deadline"] is not None
+            if "budget_paused" in era_columns:
+                assert archived["budget_paused"] is True
+            if "budget_remaining_ms" in era_columns:
+                assert archived["budget_remaining_ms"] == 12345
+            if "required_worker_schema" in era_columns:
+                assert archived["required_worker_schema"] == 7
+            if "run_epoch" in era_columns:
+                assert archived["run_epoch"] == 9
+            if "queue_override" in era_columns:
+                assert archived["queue_override"] == "archive_override_q"
 
         await _round_trip("rt_migrate_roll")
         await _round_trip(

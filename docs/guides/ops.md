@@ -262,10 +262,13 @@ installed the assignment fence; apply that phase after the previous release's
 workers are gone, then retry.
 
 Prove the queue safe to stop consuming with `taskq queues retirement-status`,
-which exits `0` — and reports `safe_to_stop_consumers: true` in `--json` — only
+which exits `0` (reporting `safe_to_stop_consumers: true` in `--json`) only
 when the queue is retiring (`retiring_at` set) and no blocker remains, and
 exits `1` when the queue is not retiring (it is still accepting new placements,
-so stopping consumers would strand them) or while any blocker remains. Blockers
+so stopping consumers would strand them) or while any blocker remains. It exits
+`2` on an invalid queue name or a read deadline: the reason goes to stderr, no
+status document is printed, nothing changed, and the read is safe to re-run.
+Exit `2` is an input or read failure, not a drain verdict. Blockers
 are actor assignments, hot override rows in any status, non-override producer
 pending or scheduled rows, and assignment-routed pending or scheduled rows. The
 read is bounded per category (1000 by default), reports `capped` when a

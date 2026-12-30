@@ -1551,6 +1551,7 @@ async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
     probing = await asyncpg.connect(settings_dsn)
     writer = await asyncpg.connect(settings_dsn)
     migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    migration_pid = int(await pg_conn.fetchval("SELECT pg_backend_pid()"))
     try:
         # The probing caller's snapshot is fixed before the writer's row
         # commits, so no read of actor_config can see the assignment the
@@ -1567,16 +1568,15 @@ async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
                 migration = asyncio.create_task(
                     migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_13")
                 )
-                # The barrier matches the 61_13 file's header phrase: the
-                # runner sends a transactional migration as one simple-
-                # protocol query, and pg_stat_activity truncates a query to
-                # its first kilobyte — which is this file's leading comment,
-                # so the barrier fragment must live there (the trigger names
-                # first appear deeper in the file than the truncation).
+                # The barrier pins the migration connection by pid: the runner
+                # sends a transactional migration as one simple-protocol query,
+                # and pg_stat_activity truncates it below the first executable
+                # statement, so the wait matches only SQL comment syntax rather
+                # than any header prose that a doc edit could reword.
                 await wait_for_lock_waiter(
                     writer,
-                    query_fragment="Committed current-assignment marker",
-                    schema=schema,
+                    query_fragment="--",
+                    pid=migration_pid,
                     timeout_s=5.0,
                 )
             await migration

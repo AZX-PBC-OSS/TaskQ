@@ -28,6 +28,7 @@ import pytest
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from taskq._ids import new_uuid
+from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.worker._leader_shared import (
     _run_prune_archive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the unit under test is the batch machinery; its callers are pinned end-to-end in tests/test_leader.py
@@ -39,6 +40,21 @@ from taskq.worker._leader_shared import (
 )
 
 _CLOCK_SQL = "statement_timestamp"
+_CATALOG_MARKER = "pg_catalog.pg_attribute"
+
+
+def _default_catalog_rows() -> list[dict[str, Any]]:
+    rows = [
+        {"relname": relation, "attname": column}
+        for relation in ("jobs", "jobs_archive")
+        for column in COPY_FROM_COLUMNS
+    ]
+    rows.extend({"relname": relation, "attname": "id"} for relation in ("wf_edge", "wf_outbox"))
+    return rows
+
+
+def _is_catalog_probe(sql: str) -> bool:
+    return _CATALOG_MARKER in sql
 
 
 class _ScriptedConn:
@@ -56,6 +72,7 @@ class _ScriptedConn:
         candidate_windows: dict[str, list[list[dict[str, Any]]]] | None = None,
         write_rows: dict[str, list[dict[str, Any]]] | None = None,
         fail_other_fetches_with: BaseException | None = None,
+        catalog_rows: list[dict[str, Any]] | None = None,
     ) -> None:
         # Consumable per status: a full batch loops for another window,
         # and the follow-up window must see the drained world, not the
@@ -65,11 +82,14 @@ class _ScriptedConn:
         }
         self._writes = write_rows or {}
         self._fail_other = fail_other_fetches_with
+        self._catalog_rows = catalog_rows
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.execute_calls: list[str] = []
 
     async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
         self.fetch_calls.append((sql, args))
+        if _is_catalog_probe(sql):
+            return self._catalog_rows if self._catalog_rows is not None else _default_catalog_rows()
         if "current_setting(" in sql:
             return [
                 {
@@ -87,6 +107,11 @@ class _ScriptedConn:
             windows = self._windows.get(status, [])
             return windows.pop(0) if windows else []
         return list(self._writes.get(status, []))  # the archive write
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, Any] | None:
+        if "to_regclass($1)" in sql:
+            return {"reg": args[0]}
+        raise AssertionError(f"unexpected fetchrow in scripted prune conn: {sql}")
 
     async def execute(self, sql: str, *args: object) -> str:
         self.execute_calls.append(sql)
@@ -204,7 +229,11 @@ async def test_a_cancelled_archive_write_counts_against_the_sizer_and_raises() -
 
     class _WriteCancels(_ScriptedConn):
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
-            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+            ):
                 raise asyncpg.QueryCanceledError("statement_timeout")  # the archive write
             return await super().fetch(sql, *args)
 
@@ -368,7 +397,11 @@ class _WriteViolatesNTimes(_ScriptedConn):
         self.candidate_sizes: list[int] = []
 
     async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
-        if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+        if (
+            "current_setting(" not in sql
+            and "ORDER BY finished_at" not in sql
+            and not _is_catalog_probe(sql)
+        ):
             # The archive write: the batch's second statement.
             self._write_attempts += 1
             if self._write_attempts <= self._fail_times:
@@ -478,7 +511,11 @@ async def test_a_transaction_timeout_abort_lands_in_the_deadline_family(
 
     class _WriteTimesOut(_ScriptedConn):
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
-            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+            ):
                 # The shape asyncpg raises: the socket died with the server's
                 # FATAL error preserved as the cause of the connection error.
                 try:
@@ -574,7 +611,11 @@ async def test_a_deadline_failure_stays_off_the_unexpected_error_counter(
 
     class _WriteCancels(_ScriptedConn):
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
-            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+            ):
                 raise asyncpg.QueryCanceledError("statement_timeout")  # the archive write
             return await super().fetch(sql, *args)
 
@@ -594,6 +635,62 @@ async def test_a_deadline_failure_stays_off_the_unexpected_error_counter(
         "a deadline-family abort is already counted on sweep_timeouts; "
         "counting it again as unexpected would double-count one failure"
     )
+
+
+async def test_expected_archive_compatibility_miss_retries_without_breaker_accounting(
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """An execution-time archive compatibility miss still retries cleanly
+    without arming the breaker or counting as an unexpected sweep error."""
+
+    class _WriteMissesOnce(_ScriptedConn):
+        def __init__(self) -> None:
+            super().__init__(
+                candidate_windows={"failed": [[{"id": 1}], [{"id": 1}]]},
+                write_rows={"failed": [{"actor": "email", "status": "failed", "cnt": 1}]},
+                catalog_rows=_old_shape_catalog_rows(),
+            )
+            self.write_attempts = 0
+
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+            ):
+                self.write_attempts += 1
+                if self.write_attempts == 1:
+                    raise asyncpg.UndefinedColumnError(
+                        'column "budget_paused" of relation "jobs_archive" does not exist'
+                    )
+            return await super().fetch(sql, *args)
+
+    conn = _WriteMissesOnce()
+    sizer = _RecordingSizer()
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        retention_per_status={"failed": timedelta(days=1)},
+        archive_retention=timedelta(days=30),
+        schema="taskq",
+        sizer=sizer,
+    )
+
+    assert result.total_deleted == 1
+    assert conn.write_attempts == 2, "the compatibility miss must retry with a narrower shape"
+    assert sizer.timeouts == 0, "an expected compatibility miss must not arm the breaker"
+    assert _unexpected_error_count(unexpected_error_reader, "prune") == 0
+
+
+def _old_shape_catalog_rows() -> list[dict[str, Any]]:
+    optional_without_budget = {"required_worker_schema", "run_epoch", "queue_override"}
+    columns = [c for c in COPY_FROM_COLUMNS if c not in optional_without_budget]
+    rows = [
+        {"relname": relation, "attname": column}
+        for relation in ("jobs", "jobs_archive")
+        for column in columns
+    ]
+    rows.extend({"relname": relation, "attname": "id"} for relation in ("wf_edge", "wf_outbox"))
+    return rows
 
 
 async def test_an_unexpected_prune_batch_error_is_counted_on_the_metric_plane(
@@ -724,7 +821,11 @@ async def test_prune_terminal_jobs_populates_configured_tier_cache_and_canonical
             self._write_calls = 0
 
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
-            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+            ):
                 self._write_calls += 1
                 if self._write_calls == 2:
                     raise asyncpg.QueryCanceledError("statement timeout on second batch")

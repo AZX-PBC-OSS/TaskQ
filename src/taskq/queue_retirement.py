@@ -107,6 +107,11 @@ SELECT CASE WHEN k.exclusive
 """.strip()
 """Batch queue-lifecycle advisory locks in the one global order.
 
+Every writer takes its row locks (actor_config, queues, jobs, and
+dead_letter_entries) before the actor-scoped and then the queue-lifecycle
+advisory locks; the jobs fence triggers and the bulk DLQ redrive's
+hot-source FOR UPDATE both follow that row-before-advisory order.
+
 $2 names the queues to lock EXCLUSIVELY, $3 the queues to lock SHAREDLY
 (either may be empty). Both ride one statement whose rows are sorted by
 ``hashtextextended(key, 0)`` — the total order every queue-lifecycle

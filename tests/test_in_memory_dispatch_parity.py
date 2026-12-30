@@ -74,6 +74,7 @@ from taskq.constants import (
     queue_partition_bucket_name,
     wake_channel,
 )
+from taskq.dlq import DeadLetterFilter
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.testing._runner import (
@@ -87,6 +88,10 @@ from taskq.worker.queue_ops import (
     get_queue,
     set_queue_max_concurrent_per_key,
 )
+from tests._dlq_fixtures import ensure_worker, fresh_worker_id
+from tests._dlq_fixtures import failed_job as pg_failed_job
+from tests._dlq_memory import failed_job as memory_failed_job
+from tests._dlq_memory import make_backend as make_memory_dlq_backend
 
 pytestmark = pytest.mark.integration
 
@@ -955,6 +960,69 @@ async def test_in_memory_resume_wakes_exactly_the_resumed_queues_subscribers() -
         "the resume woke a subscriber that does not poll the resumed queue; the wake "
         "must carry the PG notification's queue filter"
     )
+
+
+async def test_redrive_wake_targets_only_the_effective_route_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A redriven clone wakes only its effective route, never its placement label."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    label_queue = "default"
+    target_queue = "parity_redrive_override_target"
+    pg_worker = fresh_worker_id()
+    await ensure_worker(pg_backend, pg_worker)
+
+    pg_job_id = await pg_failed_job(pg_backend, pg_worker, queue_override=target_queue)
+    pg_entry = next(
+        entry
+        for entry in (
+            await pg_backend.list_dead_letters(DeadLetterFilter(), limit=100, cursor=None)
+        ).entries
+        if entry.source_job_id == pg_job_id
+    )
+    memory_backend = make_memory_dlq_backend()
+    memory_job_id, _ = await memory_failed_job(memory_backend, queue_override=target_queue)
+    memory_entry = next(
+        entry
+        for entry in (await memory_backend.list_dead_letters(DeadLetterFilter(), limit=100)).entries
+        if entry.source_job_id == memory_job_id
+    )
+
+    listener = await asyncio.wait_for(asyncpg.connect(module_pg_schema.pg_dsn), timeout=10)
+    pg_payloads: list[str] = []
+    pg_target_wake = asyncio.Event()
+
+    def on_notify(_conn: object, _pid: int, _channel: str, payload: str) -> None:
+        pg_payloads.append(payload)
+        if payload == target_queue:
+            pg_target_wake.set()
+
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+        assert pg_outcome.status == "redriven"
+        await asyncio.wait_for(pg_target_wake.wait(), timeout=2)
+    finally:
+        await listener.close()
+
+    assert target_queue in pg_payloads
+    assert label_queue not in pg_payloads, (
+        f"PostgreSQL redrive woke the placement label instead of only the target: {pg_payloads}"
+    )
+
+    async with (
+        memory_backend.subscribe_wake(queues=[target_queue]) as memory_target_wake,
+        memory_backend.subscribe_wake(queues=[label_queue]) as memory_label_wake,
+    ):
+        memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+        assert memory_outcome.status == "redriven"
+        assert memory_target_wake.is_set()
+        assert not memory_label_wake.is_set(), (
+            "the twin redrive wake woke the placement-label subscriber instead of "
+            "only the override target"
+        )
 
 
 async def test_paused_assignment_queue_withholds_repended_rows_on_either_backend(
@@ -2427,11 +2495,10 @@ async def test_override_claim_advances_only_the_target_queue_cursor(
 async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_backends(
     clean_jobs_app: JobsApp,
 ) -> None:
-    """The cursor-exempt override shapes owe the registry the same answer on
-    both backends: a pinned re-pend (a retry whose override survives) and a
-    retargeted row (an override off the placement label) both re-enter
-    pending with ids below the queue's live cursor, and both must claim
-    immediately — never strand for a jitter reset window.
+    """Both cursor-exempt override shapes claim below a live cursor on both
+    backends: re-pends whose override survives or retargets (assignment_routed)
+    and a pure retarget whose override differs from its placement label while
+    still not assignment-routed.
     """
     pg_backend = clean_jobs_app.backend
     actor = "parity_exempt_cursor"
@@ -2459,8 +2526,20 @@ async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_b
         retry_kind="transient",
         scheduled_at=_SCHEDULED_AT,
     )
+    pure_retarget = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="origin_label_q",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
     producer = _args(job_id=new_job_id(), actor=actor, queue="default")
-    assert pinned.id < producer.id and retargeted.id < producer.id
+    assert (
+        pinned.id < producer.id and retargeted.id < producer.id and pure_retarget.id < producer.id
+    )
     args_list = [pinned, retargeted, producer]
     for args in args_list:
         await pg_backend.enqueue(args)
@@ -2475,8 +2554,19 @@ async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_b
     mem_rows = await mem_backend.dispatch_batch(mem_worker, ["default"], 10, _LEASE)
     assert len(pg_rows) == 3 and len(mem_rows) == 3
 
-    # Both override rows re-pend through the production retry seam; the
-    # producer row stays claimed so the cursor stays armed above them.
+    # The pure-retarget row arrives pending below the live cursor without
+    # assignment routing, so only the override-vs-label predicate leg admits it.
+    await pg_backend.enqueue(pure_retarget)
+    await mem_backend.enqueue(pure_retarget)
+    for backend in (pg_backend, mem_backend):
+        stored = await backend.get(pure_retarget.id)
+        assert stored is not None
+        assert stored.queue_override != stored.queue
+        assert stored.assignment_routed is False
+        assert stored.status == "pending"
+
+    # Both re-pended override rows re-enter through the production retry seam;
+    # the producer row stays claimed so the cursor stays armed above them.
     pg_by_id = {row.id: row for row in pg_rows}
     mem_by_id = {row.id: row for row in mem_rows}
     for backend, by_id, worker in (
@@ -2493,14 +2583,15 @@ async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_b
             )
             assert outcome in {"pending", "scheduled"}, outcome
 
-    # Round 2, cursors live: the exempt override rows must claim on both
+    # Round 2, cursors live: every exempt override row must claim on both
     # backends without waiting out a reset window.
+    expected = {pinned.id, retargeted.id, pure_retarget.id}
     pg_round2 = await pg_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
     mem_round2 = await mem_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
-    assert {row.id for row in pg_round2} == {pinned.id, retargeted.id}, (
-        f"PG must claim both cursor-exempt override rows; got {[r.id for r in pg_round2]!r}"
+    assert {row.id for row in pg_round2} == expected, (
+        f"PG must claim every cursor-exempt override row; got {[r.id for r in pg_round2]!r}"
     )
-    assert {row.id for row in mem_round2} == {pinned.id, retargeted.id}, (
+    assert {row.id for row in mem_round2} == expected, (
         "the InMemory twin diverged from PG on the cursor-exempt override "
         f"rows: claimed {[r.id for r in mem_round2]!r}"
     )

@@ -786,7 +786,7 @@ BatchFilter(
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `queue` | `str \| None` | `None` | Filter by queue name |
+| `queue` | `str \| None` | `None` | Filter by the stored batch queue label described under [`BatchSummary`](#batchsummary), not each member's effective routing queue |
 | `active` | `bool \| None` | `None` | `True` selects active batches; `False` selects `complete` and `aborted` |
 | `batch_id` | `UUID \| None` | `None` | Filter by batch ID |
 | `limit` | `int` | `100` | Maximum results. Must be at least 0. |
@@ -801,7 +801,7 @@ oriented fields such as `status`, `actor`, and `tags`.
 | Field | Type | Description |
 | --- | --- | --- |
 | `batch_id` | `UUID` | Batch ID |
-| `queue` | `str` | Queue the batch was enqueued on |
+| `queue` | `str` | Stored batch queue label: the first item's explicit `EnqueueItem.queue` when set, otherwise that item's actor-declared queue. It is not each member's effective routing queue. |
 | `status` | `"active" \| "complete" \| "aborted"` | Batch lifecycle status |
 | `expected_size` | `int` | Number of child jobs enqueued |
 | `consecutive_failures` | `int` | Current consecutive failure count |
@@ -811,6 +811,12 @@ oriented fields such as `status`, `actor`, and `tags`.
 | `created_at` | `datetime` | Batch creation time |
 | `completed_at` | `datetime \| None` | When the batch reached a terminal status |
 | `completion` | `BatchCompletionStatus` | Live job counts, the same model `status()` returns |
+
+`BatchRow.queue` carries the same stored label as `BatchSummary.queue`, and
+`BatchFilter(queue=...)` matches that label rather than each member's effective
+routing queue. A managed batch whose first item carried an explicit override is
+therefore listed under that queue even when later members route elsewhere, and
+is not returned for a later member's override target.
 
 ## Related reading
 
