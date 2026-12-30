@@ -179,7 +179,9 @@ async def _seed_archived_job(
         attempt=claimed[0].attempt,
         claim_epoch=claimed[0].claim_epoch,
     )
-    assert marked is True, "the scenario needs the claimed job terminal"
+    assert marked is not None and marked.status == "succeeded", (
+        "the scenario needs the claimed job terminal"
+    )
     ago_31d = _START - timedelta(days=31)
     row = backend._jobs[enqueued.id]  # pyright: ignore[reportPrivateUsage]
     backend._jobs[enqueued.id] = replace(row, finished_at=ago_31d)  # pyright: ignore[reportPrivateUsage]

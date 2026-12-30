@@ -30,7 +30,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import ErrorInfo
+from taskq.backend._protocol import ErrorInfo, JobRow
 from taskq.exceptions import WorkerOwnershipMismatch
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import JobsApp
@@ -129,7 +129,10 @@ class TestConcurrentTerminalWrites:
                 backend.mark_succeeded(job_id, worker_b, {"ok": True}, attempt=1, claim_epoch=1),
                 return_exceptions=True,
             )
-            assert results == [True, False]
+            winner, loser = results
+            assert isinstance(winner, JobRow)
+            assert winner.status == "succeeded"
+            assert loser is None
 
         elif method == "mark_failed_or_retry":
             results = await asyncio.gather(
@@ -152,7 +155,10 @@ class TestConcurrentTerminalWrites:
                 backend.mark_cancelled(job_id, worker_b, attempt=1, claim_epoch=1),
                 return_exceptions=True,
             )
-            assert results == [True, False]
+            winner, loser = results
+            assert isinstance(winner, JobRow)
+            assert winner.status == "cancelled"
+            assert loser is None
 
         elif method == "mark_abandoned":
             results = await asyncio.gather(

@@ -44,7 +44,7 @@ async def test_pg_conn_aware_commits_on_supplied_connection(
         job_id = await create_running_job(conn, schema, worker_id)
 
         async with conn.transaction():
-            ok = await backend.mark_succeeded_with_conn(
+            landed = await backend.mark_succeeded_with_conn(
                 conn,
                 JobId(job_id),
                 worker_id,
@@ -52,7 +52,12 @@ async def test_pg_conn_aware_commits_on_supplied_connection(
                 attempt=1,
                 claim_epoch=1,
             )
-            assert ok is True
+            # The in-transaction write answers with the row it wrote, the
+            # same row the commit will make durable.
+            assert landed is not None
+            assert landed.status == "succeeded"
+            assert landed.result == {"ok": True}
+            assert landed.locked_by_worker is None
 
     async with deps.worker_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -80,7 +85,7 @@ async def test_pg_conn_aware_rolls_back_with_caller(
     async with deps.worker_pool.acquire() as conn:
         try:
             async with conn.transaction():
-                ok = await backend.mark_succeeded_with_conn(
+                landed = await backend.mark_succeeded_with_conn(
                     conn,
                     JobId(job_id),
                     worker_id,
@@ -88,7 +93,7 @@ async def test_pg_conn_aware_rolls_back_with_caller(
                     attempt=1,
                     claim_epoch=1,
                 )
-                assert ok is True
+                assert landed is not None and landed.status == "succeeded"
                 raise RuntimeError("simulate caller rollback")
         except RuntimeError:
             pass
@@ -123,7 +128,7 @@ async def test_in_memory_delegation() -> None:
     ok = await backend.mark_succeeded_with_conn(
         None, job_id, backend._worker_id, {"ok": True}, attempt=1, claim_epoch=1
     )  # type: ignore[reportPrivateUsage] # Why: test-only access to in-memory backend internals
-    assert ok is True
+    assert ok is not None
 
     row = await backend.get(job_id)
     assert row is not None
@@ -148,7 +153,7 @@ async def test_pg_autonomous_mark_succeeded_still_works(
     ok = await backend.mark_succeeded(
         JobId(job_id), worker_id, {"ok": True}, attempt=1, claim_epoch=1
     )
-    assert ok is True
+    assert ok is not None
 
     async with deps.worker_pool.acquire() as conn:
         row = await conn.fetchrow(f'SELECT status FROM "{schema}".jobs WHERE id = $1', job_id)
@@ -177,7 +182,7 @@ async def test_in_memory_autonomous_mark_succeeded_still_works() -> None:
     ok = await backend.mark_succeeded(
         job_id, backend._worker_id, {"ok": True}, attempt=1, claim_epoch=1
     )  # type: ignore[reportPrivateUsage] # Why: test-only access to in-memory backend internals
-    assert ok is True
+    assert ok is not None
 
     row = await backend.get(job_id)
     assert row is not None

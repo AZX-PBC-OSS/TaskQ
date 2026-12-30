@@ -180,6 +180,10 @@ __all__ = [
 # inputs) instead of failing loudly.  Purely additive changes an old
 # implementation can ignore without producing incorrect behaviour do not
 # require a bump.  See docs/architecture.md §Backend protocol.
+# v5 (unreleased): mark_succeeded, mark_succeeded_with_conn, and
+#     mark_cancelled return the JobRow their write produced, or None when
+#     fenced out. A v4 implementation's True would otherwise reach a
+#     lifecycle hook as though it were the terminal row - silent drift.
 # v4 (unreleased): ScheduleCreateArgs, ScheduleUpdateArgs, and
 #     ScheduleRecord gained `overlap`; create_schedule, converge_schedule,
 #     and update_schedule persist and return it, with update's `overlap`
@@ -364,7 +368,7 @@ __all__ = [
 #     it empty too, which a deferred replay reads as a backend contract
 #     violation and fails loudly rather than reconciling handles against
 #     stale synthetic ids.
-BACKEND_PROTOCOL_VERSION: Final[int] = 4
+BACKEND_PROTOCOL_VERSION: Final[int] = 5
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
 
@@ -3351,8 +3355,17 @@ class Backend(Protocol):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         """Mark a job succeeded, computing ``result_expires_at`` at completion.
+
+        Returns the row the write itself produced, or ``None`` when the
+        fence matched no row (wrong worker, missing job, already moved).
+        The row is captured by the terminal statement's own result, not a
+        separate read-back: an operator :meth:`retry_job` replay can
+        re-pend a terminal row between the write and any later read, so
+        the only replay-proof source for "this attempt's terminal row"
+        (what a lifecycle hook receives) is the write's return, the same
+        doctrine :meth:`mark_failed_or_retry` already carries.
 
         *attempt* is the attempt-identity epoch: the handler's
         dispatch-time job-row ``attempt`` snapshot. The terminal fence is
@@ -3412,7 +3425,7 @@ class Backend(Protocol):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         """Mark a job succeeded using the supplied connection.
 
         Used by the consumer when a LOOP-scope ``asyncpg.Connection`` is
@@ -3421,6 +3434,11 @@ class Backend(Protocol):
         The connection MUST already be in an open transaction; this
         method does not open or close one. The autonomous variant
         ``mark_succeeded(...)`` acquires its own connection.
+
+        Returns the row the write produced as of its own statement
+        (captured inside the transaction, so no later reader can race an
+        operator replay), or ``None`` when the fence matched no row; see
+        :meth:`mark_succeeded`.
 
         ``result`` / ``result_bytes`` follow the same two-form contract as
         :meth:`mark_succeeded`, pass exactly one, or neither for a NULL
@@ -3478,7 +3496,18 @@ class Backend(Protocol):
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool: ...
+    ) -> JobRow | None:
+        """Mark a running job cancelled by its holding worker.
+
+        Returns the row the write itself produced (status ``cancelled``,
+        the cancel-origin marker, the released lock), or ``None`` when
+        the fence matched no row. The row comes off the write's own
+        statement result for the same reason :meth:`mark_succeeded`
+        gives: a read-back can observe a row an operator :meth:`retry_job`
+        replay already re-pended, and the ``on_cancel`` hook must receive
+        this attempt's terminal row.
+        """
+        ...
 
     async def write_cancel_escalation(
         self,

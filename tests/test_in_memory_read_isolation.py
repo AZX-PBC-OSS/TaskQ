@@ -281,7 +281,7 @@ async def test_claim_routing_queue_projection_stays_claim_scoped() -> None:
     assert listed[0].claimed_routing_queue is None
 
 
-async def test_mark_succeeded_does_not_store_caller_result_by_reference() -> None:
+async def test_mark_succeeded_result_and_returned_row_do_not_alias_storage() -> None:
     backend = _make_backend()
     row = await backend.enqueue(_args())
     worker_id = new_uuid()
@@ -289,12 +289,30 @@ async def test_mark_succeeded_does_not_store_caller_result_by_reference() -> Non
     assert len(claimed) == 1
 
     result: dict[str, object] = {"value": 1}
-    await backend.mark_succeeded(row.id, worker_id, result, attempt=1, claim_epoch=1)
-    result["injected"] = True
+    returned = await backend.mark_succeeded(row.id, worker_id, result, attempt=1, claim_epoch=1)
+    result["injected_caller"] = True
+    assert returned is not None and returned.result is not None
+    returned.result["injected_returned"] = True
 
     fresh = await backend.get(row.id)
     assert fresh is not None
     assert fresh.result == {"value": 1}
+
+
+async def test_mark_cancelled_returned_row_does_not_alias_storage() -> None:
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    assert len(claimed) == 1
+
+    returned = await backend.mark_cancelled(row.id, worker_id, attempt=1, claim_epoch=1)
+    assert returned is not None
+    returned.payload["injected"] = True
+
+    fresh = await backend.get(row.id)
+    assert fresh is not None
+    assert "injected" not in fresh.payload
 
 
 async def test_list_result_from_result_bytes_does_not_alias_storage() -> None:

@@ -3,7 +3,7 @@
 Covers:
 - Importing PostgresBackend succeeds (version guard does not fire)
 - isinstance(PostgresBackend(...), Backend) returns True
-- BACKEND_PROTOCOL_VERSION accessible from the postgres module equals 4
+- BACKEND_PROTOCOL_VERSION accessible from the postgres module equals 5
 - Stub can be constructed with Mock deps without a live PG
 """
 
@@ -51,8 +51,8 @@ class TestImportSucceeds:
 
         assert _ is PostgresBackend
 
-    def test_backend_protocol_version_is_four(self) -> None:
-        assert BACKEND_PROTOCOL_VERSION == 4
+    def test_backend_protocol_version_is_five(self) -> None:
+        assert BACKEND_PROTOCOL_VERSION == 5
 
     def test_backend_protocol_version_is_int(self) -> None:
         assert isinstance(BACKEND_PROTOCOL_VERSION, int)

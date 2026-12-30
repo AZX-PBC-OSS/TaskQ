@@ -717,12 +717,16 @@ class _CancelController:
         abandoned attempt, or the operator's cancelled verdict while the
         shutdown orchestration owns the held exit."""
         if shutdown_owns and entry is not None:
-            return await self._backend.mark_cancelled(
+            # The cancel write answers with the row it produced or None
+            # when fenced; the verdict's applied bit is all the ladder
+            # reads here.
+            row = await self._backend.mark_cancelled(
                 job_id,
                 self._worker_id,
                 attempt=entry.ctx.attempt,
                 claim_epoch=entry.ctx.claim_epoch,
             )
+            return row is not None
         return await self._backend.mark_abandoned(job_id)
 
     async def run_post_tx(self) -> None:

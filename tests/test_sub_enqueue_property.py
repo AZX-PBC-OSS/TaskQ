@@ -112,9 +112,9 @@ class _FakeBackend(FakeBackend):
         result_bytes: object = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_calls.append(result)
-        return True
+        return make_job_row()
 
     async def mark_succeeded_with_conn(
         self,
@@ -129,9 +129,9 @@ class _FakeBackend(FakeBackend):
         result_bytes: object = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_with_conn_calls.append(result)
-        return True
+        return make_job_row()
 
     async def mark_failed_or_retry(
         self,
@@ -157,9 +157,9 @@ class _FakeBackend(FakeBackend):
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_cancelled_calls.append(job_id)
-        return True
+        return make_job_row()
 
     async def mark_snoozed(
         self,

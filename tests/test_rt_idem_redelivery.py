@@ -159,7 +159,7 @@ async def test_crash_redelivery_runs_again_and_stale_writes_stay_fenced(pg_dsn: 
         stale_terminal = await backend.mark_succeeded(
             row.id, worker_id, attempt=attempt1, claim_epoch=claimed1[0].claim_epoch
         )
-        assert stale_terminal is False, (
+        assert stale_terminal is None, (
             f"CONTRACT: the crashed attempt's terminal write is fenced out "
             f"(stale attempt {attempt1}); it returned {stale_terminal} - a "
             f"double result."
@@ -170,7 +170,7 @@ async def test_crash_redelivery_runs_again_and_stale_writes_stay_fenced(pg_dsn: 
             attempt=attempt2,
             claim_epoch=claimed2[0].claim_epoch,
         )
-        assert live_terminal is True, "the live attempt's terminal write lands"
+        assert live_terminal is not None, "the live attempt's terminal write lands"
     finally:
         await stack.aclose()
         await _drop_schema(pg_dsn, schema)

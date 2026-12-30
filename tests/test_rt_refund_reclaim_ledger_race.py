@@ -307,7 +307,9 @@ async def test_reclaim_records_no_attempt_row_for_a_refunded_epoch(
         attempt=1,
         claim_epoch=row["claim_epoch"],
     )
-    assert applied is True, "fixture broken: the live attempt's terminal write must apply"
+    assert applied is not None and applied.status == "succeeded", (
+        "fixture broken: the live attempt's terminal write must apply"
+    )
 
     # 6. the soak's exact invariant (tests/test_rt_lost_job_soak.py's
     #    reconciliation pin, the assert shape the CI red carried): the
@@ -512,7 +514,7 @@ async def test_isolate_self_records_no_attempt_row_for_a_refunded_epoch(
                 attempt=1,
                 claim_epoch=job["claim_epoch"],
             )
-            assert applied is True
+            assert applied is not None and applied.status == "succeeded"
 
             # 6. the soak's exact invariant.
             lineage = await conn.fetchrow(
@@ -668,7 +670,7 @@ async def test_isolate_self_fences_the_refund_commit_inside_the_select_update_wi
                 attempt=1,
                 claim_epoch=job["claim_epoch"],
             )
-            assert applied is True
+            assert applied is not None and applied.status == "succeeded"
             lineage = await conn.fetchrow(
                 f"SELECT j.attempt, "
                 f'(SELECT count(*)::int FROM "{schema}".job_attempts a '

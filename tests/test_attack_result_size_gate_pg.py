@@ -111,7 +111,7 @@ class TestResultSizeGateBoundary:
         ok = await backend.mark_succeeded(
             job_id, worker_id, result_bytes=data, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
         row = await clean_pg_conn.fetchrow(
             f'SELECT status, result, result_size_bytes FROM "{schema}".jobs WHERE id = $1', job_id
         )
@@ -143,7 +143,7 @@ class TestResultSizeGateBoundary:
         ok = await backend.mark_succeeded(
             job_id, worker_id, result_bytes=data, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
         row = await clean_pg_conn.fetchrow(
             f'SELECT status, result_size_bytes FROM "{schema}".jobs WHERE id = $1', job_id
         )

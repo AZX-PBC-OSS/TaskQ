@@ -236,7 +236,7 @@ async def test_new_writer_none_epoch_no_ops(pg_dsn: str, mixed_schema: str) -> N
         ok = await backend.mark_succeeded(
             cast(JobId, job_id), worker_id, {"who": "new"}, claim_epoch=None
         )
-        assert ok is False
+        assert ok is None
         row = await conn.fetchrow(
             f'SELECT status, locked_by_worker FROM "{mixed_schema}".jobs WHERE id = $1',
             job_id,
@@ -281,12 +281,12 @@ async def test_twin_mirrors_none_epoch_and_stale_epoch() -> None:
 
     # None epoch: no-op.
     ok = await backend.mark_succeeded(row.id, worker_id, {"who": "new"}, claim_epoch=None)
-    assert ok is False
+    assert ok is None
     # Stale epoch: fenced.
     ok = await backend.mark_succeeded(
         row.id, worker_id, {"who": "new"}, claim_epoch=claimed.claim_epoch - 1
     )
-    assert ok is False
+    assert ok is None
     # Presented epoch: lands.
     ok = await backend.mark_succeeded(
         row.id,
@@ -295,7 +295,7 @@ async def test_twin_mirrors_none_epoch_and_stale_epoch() -> None:
         claim_epoch=claimed.claim_epoch,
         attempt=claimed.attempt,
     )
-    assert ok is True
+    assert ok is not None
     stored = await backend.get(row.id)
     assert stored is not None and stored.status == "succeeded"
 

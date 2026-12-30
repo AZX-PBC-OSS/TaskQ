@@ -286,7 +286,7 @@ async def test_diff_operator_cancel_between_release_and_reclaim_keeps_the_fence(
     assert pg["records"]["second_release"] == "noop", (
         "the fence must decline the deploy's release once the operator's cancel owns the row"
     )
-    assert pg["records"]["cancelled"] is True
+    assert pg["records"]["cancelled"] == "j1"
     assert pg["records"]["reclaim_after"] == 0
 
     j1 = pg["jobs"]["j1"]

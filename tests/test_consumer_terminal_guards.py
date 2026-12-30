@@ -100,7 +100,7 @@ class _TxFakeBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.progress_writes.append((progress_seq, progress_state))
         return await self.mark_succeeded(
             job_id,
@@ -410,8 +410,8 @@ class _FencedTxFakeBackend(_TxFakeBackend):
 
     Mirrors ``_mark_succeeded_on_conn``: when the fenced UPDATE finds no
     matching row (lease reclaimed, wrong attempt, wrong worker) the real
-    backend returns ``False`` with no exception and no state-change log,
-    so the boolean is the only signal the caller gets.
+    backend returns ``None`` with no exception and no state-change log,
+    so the empty answer is the only signal the caller gets.
     """
 
     async def mark_succeeded_with_conn(
@@ -427,9 +427,9 @@ class _FencedTxFakeBackend(_TxFakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_calls.append((job_id, worker_id, result, result_bytes))
-        return False
+        return None
 
 
 async def test_fenced_terminal_write_must_not_report_succeeded() -> None:
@@ -439,11 +439,11 @@ async def test_fenced_terminal_write_must_not_report_succeeded() -> None:
     write share one transaction, and the guarantee the worker guide sells
     is that they commit together. ``mark_succeeded_with_conn`` fences its
     UPDATE on the job's id, running status, holding worker and attempt
-    number, and returns ``False`` when that clause matches nothing: the
+    number, and returns ``None`` when that clause matches nothing: the
     lease expired, the job was re-pended and re-claimed, and this stale
     handler's write arrived too late.
 
-    That ``False`` must not be treated as a commit. Releasing the
+    That ``None`` must not be treated as a commit. Releasing the
     savepoint anyway lets the actor's side effects join the outer
     transaction's commit even though the job row never transitioned to
     succeeded under this attempt, and reporting ``"succeeded"`` tells the
@@ -482,7 +482,7 @@ async def test_fenced_terminal_write_must_not_report_succeeded() -> None:
     assert actor_side_effect_ran
     assert len(backend.mark_succeeded_calls) == 1
 
-    # The fenced write reported False (no matching row), so the actor's
+    # The fenced write reported no row (its UPDATE matched nothing), so the actor's
     # writes on transaction_conn must not have been allowed to commit via
     # a savepoint release, and the outcome must not be "succeeded".
     released = any("RELEASE SAVEPOINT _tq_actor" in q for q, _ in tx_conn.statements)
@@ -508,7 +508,7 @@ class _FencedAutonomousBackend(FakeBackend):
 
     The no-transaction dispatch path calls ``mark_succeeded`` rather than
     ``mark_succeeded_with_conn``, and the real backend signals a fenced
-    write the same way there: ``False``, no exception.
+    write the same way there: ``None``, no exception.
     """
 
     async def mark_succeeded(
@@ -523,9 +523,9 @@ class _FencedAutonomousBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_calls.append((job_id, worker_id, result, result_bytes))
-        return False
+        return None
 
 
 class _FencedCancelBackend(FakeBackend):
@@ -540,7 +540,7 @@ class _FencedCancelBackend(FakeBackend):
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_cancelled_calls.append(
             {
                 "job_id": job_id,
@@ -549,13 +549,13 @@ class _FencedCancelBackend(FakeBackend):
                 "progress_state": progress_state,
             }
         )
-        return False
+        return None
 
 
 async def test_fenced_autonomous_success_does_not_invoke_on_success() -> None:
     """A fenced-out success write must not fire the on_success hook.
 
-    ``mark_succeeded`` returns ``False`` when its fenced UPDATE (job id,
+    ``mark_succeeded`` returns ``None`` when its fenced UPDATE (job id,
     running status, holding worker, attempt number) matched no row, which
     happens when the lock lease expired, the sweep re-pended the job, and
     another worker claimed it under a new attempt before this stale
@@ -799,7 +799,7 @@ class _FencedTxCancelBackend(_TxFakeBackend):
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_cancelled_calls.append(
             {
                 "job_id": job_id,
@@ -808,7 +808,7 @@ class _FencedTxCancelBackend(_TxFakeBackend):
                 "progress_state": progress_state,
             }
         )
-        return False
+        return None
 
 
 async def test_fenced_transactional_cancel_does_not_publish_a_terminal_event() -> None:
@@ -817,7 +817,7 @@ async def test_fenced_transactional_cancel_does_not_publish_a_terminal_event() -
     When an actor abandons its unit of work on a slot-scoped transaction
     (raises ``CancelledError``), the transaction rolls back and the
     consumer's cancel handler writes ``mark_cancelled``. That write is
-    fenced exactly like the success write and returns ``False`` on the
+    fenced exactly like the success write and returns ``None`` on the
     same reclaim race. The terminal ``cancelled`` publish must be gated
     on the write's own result: announcing a cancellation the row never
     took strands every subscriber on a job that is still running
@@ -951,7 +951,7 @@ class _AttemptFencedBackend(FakeBackend):
     worker claimed it again at a later attempt. ``locked_by_worker`` is
     unchanged, so the ownership half of the fence passes; only the
     attempt conjunct rejects the stale handler's write. The backend
-    reports that the way the real one does - ``False``, no exception.
+    reports that the way the real one does - ``None``, no exception.
     """
 
     def __init__(self, *, live_attempt: int) -> None:
@@ -970,9 +970,11 @@ class _AttemptFencedBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_calls.append((job_id, worker_id, result, result_bytes))
-        return attempt == self._live_attempt
+        if attempt == self._live_attempt:
+            return self._terminal_row(job_id, "succeeded")
+        return None
 
 
 async def test_stale_attempt_on_the_same_worker_is_not_reported_as_succeeded() -> None:
@@ -982,7 +984,7 @@ async def test_stale_attempt_on_the_same_worker_is_not_reported_as_succeeded() -
     from attempt N+1's live one when the same worker re-claims the job
     after a lease-expiry sweep - both present the same ``locked_by_worker``.
     Only the attempt conjunct rejects the stale write, and it reports that
-    rejection as a plain ``False``.
+    rejection as a plain ``None``.
 
     This is the path most easily missed, because nothing about it looks
     like a hand-off: one process, one worker id, one job. If the consumer

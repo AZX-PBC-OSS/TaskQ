@@ -630,7 +630,7 @@ class TestMarkCancelledPoolSource:
             worker_id, job_id = await setup_running_job(conn, schema)
 
         result = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert result is True
+        assert result is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(f'SELECT status FROM "{schema}".jobs WHERE id = $1', job_id)
@@ -639,7 +639,7 @@ class TestMarkCancelledPoolSource:
 
         # Idempotent: second call returns False
         result2 = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert result2 is False
+        assert result2 is None
 
 
 # ── cancel-origin auditability ──────────────────────────────────────
@@ -672,7 +672,7 @@ class TestCancelOriginAuditability:
             worker_id, job_id = await setup_running_job(conn, schema)
 
         result = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert result is True
+        assert result is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -706,7 +706,10 @@ class TestCancelOriginAuditability:
         # real operator cancel lands the request on the row first, the
         # actor's yield terminalises it second.
         assert await backend.write_cancel_request(coop_job, "operator stop") is True
-        assert await backend.mark_cancelled(coop_job, coop_worker, attempt=1, claim_epoch=1) is True
+        assert (
+            await backend.mark_cancelled(coop_job, coop_worker, attempt=1, claim_epoch=1)
+            is not None
+        )
         # The abandon path is only reachable once the cooperative window
         # has elapsed and the cancel escalated to forcing.
         assert await backend.write_cancel_request(abandon_job, None) is True
@@ -774,7 +777,7 @@ class TestCancelOriginAuditability:
             worker_id, job_id = await setup_running_job(conn, schema)
 
         assert await backend.write_cancel_request(job_id, "operator stop") is True
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -812,7 +815,7 @@ class TestCancelOriginAuditability:
         assert pre["cancel_requested_at"] is None
         assert pre["cancel_phase"] == 0
 
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -857,13 +860,13 @@ class TestCancelOriginAuditability:
         assert await backend.write_cancel_request(requested_job, "operator stop") is True
         assert (
             await backend.mark_cancelled(requested_job, requested_worker, attempt=1, claim_epoch=1)
-            is True
+            is not None
         )
         assert (
             await backend.mark_cancelled(
                 unrequested_job, unrequested_worker, attempt=1, claim_epoch=1
             )
-            is True
+            is not None
         )
 
         async with deps.worker_pool.acquire() as conn:
@@ -890,7 +893,7 @@ class TestCancelOriginAuditability:
 
         assert await backend.write_cancel_request(job_id, "operator stop") is True
         assert await backend.write_cancel_escalation(job_id, worker_id, 2) is True  # type: ignore[arg-type] # Why: Literal[2] not narrowed from int literal
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(

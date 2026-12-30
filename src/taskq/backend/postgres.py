@@ -316,7 +316,7 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-_EXPECTED_PROTOCOL_VERSION = 4
+_EXPECTED_PROTOCOL_VERSION = 5
 if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
     raise RuntimeError(
         f"PostgresBackend was built for protocol v{_EXPECTED_PROTOCOL_VERSION}; "
@@ -1486,7 +1486,7 @@ class PostgresBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await _mark_succeeded_on_conn(
             conn,
             self._sql,
@@ -1514,7 +1514,7 @@ class PostgresBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await _mark_succeeded(
             self._worker_pool,
             self._sql,
@@ -1566,7 +1566,7 @@ class PostgresBackend:
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         # Why _worker_pool (supersession of the original heartbeat routing,
         # which had no documented rationale, original v0.1.0 wiring): the
         # heartbeat pool is sized heartbeat_pool_size (default 4) for the

@@ -184,7 +184,7 @@ async def test_transient_retry_succeeds_after_retries(
         await _promote_scheduled_to_running(conn, schema, worker_id, job_id, attempt=3)
 
     result = await backend.mark_succeeded(job_id, worker_id, {"ok": True}, attempt=3, claim_epoch=3)
-    assert result is True
+    assert result is not None
 
     # ── Assertions ──────────────────────────────────────────────────
     async with deps.worker_pool.acquire() as conn:
@@ -384,7 +384,7 @@ async def test_cancel_skips_classifier() -> None:
     assert cancel_event.is_set()
 
     cancelled = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-    assert cancelled is True
+    assert cancelled is not None
 
     row = await backend.get(job_id)
     assert row is not None
@@ -601,7 +601,7 @@ async def test_indefinite_retry_polling_pattern(
     result = await backend.mark_succeeded(
         job_id, worker_id, {"ok": True}, attempt=11, claim_epoch=11
     )
-    assert result is True
+    assert result is not None
 
     async with deps.worker_pool.acquire() as conn:
         pg_row = await conn.fetchrow(

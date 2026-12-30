@@ -155,7 +155,7 @@ async def test_fr5_audit_only_authorised_paths_write_scheduled(
     result = await backend.mark_succeeded(
         job.id, worker_id, {"ok": True}, attempt=job.attempt, claim_epoch=job.claim_epoch
     )
-    assert result is True
+    assert result is not None
     post = _get_job(backend, job.id)
     assert post.status == "succeeded"
     assert post.status != "scheduled"
@@ -183,7 +183,7 @@ async def test_fr5_audit_only_authorised_paths_write_scheduled(
     result = await backend.mark_cancelled(
         job.id, worker_id, attempt=job.attempt, claim_epoch=job.claim_epoch
     )
-    assert result is True
+    assert result is not None
     post = _get_job(backend, job.id)
     assert post.status == "cancelled"
     assert post.status != "scheduled"

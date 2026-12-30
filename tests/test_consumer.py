@@ -1856,7 +1856,7 @@ class _ProgressRecordingBackend(_FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.progress_writes.append((progress_seq, progress_state))
         return await super().mark_succeeded(
             job_id,

@@ -41,8 +41,8 @@ Invariants preserved verbatim from the three-statement form:
   ``01.00.18_02_pre_claim_epoch.sql``)
   decides everything, and an empty ``upd`` CTE makes the INSERT CTEs
   insert nothing and the final ``SELECT`` return no row, the exact
-  ``rec is None`` / ``WorkerOwnershipMismatch`` / ``False`` contract,
-  without a second read.
+  no-row / ``WorkerOwnershipMismatch`` outcome contract, without a
+  second read.
 * ``job_attempts.worker_id`` resolves through the holder-CTE idiom
   (``FOR KEY SHARE`` probe, LEFT-scan semantics via scalar subquery): a
   present worker row records the id, an already-deleted one records
@@ -319,13 +319,17 @@ async def _mark_succeeded_on_conn(
     result_bytes: bytes | None = None,
     attempt: int | None = None,
     claim_epoch: int | None = None,
-) -> bool:
+) -> JobRow | None:
     """Terminal success write: one statement (UPDATE + attempt + event).
 
     The fused ``sql.mark_succeeded`` keeps the pool and LOOP-scope
     transactional paths byte-identical in semantics, see the module
-    docstring.  ``None`` here still means the fencing UPDATE matched no
-    row (wrong worker, missing job, already moved): nothing was written.
+    docstring. Landed, the statement's own result IS the row it wrote
+    (the same projection ``mark_failed`` returns), so a lifecycle hook
+    receives this attempt's terminal row with no read-back an operator
+    ``retry_job`` replay can race; ``None`` still means the fencing
+    UPDATE matched no row (wrong worker, missing job, already moved):
+    nothing was written.
 
     *attempt* is the attempt-identity epoch, the handler's dispatch-time
     job-row attempt snapshot. The fence is one epoch deeper than the
@@ -418,17 +422,18 @@ async def _mark_succeeded_on_conn(
         claim_epoch,
     )
     if rec is None:
-        return False
+        return None
 
+    row = _job_row_from_record(rec)
     log_state_change(
         logger,
         from_state="running",
         to_state="succeeded",
         job_id=str(job_id),
         worker_id=str(worker_id),
-        attempt=rec["attempt"],
+        attempt=row.attempt,
     )
-    return True
+    return row
 
 
 async def _mark_succeeded(
@@ -446,7 +451,7 @@ async def _mark_succeeded(
     attempt: int | None = None,
     claim_epoch: int | None = None,
     acquire_timeout: float = DEFAULT_TERMINAL_POOL_ACQUIRE_TIMEOUT_S,
-) -> bool:
+) -> JobRow | None:
     # No explicit transaction: the fused statement is atomic by itself (a
     # single SQL statement, CTEs included, either completes entirely or
     # not at all), and dropping the begin/COMMIT pair removes two of the
@@ -661,7 +666,12 @@ async def _mark_cancelled(
     attempt: int | None = None,
     claim_epoch: int | None = None,
     acquire_timeout: float = DEFAULT_TERMINAL_POOL_ACQUIRE_TIMEOUT_S,
-) -> bool:
+) -> JobRow | None:
+    # Landed, the statement's own result is the row it wrote (the same
+    # doctrine as mark_succeeded / mark_failed: the terminal row the
+    # on_cancel hook receives comes off the write itself, never a
+    # read-back an operator retry_job replay can race); None is the
+    # fenced outcome, the UPDATE matched no row.
     async with pool.acquire(timeout=acquire_timeout) as conn:
         rec = await conn.fetchrow(
             sql.mark_cancelled,
@@ -673,17 +683,18 @@ async def _mark_cancelled(
             claim_epoch,
         )
         if rec is None:
-            return False
+            return None
 
+    row = _job_row_from_record(rec)
     log_state_change(
         logger,
         from_state="running",
         to_state="cancelled",
         job_id=str(job_id),
         worker_id=str(worker_id),
-        attempt=rec["attempt"],
+        attempt=row.attempt,
     )
-    return True
+    return row
 
 
 # ── write_cancel_escalation ────────────────────────────────────────────

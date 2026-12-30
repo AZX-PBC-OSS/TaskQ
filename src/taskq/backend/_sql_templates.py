@@ -644,7 +644,7 @@ RETURNING (OLD.id IS NOT NULL) AS existed, NEW.*"""
             # that cannot present one ($k is NULL never satisfies the
             # equality), makes the UPDATE match no row and the write no-ops
             # through the same machinery as the worker fence (rowcount 0 →
-            # False / WorkerOwnershipMismatch / "noop", no publish).
+            # None / False / WorkerOwnershipMismatch / "noop", no publish).
             #
             # claim-epoch fencing: every fenced template carries one conjunct
             # deeper still, ``claim_epoch = $m``, the writer's own claim view
@@ -716,8 +716,11 @@ WITH upd AS (
                               'worker_id', $2::text)
     FROM upd
 )
--- the caller reads the attempt (the state-change log's field), nothing else
-SELECT upd.attempt FROM upd""",
+-- The full row the write produced: the state-change log's attempt field and
+-- the terminal row a lifecycle hook receives both come off this one result,
+-- captured by the statement itself (a separate read-back could observe a row
+-- an operator retry_job replay already replaced).
+SELECT * FROM upd""",
             mark_failed=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs
@@ -1030,8 +1033,11 @@ WITH upd AS (
                               'worker_id', $2::text)
     FROM upd
 )
--- the caller reads the attempt (the state-change log's field), nothing else
-SELECT upd.attempt FROM upd""",
+-- The full row the write produced, same doctrine as mark_succeeded: the
+-- state-change attempt and the terminal row the on_cancel hook receives both
+-- come off the write's own result, never a read-back a retry_job replay can
+-- race.
+SELECT * FROM upd""",
             mark_abandoned=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs

@@ -280,7 +280,7 @@ async def test_terminal_write_cannot_resurrect_a_cancelled_row(
     applied = await clean_jobs_app.backend.mark_cancelled(
         job_id, worker_id, attempt=1, claim_epoch=1
     )
-    assert applied is False, "RED: mark_cancelled terminalised a succeeded job"
+    assert applied is None, "RED: mark_cancelled terminalised a succeeded job"
 
     status, origin, _ = await _observable_state(clean_jobs_app, job_id)
     assert status == "succeeded", "RED: the terminal outcome was corrupted"
@@ -302,7 +302,7 @@ async def test_mark_cancelled_attempt_mismatch_is_a_noop(
     # attempt=None: never matches, exactly as PG's NULL bind never satisfies
     # the equality.
     applied = await clean_jobs_app.backend.mark_cancelled(job_id, worker_id, attempt=None)
-    assert applied is False, "RED: the attempt fence did not hold"
+    assert applied is None, "RED: the attempt fence did not hold"
 
     status, _origin, cancel_visible = await _observable_state(clean_jobs_app, job_id)
     assert status == "running", "RED: a fenced-out job terminalised"

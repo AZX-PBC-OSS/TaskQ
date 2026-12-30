@@ -7,6 +7,32 @@ the recent additions.
 
 ## Unreleased
 
+### Terminal hooks receive the row their own write produced; the three success/cancel terminal writes return it
+
+`mark_succeeded`, `mark_succeeded_with_conn`, and `mark_cancelled` now return
+the `JobRow` the terminal statement itself wrote, or `None` when their fence
+matched no row, where they previously returned a bare `True`/`False`.
+`BACKEND_PROTOCOL_VERSION` bumps 4 → 5 with it: a backend written against v4
+answers `True` for a landed write, and the consumer now hands that `True` to a
+lifecycle hook as the attempt's terminal `JobRow`.
+
+Why: `on_success` and `on_cancel` are documented to receive the persisted
+terminal `JobRow` of the attempt that just finished. Recovering that row with a
+separate post-write read had an unfixable race: an operator `retry_job` (which
+deliberately accepts `succeeded` and `cancelled` rows) can re-pend the row
+between the write and any later read, handing the hook a `pending` row for the
+next run instead of this attempt's terminal row. The only replay-proof source
+for "this attempt's terminal row" is the write's own result, the doctrine
+`mark_failed_or_retry` already carried. The fused statements keep their single
+round trip; the row rides the statement's `RETURNING`, which already carried
+the attempt field.
+
+Custom `Backend` implementations must return the row their write produced (or
+`None` on a fenced-out write) from these three methods. Callers that only
+checked the boolean outcome keep working unchanged: a landed row is truthy and
+`None` is falsy, so `if not landed:` still means "fenced out". Callers that
+compared with `is True` / `is False` must switch to `is not None` / `is None`.
+
 ### Retention sweeps park on followers and catch up within the failover window
 
 No configuration or API change; observable for log alerts and dashboards that

@@ -108,7 +108,7 @@ async def test_stale_attempt_write_does_not_apply_after_same_worker_redispatch(
     # It must not apply.
     applied = await backend.mark_succeeded(job_id, worker_id, None)
 
-    assert applied is False, (
+    assert applied is None, (
         "a terminal write carrying the stale attempt's context was applied to "
         "attempt 2 of the same job on the same worker - the guard "
         "(id, status, locked_by_worker) cannot distinguish attempts, so a "

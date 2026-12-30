@@ -80,7 +80,7 @@ class _DeadWriteBackend(InMemoryBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         raise OSError("connection reset by peer")
 
 
@@ -196,7 +196,7 @@ class _DeadTxWriteBackend(_DeadWriteBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         raise OSError("connection reset by peer")
 
 

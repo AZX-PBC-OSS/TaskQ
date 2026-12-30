@@ -971,7 +971,7 @@ class DiffSide:
         *,
         result: dict[str, object] | None = None,
         fallback_result_ttl_s: float | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         ok = await self.backend.mark_succeeded(
             self._jobs_by_token[token],
             await self.worker(worker_token),
@@ -986,7 +986,7 @@ class DiffSide:
         # an enqueue-stamped expiry and restamps the pair beside
         # finished_at - the anchor for that row's result-expiry duration
         # moves to the write that supplied the value.
-        if ok:
+        if ok is not None:
             self._result_ttl_finished[token] = fallback_result_ttl_s is not None
         return ok
 
@@ -1013,7 +1013,7 @@ class DiffSide:
             self._scheduled_at_anchor[jid] = _ScheduledAnchor(evt_stamp, evt_stamp)
         return row
 
-    async def mark_cancelled(self, token: str, worker_token: str) -> bool:
+    async def mark_cancelled(self, token: str, worker_token: str) -> JobRow | None:
         return await self.backend.mark_cancelled(
             self._jobs_by_token[token],
             await self.worker(worker_token),

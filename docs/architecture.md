@@ -142,7 +142,7 @@ class Backend(Protocol):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool: ...
+    ) -> JobRow | None: ...
     async def poll_reclaim_events(self, after_id: int, limit: int = 100) -> list[EventRow]: ...
 ```
 
@@ -223,7 +223,7 @@ rollback.
 
 ### When the protocol version bumps
 
-`BACKEND_PROTOCOL_VERSION` is a `ClassVar[int]`, currently `4`. Both backends
+`BACKEND_PROTOCOL_VERSION` is a `ClassVar[int]`, currently `5`. Both backends
 assert the constant at import time, which prevents silent drift.
 
 The version bumps whenever a change alters an existing member's observable
@@ -231,6 +231,12 @@ contract such that an implementation written against the previous version would
 silently misbehave, returning wrong rows or ignoring inputs, instead of failing
 loudly. Purely additive changes that an old implementation can ignore without
 producing incorrect behavior do not require a bump.
+
+Version 5 changes the three success/cancel terminal writes to return the
+`JobRow` their statement produced, or `None` when fenced out. A v4 backend's
+`True` would otherwise reach a lifecycle hook as though it were the terminal
+row, which is exactly the silent contract drift the version guard exists to
+prevent.
 
 Version 4 adds the per-schedule overlap setting and the bounded batch lookup read:
 
@@ -621,7 +627,7 @@ These must remain true across all changes.
 |---|---|
 | 1 | `lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)`, which is 58 seconds at the defaults. The lease must outlive the last renewal's tail plus every failed beat's detect-and-reclaim cycle. It is validated at startup in `settings.py`'s `post_load`. |
 | 2 | In the phase-2 cancel path, the escalation update and the `job_events` insert run before the cancel is delivered, with no intervening `await`. If the write fails, the exception propagates and the cancel is never delivered, so the job stays at phase 1 and the heartbeat retries. Delivery happens once. |
-| 3 | Terminal writes own their row. `mark_succeeded`, `mark_failed_or_retry`, and `mark_cancelled` guard on `status = 'running'`, `locked_by_worker`, `attempt`, and `claim_epoch`, where the attempt and epoch are the values the writing execution's own claim returned. Fences compare equality, never magnitude. `mark_abandoned` is the deliberate exception: it guards on `status = 'running'` plus `(cancel_phase = 2 OR lock_expires_at IS NULL)`, and the controller queues it only when the same tick's poll still proves this worker owns the row. A fenced-out `mark_succeeded` or `mark_cancelled` returns `False`, while a fenced-out `mark_failed_or_retry` raises `WorkerOwnershipMismatch`. |
+| 3 | Terminal writes own their row. `mark_succeeded`, `mark_failed_or_retry`, and `mark_cancelled` guard on `status = 'running'`, `locked_by_worker`, `attempt`, and `claim_epoch`, where the attempt and epoch are the values the writing execution's own claim returned. Fences compare equality, never magnitude. `mark_abandoned` is the deliberate exception: it guards on `status = 'running'` plus `(cancel_phase = 2 OR lock_expires_at IS NULL)`, and the controller queues it only when the same tick's poll still proves this worker owns the row. A fenced-out `mark_succeeded` or `mark_cancelled` returns `None` (landed, either answers with the row it wrote, captured by the statement itself so a lifecycle hook receives this attempt's terminal row with no read-back an operator `retry_job` replay can race), while a fenced-out `mark_failed_or_retry` raises `WorkerOwnershipMismatch`. |
 | 4 | Schema identifier validation is defence in depth, not a single check. Construction validates once, and every interpolation site re-validates independently. All user-supplied values use parameter binding. |
 | 5 | `CancelPhase.ABANDON_PENDING = 3` is in-process only and is never written to Postgres. A value of 3 read from a row raises `ValueError`. |
 | 6 | `InMemoryBackend` is single-threaded. Do not share one across threads or event loops. The `_single_threaded()` guard is a no-op, so the contract is enforced by documentation. |

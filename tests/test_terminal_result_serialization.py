@@ -37,15 +37,73 @@ class _FakeConn:
         self.executes: list[tuple[str, tuple[object, ...]]] = []
 
     async def fetchrow(self, query: object, *args: object) -> dict[str, object]:
-        assert "attempt" in str(query), (
-            f"_FakeConn models the terminal result's attempt read only; got {query!r}"
-        )
         self.fetchrow_args = (query, *args)
-        return {"attempt": 1, "started_at": None, "finished_at": None}
+        return _full_row_record()
 
     async def execute(self, query: str, *args: object) -> str:
         self.executes.append((query, args))
         return ""
+
+
+def _full_row_record() -> dict[str, object]:
+    """A parseable ``RETURNING *`` record for the terminal write's result.
+
+    The fused statement projects the full row it wrote (the terminal row
+    a hook receives rides the write's own result, never a read-back), so
+    the binding-test fake answers with a record
+    :func:`taskq.backend._records._job_row_from_record` can parse; the
+    bound parameters remain what these tests assert on.
+    """
+    return {
+        "id": new_job_id(),
+        "actor": "test_actor",
+        "queue": "default",
+        "identity_key": None,
+        "fairness_key": None,
+        "payload": None,
+        "payload_schema_ver": 1,
+        "status": "succeeded",
+        "priority": 0,
+        "attempt": 1,
+        "max_attempts": 3,
+        "retry_kind": "transient",
+        "schedule_to_close": None,
+        "start_to_close": None,
+        "heartbeat_timeout": None,
+        "created_at": None,
+        "scheduled_at": None,
+        "started_at": None,
+        "finished_at": None,
+        "last_heartbeat_at": None,
+        "locked_by_worker": None,
+        "lock_expires_at": None,
+        "cancel_requested_at": None,
+        "cancel_phase": 0,
+        "error_class": None,
+        "error_message": None,
+        "error_traceback": None,
+        "progress_state": None,
+        "progress_seq": 0,
+        "result": None,
+        "result_size_bytes": None,
+        "result_expires_at": None,
+        "idempotency_key": None,
+        "idempotency_scope": "",
+        "trace_id": None,
+        "span_id": None,
+        "metadata": None,
+        "tags": None,
+        "snooze_count": 0,
+        "rate_limit_blocked_count": 0,
+        "interrupt_count": 0,
+        "retry_base_seconds": 5,
+        "retry_cap_seconds": 3600,
+        "retry_backoff": "exponential",
+        "retry_jitter": 0.2,
+        "assignment_routed": False,
+        "claim_epoch": 1,
+        "parent_id": None,
+    }
 
 
 class _CountingDumps:
@@ -73,7 +131,7 @@ async def test_result_bytes_binds_decoded_str_and_exact_size() -> None:
         conn, _SQL, JobId(new_job_id()), new_uuid(), result_bytes=data
     )
 
-    assert ok is True
+    assert ok is not None
     assert conn.fetchrow_args is not None
     bound_result = conn.fetchrow_args[3]
     bound_size = conn.fetchrow_args[4]
@@ -171,7 +229,7 @@ async def test_plain_dict_result_serializes_exactly_once(
 
     ok = await _mark_succeeded_on_conn(conn, _SQL, JobId(new_job_id()), new_uuid(), payload)
 
-    assert ok is True
+    assert ok is not None
     assert [call for call in counter.calls if call is payload] == [payload]
     assert conn.fetchrow_args is not None
     assert conn.fetchrow_args[3] == dumps_jsonb_str(payload)
@@ -196,7 +254,7 @@ async def test_none_result_stores_null(
 
     ok = await _mark_succeeded_on_conn(conn, _SQL, JobId(new_job_id()), new_uuid(), None)
 
-    assert ok is True
+    assert ok is not None
     # None result: no result serialization, and the fused statement builds
     # the event detail server-side, so zero client-side dumps calls total.
     assert len(counter.calls) == 0
@@ -271,7 +329,7 @@ async def test_in_memory_result_bytes_round_trip_stores_decoded_result_and_exact
         job_id, worker_id, result_bytes=data, attempt=1, claim_epoch=1
     )
 
-    assert ok is True
+    assert ok is not None
     row = await backend.get(job_id)
     assert row is not None
     assert row.status == "succeeded"
@@ -370,7 +428,7 @@ async def test_in_memory_result_bytes_exactly_at_cap_is_stored() -> None:
         job_id, worker_id, result_bytes=data, attempt=1, claim_epoch=1
     )
 
-    assert ok is True
+    assert ok is not None
     row = await backend.get(job_id)
     assert row is not None
     assert row.status == "succeeded"
@@ -428,7 +486,7 @@ async def test_in_memory_non_object_valid_json_result_reads_back_like_pg() -> No
         job_id, worker_id, result_bytes=b"[1, 2]", attempt=1, claim_epoch=1
     )
 
-    assert ok is True
+    assert ok is not None
     row = await backend.get(job_id)
     assert row is not None
     assert row.result == [1, 2]
@@ -516,7 +574,7 @@ async def test_in_memory_dict_form_result_normalizes_to_pg_observable_state(
     job_id, worker_id = await _in_memory_running_job(backend)
 
     ok = await backend.mark_succeeded(job_id, worker_id, dict_result, attempt=1, claim_epoch=1)
-    assert ok is True
+    assert ok is not None
 
     row = await backend.get(job_id)
     assert row is not None
@@ -547,7 +605,7 @@ class TestResultBytesAgainstPostgres:
         ok = await backend.mark_succeeded(
             job_id, worker_id, result_bytes=data, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -575,11 +633,11 @@ class TestResultBytesAgainstPostgres:
             await backend.mark_succeeded(
                 bytes_job, bytes_worker, result_bytes=_json_dumps(payload), attempt=1, claim_epoch=1
             )
-            is True
+            is not None
         )
         assert (
             await backend.mark_succeeded(plain_job, plain_worker, payload, attempt=1, claim_epoch=1)
-            is True
+            is not None
         )
 
         async with deps.worker_pool.acquire() as conn:
@@ -666,7 +724,7 @@ class TestResultBytesAgainstPostgres:
         ok = await backend.mark_succeeded(
             job_id, worker_id, result_bytes=b"[1, 2]", attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -716,13 +774,13 @@ class TestResultBytesAgainstPostgres:
             await backend.mark_succeeded(
                 uuid_job, uuid_worker, {"v": uuid_value}, attempt=1, claim_epoch=1
             )
-            is True
+            is not None
         )
         assert (
             await backend.mark_succeeded(
                 nan_job, nan_worker, {"v": float("nan")}, attempt=1, claim_epoch=1
             )
-            is True
+            is not None
         )
 
         async with deps.worker_pool.acquire() as conn:

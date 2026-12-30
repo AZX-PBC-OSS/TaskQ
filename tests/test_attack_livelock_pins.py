@@ -146,7 +146,7 @@ async def test_capped_actor_admitted_on_the_first_round_after_its_cap_frees() ->
         attempt=solo_running.attempt,
         claim_epoch=solo_running.claim_epoch,
     )
-    assert tri is True
+    assert tri is not None
     freed_round = await backend.dispatch_batch(wid, [queue], 2, _LEASE)
     assert freed_round, "nothing claimed after the cap freed: the slot leaked"
     assert any(j.actor == "solo" for j in freed_round), (

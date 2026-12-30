@@ -215,7 +215,7 @@ async def _terminal_write_with_retry[T](
     awaited once). Each attempt runs under ``shield_with_retrieval`` so an
     external cancel never strands an in-flight statement, and only
     :data:`_TERMINAL_WRITE_INFRA_EXCEPTIONS` is retried, a fence outcome
-    (``False``, ``"noop"``, ``None``) is the backend's answer and returns
+    (``None``, ``"noop"``) is the backend's answer and returns
     as-is, and any other exception is a defect that stays loud on the
     first raise. The budget is both :data:`_TERMINAL_WRITE_ATTEMPTS` and
     :data:`_TERMINAL_WRITE_BUDGET` of wall time (read from *monotonic*),
@@ -392,7 +392,7 @@ class _AttemptFencedOut(BaseException):
     """Control-flow sentinel: the attempt's terminal write matched no row.
 
     Raised inside the transactional success path when
-    ``mark_succeeded_with_conn`` returns ``False``, the fencing predicate
+    ``mark_succeeded_with_conn`` returns ``None``, the fencing predicate
     (``id`` + ``status='running'`` + ``locked_by_worker`` + attempt epoch)
     matched nothing, so the row moved underneath this attempt (a lease
     reclaim re-pended it and a later attempt owns it now). Raised, not

@@ -60,7 +60,17 @@ class TestTerminalWritesUpdateRow:
         result = await backend.mark_succeeded(
             job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1
         )
-        assert result is True
+        # The write's own answer is the row it wrote: terminal status, the
+        # result, a finish stamp, and the claim released - captured by the
+        # statement itself, with no read-back an operator retry_job replay
+        # can race for the row.
+        assert result is not None
+        assert result.id == job_id
+        assert result.status == "succeeded"
+        assert result.result == {"ok": True}
+        assert result.finished_at is not None
+        assert result.locked_by_worker is None
+        assert result.lock_expires_at is None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -88,7 +98,14 @@ class TestTerminalWritesUpdateRow:
             worker_id, job_id = await setup_running_job(conn, schema)
 
         result = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert result is True
+        # Same doctrine as mark_succeeded: the row the write produced is
+        # the write's own answer.
+        assert result is not None
+        assert result.id == job_id
+        assert result.status == "cancelled"
+        assert result.finished_at is not None
+        assert result.locked_by_worker is None
+        assert result.lock_expires_at is None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -436,7 +453,7 @@ class TestWorkerRowDeletedBeforeTerminalWrite:
 
         assert (
             await backend.mark_succeeded(job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1)
-            is True
+            is not None
         )
 
         async with deps.worker_pool.acquire() as conn:
@@ -523,7 +540,7 @@ class TestWrongWorkerIdPG:
     """(PG): wrong worker_id on bool-returning methods returns False;
     mark_failed_or_retry raises WorkerOwnershipMismatch."""
 
-    async def test_mark_succeeded_wrong_worker_false(self, clean_jobs_app: JobsApp) -> None:
+    async def test_mark_succeeded_wrong_worker_none(self, clean_jobs_app: JobsApp) -> None:
         deps = clean_jobs_app.deps
         backend = clean_jobs_app.backend
         schema = deps.settings.schema_name
@@ -533,9 +550,9 @@ class TestWrongWorkerIdPG:
             _, job_id = await setup_running_job(conn, schema)
 
         result = await backend.mark_succeeded(job_id, wrong_worker, None, attempt=1, claim_epoch=1)
-        assert result is False
+        assert result is None
 
-    async def test_mark_cancelled_wrong_worker_false(self, clean_jobs_app: JobsApp) -> None:
+    async def test_mark_cancelled_wrong_worker_none(self, clean_jobs_app: JobsApp) -> None:
         deps = clean_jobs_app.deps
         backend = clean_jobs_app.backend
         schema = deps.settings.schema_name
@@ -545,7 +562,7 @@ class TestWrongWorkerIdPG:
             _, job_id = await setup_running_job(conn, schema)
 
         result = await backend.mark_cancelled(job_id, wrong_worker, attempt=1, claim_epoch=1)
-        assert result is False
+        assert result is None
 
     async def test_mark_failed_or_retry_wrong_worker_raises(self, clean_jobs_app: JobsApp) -> None:
         deps = clean_jobs_app.deps
@@ -729,7 +746,7 @@ class TestEquivalence:
         mem_result = await memory_jobs.mark_succeeded(
             mem_job_id, mem_worker, {"ok": True}, attempt=1, claim_epoch=1
         )
-        assert mem_result is True
+        assert mem_result is not None
         mem_row = await memory_jobs.get(mem_job_id)
         mem_attempts = await memory_jobs.get_attempts(mem_job_id)
         mem_events = await memory_jobs.get_events(mem_job_id)
@@ -749,7 +766,7 @@ class TestEquivalence:
         pg_result = await backend.mark_succeeded(
             pg_job_id, pg_worker, {"ok": True}, attempt=1, claim_epoch=1
         )
-        assert pg_result is True
+        assert pg_result is not None
 
         async with deps.worker_pool.acquire() as conn:
             pg_row = await conn.fetchrow(f'SELECT * FROM "{schema}".jobs WHERE id = $1', pg_job_id)
@@ -1411,7 +1428,7 @@ class TestMarkSucceededResultExpiryFallback:
         ok = await backend.mark_succeeded(
             job_id, worker_id, {"ok": True}, fallback_result_ttl=ttl, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -1447,7 +1464,7 @@ class TestMarkSucceededResultExpiryFallback:
             worker_id, job_id = await self._seed_cleared_ttl_and_aged_job(clean_jobs_app, conn)
 
         ok = await backend.mark_succeeded(job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1)
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             swept = await backend.sweep_expired_results(conn, schema=schema)
@@ -1482,7 +1499,7 @@ class TestMarkSucceededResultExpiryFallback:
             attempt=1,
             claim_epoch=1,
         )
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -1542,7 +1559,7 @@ class TestMarkSucceededResultExpiryFallback:
                 attempt=1,
                 claim_epoch=1,
             )
-            assert ok is True
+            assert ok is not None
 
             row = await conn.fetchrow(
                 f'SELECT result_expires_at, finished_at FROM "{schema}".jobs WHERE id = $1',

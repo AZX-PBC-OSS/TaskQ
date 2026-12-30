@@ -984,7 +984,8 @@ async def _stub_terminal_write(
     The stub is a test/dev sentinel with no hooks or publishers, so a
     fenced-out write has nothing further to unwind, but the outcome is
     still bound and logged, never dropped: a bare ``await`` discards the
-    boolean that says whether the row actually moved, the discard shape
+    write's own answer (the row it produced, or ``None`` when fenced),
+    the discard shape
     the terminal-write class-closure guard forbids in every worker module.
     """
     if cancelled:
@@ -1932,7 +1933,7 @@ async def _terminalize_generic_claim(
     """
     try:
         ack = cancelled_ack_recovery(backend, job)
-        return await _terminal_write_with_retry(
+        row = await _terminal_write_with_retry(
             lambda: backend.mark_cancelled(
                 job.id,
                 worker_id,
@@ -1945,6 +1946,11 @@ async def _terminalize_generic_claim(
             is_fence_miss=ack.is_fence_miss,
             recover_committed=ack.recover_committed,
         )
+        # The backend answers with the row the write produced or ``None``
+        # when fenced; this door's callers need only the applied bit, so
+        # the row folds to True/False and ``None`` stays reserved for the
+        # failed-and-disowned arms below.
+        return row is not None
     except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
         _log_terminal_write_failed(_consumer_log, job, None, infra_exc)
         _disown_job(deps.disowned_jobs, job)

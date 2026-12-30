@@ -118,7 +118,7 @@ async def test_running_to_succeeded(memory_jobs: InMemoryBackend) -> None:
     result = await memory_jobs.mark_succeeded(
         job_id, worker_id, result={"value": 42}, attempt=1, claim_epoch=1
     )
-    assert result is True
+    assert result is not None
 
     row = await memory_jobs.get(job_id)
     assert row is not None
@@ -652,7 +652,7 @@ async def test_running_to_cancelled_cooperative(
     assert row.cancel_phase == CancelPhase.COOPERATIVE
 
     ok = await memory_jobs.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-    assert ok is True
+    assert ok is not None
 
     row = await memory_jobs.get(job_id)
     assert row is not None
@@ -693,7 +693,7 @@ async def test_running_to_cancelled_forced(
     assert row.cancel_phase == CancelPhase.FORCED
 
     ok = await memory_jobs.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-    assert ok is True
+    assert ok is not None
 
     row = await memory_jobs.get(job_id)
     assert row is not None
@@ -708,7 +708,9 @@ async def test_running_to_cancelled_forced(
     # cause, or the column carries no information.
     coop_id, coop_worker = await _enqueue_and_dispatch(memory_jobs)
     await memory_jobs.write_cancel_request(coop_id, reason="user")
-    assert await memory_jobs.mark_cancelled(coop_id, coop_worker, attempt=1, claim_epoch=1) is True
+    assert (
+        await memory_jobs.mark_cancelled(coop_id, coop_worker, attempt=1, claim_epoch=1) is not None
+    )
     coop_row = await memory_jobs.get(coop_id)
     assert coop_row is not None
     assert coop_row.error_class != row.error_class, (

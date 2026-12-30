@@ -318,7 +318,7 @@ async def test_diff_claim_clamped_ceiling_keeps_first_attempt_row(pg_dsn: str) -
     assert pg["records"]["first_claim"] == ["j1"]
     assert pg["records"]["after_defer_status"] == "pending"
     assert pg["records"]["second_claim"] == ["j1"]
-    assert pg["records"]["succeed_res"] is True
+    assert pg["records"]["succeed_res"] == "j1"
     assert pg["records"]["final"]["status"] == "succeeded"
     assert_mirror(
         "at the smallint ceiling, a claim-clamped repeat of attempt 32767 "

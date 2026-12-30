@@ -106,7 +106,7 @@ class _PoisonBackend(InMemoryBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         if self._is_poisoned(job_id):
             raise OSError("simulated: connection died mid-commit")
         landed = await super().mark_succeeded(
@@ -120,7 +120,7 @@ class _PoisonBackend(InMemoryBackend):
             attempt=attempt,
             claim_epoch=claim_epoch,
         )
-        if landed:
+        if landed is not None:
             self.succeeded_writes_landed.append(job_id)
         return landed
 

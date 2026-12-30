@@ -136,6 +136,10 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
         "tests.test_in_memory_read_isolation",
         "test_mark_failed_or_retry_returned_row_does_not_alias_storage",
     ),
+    "mark_cancelled": (
+        "tests.test_in_memory_read_isolation",
+        "test_mark_cancelled_returned_row_does_not_alias_storage",
+    ),
     "create_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_create_schedule_does_not_alias_storage",
@@ -178,7 +182,7 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
     ),
     "mark_succeeded": (
         "tests.test_in_memory_read_isolation",
-        "test_mark_succeeded_does_not_store_caller_result_by_reference",
+        "test_mark_succeeded_result_and_returned_row_do_not_alias_storage",
     ),
     "queue_summary": (
         "tests.test_in_memory_read_isolation",
@@ -208,7 +212,7 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
     # a helper the named test pins at a sibling consumer.
     "mark_succeeded_with_conn": (  # delegates to _mark_succeeded
         "tests.test_in_memory_read_isolation",
-        "test_mark_succeeded_does_not_store_caller_result_by_reference",
+        "test_mark_succeeded_result_and_returned_row_do_not_alias_storage",
     ),
     "mark_retry_after": (  # progress_state flows through _merge_progress
         "tests.test_terminal_result_serialization",
@@ -275,7 +279,6 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "heartbeat_jobs": "returns a count",
     "increment_batch_failures": "returns a tuple of scalars",
     "mark_abandoned": "returns bool",
-    "mark_cancelled": "returns bool",
     "poll_cancel_flags": "returns CancelFlag - frozen, scalar fields only",
     "prune_old_batches": "returns a count",
     "prune_orphan_schedules": "returns a count; scalar string-collection inputs",

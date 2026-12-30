@@ -499,7 +499,7 @@ async def test_mark_succeeded_zombie_commit_lands_worker_sees_death(
         proxy.arm_zombie(_MARK_SUCCEEDED_MARKER)
         pool = await _zombie_pool(proxy_dsn)
 
-        async def _dying_write() -> bool:
+        async def _dying_write() -> JobRow | None:
             return await _mark_succeeded(
                 pool,
                 sql,
@@ -542,7 +542,7 @@ async def test_mark_succeeded_zombie_commit_lands_worker_sees_death(
             job=_JobStub(job_id),  # type: ignore[arg-type]
             write_name="mark_succeeded",
         )
-        assert landed is False
+        assert landed is None
 
         attempts = await _scalar(
             pg_dsn,
@@ -598,7 +598,7 @@ async def test_zombie_success_is_recovered_by_the_terminal_read_back(pg_dsn: str
         ack = succeeded_ack_recovery(backend, job)
         write_attempts = {"n": 0}
 
-        async def _write() -> bool:
+        async def _write() -> JobRow | None:
             # The first attempt runs on the connection the proxy is about to
             # kill; every retry re-issues the same statement on the healthy
             # pool, exactly as the consumer's terminal write does.
@@ -630,7 +630,7 @@ async def test_zombie_success_is_recovered_by_the_terminal_read_back(pg_dsn: str
             await proxy.kill_zombie()
             landed = await asyncio.wait_for(recovering, timeout=_ARM_TIMEOUT_S)
 
-        assert landed is True, (
+        assert landed is not None and landed.status == "succeeded", (
             "the committed zombie write was reported as a fence miss, so the "
             "success hook, the terminal publish and the consumed metrics are "
             "skipped for a job that finished"
@@ -941,7 +941,7 @@ async def test_claim_zombie_late_write_fenced_by_restamped_epoch(pg_dsn: str) ->
             attempt=claimed_rows[0].attempt,
             claim_epoch=claimed_rows[0].claim_epoch,
         )
-        assert landed is False, (
+        assert landed is None, (
             "the zombie's late-arriving write must fence out: the claim epoch "
             "was re-stamped by the live claimant, the stale view matches nothing"
         )
@@ -981,7 +981,7 @@ async def test_claim_zombie_late_write_fenced_by_restamped_epoch(pg_dsn: str) ->
             attempt=live_attempt,
             claim_epoch=zombie_claim_epoch,
         )
-        assert ceiling_shaped is False, (
+        assert ceiling_shaped is None, (
             "a write whose attempt matches but whose claim epoch is stale "
             "must fence out on the epoch conjunct alone"
         )

@@ -603,7 +603,7 @@ class FsmFuzzMachine(RuleBasedStateMachine):
         # exactly where it stood - no status move, no counter bump, no
         # attempt row, no event.
         if which in ("succeed", "cancel"):
-            landed = res is True
+            landed = res is not None
         elif which == "fail":
             landed = res == "landed"
         else:
@@ -636,7 +636,7 @@ class FsmFuzzMachine(RuleBasedStateMachine):
         landed = asyncio.run(
             self.backend.mark_succeeded(job, worker, attempt=None, claim_epoch=None)
         )
-        assert landed is False, "an unpresentable epoch must not terminalise a live row"
+        assert landed is None, "an unpresentable epoch must not terminalise a live row"
         try:
             asyncio.run(
                 self.backend.mark_failed_or_retry(
