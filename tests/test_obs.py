@@ -188,6 +188,38 @@ def test_safe_start_span_catches_tracer_exception(
         assert isinstance(span, trace.NonRecordingSpan)
 
 
+def test_safe_start_span_catches_context_manager_entry_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup_tracer(monkeypatch)
+    otel_mod.set_otel_enabled(True)
+
+    exited = False
+
+    class _FailingEntryContextManager:
+        def __enter__(self) -> object:
+            raise RuntimeError("simulated sampler failure")
+
+        def __exit__(self, *exc_info: object) -> None:
+            nonlocal exited
+            exited = True
+
+    def _return_failing_entry(*args: object, **kwargs: object) -> object:
+        return _FailingEntryContextManager()
+
+    monkeypatch.setattr(
+        otel_mod.get_tracer(),
+        "start_as_current_span",
+        _return_failing_entry,
+    )
+
+    with obs_mod.safe_start_span("test.span") as span:
+        assert isinstance(span, trace.NonRecordingSpan)
+        assert span.is_recording() is False
+
+    assert exited is False
+
+
 # ── safe_start_span: round-trip disabled→enabled→works ─────────────────
 
 

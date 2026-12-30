@@ -498,9 +498,11 @@ def safe_start_span(
     Checks ``_otel_enabled`` first; when ``False``, yields a no-op
     ``NonRecordingSpan``. When ``True``, delegates to
     ``get_tracer().start_as_current_span`` with a ``try/except`` around
-    span *creation* only. Exceptions from code inside the ``with`` block
-    propagate normally, only OTel API failures (misconfiguration,
-    exporter unavailability) are suppressed.
+    span *creation and entry*, since the SDK starts the span when the
+    context manager is entered. Exceptions from code inside the ``with``
+    block propagate normally; only OTel API failures (misconfiguration,
+    exporter unavailability, a failing sampler or span processor) are
+    suppressed.
 
     When ``new_root=True``, passes an empty ``Context()`` so the span
     has no parent, it is a root span linked (not parented) to the
@@ -516,31 +518,41 @@ def safe_start_span(
 
     ctx: Context | None = Context() if new_root else None
 
-    try:
-        span_cm = get_tracer().start_as_current_span(
-            name,
-            context=ctx,
-            kind=kind if kind is not None else trace.SpanKind.INTERNAL,
-            attributes=attributes,
-            links=links,
-            # Why: both default to True, and the SDK derives its event and its
-            # status description from the raw ``str(exc)`` with no hook to
-            # override it. At every call site that scrubs and re-raises, that
-            # emitted a second, unscrubbed ``exception`` event and overwrote
-            # the scrubbed status description -- shipping the Postgres detail
-            # row values (idempotency_key / identity_key / fairness_key, all
-            # caller-supplied) straight to the telemetry backend, undoing
-            # ``_redact_exc`` entirely. No source-level guard can see this:
-            # the leaking call is made by the SDK, not by TaskQ.
-            record_exception=False,
-            set_status_on_exception=False,
-        )
-    except Exception:
-        _log.warning("otel-span-creation-failed", span_name=name)
-        yield trace.NonRecordingSpan(_NOOP_SPAN_CONTEXT)
-        return
+    with contextlib.ExitStack() as stack:
+        try:
+            span_cm = get_tracer().start_as_current_span(
+                name,
+                context=ctx,
+                kind=kind if kind is not None else trace.SpanKind.INTERNAL,
+                attributes=attributes,
+                links=links,
+                # Why: both default to True, and the SDK derives its event and its
+                # status description from the raw ``str(exc)`` with no hook to
+                # override it. At every call site that scrubs and re-raises, that
+                # emitted a second, unscrubbed ``exception`` event and overwrote
+                # the scrubbed status description -- shipping the Postgres detail
+                # row values (idempotency_key / identity_key / fairness_key, all
+                # caller-supplied) straight to the telemetry backend, undoing
+                # ``_redact_exc`` entirely. No source-level guard can see this:
+                # the leaking call is made by the SDK, not by TaskQ.
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+            # The real SDK starts the span on ``__enter__``, not on the
+            # ``start_as_current_span`` call, so a failing provider, sampler or
+            # processor surfaces here. ``ExitStack`` registers the exit only
+            # after a successful entry, leaving a failed manager unexited.
+            span = stack.enter_context(span_cm)
+        except Exception as exc:
+            _log.warning(
+                "otel-span-creation-failed",
+                span_name=name,
+                error_type=type(exc).__name__,
+                error=safe_str(exc),
+            )
+            yield trace.NonRecordingSpan(_NOOP_SPAN_CONTEXT)
+            return
 
-    with span_cm as span:
         try:
             yield span
         except Exception as exc:
