@@ -604,12 +604,10 @@ async def test_cron_auto_disabled_event_omits_row_values(
     from taskq.testing.otel import setup_tracer
     from taskq.worker.cron_loop import tick_cron
 
-    from .test_cron_loop import (
-        _cron_settings,
-        _FakeCronConn,
-        _make_actor_config_row,
-        _make_schedule_row,
-    )
+    from ._cron_helpers import FakeCronConn as _FakeCronConn
+    from ._cron_helpers import cron_settings as _cron_settings
+    from ._cron_helpers import make_actor_config_row as _make_actor_config_row
+    from ._cron_helpers import make_schedule_row as _make_schedule_row
 
     canary = "tenant-99-subject-31337"
     exc = _unique_violation(f"Key (identity_key)=({canary}) already exists.")

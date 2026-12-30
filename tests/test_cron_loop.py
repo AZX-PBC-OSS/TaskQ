@@ -20,8 +20,9 @@ to the ambient trace context.
 import asyncio
 import re
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import suppress as contextlib_suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -48,18 +49,24 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.otel import counter_data_points, setup_meter, setup_tracer
 from taskq.worker import cron_loop
-from taskq.worker.cron_loop import ActorFirePolicy, tick_cron
+from taskq.worker.cron_loop import ActorFirePolicy
 
+from ._cron_helpers import NOW as _NOW
+from ._cron_helpers import FakeCronConn as _FakeCronConn
+from ._cron_helpers import FakeCronRecord as _FakeCronRecord
+from ._cron_helpers import SteppableClock as _SteppableClock
+from ._cron_helpers import cron_settings as _cron_settings
+from ._cron_helpers import failure_updates as _failure_updates
+from ._cron_helpers import make_actor_config_row as _make_actor_config_row
+from ._cron_helpers import make_schedule_row as _make_schedule_row
+from ._cron_helpers import success_updates as _success_updates
+from ._cron_helpers import suppression_updates as _suppression_updates
+from ._cron_helpers import tick as _tick
 from .test_leader import (
-    FakeConn,
     _cron_loop_leader,
     _FakeTransaction,
     _worker_settings,
 )
-
-# The fake connection's server clock: every croniter seed in a tick comes
-# from this single domain, so the tests seed schedule rows relative to it.
-_NOW = datetime(2025, 1, 1, 10, 5, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -78,312 +85,6 @@ def _restore_factory_cache() -> Iterator[None]:  # pyright: ignore[reportUnusedF
     finally:
         _factory_cache.clear()
         _factory_cache.update(original_cache)
-
-
-class _FakeCronRecord:
-    """Mimics asyncpg.Record for cron schedule rows in unit tests."""
-
-    def __init__(self, data: dict[str, object]) -> None:
-        self._data = data
-
-    @property
-    def data(self) -> dict[str, object]:
-        return self._data
-
-    def __getitem__(self, key: str) -> object:
-        return self._data[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self._data
-
-    def get(self, key: str, default: object = None) -> object:
-        return self._data.get(key, default)
-
-
-class _FakeCronConn(FakeConn):
-    """FakeConn extended to drive one ``tick_cron`` without PG.
-
-    ``fetchval`` answers the three scalar reads a tick makes - the
-    advisory-lock probe (always acquired; contention is pinned in
-    ``test_cron_lock_contention_obs.py``), the server clock, and the
-    disabled-schedule COUNT. ``fetch`` answers the due-schedule SELECT
-    from *schedule_rows* (recording that it was read) and the batched
-    ``actor_config`` ``any($1)`` SELECT from *actor_config_rows*.
-    ``execute`` records ``(sql, args)`` and returns an UPDATE tag whose
-    rowcount satisfies every statement. ``transaction()`` is the
-    passthrough the FakeConn base already provides, so tests can honor
-    the contract that a tick runs inside a caller-owned open transaction.
-    """
-
-    def __init__(
-        self,
-        *,
-        schedule_rows: list[_FakeCronRecord] | None = None,
-        actor_config_rows: list[_FakeCronRecord] | None = None,
-        disabled_count: int = 0,
-        server_now: datetime | None = None,
-        overlap_blockers: Mapping[UUID, UUID] | None = None,
-    ) -> None:
-        super().__init__()
-        self.schedule_rows = schedule_rows if schedule_rows is not None else []
-        self.actor_config_rows = actor_config_rows if actor_config_rows is not None else []
-        self._disabled_count = disabled_count
-        # None reads the module's ``_NOW`` per tick, so a test that moves
-        # the planning clock for a DST overlap case sees its override.
-        self.server_now = server_now
-        self.overlap_blockers = dict(overlap_blockers or {})
-        self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
-        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
-        self.read_due_schedules = False
-
-    async def fetchval(self, sql: str, *args: object) -> object:
-        self.fetchval_calls.append((sql, args))
-        if "COUNT" in sql:
-            return self._disabled_count
-        raise AssertionError(f"unexpected fetchval: {sql}")
-
-    async def execute(self, sql: str, *args: object) -> str:
-        """Any unexpected non-RETURNING statement fails loudly."""
-        self.execute_calls.append((sql, args))
-        raise AssertionError(
-            f"unexpected execute: {sql!r} (args {args!r}) - add the statement "
-            "shape explicitly to this double"
-        )
-
-    async def fetchrow(self, sql: str, *args: object) -> object:
-        """Answer the tick's one single-row read: the per-actor failure
-        totals aggregate (an empty totals object - this fake holds no
-        failing rows). Any other ``fetchrow`` is a new read the fake does
-        not model."""
-        self.fetchrow_calls.append((sql, args))
-        if "jsonb_object_agg" in sql:
-            return _FakeCronRecord({"totals": "{}"})
-        raise AssertionError(f"unexpected fetchrow: {sql}")
-
-    def _apply_next_fire_updates(self, updates: dict[object, object]) -> None:
-        """Apply ``next_fire_at`` mutations to stored rows.
-
-        Subclasses modelling a commit gate override this to stage updates until
-        commit delivery so rolled-back ticks leave ``schedule_rows`` untouched.
-        """
-        for row in self.schedule_rows:
-            sid = row["id"]
-            if sid in updates:
-                row.data["next_fire_at"] = updates[sid]
-
-    async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
-        self.fetch_calls.append((sql, args))
-        if "actor_config" in sql:
-            return self.actor_config_rows
-        if "pg_try_advisory_xact_lock" in sql:
-            # The tick's first statement: the lock probe, nothing else.
-            return [_FakeCronRecord({"got": True})]
-        if "AS failure_disabled_count" in sql:
-            return [
-                _FakeCronRecord(
-                    {
-                        "disabled_count": self._disabled_count,
-                        "failure_disabled_count": self._disabled_count,
-                    }
-                )
-            ]
-        if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = CASE" in sql:
-            ids = args[0]
-            next_fires = args[1]
-            assert isinstance(ids, list) and isinstance(next_fires, list)
-            applied = dict(zip(ids, next_fires, strict=True))
-            self._apply_next_fire_updates(applied)
-            return [
-                _FakeCronRecord({"id": sid, "next_fire_at": nfa, "next_fire_advanced": True})
-                for sid, nfa in zip(ids, next_fires, strict=True)
-            ]
-        if "consecutive_failures = s.consecutive_failures + 1" in sql:
-            ids = args[0]
-            threshold = args[2]
-            assert isinstance(ids, list) and isinstance(threshold, int)
-            prior_by_id = {
-                row["id"]: int(row["consecutive_failures"] or 0) for row in self.schedule_rows
-            }
-            returned: list[_FakeCronRecord] = []
-            for sid in ids:
-                next_cf = prior_by_id.get(sid, 0) + 1
-                auto_disabled = next_cf >= threshold
-                returned.append(
-                    _FakeCronRecord(
-                        {
-                            "id": sid,
-                            "consecutive_failures": next_cf,
-                            "enabled": not auto_disabled,
-                            "auto_disabled": auto_disabled,
-                        }
-                    )
-                )
-            return returned
-        if "cron_schedules" in sql:
-            # The tick's second statement: the due read. The planning clock
-            # rides every row; an empty due set is no rows at all.
-            self.read_due_schedules = True
-            if not self.schedule_rows:
-                return []
-            planning_clock = self.server_now if self.server_now is not None else _NOW
-            return [
-                _FakeCronRecord({**row.data, "server_now": planning_clock})
-                for row in self.schedule_rows
-                if isinstance((next_fire := row["next_fire_at"]), datetime)
-                and next_fire <= planning_clock
-            ]
-        if "JOIN LATERAL" in sql and "blocking_job_id" in sql:
-            # The overlap preflight: one batched query for the due rows whose
-            # overlap_policy is 'skip'; the fake answers from the blocker map.
-            schedule_ids = args[1]
-            assert isinstance(schedule_ids, list)
-            return [
-                _FakeCronRecord(
-                    {"idx": idx, "blocking_job_id": self.overlap_blockers[UUID(str(sid))]}
-                )
-                for idx, sid in enumerate(schedule_ids)
-                if UUID(str(sid)) in self.overlap_blockers
-            ]
-        if '"taskq".jobs' in sql:
-            # The policy preflights (singleton blockers, max_pending counts)
-            # and the dst overlap-twin probe read the jobs table; this fake
-            # holds no jobs, so the preflights see none.
-            return []
-        raise AssertionError(f"unexpected fetch: {sql}")
-
-
-def _make_schedule_row(
-    *,
-    actor: str = "test_actor",
-    cron_expr: str = "*/5 * * * *",
-    timezone: str = "UTC",
-    payload_factory: str | None = None,
-    metadata: dict[str, object] | None = None,
-    consecutive_failures: int = 0,
-    next_fire_at: datetime | None = None,
-    last_fired_at: datetime | None = None,
-    schedule_id: UUID | None = None,
-    identity_key: str | None = None,
-    dst_strategy: str = "skip",
-    overlap_policy: str = "allow",
-) -> _FakeCronRecord:
-    return _FakeCronRecord(
-        {
-            "id": schedule_id or new_uuid(),
-            "actor": actor,
-            "cron_expr": cron_expr,
-            "timezone": timezone,
-            "payload_factory": payload_factory,
-            "metadata": metadata or {},
-            "last_fired_at": last_fired_at,
-            "consecutive_failures": consecutive_failures,
-            "next_fire_at": next_fire_at or _NOW,
-            "identity_key": identity_key,
-            # Every column the tick's SELECT names: the planner subscripts
-            # them, so a row double that omits one is not a row.
-            "dst_strategy": dst_strategy,
-            "overlap_policy": overlap_policy,
-        }
-    )
-
-
-def _make_actor_config_row(
-    *,
-    actor: str = "test_actor",
-    queue: str = "default",
-    max_attempts: int = 3,
-    retry_kind: str = "transient",
-    max_pending: int | None = None,
-    retry_base: timedelta | None = None,
-    retry_cap: timedelta | None = None,
-    retry_backoff: str | None = None,
-    retry_jitter: float | None = None,
-    result_ttl: float | None = None,
-    default_priority: int | None = None,
-    actor_tags: list[str] | None = None,
-    queue_paused: bool = False,
-) -> _FakeCronRecord:
-    """One row of the batched ``actor_config`` ``any($1)`` SELECT result.
-
-    The curve scalars and the actor-declared defaults default to NULL: a row
-    predating migrations 01.00.18 and 01.00.58, so the tick resolves them to
-    the declaration's fire defaults.  A real asyncpg Record carries every
-    column the SELECT names, curve columns, stored result TTL, actor defaults
-    (a ``text[]`` arrives as a list) and the queue-pause join flag included, so
-    the fake must too even when it stores NULL/false."""
-    return _FakeCronRecord(
-        {
-            "actor": actor,
-            "queue": queue,
-            "max_attempts": max_attempts,
-            "retry_kind": retry_kind,
-            "max_pending": max_pending,
-            "retry_base": retry_base,
-            "retry_cap": retry_cap,
-            "retry_backoff": retry_backoff,
-            "retry_jitter": retry_jitter,
-            "result_ttl": result_ttl,
-            "default_priority": default_priority,
-            "actor_tags": actor_tags,
-            "queue_paused": queue_paused,
-        }
-    )
-
-
-def _cron_settings(**overrides: object) -> WorkerSettings:
-    return _worker_settings(
-        "postgresql://x:x@localhost/x",
-        CRON_CATCH_UP_WINDOW="3600",
-        CRON_AUTO_DISABLE_THRESHOLD="3",
-        **overrides,  # type: ignore[arg-type] # Why: test helper forwards overrides to settings constructor.
-    )
-
-
-async def _tick(
-    conn: _FakeCronConn,
-    settings: WorkerSettings,
-    backend: InMemoryBackend,
-    worker_id: UUID | None = None,
-    actor_policies: Mapping[str, ActorFirePolicy] | None = None,
-    tick_deadline_at: float | None = None,
-) -> int:
-    """Drive one tick inside the caller-owned transaction the contract requires.
-
-    *tick_deadline_at* is passed straight through, so a test can hand the tick
-    the absolute deadline a leader iteration would (time already spent before
-    the tick is visible to it) or leave it ``None`` for a standalone caller's
-    own ``dispatcher_command_timeout`` budget.
-    """
-    async with conn.transaction():
-        return await tick_cron(
-            conn,
-            settings,
-            backend,
-            "taskq",
-            worker_id if worker_id is not None else new_uuid(),
-            actor_policies=actor_policies,
-            tick_deadline_at=tick_deadline_at,
-        )
-
-
-def _failure_updates(
-    conn: _FakeCronConn,
-) -> list[tuple[str, tuple[object, ...]]]:
-    """The recorded failure-branch UPDATEs, identified by their SET spelling."""
-    return [
-        (sql, args)
-        for sql, args in conn.fetch_calls
-        if "consecutive_failures = s.consecutive_failures + 1" in sql
-    ]
-
-
-def _success_updates(
-    conn: _FakeCronConn,
-) -> list[tuple[str, tuple[object, ...]]]:
-    """The recorded success-branch UPDATEs, identified by their SET spelling."""
-    return [
-        (sql, args) for sql, args in conn.fetch_calls if "last_fired_at = clock_timestamp()" in sql
-    ]
 
 
 # ── consecutive_failures increments on factory error ────────────────
@@ -913,6 +614,168 @@ async def test_allof_twin_deadline_anchors_to_its_due_instant_and_survives_lead_
     assert twin_after_budget is not None
     assert twin_after_budget.status == "failed"
     assert twin_after_budget.error_class == "DeadlineExceeded"
+
+
+# ── capped DST allof trim keeps every fold occurrence on its own tick ──
+
+
+class _CappedCronConn(_FakeCronConn):
+    """FakeCronConn whose max_pending preflight counts real in-memory jobs."""
+
+    def __init__(
+        self,
+        backend: InMemoryBackend,
+        *,
+        schedule_rows: list[_FakeCronRecord] | None = None,
+        actor_config_rows: list[_FakeCronRecord] | None = None,
+        server_now: datetime | None = None,
+    ) -> None:
+        super().__init__(
+            schedule_rows=schedule_rows,
+            actor_config_rows=actor_config_rows,
+            server_now=server_now,
+        )
+        self.backend = backend
+
+    async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
+        if '"taskq".jobs' in sql and "pending_count" in sql:
+            actors = args[0]
+            assert isinstance(actors, list)
+            counts = await self.backend.count_pending_jobs([str(actor) for actor in actors])
+            return [
+                _FakeCronRecord({"actor": actor, "pending_count": count})
+                for actor, count in counts.items()
+            ]
+        return await super().fetch(sql, *args)
+
+
+def _settle_in_memory_jobs(backend: InMemoryBackend, actor: str) -> None:
+    for job_id, job in list(backend._jobs.items()):  # pyright: ignore[reportPrivateUsage]  # Why: the in-memory store is the lifecycle seam this unit drive settles.
+        if job.actor == actor and job.status in ("pending", "scheduled"):
+            backend._jobs[job_id] = replace(job, status="succeeded")  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+
+
+def _row_next_fire_utc(row: _FakeCronRecord) -> datetime:
+    value = row["next_fire_at"]
+    assert isinstance(value, datetime)
+    return value.astimezone(UTC)
+
+
+def _capped_actor(
+    actor: str, cap_source: str
+) -> tuple[_FakeCronRecord, dict[str, ActorFirePolicy]]:
+    if cap_source == "literal":
+        return _make_actor_config_row(actor=actor), {actor: ActorFirePolicy(max_pending=1)}
+    assert cap_source == "stored"
+    return _make_actor_config_row(actor=actor, max_pending=1), {actor: ActorFirePolicy()}
+
+
+@pytest.mark.parametrize("cap_source", ["literal", "stored"])
+async def test_capped_allof_single_match_defers_twin_without_skipping_fold_zero(
+    cap_source: str,
+) -> None:
+    """Under max_pending=1 the pre-overlap yearly allof pair keeps the
+    earlier fold-0 next fire (05:30Z), logs the trimmed twin, and delivers
+    both 05:30Z and 06:30Z on their own later ticks."""
+    actor = "capped_single_actor"
+    scenario_now = datetime(2026, 10, 31, 20, 0, tzinfo=UTC)
+    first_fire = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    second_fire = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    next_year = datetime(2027, 11, 1, 5, 30, tzinfo=UTC)
+    actor_config, policies = _capped_actor(actor, cap_source)
+    row = _make_schedule_row(
+        actor=actor,
+        cron_expr="30 1 1 11 *",
+        timezone="America/New_York",
+        dst_strategy="allof",
+        next_fire_at=scenario_now - timedelta(minutes=5),
+    )
+    clock = FakeClock(scenario_now)
+    backend = InMemoryBackend(clock=clock)
+    conn = _CappedCronConn(
+        backend, schedule_rows=[row], actor_config_rows=[actor_config], server_now=scenario_now
+    )
+    settings = _cron_settings()
+
+    with structlog.testing.capture_logs() as captured:
+        first = await _tick(conn, settings, backend, actor_policies=policies)
+
+    assert first == 1
+    assert await backend.count_pending_jobs([actor]) == {actor: 1}
+    assert _row_next_fire_utc(row) == first_fire
+    deferred = [e for e in captured if e["event"] == "max-pending-dst-overlap-deferred"]
+    assert len(deferred) == 1
+    assert datetime.fromisoformat(deferred[0]["deferred_at"]).astimezone(UTC) == second_fire
+
+    _settle_in_memory_jobs(backend, actor)
+    clock.move_to(first_fire + timedelta(minutes=1))
+    conn.server_now = first_fire + timedelta(minutes=1)
+    second = await _tick(conn, settings, backend, actor_policies=policies)
+    assert second == 1
+    assert _row_next_fire_utc(row) == second_fire
+
+    _settle_in_memory_jobs(backend, actor)
+    clock.move_to(second_fire + timedelta(minutes=1))
+    conn.server_now = second_fire + timedelta(minutes=1)
+    third = await _tick(conn, settings, backend, actor_policies=policies)
+    assert third == 1
+    assert _row_next_fire_utc(row) == next_year
+    jobs = await backend.list_jobs(JobFilter(actor=actor))
+    assert len(jobs) == 3
+
+
+@pytest.mark.parametrize("cap_source", ["literal", "stored"])
+async def test_capped_allof_multi_match_keeps_fold_zero_next_and_delivers_fold_one(
+    cap_source: str,
+) -> None:
+    """Firing 05:00Z under max_pending=1 trims the 06:30Z twin but keeps
+    05:30Z next; subsequent settled ticks deliver 05:30Z, 06:00Z and
+    06:30Z exactly once each."""
+    actor = "capped_multi_actor"
+    first_fire = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
+    fold_zero_next = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    fold_one_first = datetime(2026, 11, 1, 6, 0, tzinfo=UTC)
+    fold_one_second = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    next_day = datetime(2026, 11, 2, 6, 0, tzinfo=UTC)
+    actor_config, policies = _capped_actor(actor, cap_source)
+    row = _make_schedule_row(
+        actor=actor,
+        cron_expr="*/30 1 * * *",
+        timezone="America/New_York",
+        dst_strategy="allof",
+        next_fire_at=first_fire,
+    )
+    clock = FakeClock(first_fire)
+    backend = InMemoryBackend(clock=clock)
+    conn = _CappedCronConn(
+        backend, schedule_rows=[row], actor_config_rows=[actor_config], server_now=first_fire
+    )
+    settings = _cron_settings()
+
+    with structlog.testing.capture_logs() as captured:
+        first = await _tick(conn, settings, backend, actor_policies=policies)
+
+    assert first == 1
+    assert await backend.count_pending_jobs([actor]) == {actor: 1}
+    assert _row_next_fire_utc(row) == fold_zero_next
+    deferred = [e for e in captured if e["event"] == "max-pending-dst-overlap-deferred"]
+    assert len(deferred) == 1
+    assert datetime.fromisoformat(deferred[0]["deferred_at"]).astimezone(UTC) == fold_one_second
+
+    expected_next = [fold_one_first, fold_one_second, next_day]
+    for tick_at, expected in zip(
+        (fold_zero_next, fold_one_first, fold_one_second), expected_next, strict=True
+    ):
+        _settle_in_memory_jobs(backend, actor)
+        clock.move_to(tick_at + timedelta(minutes=1))
+        conn.server_now = tick_at + timedelta(minutes=1)
+        fired = await _tick(conn, settings, backend, actor_policies=policies)
+        assert fired == 1
+        assert _row_next_fire_utc(row) == expected
+        assert await backend.count_pending_jobs([actor]) == {actor: 1}
+
+    jobs = await backend.list_jobs(JobFilter(actor=actor))
+    assert len(jobs) == 4, "05:00Z and the three later fold occurrences each land once"
 
 
 # ── cron fire events carry the firing worker's id ──────────────────────
@@ -2233,34 +2096,6 @@ async def test_a_standalone_tick_grants_the_full_configured_budget(
 # cadence (not the next cron slot: the slot is still owed, only its
 # funding was missing), consecutive_failures and last_fire_error are
 # untouched, and the schedule retries on the very next tick.
-
-
-def _suppression_updates(
-    conn: _FakeCronConn,
-) -> list[tuple[str, tuple[object, ...]]]:
-    """The recorded suppression-branch UPDATEs, identified by their SET
-    spelling (the success UPDATE begins its SET with ``last_fired_at``)."""
-    return [(sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = CASE" in sql]
-
-
-class _SteppableClock:
-    """A clock double a test advances in steps, patched over
-    ``cron_loop._loop_clock``.
-
-    The tick derives every elapsed measure (the factory grant's remaining
-    budget, the skip-walk slice and the walk's own spend) from that one clock,
-    so stepping it reaches the funded-budget boundary deterministically without
-    a real factory hang on every tick.
-    """
-
-    def __init__(self, t0: float) -> None:
-        self._now = t0
-
-    def __call__(self) -> float:
-        return self._now
-
-    def advance(self, seconds: float) -> None:
-        self._now += seconds
 
 
 async def test_budget_exhausted_factory_schedule_is_deferred_not_struck(

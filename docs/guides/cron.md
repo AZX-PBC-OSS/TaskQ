@@ -940,6 +940,27 @@ Suppression is re-evaluated every tick and is never sticky: once the blocker goe
 terminal or capacity frees, the next due tick fires normally, and the fire itself carries
 the singleton flag.
 
+### Multi-role fleets and supplied fire policies
+
+A schema-wide cron schedule is fired by whichever worker holds maintenance leadership, and that leader resolves the actor's declared fire policy from the map its bootstrap received. In a multi-role fleet each worker registers only its own actors, so a leader from another role cannot learn the declaring actor's `singleton`, `max_pending` literal, `start_to_close`, `schedule_to_close_interval`, or NULL-column fallback `priority` and `tags` from its local `actor_registry`. Supply the fleet-wide map explicitly on the worker entrypoint:
+
+```python no-exec - fragment, shows how to project and pass a fleet policy map
+from taskq import project_actor_fire_policy
+from taskq.worker import worker_main
+
+fleet_actors = {**role_a_actors, **role_b_actors}
+fleet_policies = {name: project_actor_fire_policy(ref) for name, ref in fleet_actors.items()}
+exit_code = worker_main(
+    settings,
+    actor_registry=role_b_actors,
+    actor_fire_policies=fleet_policies,
+)
+```
+
+`actor_fire_policies` maps each actor name to its fire policy (`project_actor_fire_policy` builds the canonical object; any object carrying at least `singleton` and `max_pending` is accepted). Bootstrap validates the mapping fail-closed, takes a defensive snapshot, and merges supplied entries over the local `actor_registry` projection: a supplied entry overrides the local actor of the same name, unmentioned local actors keep their projected policy, and a supplied map works with `actor_registry=None` too. Supplying remote policies never registers those actors for dispatch or queue coverage, so keep `actor_registry` limited to handlers this role actually runs. Omitting `actor_fire_policies` preserves the previous behavior of projecting only the local registry.
+
+Precedence against `actor_config` is unchanged. Non-NULL stored values still win for the stored-row fields (`queue`, retry kind and curve, `max_attempts`, `result_ttl`, and stored `default_priority`, `actor_tags`, and `max_pending`). The supplied policy supplies the declaration-only fields (`singleton`, `start_to_close`, `schedule_to_close_interval`) and the fallback `priority`, `tags`, and `max_pending` while those stored columns are NULL. The CLI and Workgroup supervisor have no flag for this map; supply it by embedding the worker with `worker_main` or `worker_main_async`.
+
 ## Admin UI
 
 The admin UI serves `/admin/schedules`, listing schedules ordered by `next_fire_at` with

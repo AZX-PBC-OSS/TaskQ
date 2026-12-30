@@ -28,10 +28,11 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 
 from taskq._fire_policy import (
     ActorFireConfig,
-    ActorFirePolicy,
+    ActorFirePolicyLike,
     build_fire_enqueue_args,
     resolve_max_pending,
 )
+from taskq._fire_policy import ActorFirePolicy as ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
@@ -1011,8 +1012,9 @@ async def _suppress_policy_collisions(
     conn: asyncpg.Connection,
     schema: str,
     successes: list[_FireSuccess],
-    actor_policies: Mapping[str, ActorFirePolicy],
+    actor_policies: Mapping[str, ActorFirePolicyLike],
     actor_configs: Mapping[str, _ActorConfig],
+    overlap_advanced: set[UUID],
 ) -> tuple[list[_FireSuccess], list[_SuppressedFire]]:
     """Split the planned fires into those the batch may enqueue and those a
     singleton / max_pending preflight suppresses.
@@ -1042,10 +1044,14 @@ async def _suppress_policy_collisions(
     alone (still zero mid-tick) admits every plan in the batch and lands
     cap+N jobs from one tick.  A plan whose own args exceed the remaining
     capacity (the DST ``allof`` pair: one immediate occurrence plus one
-    future-scheduled) is trimmed to what fits, with the dropped
-    future-dated occurrence deferred to its own instant via the plan's
-    ``next_fire_at``, delivered later at capacity, never silently
-    dropped and never past the cap.
+    future-scheduled) is trimmed to what fits. ``next_fire_at`` stays on
+    the plan's earlier next occurrence (or the value the delivered-twin
+    walk already advanced it to), never overwritten with the dropped
+    twin's later instant, and never rewound onto an instant that walk
+    skipped as delivered; the schedule's own subsequent ticks deliver
+    the remaining occurrences at capacity, never silently dropped and
+    never past the cap. *overlap_advanced* names the plans whose
+    ``next_fire_at`` the delivered-twin walk advanced.
 
     Each capped actor's effective cap is RESOLVED here, not taken from
     the policy map alone: a non-NULL operator-stored
@@ -1147,10 +1153,15 @@ async def _suppress_policy_collisions(
                     schedule_id=str(plan.schedule_id),
                     deferred_at=deferred_at.isoformat(),
                 )
+                next_fire_at = plan.next_fire_at
+                deferred_utc = deferred_at.astimezone(UTC)
+                next_fire_utc = next_fire_at.astimezone(UTC)
+                if plan.schedule_id not in overlap_advanced and deferred_utc < next_fire_utc:
+                    next_fire_at = deferred_at
                 plan = replace(
                     plan,
                     enqueue_args=plan.enqueue_args[:capacity],
-                    next_fire_at=deferred_at,
+                    next_fire_at=next_fire_at,
                 )
         kept.append(plan)
         if policy is not None and policy.singleton:
@@ -1593,7 +1604,7 @@ async def tick_cron(
     worker_id: UUID,
     *,
     limit: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
-    actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     is_leader: Callable[[], bool] | None = None,
     tick_deadline_at: float | None = None,
 ) -> int:
@@ -1638,11 +1649,13 @@ async def tick_cron(
     the app↔DB skew and can recompute ``next_fire_at`` into the server's
     past (a fire loop).
 
-    *actor_policies* carries the worker's ``actor_registry`` fire defaults
-    (``None``, the default, and every pre-plumbing caller, stamps no declared
-    defaults and enforces no policy, exactly the previous behavior). With a
-    policy present, planned fires carry the same declared defaults a client
-    enqueue would get, and a fire blocked by an active singleton
+    *actor_policies* carries the fire defaults per actor: by default the
+    worker's ``actor_registry`` projection, optionally extended with supplied
+    policies for actors this leader does not register locally. ``None`` (the
+    default, and every pre-plumbing caller) stamps no declared defaults and
+    enforces no policy, exactly the previous behavior. With a policy present,
+    planned fires carry the same declared defaults a client enqueue would get,
+    and a fire blocked by an active singleton
     job or a full pending cap is SUPPRESSED: dropped from the batch,
     ``next_fire_at`` advanced, neither a fire nor a failure (suppressed
     slots are absent from the return count).  A schedule whose stored
@@ -1885,10 +1898,17 @@ async def tick_cron(
     # flows into the suppression UPDATE below, whether the fold-1 twin
     # was already delivered by an earlier tick is independent of any
     # policy, and both UPDATE paths must carry the same advance.
-    successes = await _skip_already_delivered_overlap_twins(conn, schema, successes, actor_policies)
+    successes, overlap_advanced = await _skip_already_delivered_overlap_twins(
+        conn, schema, successes, actor_policies
+    )
     if actor_policies and successes:
         successes, policy_suppressed = await _suppress_policy_collisions(
-            conn, schema, successes, actor_policies, actor_configs
+            conn,
+            schema,
+            successes,
+            actor_policies,
+            actor_configs,
+            overlap_advanced,
         )
         suppressed.extend(policy_suppressed)
 
@@ -2356,8 +2376,8 @@ async def _skip_already_delivered_overlap_twins(
     conn: asyncpg.Connection,
     schema: str,
     successes: list[_FireSuccess],
-    actor_policies: Mapping[str, ActorFirePolicy] | None,
-) -> list[_FireSuccess]:
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None,
+) -> tuple[list[_FireSuccess], set[UUID]]:
     """Advance past repeated-range occurrences an earlier tick already
     delivered, when the plan's next fire lands inside a repeated range.
 
@@ -2396,6 +2416,10 @@ async def _skip_already_delivered_overlap_twins(
     Overlap-skip schedules stay in the walk: they do not pre-schedule twins
     themselves, but a twin queued while the schedule was still ``allow``
     must not be double-delivered after the policy flips.
+
+    Returns the adjusted plans and the ids of the plans this walk advanced,
+    so the policy preflight can tell an advanced next fire from one still
+    ahead of a deferred twin and never rewind over a delivered instant.
     """
     adjusted: dict[UUID, _FireSuccess] = {}
     queries: list[tuple[_FireSuccess, datetime]] = []
@@ -2412,7 +2436,7 @@ async def _skip_already_delivered_overlap_twins(
         range_end_utc = bounds[1].replace(tzinfo=tz).astimezone(UTC)
         queries.append((plan, range_end_utc))
     if not queries:
-        return successes
+        return successes, set()
 
     rows = await conn.fetch(
         f"SELECT a.idx AS idx, j.scheduled_at AS scheduled_at, "
@@ -2487,8 +2511,8 @@ async def _skip_already_delivered_overlap_twins(
                 advanced_to=current.isoformat(),
             )
     if not adjusted:
-        return successes
-    return [adjusted.get(plan.schedule_id, plan) for plan in successes]
+        return successes, set()
+    return [adjusted.get(plan.schedule_id, plan) for plan in successes], set(adjusted)
 
 
 async def _plan_fire(
@@ -2496,7 +2520,7 @@ async def _plan_fire(
     server_now: datetime,
     settings: WorkerSettings,
     actor_configs: dict[str, _ActorConfig],
-    actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     *,
     tick_deadline_at: float,
     walk_budget: _SkipWalkBudget,
@@ -2559,7 +2583,7 @@ async def _plan_fire(
     if ac is None:
         raise LookupError(f"Actor '{actor}' not found in actor_config")
 
-    policy: ActorFirePolicy | None = (
+    policy: ActorFirePolicyLike | None = (
         actor_policies.get(actor) if actor_policies is not None else None
     )
 

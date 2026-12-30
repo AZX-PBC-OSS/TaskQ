@@ -47,6 +47,10 @@ Always build settings with `load()` or `load_from_dict()`, never the constructor
 directly, because `post_load()` must run. The return value is an `int` exit code,
 0 on a clean shutdown.
 
+In a multi-role fleet, also pass `actor_fire_policies` so whichever role wins
+maintenance leadership can stamp the declaring actor's full policy on schema-wide
+cron fires; see [Multi-role fleet fire policies](#multi-role-fleet-fire-policies).
+
 A container entrypoint looks like this:
 
 ```python no-exec - continues the user-local module the guide is building
@@ -1096,6 +1100,46 @@ trips the metadata guard. Under `capacity_owner="operator"` the stored row stays
 authoritative throughout; use `taskq actor-config set` to make the new value take
 effect. Under `capacity_owner="code"` each boot rewrites `result_ttl` and explicitly
 declared caps from that pod's literal while preserving omitted caps.
+
+### Multi-role fleet fire policies
+
+A schema-wide cron schedule is fired by whichever worker holds maintenance
+leadership, regardless of which role registered the declaring actor. Each worker's
+`actor_registry` normally contains only the actors that role runs, so a leader from
+another role cannot derive the declaring actor's `singleton`, `max_pending` literal,
+`start_to_close`, `schedule_to_close_interval`, or NULL-column fallback `priority` and
+`tags` from its local registry. The supported model is to pass the complete fleet
+policy map through `actor_fire_policies` on `worker_main` or `worker_main_async`:
+
+```python no-exec - fragment, names bound by the guide's actor registry example
+from taskq import project_actor_fire_policy
+from taskq.worker import worker_main
+
+fleet_actors = {**role_a_actors, **role_b_actors}
+fleet_policies = {name: project_actor_fire_policy(ref) for name, ref in fleet_actors.items()}
+exit_code = worker_main(
+    settings,
+    actor_registry=role_b_actors,
+    actor_fire_policies=fleet_policies,
+)
+```
+
+Build each entry with `project_actor_fire_policy`; an object with at least
+`singleton` and `max_pending` also satisfies the contract. The mapping is validated
+fail-closed at startup, snapshotted, and merged over the local `actor_registry`
+projection: supplied entries override local actors of the same name, unmentioned
+local actors keep their projected policies, and a supplied map works with
+`actor_registry=None`. Supplying remote policies does not register those actors for
+dispatch or queue coverage, so keep `actor_registry` to the handlers this role runs.
+Omitting `actor_fire_policies` projects only the local registry, as before.
+
+Stored `actor_config` precedence is unchanged: non-NULL stored columns remain
+authoritative for the queue, retry kind and curve, `max_attempts`, `result_ttl`, and
+stored `default_priority`, `actor_tags`, and `max_pending`. The supplied policy
+supplies `singleton`, `start_to_close`, `schedule_to_close_interval`, and the
+fallback `priority`, `tags`, and `max_pending` while those stored columns are NULL.
+The CLI and Workgroup supervisor carry no flag for this map, so supply it
+programmatically through `worker_main` or `worker_main_async`.
 
 ## Workgroup supervisor
 

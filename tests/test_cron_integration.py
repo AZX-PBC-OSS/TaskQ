@@ -24,14 +24,18 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
 from taskq.constants import cron_commit_gate_channel, schema_lock_name
 from taskq.cron import compute_next_fire_after, cron
+from taskq.migrate import apply_pending
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import _create_worker
 from taskq.testing.otel import counter_data_points, setup_meter, setup_tracer
 from taskq.worker._bootstrap import _register_cron_schedules
 from taskq.worker.cron_loop import ActorFirePolicy, _dispatch_commit_gate, tick_cron
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
+from taskq.worker.run import worker_main_async
+from taskq.worker.startup import sync_actor_config
 
 pytestmark = [
     pytest.mark.integration,
@@ -83,6 +87,73 @@ def _build_cron_settings(pg_dsn: str, schema: str) -> WorkerSettings:
             "TASKQ_CRON_AUTO_DISABLE_THRESHOLD": "3",
         }
     )
+
+
+def _worker_boot_settings(pg_dsn: str, schema: str) -> WorkerSettings:
+    return WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": pg_dsn,
+            "TASKQ_SCHEMA_NAME": schema.lower(),
+            "TASKQ_HEARTBEAT_INTERVAL": str(_HEARTBEAT_INTERVAL),
+            "TASKQ_LOCK_LEASE": str(_LOCK_LEASE),
+            "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "2.0",
+            "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
+            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
+            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
+            "TASKQ_MAX_HEARTBEAT_FAILURES": "999",
+            "TASKQ_CRON_AUTO_DISABLE_THRESHOLD": "3",
+            "TASKQ_CRON_CATCH_UP_WINDOW": "P3650D",
+            "TASKQ_QUEUES": "default",
+            "TASKQ_HEALTH_ENABLED": "false",
+        }
+    )
+
+
+async def _prepare_worker_schema(pg_dsn: str, schema: str) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema)
+    finally:
+        await conn.close()
+
+
+async def _drop_worker_schema(pg_dsn: str, schema: str) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    finally:
+        await conn.close()
+
+
+async def _await_worker_ready(
+    ready_event: asyncio.Event,
+    worker: asyncio.Task[int],
+    *,
+    timeout: float = 60.0,  # noqa: ASYNC109  # Why: forwarded to asyncio.timeout; naming the bound keeps the deadline visible.
+) -> None:
+    ready_waiter = asyncio.create_task(ready_event.wait())
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.wait({ready_waiter, worker}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if not ready_waiter.done():
+            ready_waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await ready_waiter
+    if ready_event.is_set():
+        return
+    code = await worker
+    pytest.fail(f"the worker exited with {code} before it signalled readiness")
+
+
+async def _cancel_worker(worker: asyncio.Task[int]) -> None:
+    if not worker.done():
+        worker.cancel()
+    with suppress(asyncio.CancelledError):
+        await worker
 
 
 @asynccontextmanager
@@ -2484,3 +2555,523 @@ async def test_cron_due_check_is_statement_time_not_transaction_start(pg_dsn: st
             "schedule that fell due inside the open tick transaction did not fire - "
             "the due-check read transaction-start time instead of statement time"
         )
+
+
+# ── Cross-role maintenance leader fire policy parity ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_cross_role_worker_leader_stamps_supplied_policy_and_enforces_it(
+    pg_dsn: str,
+) -> None:
+    """A worker that registers only role B actors, booted through
+    ``worker_main_async`` with a supplied fleet fire-policy map, fires role A's
+    schema-wide schedules with role A's declared policy: full stamping,
+    stored-row precedence, singleton preflight suppression, ``max_pending``
+    enforcement, and DST ``allof`` twin stamping."""
+    from taskq.testing.actor import EmptyPayload
+
+    @actor(name="cross_role_full_actor", queue="remote_queue")
+    async def full_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="cross_role_singleton_actor", queue="remote_queue")
+    async def singleton_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="cross_role_capped_actor", queue="remote_queue")
+    async def capped_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="cross_role_dst_actor", queue="remote_queue", priority=1, tags=["declared"])
+    async def dst_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="cross_role_role_b_actor", queue="default")
+    async def role_b_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    schema = f"test_cron_{new_base62()}".lower()
+    await _prepare_worker_schema(pg_dsn, schema)
+    full_policy = ActorFirePolicy(
+        singleton=True,
+        max_pending=8,
+        priority=4,
+        start_to_close=timedelta(minutes=3),
+        schedule_to_close_interval=timedelta(hours=2),
+        tags=("policy",),
+    )
+    singleton_policy = ActorFirePolicy(singleton=True)
+    capped_policy = ActorFirePolicy(max_pending=2)
+    dst_policy = ActorFirePolicy(
+        singleton=False,
+        # Keep later historical ticks from adding jobs before the disable lands.
+        max_pending=2,
+        priority=6,
+        start_to_close=timedelta(minutes=4),
+        schedule_to_close_interval=timedelta(hours=2),
+        tags=("dst",),
+    )
+    fleet_policies = {
+        full_actor.name: full_policy,
+        singleton_actor.name: singleton_policy,
+        capped_actor.name: capped_policy,
+        dst_actor.name: dst_policy,
+    }
+    conn = await asyncpg.connect(pg_dsn)
+    ready_event = asyncio.Event()
+    worker: asyncio.Task[int] | None = None
+    try:
+        await sync_actor_config(
+            conn,
+            [
+                actor_config_from_ref(full_actor),
+                actor_config_from_ref(singleton_actor),
+                actor_config_from_ref(capped_actor),
+                actor_config_from_ref(dst_actor),
+            ],
+            schema=schema,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".actor_config '
+            "SET default_priority = 9, actor_tags = ARRAY['stored'], max_pending = 2 "
+            "WHERE actor = $1",
+            full_actor.name,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".actor_config SET max_pending = 1 WHERE actor = $1',
+            capped_actor.name,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".actor_config '
+            "SET default_priority = NULL, actor_tags = NULL WHERE actor = $1",
+            dst_actor.name,
+        )
+        due_at = await conn.fetchval("SELECT date_trunc('year', clock_timestamp())")
+        assert isinstance(due_at, datetime)
+        full_sid = await _insert_schedule(
+            conn, schema, full_actor.name, cron_expr="0 0 1 1 *", next_fire_at=due_at
+        )
+        singleton_sid = await _insert_schedule(
+            conn, schema, singleton_actor.name, next_fire_at=due_at
+        )
+        capped_sid = await _insert_schedule(
+            conn, schema, capped_actor.name, cron_expr="0 0 1 1 *", next_fire_at=due_at
+        )
+        dst_sid = await _insert_schedule(
+            conn,
+            schema,
+            dst_actor.name,
+            cron_expr="30 1 2 11 *",
+            timezone="America/New_York",
+            dst_strategy="allof",
+            overlap_policy="allow",
+            next_fire_at=datetime(2025, 11, 2, 5, 0, tzinfo=UTC),
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, metadata) "
+            "VALUES ($1, $2, 'remote_queue', '{}'::jsonb, 3, 'transient', "
+            "$3, '{\"singleton\": true}'::jsonb)",
+            new_uuid(),
+            singleton_actor.name,
+            "pending",
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+            "VALUES ($1, $2, 'remote_queue', '{}'::jsonb, 3, 'transient', 'pending')",
+            new_uuid(),
+            capped_actor.name,
+        )
+
+        worker = asyncio.create_task(
+            worker_main_async(
+                _worker_boot_settings(pg_dsn, schema),
+                actor_registry={role_b_actor.name: role_b_actor},
+                actor_fire_policies=fleet_policies,
+                cron_registry=[],
+                ready_event=ready_event,
+            )
+        )
+        await _await_worker_ready(ready_event, worker)
+
+        async def _effects_landed() -> bool:
+            full_count = await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                full_actor.name,
+            )
+            dst_count = await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                dst_actor.name,
+            )
+            singleton_next = await conn.fetchval(
+                f'SELECT next_fire_at FROM "{schema}".cron_schedules WHERE id = $1',
+                singleton_sid,
+            )
+            capped_next = await conn.fetchval(
+                f'SELECT next_fire_at FROM "{schema}".cron_schedules WHERE id = $1',
+                capped_sid,
+            )
+            return (
+                full_count == 1
+                and dst_count == 2
+                and isinstance(singleton_next, datetime)
+                and singleton_next > due_at
+                and isinstance(capped_next, datetime)
+                and capped_next > due_at
+            )
+
+        await wait_for_condition(
+            _effects_landed,
+            description="cross-role leader fires and suppresses the seeded schedules",
+            timeout=30.0,
+            poll_interval=0.02,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".cron_schedules SET enabled = false WHERE id = ANY($1::uuid[])',
+            [full_sid, singleton_sid, capped_sid, dst_sid],
+        )
+
+        full_row = await conn.fetchrow(
+            f"SELECT queue, priority, tags, start_to_close, schedule_to_close, scheduled_at, metadata "
+            f'FROM "{schema}".jobs WHERE actor = $1',
+            full_actor.name,
+        )
+        assert full_row is not None
+        assert full_row["queue"] == "remote_queue"
+        assert full_row["priority"] == 9, "stored priority stays authoritative"
+        assert full_row["tags"] == ["stored"], "stored tags stay authoritative"
+        assert full_row["start_to_close"] == timedelta(minutes=3)
+        assert abs(
+            (full_row["schedule_to_close"] - full_row["scheduled_at"]) - timedelta(hours=2)
+        ) <= timedelta(seconds=1)
+        assert _jsonb_to_dict(full_row["metadata"]) == {
+            "cron_schedule_id": str(full_sid),
+            "singleton": True,
+        }
+
+        singleton_row = await conn.fetchrow(
+            f'SELECT next_fire_at, consecutive_failures FROM "{schema}".cron_schedules WHERE id = $1',
+            singleton_sid,
+        )
+        assert singleton_row is not None
+        assert singleton_row["next_fire_at"] > due_at
+        assert singleton_row["consecutive_failures"] == 0
+        assert (
+            await conn.fetchval(
+                f"SELECT count(*) FROM \"{schema}\".jobs WHERE metadata->>'cron_schedule_id' = $1",
+                str(singleton_sid),
+            )
+            == 0
+        ), "the active singleton blocker suppresses the slot using the supplied policy"
+
+        capped_row = await conn.fetchrow(
+            f'SELECT next_fire_at, consecutive_failures FROM "{schema}".cron_schedules WHERE id = $1',
+            capped_sid,
+        )
+        assert capped_row is not None
+        assert capped_row["next_fire_at"] > due_at
+        assert capped_row["consecutive_failures"] == 0
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                capped_actor.name,
+            )
+            == 1
+        ), "stored max_pending=1 overrides supplied max_pending=2 and suppresses the full slot"
+
+        dst_rows = await conn.fetch(
+            f"SELECT scheduled_at, priority, tags, start_to_close, schedule_to_close, metadata "
+            f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
+            dst_actor.name,
+        )
+        assert len(dst_rows) == 2
+        twin = next(
+            row
+            for row in dst_rows
+            if row["scheduled_at"] == datetime(2025, 11, 2, 6, 30, tzinfo=UTC)
+        )
+        for row in dst_rows:
+            assert row["priority"] == 6
+            assert row["tags"] == ["dst"]
+            assert row["start_to_close"] == timedelta(minutes=4)
+            assert row["schedule_to_close"] is not None
+            assert _jsonb_to_dict(row["metadata"]) == {"cron_schedule_id": str(dst_sid)}
+        assert twin["scheduled_at"] == datetime(2025, 11, 2, 6, 30, tzinfo=UTC)
+
+        stored_full = await conn.fetchrow(
+            f"SELECT queue, default_priority, actor_tags, max_pending "
+            f'FROM "{schema}".actor_config WHERE actor = $1',
+            full_actor.name,
+        )
+        assert stored_full is not None
+        assert stored_full["queue"] == "remote_queue"
+        assert stored_full["default_priority"] == 9
+        assert stored_full["actor_tags"] == ["stored"]
+        assert stored_full["max_pending"] == 2, (
+            "supplying a remote policy must not sync or overwrite the remote actor_config row"
+        )
+    finally:
+        if worker is not None:
+            await _cancel_worker(worker)
+        await conn.close()
+        await _drop_worker_schema(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_cross_role_leader_matches_owning_leader_fire_policy(pg_dsn: str) -> None:
+    """The same schema-wide schedule fired by an owning leader (remote actor
+    registered locally) and by a cross-role leader (remote actor absent from
+    the registry, policy supplied) persists identical fire policy fields."""
+    from taskq import project_actor_fire_policy
+    from taskq.testing.actor import EmptyPayload
+
+    @actor(
+        name="parity_remote_actor",
+        queue="remote_queue",
+        singleton=True,
+        max_pending=4,
+        priority=3,
+        start_to_close=timedelta(minutes=2),
+        result_ttl=timedelta(seconds=900),
+        tags=["parity"],
+        retry=RetryPolicy(
+            kind="indefinite",
+            max_attempts=4,
+            time_budget=timedelta(hours=2),
+            base=timedelta(seconds=30),
+            cap=timedelta(minutes=15),
+            backoff="linear",
+            jitter=0.1,
+        ),
+    )
+    async def remote_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="parity_role_b_actor", queue="default")
+    async def role_b_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    async def _fire_and_capture(*, register_remote: bool) -> dict[str, object]:
+        schema = f"test_cron_{new_base62()}".lower()
+        await _prepare_worker_schema(pg_dsn, schema)
+        conn = await asyncpg.connect(pg_dsn)
+        ready_event = asyncio.Event()
+        worker: asyncio.Task[int] | None = None
+        try:
+            await sync_actor_config(conn, [actor_config_from_ref(remote_actor)], schema=schema)
+            due_at = await conn.fetchval("SELECT date_trunc('year', clock_timestamp())")
+            assert isinstance(due_at, datetime)
+            schedule_id = await _insert_schedule(
+                conn, schema, remote_actor.name, next_fire_at=due_at
+            )
+            registry = {role_b_actor.name: role_b_actor}
+            supplied = None
+            if register_remote:
+                registry[remote_actor.name] = remote_actor
+            else:
+                supplied = {remote_actor.name: project_actor_fire_policy(remote_actor)}
+            worker = asyncio.create_task(
+                worker_main_async(
+                    _worker_boot_settings(pg_dsn, schema),
+                    actor_registry=registry,
+                    actor_fire_policies=supplied,
+                    cron_registry=[],
+                    ready_event=ready_event,
+                )
+            )
+            await _await_worker_ready(ready_event, worker)
+
+            async def _fired() -> bool:
+                count = await conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                    remote_actor.name,
+                )
+                return bool(count == 1)
+
+            await wait_for_condition(
+                _fired,
+                description="the seeded schedule fires through the booted leader",
+                timeout=30.0,
+                poll_interval=0.01,
+            )
+            await conn.execute(
+                f'UPDATE "{schema}".cron_schedules SET enabled = false WHERE id = $1',
+                schedule_id,
+            )
+            row = await conn.fetchrow(
+                f"SELECT queue, priority, tags, max_attempts, retry_kind::text AS retry_kind, "
+                "retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, "
+                "start_to_close, schedule_to_close, scheduled_at, result_expires_at, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1',
+                remote_actor.name,
+            )
+            assert row is not None
+            meta = _jsonb_to_dict(row["metadata"])
+            return {
+                "queue": row["queue"],
+                "priority": row["priority"],
+                "tags": row["tags"],
+                "max_attempts": row["max_attempts"],
+                "retry_kind": row["retry_kind"],
+                "retry_base_seconds": row["retry_base_seconds"],
+                "retry_cap_seconds": row["retry_cap_seconds"],
+                "retry_backoff": row["retry_backoff"],
+                "retry_jitter": row["retry_jitter"],
+                "start_to_close": row["start_to_close"],
+                "schedule_to_close_seconds": round(
+                    (row["schedule_to_close"] - row["scheduled_at"]).total_seconds()
+                ),
+                "result_ttl_seconds": round(
+                    (row["result_expires_at"] - row["scheduled_at"]).total_seconds()
+                ),
+                "singleton": meta.get("singleton"),
+            }
+        finally:
+            if worker is not None:
+                await _cancel_worker(worker)
+            await conn.close()
+            await _drop_worker_schema(pg_dsn, schema)
+
+    owning = await _fire_and_capture(register_remote=True)
+    cross_role = await _fire_and_capture(register_remote=False)
+
+    assert cross_role == owning
+
+
+@pytest.mark.asyncio
+async def test_cross_role_capped_dst_fold_delivery_through_worker_main(
+    pg_dsn: str,
+) -> None:
+    """Assembled end to end: a cross-role worker booted with a supplied
+    max_pending=1 policy fires a DST allof multi-match schedule, keeps
+    next_fire_at on 05:30Z after the first trim, and delivers every fold-0 and
+    fold-1 occurrence without exceeding max_pending=1."""
+    from taskq.testing.actor import EmptyPayload
+
+    @actor(name="cross_role_dst_capped_actor", queue="remote_queue")
+    async def dst_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="cross_role_dst_role_b_actor", queue="default")
+    async def role_b_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    schema = f"test_cron_{new_base62()}".lower()
+    await _prepare_worker_schema(pg_dsn, schema)
+    first = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
+    expected_steps = [
+        datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
+        datetime(2026, 11, 1, 6, 0, tzinfo=UTC),
+        datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+        datetime(2026, 11, 2, 6, 0, tzinfo=UTC),
+    ]
+    conn = await asyncpg.connect(pg_dsn)
+    gate_conn = await asyncpg.connect(pg_dsn)
+    ready_event = asyncio.Event()
+    worker: asyncio.Task[int] | None = None
+    lock_name = schema_lock_name("cron", schema)
+    locked = False
+    try:
+        await sync_actor_config(conn, [actor_config_from_ref(dst_actor)], schema=schema)
+        stored_cap = await conn.fetchval(
+            f'SELECT max_pending FROM "{schema}".actor_config WHERE actor = $1',
+            dst_actor.name,
+        )
+        assert stored_cap is None, "the max_pending cap must come from the supplied policy map"
+        schedule_id = await _insert_schedule(
+            conn,
+            schema,
+            dst_actor.name,
+            cron_expr="*/30 1 * * *",
+            timezone="America/New_York",
+            dst_strategy="allof",
+            overlap_policy="allow",
+            next_fire_at=first,
+        )
+
+        await gate_conn.execute("SELECT pg_advisory_lock(hashtextextended($1, 0))", lock_name)
+        locked = True
+        worker = asyncio.create_task(
+            worker_main_async(
+                _worker_boot_settings(pg_dsn, schema),
+                actor_registry={role_b_actor.name: role_b_actor},
+                actor_fire_policies={dst_actor.name: ActorFirePolicy(max_pending=1)},
+                cron_registry=[],
+                ready_event=ready_event,
+            )
+        )
+        await _await_worker_ready(ready_event, worker)
+
+        async def _leader_elected() -> bool:
+            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".maintenance_leader')
+            return bool(count)
+
+        await wait_for_condition(
+            _leader_elected, description="the worker elects maintenance leadership", timeout=30.0
+        )
+
+        for expected_jobs, expected_next in enumerate(expected_steps, start=1):
+            await gate_conn.execute("SELECT pg_advisory_unlock(hashtextextended($1, 0))", lock_name)
+            locked = False
+
+            async def _tick_landed(target: int = expected_jobs) -> bool:
+                count = await conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                    dst_actor.name,
+                )
+                return bool(count >= target)
+
+            await wait_for_condition(
+                _tick_landed,
+                description=f"tick delivers occurrence {expected_jobs}",
+                timeout=10.0,
+                poll_interval=0.01,
+            )
+            await gate_conn.execute("SELECT pg_advisory_lock(hashtextextended($1, 0))", lock_name)
+            locked = True
+
+            job_count = await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                dst_actor.name,
+            )
+            assert job_count == expected_jobs
+            schedule = await conn.fetchrow(
+                f'SELECT next_fire_at FROM "{schema}".cron_schedules WHERE id = $1',
+                schedule_id,
+            )
+            assert schedule is not None
+            assert schedule["next_fire_at"] == expected_next, (
+                f"after tick {expected_jobs} the schedule must keep {expected_next}; "
+                f"got {schedule['next_fire_at']}"
+            )
+            active = await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs '
+                "WHERE actor = $1 AND status IN ('pending', 'scheduled', 'running')",
+                dst_actor.name,
+            )
+            assert active == 1, "the delivered occurrence never exceeds max_pending=1"
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET status = \'succeeded\'::"{schema}".job_status '
+                "WHERE actor = $1 AND status IN ('pending', 'scheduled', 'running')",
+                dst_actor.name,
+            )
+
+        rows = await conn.fetch(
+            f'SELECT queue, metadata FROM "{schema}".jobs WHERE actor = $1',
+            dst_actor.name,
+        )
+        assert len(rows) == 4
+        for row in rows:
+            assert row["queue"] == "remote_queue"
+            meta = _jsonb_to_dict(row["metadata"])
+            assert meta == {"cron_schedule_id": str(schedule_id)}
+    finally:
+        if locked:
+            await gate_conn.execute("SELECT pg_advisory_unlock(hashtextextended($1, 0))", lock_name)
+        await gate_conn.close()
+        if worker is not None:
+            await _cancel_worker(worker)
+        await conn.close()
+        await _drop_worker_schema(pg_dsn, schema)

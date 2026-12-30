@@ -14,6 +14,7 @@ registry to project and must still fire with the synced defaults.
 """
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +25,7 @@ from taskq._fire_policy import (
     build_fire_enqueue_args,
     missing_fire_policy_fields,
     project_actor_fire_policy,
+    snapshot_actor_fire_policies,
 )
 from taskq.actor import ActorRef, actor
 from taskq.retry import RetryPolicy
@@ -196,6 +198,162 @@ class _LegacyPolicy:
     def __init__(self, *, singleton: bool, max_pending: int | None) -> None:
         self.singleton = singleton
         self.max_pending = max_pending
+
+
+def test_snapshot_actor_fire_policies_validates_and_copies_entries() -> None:
+    """A supplied map becomes an immutable, independent snapshot: full
+    policies round-trip, legacy two-field objects keep the enqueue defaults,
+    and mutating the caller's mapping or objects later cannot reach the copy."""
+    full = ActorFirePolicy(
+        singleton=True,
+        max_pending=4,
+        priority=3,
+        start_to_close=timedelta(minutes=2),
+        schedule_to_close_interval=timedelta(hours=2),
+        tags=("nightly", "billing"),
+    )
+    legacy = _LegacyPolicy(singleton=True, max_pending=6)
+    supplied: dict[str, ActorFirePolicyLike] = {"full": full, "legacy": legacy}
+
+    snapshot = snapshot_actor_fire_policies(supplied)
+
+    assert snapshot == {
+        "full": full,
+        "legacy": ActorFirePolicy(singleton=True, max_pending=6),
+    }
+    assert snapshot["full"] is not full
+    supplied["full"] = ActorFirePolicy()
+    supplied.clear()
+    assert snapshot["full"] == full
+    assert snapshot["legacy"] == ActorFirePolicy(singleton=True, max_pending=6)
+
+
+def test_snapshot_actor_fire_policies_copies_mutable_policy_attributes() -> None:
+    mutable = SimpleNamespace(
+        singleton=False,
+        max_pending=None,
+        tags=["billing"],
+    )
+    snapshot = snapshot_actor_fire_policies({"actor": mutable})
+    mutable.singleton = True
+    mutable.tags.append("nightly")
+    assert snapshot["actor"] == ActorFirePolicy(tags=("billing",))
+
+
+def test_snapshot_actor_fire_policies_accepts_a_zero_retry_time_budget() -> None:
+    """A zero indefinite budget is valid at declaration and enqueue time, so
+    its projected policy must also be valid when supplied to worker bootstrap."""
+    policy = project_actor_fire_policy(
+        _declare(RetryPolicy(kind="indefinite", time_budget=timedelta(0)))
+    )
+
+    snapshot = snapshot_actor_fire_policies({"declared_actor": policy})
+
+    assert snapshot == {"declared_actor": policy}
+    assert snapshot["declared_actor"].schedule_to_close_interval == timedelta(0)
+
+
+@pytest.mark.parametrize(
+    ("supplied", "error", "match"),
+    [
+        pytest.param([], TypeError, "must be a mapping", id="non-mapping"),
+        pytest.param(
+            {1: ActorFirePolicy()}, TypeError, "keys must be actor name", id="non-string-key"
+        ),
+        pytest.param({" ": ActorFirePolicy()}, ValueError, "non-empty actor name", id="blank-key"),
+        pytest.param(
+            {"actor": object()},
+            TypeError,
+            "must provide singleton, max_pending",
+            id="missing-contract",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton="yes", max_pending=None)},
+            TypeError,
+            "singleton must be a bool",
+            id="non-bool-singleton",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=-1)},
+            ValueError,
+            "max_pending must be None or a non-negative integer",
+            id="negative-max-pending",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=True)},
+            ValueError,
+            "max_pending must be None or a non-negative integer",
+            id="bool-max-pending",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending="3")},
+            ValueError,
+            "max_pending must be None or a non-negative integer",
+            id="string-max-pending",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, priority="3")},
+            TypeError,
+            "priority must be an int",
+            id="non-int-priority",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, priority=40_000)},
+            ValueError,
+            "priority must fit smallint range",
+            id="out-of-range-priority",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, tags=("not a tag",))},
+            ValueError,
+            "invalid tag",
+            id="invalid-tags",
+        ),
+        pytest.param(
+            {"actor": SimpleNamespace(singleton=False, max_pending=None, start_to_close=30)},
+            TypeError,
+            "start_to_close must be a timedelta or None",
+            id="non-timedelta-start-to-close",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False, max_pending=None, start_to_close=timedelta(0)
+                )
+            },
+            ValueError,
+            "start_to_close must be > 0",
+            id="non-positive-start-to-close",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False, max_pending=None, schedule_to_close_interval=60
+                )
+            },
+            TypeError,
+            "schedule_to_close_interval must be a timedelta or None",
+            id="non-timedelta-schedule-to-close-interval",
+        ),
+        pytest.param(
+            {
+                "actor": SimpleNamespace(
+                    singleton=False,
+                    max_pending=None,
+                    schedule_to_close_interval=timedelta(seconds=-1),
+                )
+            },
+            ValueError,
+            "schedule_to_close_interval must be non-negative",
+            id="negative-schedule-to-close-interval",
+        ),
+    ],
+)
+def test_snapshot_actor_fire_policies_rejects_invalid_inputs(
+    supplied: object, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        snapshot_actor_fire_policies(supplied)  # type: ignore[arg-type]  # Why: deliberate runtime-invalid inputs bypass the signature.
 
 
 def test_missing_fire_policy_fields_reports_only_what_the_fire_left_defaulted() -> None:

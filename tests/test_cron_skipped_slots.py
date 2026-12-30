@@ -31,7 +31,7 @@ The clearance comparison itself (fires-vs-clearance SQL) lives in
 that predicate reads.
 
 Pure-Python, no PG required; the tick is driven against the recording
-fake connection from ``tests/test_cron_loop.py``.
+fake connection from ``tests/_cron_helpers.py``.
 """
 
 from __future__ import annotations
@@ -59,18 +59,16 @@ from taskq.testing.otel import (
 )
 from taskq.worker import cron_loop
 
-from .test_cron_loop import (
-    _NOW,
-    _cron_settings,
-    _failure_updates,
-    _FakeCronConn,
-    _make_actor_config_row,
-    _make_schedule_row,
-    _SteppableClock,
-    _success_updates,
-    _suppression_updates,
-    _tick,
-)
+from ._cron_helpers import NOW as _NOW
+from ._cron_helpers import FakeCronConn as _FakeCronConn
+from ._cron_helpers import SteppableClock as _SteppableClock
+from ._cron_helpers import cron_settings as _cron_settings
+from ._cron_helpers import failure_updates as _failure_updates
+from ._cron_helpers import make_actor_config_row as _make_actor_config_row
+from ._cron_helpers import make_schedule_row as _make_schedule_row
+from ._cron_helpers import success_updates as _success_updates
+from ._cron_helpers import suppression_updates as _suppression_updates
+from ._cron_helpers import tick as _tick
 
 _WORKER_ID = UUID("00000000-0000-0000-0000-0000000000d4")
 _SKIP_COUNTER = "taskq.cron.skipped_slots"

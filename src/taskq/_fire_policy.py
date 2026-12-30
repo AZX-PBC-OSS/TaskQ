@@ -24,12 +24,13 @@ import it without importing the worker (the boundary
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, cast
 
 from taskq._ids import new_job_id
 from taskq._tags import validate_and_dedup_tags
 from taskq.actor import ActorRef
 from taskq.backend._protocol import EnqueueArgs, IdentityKey, parse_retry_kind
+from taskq.constants import check_priority_domain
 from taskq.retry import time_budget_as_interval
 
 # The enqueue defaults for the NULL curve columns (rows predating
@@ -125,6 +126,108 @@ def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
         start_to_close=ref.start_to_close,
         schedule_to_close_interval=time_budget_as_interval(ref.retry),
         tags=ref.tags,
+    )
+
+
+def snapshot_actor_fire_policies(
+    policies: Mapping[str, ActorFirePolicyLike],
+) -> dict[str, ActorFirePolicy]:
+    """Validate a supplied per-actor fire-policy map and snapshot it.
+
+    The map crosses a host boundary into worker bootstrap, so it is checked
+    once there: a non-mapping value, a non-string or empty actor name, or an
+    entry that cannot satisfy the structural :class:`ActorFirePolicyLike`
+    contract is refused before pools open rather than surfacing inside a
+    later cron tick. Each entry is copied into an immutable
+    :class:`ActorFirePolicy`, so mutating the caller's mapping or policy
+    objects after boot cannot change what the leader fires.
+    """
+    if not isinstance(policies, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against hosts that bypass the type checker.
+        raise TypeError(
+            "actor_fire_policies must be a mapping from actor name to a fire "
+            f"policy; got {type(policies).__name__}"
+        )
+    snapshot: dict[str, ActorFirePolicy] = {}
+    for actor, policy in policies.items():
+        if not isinstance(actor, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against hosts that bypass the type checker.
+            raise TypeError(
+                "actor_fire_policies keys must be actor name strings; "
+                f"got {type(actor).__name__}: {actor!r}"
+            )
+        if not actor.strip():
+            raise ValueError(
+                f"actor_fire_policies key must be a non-empty actor name; got {actor!r}"
+            )
+        snapshot[actor] = _snapshot_actor_fire_policy(actor, policy)
+    return snapshot
+
+
+def _snapshot_actor_fire_policy(actor: str, policy: object) -> ActorFirePolicy:
+    """Validate one supplied policy entry and copy it into an immutable policy."""
+    missing = [name for name in ("singleton", "max_pending") if not hasattr(policy, name)]
+    if missing:
+        raise TypeError(
+            f"actor_fire_policies[{actor!r}] must provide {', '.join(missing)}; "
+            f"got {type(policy).__name__}"
+        )
+    like = cast("ActorFirePolicyLike", policy)
+    singleton = like.singleton
+    if not isinstance(singleton, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against hosts that bypass the structural contract.
+        raise TypeError(
+            f"actor_fire_policies[{actor!r}].singleton must be a bool; got {singleton!r}"
+        )
+    max_pending = like.max_pending
+    if max_pending is not None and (
+        isinstance(max_pending, bool)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: bool is an int subclass; True/False must not pass as 1/0.
+        or not isinstance(max_pending, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against hosts that bypass the structural contract.
+        or max_pending < 0
+    ):
+        raise ValueError(
+            f"actor_fire_policies[{actor!r}].max_pending must be None or a "
+            f"non-negative integer; got {max_pending!r}"
+        )
+    priority = _declared_fire_default(like, "priority", 0)
+    if isinstance(priority, bool) or not isinstance(priority, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against hosts that bypass the structural contract.
+        raise TypeError(
+            f"actor_fire_policies[{actor!r}].priority must be an int; got {type(priority).__name__}"
+        )
+    check_priority_domain(priority, what=f"actor_fire_policies[{actor!r}].priority")
+    tags = validate_and_dedup_tags(
+        _declared_fire_default(like, "tags", ()),
+        what=f"actor_fire_policies[{actor!r}].tags",
+    )
+    start_to_close = _declared_fire_default(like, "start_to_close", cast("object | None", None))
+    if start_to_close is not None and not isinstance(start_to_close, timedelta):
+        raise TypeError(
+            f"actor_fire_policies[{actor!r}].start_to_close must be a "
+            f"timedelta or None; got {type(start_to_close).__name__}"
+        )
+    if start_to_close is not None and start_to_close <= timedelta(0):
+        raise ValueError(
+            f"actor_fire_policies[{actor!r}].start_to_close must be > 0; got {start_to_close!r}"
+        )
+    schedule_to_close_interval = _declared_fire_default(
+        like, "schedule_to_close_interval", cast("object | None", None)
+    )
+    if schedule_to_close_interval is not None and not isinstance(
+        schedule_to_close_interval, timedelta
+    ):
+        raise TypeError(
+            f"actor_fire_policies[{actor!r}].schedule_to_close_interval must be "
+            f"a timedelta or None; got {type(schedule_to_close_interval).__name__}"
+        )
+    if schedule_to_close_interval is not None and schedule_to_close_interval < timedelta(0):
+        raise ValueError(
+            f"actor_fire_policies[{actor!r}].schedule_to_close_interval must be "
+            f"non-negative; got {schedule_to_close_interval!r}"
+        )
+    return ActorFirePolicy(
+        singleton=singleton,
+        max_pending=max_pending,
+        priority=priority,
+        start_to_close=start_to_close,
+        schedule_to_close_interval=schedule_to_close_interval,
+        tags=tags,
     )
 
 

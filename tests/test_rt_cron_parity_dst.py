@@ -50,6 +50,7 @@ import pytest
 import structlog.testing
 
 from taskq._ids import new_uuid
+from taskq.backend._protocol import ScheduleUpdateArgs
 from taskq.constants import CANCEL_ORIGIN_PENDING
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
@@ -62,6 +63,7 @@ from .test_rt_cron_harness import (
     cron_settings,
     fallback_transitions,
     make_backend,
+    pool_backend,
     schedule_row,
     seed_actor_config,
     seed_cron_job,
@@ -83,6 +85,11 @@ _OVERLAP_TZ = "America/New_York"
 _OVERLAP_FIRST_UTC = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
 _OVERLAP_SECOND_UTC = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
 _NEXT_YEAR_UTC = datetime(2027, 11, 1, 5, 30, tzinfo=UTC)
+_MULTI_FIRST_UTC = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
+_MULTI_FIRST_NEXT_UTC = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+_MULTI_FOLD_ONE_FIRST_UTC = datetime(2026, 11, 1, 6, 0, tzinfo=UTC)
+_MULTI_FOLD_ONE_SECOND_UTC = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+_MULTI_NEXT_DAY_UTC = datetime(2026, 11, 2, 6, 0, tzinfo=UTC)
 
 # The minutely fold-traversal drive below uses the same 2026-11-01 fall-back
 # but every minute: fold-0 runs 05:00-05:59 UTC, fold-1 06:00-06:59 UTC, and
@@ -229,6 +236,17 @@ async def _seed_scheduled_twin(
         scheduled_at,
         str(schedule_id),
     )
+
+
+async def _seed_capped_actor(
+    conn: asyncpg.Connection, schema: str, actor: str, cap_source: str
+) -> Mapping[str, ActorFirePolicy]:
+    if cap_source == "literal":
+        await seed_actor_config(conn, schema, actor)
+        return {actor: ActorFirePolicy(max_pending=1)}
+    assert cap_source == "stored"
+    await seed_actor_config(conn, schema, actor, max_pending=1)
+    return {actor: ActorFirePolicy()}
 
 
 class TestSingletonDstOverlap:
@@ -732,20 +750,22 @@ class TestCappedDstOverlap:
     path can never produce, since a second sequential enqueue at the cap
     raises ``MaxPendingExceededError`` instead of landing both."""
 
+    @pytest.mark.parametrize("cap_source", ["literal", "stored"])
     async def test_overlap_pair_beyond_capacity_is_trimmed_and_deferred(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
+        cap_source: str,
     ) -> None:
-        """A ``max_pending=1`` actor on the overlap schedule: the
-        pre-overlap plan's pair (catch-up occurrence + second occurrence
-        scheduled at 06:30Z) exceeds the cap by itself. The tick must
-        enqueue only what fits (one job) and defer the dropped occurrence
-        to its own instant via ``next_fire_at`` - delivered later once
-        capacity frees, never past the cap, never silently lost."""
+        """A ``max_pending=1`` actor on the single-match overlap
+        schedule: the pre-overlap plan's pair (catch-up occurrence plus the
+        06:30Z twin) exceeds the cap by itself. The tick enqueues only what
+        fits, keeps 05:30Z next, and the next two ticks deliver 05:30Z then
+        06:30Z once capacity frees, never past the cap and never losing an
+        occurrence."""
         schema = module_pg_schema.schema_name
         settings = cron_settings(schema)
-        await seed_actor_config(clean_pg_conn, schema, _CAPPED_ACTOR)
+        policies = await _seed_capped_actor(clean_pg_conn, schema, _CAPPED_ACTOR, cap_source)
         due_slot = _SCENARIO_NOW_UTC - timedelta(minutes=5)
         schedule_id = await _seed_overlap_schedule(
             clean_pg_conn,
@@ -755,7 +775,6 @@ class TestCappedDstOverlap:
             next_fire_at=due_slot,
             identity_key="dst-capped",
         )
-        policies = {_CAPPED_ACTOR: ActorFirePolicy(max_pending=1)}
 
         with structlog.testing.capture_logs() as captured:
             first = await _tick(
@@ -772,29 +791,181 @@ class TestCappedDstOverlap:
             "not-yet-running jobs past the cap the client path enforces"
         )
         row = await schedule_row(clean_pg_conn, schema, schedule_id)
-        assert row["next_fire_at"] == _OVERLAP_SECOND_UTC, (
-            f"the dropped occurrence must be deferred to its own instant; got "
-            f"{row['next_fire_at']} - an advance to the first occurrence loses the "
-            "dropped second occurrence (its slot is never revisited)"
+        assert row["next_fire_at"] == _OVERLAP_FIRST_UTC, (
+            f"the trimmed twin must not overwrite the earlier fold-zero next fire; got "
+            f"{row['next_fire_at']} - skipping 05:30Z loses both 05:30Z and 06:30Z delivery"
         )
         deferred = [e for e in captured if e["event"] == "max-pending-dst-overlap-deferred"]
         assert len(deferred) == 1
         assert datetime.fromisoformat(deferred[0]["deferred_at"]) == _OVERLAP_SECOND_UTC
 
-        # Capacity frees and the injected clock reaches the deferred
-        # occurrence: it fires at its own instant.
         await _settle_active_jobs(clean_pg_conn, schema, _CAPPED_ACTOR)
         second = await _tick(
             clean_pg_conn,
             settings,
             schema,
             policies,
+            due_as_of=_OVERLAP_FIRST_UTC + timedelta(minutes=1),
+        )
+        assert second == 1, "the fold-zero occurrence must fire once capacity frees"
+        assert await count_jobs(clean_pg_conn, schema, _CAPPED_ACTOR) == 2
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _OVERLAP_SECOND_UTC
+
+        await _settle_active_jobs(clean_pg_conn, schema, _CAPPED_ACTOR)
+        third = await _tick(
+            clean_pg_conn,
+            settings,
+            schema,
+            policies,
             due_as_of=_OVERLAP_SECOND_UTC + timedelta(minutes=1),
         )
-        assert second == 1, "the deferred occurrence must fire once capacity frees"
-        assert await count_jobs(clean_pg_conn, schema, _CAPPED_ACTOR) == 2
+        assert third == 1, "the fold-one occurrence must fire on its own later tick"
+        assert await count_jobs(clean_pg_conn, schema, _CAPPED_ACTOR) == 3
         final = await schedule_row(clean_pg_conn, schema, schedule_id)
         assert final["next_fire_at"] == _NEXT_YEAR_UTC
+
+    @pytest.mark.parametrize("cap_source", ["literal", "stored"])
+    async def test_multi_match_overlap_pair_keeps_fold_zero_next_and_delivers_all_folds(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        cap_source: str,
+    ) -> None:
+        """Firing 05:00Z of ``*/30 1 * * *`` under max_pending=1 trims the
+        06:30Z twin while keeping 05:30Z next; the following ticks deliver
+        05:30Z, 06:00Z fold-1 and 06:30Z fold-1, one job per tick."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        policies = await _seed_capped_actor(clean_pg_conn, schema, _CAPPED_ACTOR, cap_source)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_CAPPED_ACTOR,
+            name="dst-capped-multi",
+            cron_expr="*/30 1 * * *",
+            timezone=_OVERLAP_TZ,
+            dst_strategy="allof",
+            next_fire_at=_MULTI_FIRST_UTC,
+            identity_key="dst-capped-multi",
+        )
+
+        with structlog.testing.capture_logs() as captured:
+            first = await _tick(
+                clean_pg_conn,
+                settings,
+                schema,
+                policies,
+                due_as_of=_MULTI_FIRST_UTC,
+            )
+
+        assert first == 1
+        assert await count_jobs(clean_pg_conn, schema, _CAPPED_ACTOR) == 1, (
+            "the pair exceeds max_pending=1 - only the immediate 05:00Z occurrence lands"
+        )
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _MULTI_FIRST_NEXT_UTC, (
+            f"the 06:30Z twin must not overwrite the 05:30Z fold-zero next fire; got "
+            f"{row['next_fire_at']}"
+        )
+        deferred = [e for e in captured if e["event"] == "max-pending-dst-overlap-deferred"]
+        assert len(deferred) == 1
+        assert datetime.fromisoformat(deferred[0]["deferred_at"]) == _MULTI_FOLD_ONE_SECOND_UTC
+
+        expected = [
+            (_MULTI_FIRST_NEXT_UTC, _MULTI_FOLD_ONE_FIRST_UTC),
+            (_MULTI_FOLD_ONE_FIRST_UTC, _MULTI_FOLD_ONE_SECOND_UTC),
+            (_MULTI_FOLD_ONE_SECOND_UTC, _MULTI_NEXT_DAY_UTC),
+        ]
+        expected_jobs = 1
+        for tick_at, expected_next in expected:
+            await _settle_active_jobs(clean_pg_conn, schema, _CAPPED_ACTOR)
+            fired = await _tick(
+                clean_pg_conn,
+                settings,
+                schema,
+                policies,
+                due_as_of=tick_at + timedelta(minutes=1),
+            )
+            assert fired == 1
+            expected_jobs += 1
+            assert await count_jobs(clean_pg_conn, schema, _CAPPED_ACTOR) == expected_jobs
+            row = await schedule_row(clean_pg_conn, schema, schedule_id)
+            assert row["next_fire_at"] == expected_next
+
+    async def test_capped_trim_never_rewinds_past_delivered_fold_instants(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+    ) -> None:
+        """After real fold deliveries and an explicit re-phase, trimming a
+        twin must not rewind next_fire_at onto its delivered instant."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema, TASKQ_CRON_CATCH_UP_WINDOW=str(4 * 3600))
+        policies = await _seed_capped_actor(clean_pg_conn, schema, _CAPPED_ACTOR, "literal")
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=_CAPPED_ACTOR,
+            name="dst-capped-walked",
+            cron_expr="*/30 1 * * *",
+            timezone=_OVERLAP_TZ,
+            dst_strategy="allof",
+            next_fire_at=_MULTI_FIRST_UTC,
+            identity_key="dst-capped-walked",
+            overlap_policy="skip",
+        )
+        occurrences = (
+            _MULTI_FIRST_UTC,
+            _MULTI_FIRST_NEXT_UTC,
+            _MULTI_FOLD_ONE_FIRST_UTC,
+            _MULTI_FOLD_ONE_SECOND_UTC,
+        )
+        for occurrence in occurrences:
+            await _settle_active_jobs(clean_pg_conn, schema, _CAPPED_ACTOR)
+            assert await _tick(clean_pg_conn, settings, schema, policies, due_as_of=occurrence) == 1
+
+        await _settle_active_jobs(clean_pg_conn, schema, _CAPPED_ACTOR)
+
+        # Immediate jobs normally receive the database clock at their due
+        # instant. Align that clock with the injected historical ticks so the
+        # coverage query sees the deliveries it would see in production.
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; every value is $-bound.
+            "SET scheduled_at = (metadata->>'cron_occurrence_at')::timestamptz "
+            "WHERE metadata->>'cron_schedule_id' = $1",
+            str(schedule_id),
+        )
+        updater = pool_backend(settings, module_pg_pool)
+        updated = await updater.update_schedule(
+            schedule_id,
+            ScheduleUpdateArgs(next_fire_at=_MULTI_FIRST_UTC, overlap="allow"),
+        )
+        assert updated.next_fire_at == _MULTI_FIRST_UTC
+        assert updated.overlap == "allow"
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _MULTI_FIRST_UTC
+        assert row["overlap_policy"] == "allow"
+
+        with structlog.testing.capture_logs() as captured:
+            fired = await _tick(
+                clean_pg_conn,
+                settings,
+                schema,
+                policies,
+                due_as_of=_MULTI_FOLD_ONE_SECOND_UTC + timedelta(minutes=1),
+            )
+
+        assert fired == 1, captured
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["next_fire_at"] == _MULTI_NEXT_DAY_UTC, (
+            f"the trimmed twin must not rewind next_fire_at onto the already-delivered "
+            f"06:30Z instant; got {row['next_fire_at']}"
+        )
+        deferred = [e for e in captured if e["event"] == "max-pending-dst-overlap-deferred"]
+        assert len(deferred) == 1
+        assert datetime.fromisoformat(deferred[0]["deferred_at"]) == _MULTI_FOLD_ONE_SECOND_UTC
 
     async def test_overlap_pair_within_capacity_lands_intact(
         self,

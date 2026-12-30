@@ -19,6 +19,7 @@ import logging
 import signal
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from contextlib import AsyncExitStack, ExitStack, contextmanager
+from datetime import timedelta
 from typing import Any, Never, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
@@ -26,6 +27,7 @@ from uuid import UUID
 import pytest
 import structlog.testing
 
+from taskq import ActorFirePolicy, project_actor_fire_policy
 from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, JobRow
@@ -158,6 +160,7 @@ class Harness:
         self.captured_backends: list[Backend] = []
         self.captured_holder: list[object] = []
         self.probe: list[str] = []
+        self.leader_init_kwargs: dict[str, object] | None = None
 
 
 def _fake_install_with_holder(
@@ -310,7 +313,14 @@ def _use_test_harness(
         mock_leader_cls = stack.enter_context(patch("taskq.worker._bootstrap.MaintenanceLeader"))
         mock_leader_instance = MagicMock()
         mock_leader_instance.run.side_effect = _fake_leader_run
-        mock_leader_cls.return_value = mock_leader_instance
+
+        def _construct_leader(
+            _deps: object, _worker_id: object, _backend: object, **kwargs: object
+        ) -> object:
+            h.leader_init_kwargs = dict(kwargs)
+            return mock_leader_instance
+
+        mock_leader_cls.side_effect = _construct_leader
 
         stack.enter_context(patch("taskq.worker.run.producer_loop", side_effect=_fake_producer))
         stack.enter_context(
@@ -1532,6 +1542,207 @@ def test_worker_main_forwards_connections_to_main(settings: WorkerSettings) -> N
 
     assert result == 0
     assert captured["connections"] is sentinel
+
+
+def test_worker_main_forwards_actor_fire_policies_to_main(settings: WorkerSettings) -> None:
+    policies = {"remote_actor": ActorFirePolicy(singleton=True, max_pending=3)}
+    captured: dict[str, object] = {}
+
+    with _patch_main_recording(captured):
+        result = worker_main(settings, cron_registry=[], actor_fire_policies=policies)
+
+    assert result == 0
+    assert captured["actor_fire_policies"] is policies
+
+
+def test_worker_main_forwards_default_actor_fire_policies_to_main(
+    settings: WorkerSettings,
+) -> None:
+    captured: dict[str, object] = {}
+
+    with _patch_main_recording(captured):
+        result = worker_main(settings, cron_registry=[])
+
+    assert result == 0
+    assert captured["actor_fire_policies"] is None
+
+
+async def test_worker_main_async_forwards_actor_fire_policies_to_main(
+    settings: WorkerSettings,
+) -> None:
+    policies = {"remote_actor": ActorFirePolicy(singleton=True, max_pending=3)}
+    captured: dict[str, object] = {}
+
+    with _patch_main_recording(captured):
+        result = await worker_main_async(settings, cron_registry=[], actor_fire_policies=policies)
+
+    assert result == 0
+    assert captured["actor_fire_policies"] is policies
+
+
+async def test_worker_main_async_forwards_default_actor_fire_policies_to_main(
+    settings: WorkerSettings,
+) -> None:
+    captured: dict[str, object] = {}
+
+    with _patch_main_recording(captured):
+        result = await worker_main_async(settings, cron_registry=[])
+
+    assert result == 0
+    assert captured["actor_fire_policies"] is None
+
+
+async def test_main_projects_actor_registry_when_actor_fire_policies_omitted(
+    settings: WorkerSettings,
+) -> None:
+    from taskq import actor
+    from taskq.testing.actor import EmptyPayload
+
+    @actor(
+        name="local_projected_actor",
+        singleton=True,
+        max_pending=5,
+        priority=2,
+        start_to_close=timedelta(seconds=30),
+        tags=["nightly"],
+    )
+    async def local_actor(payload: EmptyPayload) -> None:
+        del payload
+
+    with (
+        _use_test_harness(settings) as h,
+        patch("taskq.worker._bootstrap.sync_actor_config", new=AsyncMock(return_value=None)),
+        patch(
+            "taskq.worker._bootstrap.read_stored_queue_assignments",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("taskq.worker._bootstrap.list_actor_configs", new=AsyncMock(return_value=[])),
+    ):
+        result = await _main(settings, actor_registry={local_actor.name: local_actor})
+
+    assert result == 0
+    assert h.leader_init_kwargs is not None
+    assert h.leader_init_kwargs["actor_policies"] == {
+        local_actor.name: project_actor_fire_policy(local_actor)
+    }
+
+
+async def test_main_merges_supplied_fire_policies_over_local_projection(
+    settings: WorkerSettings,
+) -> None:
+    from taskq import actor
+    from taskq.testing.actor import EmptyPayload
+
+    @actor(name="local_overridden_actor", singleton=True, max_pending=2, priority=1)
+    async def local_overridden(payload: EmptyPayload) -> None:
+        del payload
+
+    @actor(name="local_kept_actor", max_pending=4, priority=3, tags=["kept"])
+    async def local_kept(payload: EmptyPayload) -> None:
+        del payload
+
+    override = ActorFirePolicy(
+        singleton=False,
+        max_pending=7,
+        priority=4,
+        start_to_close=timedelta(seconds=5),
+        schedule_to_close_interval=timedelta(minutes=1),
+        tags=("remote",),
+    )
+    remote = ActorFirePolicy(singleton=True, max_pending=3, priority=6, tags=("fleet",))
+    supplied = {local_overridden.name: override, "remote_only_actor": remote}
+
+    with (
+        _use_test_harness(settings) as h,
+        patch("taskq.worker._bootstrap.sync_actor_config", new=AsyncMock(return_value=None)),
+        patch(
+            "taskq.worker._bootstrap.read_stored_queue_assignments",
+            new=AsyncMock(return_value={}),
+        ),
+        patch("taskq.worker._bootstrap.list_actor_configs", new=AsyncMock(return_value=[])),
+    ):
+        result = await _main(
+            settings,
+            actor_registry={
+                local_overridden.name: local_overridden,
+                local_kept.name: local_kept,
+            },
+            actor_fire_policies=supplied,
+        )
+
+        supplied["remote_only_actor"] = ActorFirePolicy()
+        delivered = h.leader_init_kwargs["actor_policies"] if h.leader_init_kwargs else None
+
+    assert result == 0
+    assert delivered == {
+        local_overridden.name: override,
+        local_kept.name: project_actor_fire_policy(local_kept),
+        "remote_only_actor": remote,
+    }
+
+
+async def test_main_accepts_actor_fire_policies_without_actor_registry(
+    settings: WorkerSettings,
+) -> None:
+    remote = ActorFirePolicy(singleton=True, max_pending=2, priority=5, tags=("nightly",))
+    supplied = {"remote_only_actor": remote}
+
+    with _use_test_harness(settings) as h:
+        result = await _main(settings, actor_fire_policies=supplied)
+
+        supplied["remote_only_actor"] = ActorFirePolicy()
+        delivered = h.leader_init_kwargs["actor_policies"] if h.leader_init_kwargs else None
+
+    assert result == 0
+    assert delivered == {"remote_only_actor": remote}
+
+
+async def test_main_passes_none_when_registry_and_fire_policies_are_both_absent(
+    settings: WorkerSettings,
+) -> None:
+    with _use_test_harness(settings) as h:
+        result = await _main(settings)
+
+    assert result == 0
+    assert h.leader_init_kwargs is not None
+    assert h.leader_init_kwargs["actor_policies"] is None
+
+
+@pytest.mark.parametrize(
+    ("supplied", "error", "match"),
+    [
+        pytest.param(["not-a-mapping"], TypeError, "must be a mapping", id="non-mapping"),
+        pytest.param(
+            {1: ActorFirePolicy()}, TypeError, "keys must be actor name", id="non-string-key"
+        ),
+        pytest.param({"": ActorFirePolicy()}, ValueError, "non-empty actor name", id="empty-key"),
+        pytest.param(
+            {"actor": object()},
+            TypeError,
+            "must provide singleton, max_pending",
+            id="missing-contract",
+        ),
+        pytest.param(
+            {"actor": {"singleton": True, "max_pending": None}},
+            TypeError,
+            "must provide singleton, max_pending",
+            id="mapping-value",
+        ),
+    ],
+)
+async def test_main_rejects_invalid_actor_fire_policies_before_opening_pools(
+    settings: WorkerSettings,
+    supplied: object,
+    error: type[Exception],
+    match: str,
+) -> None:
+    with (
+        patch("taskq.worker._bootstrap.open_worker_deps") as open_worker_deps,
+        pytest.raises(error, match=match),
+    ):
+        await _main(settings, actor_fire_policies=supplied)  # type: ignore[arg-type]  # Why: deliberate runtime-invalid inputs bypass the signature.
+
+    open_worker_deps.assert_not_called()
 
 
 # ── Watchdog settings wiring ────────────────────────────────────────
