@@ -85,6 +85,7 @@ from taskq.worker._consumer import (
     consume_one_job,
 )
 from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import _release_unstarted_claim_write
 from taskq.worker.shutdown import ShutdownPhase, orchestrate_shutdown
 from tests._ns_patch import module_ns_proxy
@@ -130,6 +131,9 @@ class _MinimalDeps:
         self.redis_client: Any = None
         self.pending_publish_tasks: set[asyncio.Task[Any]] = set()
         self.liveness = _MinimalLiveness()
+        # The cancel controller arms this window whenever the poll still owns
+        # a cancellation (unheld rows, queued abandons); match WorkerDeps.
+        self.job_dml_window = JobDmlWindow()
 
 
 class _MinimalActorConfig:
@@ -415,10 +419,20 @@ async def test_forcing_does_not_double_cancel_consumer_mid_mark_cancelled(
     already escalated + cancelled the consumer task into ``mark_cancelled``,
     ``orchestrate_shutdown``'s ``FORCING`` phase must not deliver a second
     ``task.cancel()`` that interrupts the in-flight ``mark_cancelled`` write
-    and disowns the job."""
+    and disowns the job.
+
+    The terminal write is held open on a gate until FORCING's delivery pass
+    has run, and the controller's grace is made due by backdating its
+    observation rather than by sleeping, so the interleaving is established
+    by construction instead of by wall-clock timing.
+    """
     settings = _load_worker_settings(monkeypatch, TASKQ_CANCELLATION_GRACE_PERIOD="0.35")
     deps = _MinimalDeps(settings)
-    backend = _SlowTerminalBackend(write_delay=0.30)
+    release_mark_cancelled = asyncio.Event()
+    backend = _SlowTerminalBackend(
+        release_mark_cancelled=release_mark_cancelled,
+        phase_probe=lambda: deps.shutdown_phase,
+    )
     worker_id = new_uuid()
 
     enq = await backend.enqueue(
@@ -464,31 +478,57 @@ async def test_forcing_does_not_double_cancel_consumer_mid_mark_cancelled(
     await backend.write_cancel_request(job_id, reason="offboard")
     await controller.run_in_tx(fake_conn)
     entry = deps.active_jobs.get(job_id)
-    assert entry is not None and entry.cancel_origin is CancelOrigin.OPERATOR
-
-    # 2. SIGTERM starts orchestrate_shutdown 0.15s later so CancelController's
-    #    cancel_grace (0.35s from T_cancel) lands well ahead of FORCING (0.40s
-    #    from T_sigterm) while the 0.30s mark_cancelled write is in flight.
-    await asyncio.sleep(0.15)
-    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
-    shutdown_event = asyncio.Event()
-    shut_task = asyncio.create_task(
-        orchestrate_shutdown(
-            deps,  # type: ignore[arg-type]
-            settings,
-            worker_id,
-            shutdown_event,
-            None,
-            backend=backend,
-        )
+    assert entry is not None
+    assert entry.cancel_origin is CancelOrigin.OPERATOR
+    assert entry.cancel_phase is CancelPhase.COOPERATIVE
+    # The phase-2 escalation is due once cancel_grace has elapsed. Backdate
+    # the observation rather than racing a fixed sleep, so the escalation tick
+    # lands while shutdown is still in CANCELLING and the race is reproducible
+    # by construction.
+    entry.cancel_observed_at = asyncio.get_running_loop().time() - (
+        settings.cancellation_grace_period + 0.01
     )
 
-    # 3. CancelController reaches cancel_grace (0.35s from T_cancel = 0.20s from
-    #    T_sigterm) BEFORE FORCING (~0.40s from T_sigterm) and cancels the
-    #    consumer into mark_cancelled.
-    await asyncio.sleep(0.22)
-    await controller.run_in_tx(fake_conn)
-    await asyncio.wait_for(backend.mark_cancelled_entered.wait(), timeout=2.0)
+    # 2. SIGTERM starts orchestrate_shutdown: it enters CANCELLING on the
+    #    already operator-observed entry and waits its grace before FORCING.
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    shutdown_event = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        shut_task = asyncio.create_task(
+            orchestrate_shutdown(
+                deps,  # type: ignore[arg-type]
+                settings,
+                worker_id,
+                shutdown_event,
+                None,
+                backend=backend,
+            )
+        )
+        while deps.shutdown_phase != ShutdownPhase.CANCELLING:  # noqa: ASYNC110  # Why: shutdown_phase is a plain enum field polled until the orchestrator enters CANCELLING.
+            await asyncio.sleep(0.005)
+        try:
+            # 3. The controller's due tick escalates and delivers the first
+            #    cancel; the consumer enters mark_cancelled and is held on the
+            #    gate while shutdown advances into FORCING.
+            await controller.run_in_tx(fake_conn)
+            await asyncio.wait_for(backend.mark_cancelled_entered.wait(), timeout=2.0)
+            assert backend.mark_cancelled_phase is ShutdownPhase.CANCELLING, (
+                "the terminal write entered after FORCING had already started: "
+                "this run did not reproduce the operator-cancel-before-SIGTERM ordering"
+            )
+            summary = await asyncio.wait_for(_wait_for_forcing_delivery_summary(logs), timeout=5.0)
+            assert summary["deliveries_refused"] == 1, (
+                "FORCING's delivery pass ran while the consumer was mid-write "
+                f"and did not refuse the second delivery: {summary!r}"
+            )
+            assert summary["deliveries_delivered"] == 0, (
+                f"FORCING delivered a cancel during the held mark_cancelled write: {summary!r}"
+            )
+        finally:
+            # FORCING's delivery pass has run (or an assertion failed): let the
+            # held write finish so the consumer settles and the orchestrator
+            # joins.
+            release_mark_cancelled.set()
 
     rc = await asyncio.wait_for(shut_task, timeout=5.0)
     try:
