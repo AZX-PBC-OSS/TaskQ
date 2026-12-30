@@ -191,11 +191,15 @@ async def _run_readiness_checks(per_check_timeout: float) -> list[str]:
             # where the raw exception becomes probe output. safe_exception_message
             # also guards a hostile __str__ (which would raise out of this
             # except block and take the probe down) and bounds the text.
-            # ScrubbedText so the log processor passes the pre-scrubbed field
-            # through instead of paying a second scrub pass on the same line.
+            # The body and the log line share one resolved fallback: an
+            # exception whose scrubbed text is empty reports its class name
+            # instead of a blank reason. ScrubbedText so the log processor
+            # passes the pre-scrubbed field through instead of paying a second
+            # scrub pass on the same line.
             scrubbed = safe_exception_message(exc)
-            logger.warning("health-readiness-check-error", check=name, error=ScrubbedText(scrubbed))
-            failures.append(f"{name}: {scrubbed or safe_type_name(exc)}")
+            resolved = scrubbed or safe_type_name(exc)
+            logger.warning("health-readiness-check-error", check=name, error=ScrubbedText(resolved))
+            failures.append(f"{name}: {resolved}")
         else:
             if reason is not None:
                 failures.append(f"{name}: {reason}")

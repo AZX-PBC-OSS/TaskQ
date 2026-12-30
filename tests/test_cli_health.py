@@ -372,7 +372,8 @@ async def test_health_request_ready_scrubs_credentials_from_failing_check(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """CLI /ready output must mask credentials from a raising readiness check."""
+    """CLI /ready output must mask credentials and drop DETAIL row values from a
+    raising readiness check."""
     import taskq.cli as cli_mod
     import taskq.obs as obs_mod
 
@@ -380,9 +381,13 @@ async def test_health_request_ready_scrubs_credentials_from_failing_check(
     obs_mod.setup_logging(level="INFO", log_format="json")
     monkeypatch.setattr(cli_mod, "_CONNECT_TIMEOUT_S", 2.0)
     secret = "readiness-cli-secret-6633"
+    detail_canary = "readiness-cli-row-7744"
 
     async def _leaking_check() -> str | None:
-        raise RuntimeError(f"connect failed: postgresql://svc:{secret}@db.internal/taskq")
+        raise RuntimeError(
+            f"connect failed: postgresql://svc:{secret}@db.internal/taskq\n"
+            f"DETAIL:  Key (idempotency_key)=({detail_canary}) already exists."
+        )
 
     sock_path = _next_sock_path()
     deps = _make_deps(settings=_make_settings(sock_path))
@@ -402,6 +407,8 @@ async def test_health_request_ready_scrubs_credentials_from_failing_check(
     parsed = json.loads(out)
     assert parsed["ready"] is False
     assert secret not in out
+    assert detail_canary not in out
+    assert "DETAIL" not in out
     assert any("postgresql://svc:***@db.internal/taskq" in r for r in parsed["reasons"])
 
 

@@ -439,7 +439,7 @@ process.
 |---|---|---|---|---|---|
 | `TASKQ_OTEL_ENABLED` | `otel_enabled` | bool | `true` | | Set it to false to suppress span and metric creation. Operations still succeed. |
 | `TASKQ_OTEL_AUTOCONFIGURE` | `otel_autoconfigure` | bool | `true` | | Has `taskq worker` install tracer and meter providers from the standard `OTEL_*` variables and `TASKQ_METRICS_PORT`. |
-| `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` | `exception_message_max_chars` | int | `2000` | `>= 100`, characters | Limit on exception text on spans and logs, after scrubbing. |
+| `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` | `exception_message_max_chars` | int | `2000` | `>= 100`, characters | Limit on exception text on spans, logs, durable worker `error_message` rows, and readiness `/ready` bodies, after scrubbing. |
 | `TASKQ_EXCEPTION_REDACTION_ENABLED` | `exception_redaction_enabled` | bool | `true` | | Drops Postgres `DETAIL:` lines from exception text, because they quote row values such as idempotency keys and fairness keys. |
 | `TASKQ_WORKER_GROUP` | `worker_group` | str | `default` | | Consumer group name reported on consumer spans. |
 | `TASKQ_LOG_FORMAT` | `log_format` | enum | `json` | `json` or `console` | Log renderer. |

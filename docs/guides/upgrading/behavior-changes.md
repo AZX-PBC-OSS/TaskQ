@@ -226,20 +226,29 @@ Every `running -> failed` `state-change` event now unconditionally emits
 internal start-to-close sentinel exceptions to the public timeout error class
 in `cause` instead of leaking private sentinel names.
 
-### Failure text is scrubbed in durable error columns, `/ready` bodies, and admin detail pages
+### Failure text is scrubbed in worker durable error columns, `/ready` bodies, and admin detail pages
 
 Breaking for readers who consumed raw durable failure text; silent otherwise.
 
-The durable `error_message` column now stores the same scrubbed, bounded text
-the log channel carries: credentials masked, Postgres `DETAIL:` lines dropped,
-NUL-escaped after the scrub, and truncated at `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS`
-(2000 by default) with the dropped-remainder marker, where the row previously
-kept the full raw text. The durable `error_traceback` masks credentials and,
-for ordinary in-process failures, keeps `DETAIL:` row values inside the
-database trust boundary. Both columns come from the single rendering every
-channel already shared. The message is scrubbed once; durable and telemetry
-tracebacks each get their required credential pass because the combined
-telemetry `DETAIL:` scrub cannot be derived from already-masked durable text.
+Worker `ErrorInfo` durable `error_message` rows now store the same scrubbed,
+bounded text the log channel carries: credentials masked, Postgres `DETAIL:`
+lines dropped, NUL-escaped after the scrub, and truncated at
+`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` (2000 by default) with the
+dropped-remainder marker, where the row previously kept the full raw text.
+The durable `error_traceback` masks credentials and, for ordinary in-process
+failures, keeps `DETAIL:` row values inside the database trust boundary. Both
+columns come from the single rendering every channel already shared. The
+message is scrubbed once; durable and telemetry tracebacks each get their
+required credential pass because the combined telemetry `DETAIL:` scrub cannot
+be derived from already-masked durable text.
+
+The pre-existing workflow terminal path is unchanged and separate from this
+worker contract: `finalize_node` passes the message and traceback separately
+through `redact_capture`, then slices the terminal message to the fixed
+500-character `MESSAGE_TERMINAL_MAX` with no remainder marker and no NUL
+escaping. Workflow terminal rows do not use the worker `ErrorInfo`
+`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` bound.
+
 Rows written by older versions (or by external writers) can still carry raw
 credentials, so the admin job detail and dead-letter detail pages mask
 credentials on read, before any display truncation. A `/ready` body keeps a

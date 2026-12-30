@@ -258,8 +258,8 @@ def _mask_error_message(value: Any) -> str:
     Rows written before the durable error columns were scrubbed (or by an
     external writer) can still carry raw credentials, and the page renders
     them: this is the template-side half of that defense in depth. Delegates
-    to the vetted redact chain (:func:`taskq.obs.mask_credentials`), which
-    also drops Postgres ``DETAIL:`` lines -- the durable ``error_message``
+    to the vetted redact chain (:func:`taskq.obs._redact_exc.mask_credentials`),
+    which also drops Postgres ``DETAIL:`` lines -- the durable ``error_message``
     column's own contract. Returns a plain ``str`` (never ``Markup``) and
     ``""`` for ``None``, so Jinja autoescaping stays active on the output.
     """

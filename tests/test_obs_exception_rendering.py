@@ -147,6 +147,35 @@ def test_foreign_stdlib_exc_info_log_line_renders() -> None:
     assert "ssn-123456789" not in output
 
 
+def test_foreign_stdlib_exc_info_log_line_renders_scrubbed_on_console() -> None:
+    """The console renderer must scrub foreign stdlib ``exc_info`` records too:
+    both the credential canary and the Postgres DETAIL row value stay absent."""
+    obs_mod.setup_logging(log_format="console")
+    secret = "console-foreign-secret-4477"
+    row_canary = "node-12-ssn-99887766"
+    exc = RuntimeError(
+        f"connect failed postgresql://svc:{secret}@db.internal/taskq\n"
+        f"DETAIL:  Key (identity_key)=({row_canary}) already exists."
+    )
+    assert secret in str(exc)
+    assert row_canary in str(exc)
+
+    with _capture_root_json_stream() as buf:
+        foreign_logger = logging.getLogger("some_foreign_console_lib")
+        try:
+            raise exc
+        except RuntimeError:
+            foreign_logger.error("db write failed", exc_info=True)
+
+    output = buf.getvalue().strip()
+    assert output, "foreign stdlib record with exc_info produced no console output"
+    assert "RuntimeError" in output
+    assert "connect failed" in output
+    assert secret not in output
+    assert row_canary not in output
+    assert "DETAIL" not in output
+
+
 def test_known_exception_string_fields_are_scrubbed_in_json_logs() -> None:
     """``error``/``error_message``/``error_traceback`` string fields must be
     scrubbed on the rendered JSON line - the log channel ships to the same
@@ -365,6 +394,33 @@ def test_string_sequences_under_exception_bearing_fields_are_scrubbed() -> None:
     assert secret_canary not in output
     assert parsed["reason"][0] == "postgresql://svc:***@db.internal/taskq"
     assert parsed["reason"][1] == "deadline_exceeded"
+
+
+def test_nested_mapping_under_exception_bearing_field_inherits_the_scrub() -> None:
+    """A mapping nested under an exception-bearing field inherits its scrub for
+    child keys that are not independently registered, matching the tuple and
+    list behavior. The DETAIL drop applies too."""
+    obs_mod.setup_logging(log_format="json")
+    secret_canary = "mapping-dsn-secret-2741"
+    row_canary = "mapping-row-5512"
+    backend = (
+        f"postgresql://svc:{secret_canary}@db.internal/taskq\n"
+        f"DETAIL:  Key (idempotency_key)=({row_canary}) already exists."
+    )
+
+    with _capture_root_json_stream() as buf:
+        log = obs_mod.get_logger("_test_mapping_field_scrub")
+        log.error(
+            "reason-mapping-scrub",
+            reason={"backend": backend, "stage": "connect"},
+        )
+
+    output = buf.getvalue().strip()
+    parsed = json.loads(output)
+    assert secret_canary not in output
+    assert row_canary not in output
+    assert parsed["reason"]["backend"] == "postgresql://svc:***@db.internal/taskq"
+    assert parsed["reason"]["stage"] == "connect"
 
 
 def test_nested_exception_objects_are_scrubbed_not_dropped() -> None:

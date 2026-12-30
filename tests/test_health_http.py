@@ -815,12 +815,16 @@ async def test_raising_readiness_check_fails_closed() -> None:
 
 
 async def test_raising_readiness_check_scrubs_credentials_in_ready_body() -> None:
-    """A raising readiness check must not leak raw exception credentials into
-    the /ready HTTP response body."""
+    """A raising readiness check must not leak raw exception credentials or
+    Postgres DETAIL row values into the /ready HTTP response body."""
     secret = "readiness-http-secret-5544"
+    detail_canary = "readiness-http-row-9876"
 
     async def _leaking_check() -> str | None:
-        raise RuntimeError(f"connect failed: postgresql://svc:{secret}@db.internal/taskq")
+        raise RuntimeError(
+            f"connect failed: postgresql://svc:{secret}@db.internal/taskq\n"
+            f"DETAIL:  Key (idempotency_key)=({detail_canary}) already exists."
+        )
 
     register_readiness_check("leaking_dep", _leaking_check)
     try:
@@ -834,8 +838,37 @@ async def test_raising_readiness_check_scrubs_credentials_in_ready_body() -> Non
     assert body["ready"] is False
     reasons_text = " ".join(body["reasons"])
     assert secret not in reasons_text
+    assert detail_canary not in reasons_text
+    assert "DETAIL" not in reasons_text
     assert "leaking_dep:" in reasons_text
     assert "postgresql://svc:***@db.internal/taskq" in reasons_text
+
+
+@pytest.mark.parametrize("message", ["", "   "], ids=["empty", "whitespace"])
+async def test_raising_readiness_check_with_blank_message_uses_type_name(message: str) -> None:
+    """An exception whose scrubbed message is empty reports its type name in
+    both the shared readiness body and the readiness-check log line."""
+
+    async def _blank_check() -> str | None:
+        raise RuntimeError(message)
+
+    register_readiness_check("blank_dep", _blank_check)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            async with _running() as (server, _settings):
+                resp = await _tcp_get(_port(server), "/ready")
+    finally:
+        unregister_readiness_check("blank_dep")
+
+    assert resp.startswith(b"HTTP/1.0 503 Service Unavailable\r\n"), resp
+    body = json.loads(resp.split(b"\r\n\r\n", 1)[1])
+    assert body["ready"] is False
+    reasons_text = " ".join(body["reasons"])
+    assert "blank_dep: RuntimeError" in reasons_text
+
+    errors = [e for e in logs if e.get("event") == "health-readiness-check-error"]
+    assert len(errors) == 1
+    assert errors[0]["error"] == "RuntimeError"
 
 
 async def test_readiness_reasons_keep_explicit_check_text_next_to_scrubbed_exceptions() -> None:

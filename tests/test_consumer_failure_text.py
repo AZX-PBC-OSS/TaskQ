@@ -310,6 +310,62 @@ async def test_failed_job_persists_scrubbed_error_message_and_credential_masked_
     assert CANARY in stored.error_traceback
 
 
+async def test_autonomous_system_exit_failure_uses_actor_message_on_every_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A traced autonomous ``SystemExit`` failure unwraps the carrier before
+    rendering, so the durable row, logs, and attempt span all carry the actor's
+    own message and exception type rather than the synthetic carrier text."""
+    _, exporter = setup_tracer(monkeypatch)
+    obs_mod.setup_logging(level="INFO", log_format="json")
+
+    async def actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+        raise SystemExit("boom")
+
+    backend = FakeBackend()
+    job = make_job_row(
+        attempt=3,
+        max_attempts=3,
+        retry_kind="transient",
+        start_to_close=timedelta(seconds=5),
+    )
+    cfg = StubActorConfig(retry=RetryPolicy(kind="transient", max_attempts=3, jitter=0.0))
+    with _capture_root_json_stream() as buf:
+        outcome = await consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            run_actor=actor,
+            actor_config=cfg,
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+        )
+
+    assert outcome == "failed"
+    stored = _stored_error(backend)
+    assert stored.error_class == "SystemExit"
+    assert stored.error_message == "boom"
+
+    lines = _json_lines(buf.getvalue())
+    for event in ("job_exception", "job-failed"):
+        assert lines[event]["error_class"] == "SystemExit"
+        assert lines[event]["error_message"] == "boom"
+
+    attempt = exporter.span_named("attempt.3")
+    assert attempt is not None
+    assert attempt.status.status_code is StatusCode.ERROR
+    assert attempt.status.description == "boom"
+    events = [event for event in attempt.events if event.name == "exception"]
+    assert len(events) == 1
+    attributes = events[0].attributes
+    assert attributes is not None
+    assert attributes["exception.type"] == "SystemExit"
+    assert attributes["exception.message"] == "boom"
+    stacktrace = attributes["exception.stacktrace"]
+    assert isinstance(stacktrace, str)
+    assert "SystemExitCarrierError" not in stacktrace
+
+
 async def test_start_to_close_timeout_persists_credential_masked_error_fields() -> None:
     """A start_to_close timeout whose exception carries a credential must mask
     it in both durable ErrorInfo columns."""

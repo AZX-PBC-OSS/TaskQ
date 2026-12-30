@@ -1004,17 +1004,18 @@ def _safe_processor_wrapper(
 def _render_exc_info_safe(
     logger: object, method: str, event_dict: structlog.types.EventDict
 ) -> structlog.types.EventDict:
-    """Replace ``exc_info`` with scrubbed ``exception.*`` keys on the JSON channel.
+    """Replace ``exc_info`` with scrubbed ``exception.*`` keys on both log channels.
 
-    Mirrors structlog's ``format_exc_info`` key semantics, pop ``exc_info``,
-    render only when it resolves to a real exception, but renders through the
+    Runs in the shared chain for TaskQ's own records and in the formatter chain
+    for foreign stdlib records on both the JSON and console renderers. Mirrors
+    structlog's ``format_exc_info`` key semantics, pop ``exc_info``, render
+    only when it resolves to a real exception, but renders through the
     ``_redact_exc`` helpers so Postgres DETAIL row values and every credential
     family (URI userinfo and query parameters, libpq connection parameters,
     auth headers, OAuth and JWT tokens, presigned-URL signatures, vendor
-    secrets) never reach the JSON log line. Without this, ``log.exception()``
-    shipped a leftover ``"exc_info": true`` bool and foreign stdlib records
-    with real ``exc_info`` tuples died in the orjson fallback (whole line
-    dropped).
+    secrets) never reach a log line. Without this, ``log.exception()`` shipped
+    a leftover ``"exc_info": true`` bool and foreign stdlib records with real
+    ``exc_info`` tuples died in the orjson fallback (whole line dropped).
     """
     exc_info = event_dict.pop("exc_info", None)
     parts = safe_exception_parts(exc_info)
@@ -1082,11 +1083,12 @@ def _scrub_container_value(
 
     *field* is the value's owning exception-bearing field name -- propagated
     through sequences so a string element directly under one (``reason=[…]``)
-    is scrubbed too -- or ``None`` when the owning key carries no exception
-    text. Scalars under an unregistered key pass through untouched (the fast
-    path every routine log field takes); a ``BaseException`` anywhere is
-    scrubbed through the ``error`` lane so raw exception objects never leak
-    or die in the orjson fallback.
+    is scrubbed too, and through mappings so a child key that is not itself
+    registered inherits it -- or ``None`` when the owning key carries no
+    exception text. Scalars under an unregistered key pass through untouched
+    (the fast path every routine log field takes); a ``BaseException``
+    anywhere is scrubbed through the ``error`` lane so raw exception objects
+    never leak or die in the orjson fallback.
     """
     if isinstance(value, BaseException):
         return scrub_exception_field(field or "error", value)
@@ -1103,7 +1105,9 @@ def _scrub_container_value(
         active.add(id(container))
         try:
             if isinstance(container, dict):
-                return _scrub_container_mapping(container, active=active, depth=depth + 1)
+                return _scrub_container_mapping(
+                    container, field=field, active=active, depth=depth + 1
+                )
             return _scrub_container_sequence(container, field=field, active=active, depth=depth + 1)
         except Exception:
             # Why the catch is here and fails closed to a sentinel: iteration
@@ -1125,10 +1129,29 @@ def _scrub_container_value(
     return value
 
 
+def _scrub_changed(original: object, scrubbed: object) -> bool:
+    """Whether *scrubbed* differs in value from *original*.
+
+    String fields are wrapped in :class:`ScrubbedText` even when the scrub
+    changed nothing, so identity alone would copy a clean nested container on
+    every line. Base str equality keeps that copy-on-write fast path while a
+    masked string still counts as changed.
+    """
+    if scrubbed is original:
+        return False
+    if isinstance(original, str) and isinstance(scrubbed, str):
+        return str.__eq__(original, scrubbed) is not True
+    return True
+
+
 def _scrub_container_mapping(
-    mapping: dict[object, object], *, active: set[int], depth: int
+    mapping: dict[object, object], *, field: str | None, active: set[int], depth: int
 ) -> object:
     """Walk one mapping's values; every child key is re-registered by name.
+
+    A child key that is itself an exception-bearing field name registers that
+    name; any other child inherits the owning *field*, so a mapping nested
+    under ``reason`` or ``error`` scrubs its local child values too.
 
     Copy-on-write: the caller's mapping object is returned untouched (same
     identity) unless a descendant actually changed, so clean structured
@@ -1136,9 +1159,9 @@ def _scrub_container_mapping(
     """
     scrubbed: dict[object, object] | None = None
     for key, value in mapping.items():
-        field = key if isinstance(key, str) and key in _EXCEPTION_FIELD_NAMES else None
-        new_value = _scrub_container_value(value, field=field, active=active, depth=depth)
-        if new_value is not value and scrubbed is None:
+        child_field = key if isinstance(key, str) and key in _EXCEPTION_FIELD_NAMES else field
+        new_value = _scrub_container_value(value, field=child_field, active=active, depth=depth)
+        if scrubbed is None and _scrub_changed(value, new_value):
             scrubbed = dict(mapping)
         if scrubbed is not None:
             scrubbed[key] = new_value
@@ -1156,7 +1179,7 @@ def _scrub_container_sequence(
     scrubbed: list[object] | None = None
     for index, element in enumerate(sequence):
         new_element = _scrub_container_value(element, field=field, active=active, depth=depth)
-        if new_element is not element and scrubbed is None:
+        if scrubbed is None and _scrub_changed(element, new_element):
             scrubbed = list(sequence)
         if scrubbed is not None:
             scrubbed[index] = new_element
@@ -1184,11 +1207,12 @@ def _scrub_exception_fields(
     container no descendant of which changed keeps its identity, so
     structured diagnostics ride through allocation-free.
 
-    ``exc_info`` is deliberately skipped: on both chains
-    :func:`_render_exc_info_safe` runs after this processor and needs the
-    structlog ``exc_info`` shapes (``bool``, ``BaseException``, or the
-    ``(cls, exc, tb)`` triple) intact to render the scrubbed
-    ``exception.*`` fields.
+    ``exc_info`` is deliberately skipped: both renderer chains run
+    :func:`_render_exc_info_safe` after this processor (in the shared chain
+    for TaskQ's own records and in the formatter chain for foreign stdlib
+    records), and it needs the structlog ``exc_info`` shapes (``bool``,
+    ``BaseException``, or the ``(cls, exc, tb)`` triple) intact to render the
+    scrubbed ``exception.*`` fields.
     """
     # One ancestor set serves the whole record: every container walk discards
     # its own id on exit, so top-level fields are independent without paying
@@ -1387,6 +1411,12 @@ def _setup_logging_unlocked(
         renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
         formatter_processors = [
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            # Still needed for FOREIGN records on this channel: the foreign
+            # pre-chain skips ``exc_info`` and ``ProcessorFormatter`` lifts
+            # ``record.exc_info`` onto the event dict here, after the shared
+            # chain has run. Idempotent for TaskQ's own records, whose
+            # ``exc_info`` is already gone by then.
+            _safe_processor_wrapper(_render_exc_info_safe),
             renderer,
         ]
     else:

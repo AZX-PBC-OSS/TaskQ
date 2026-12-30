@@ -419,7 +419,9 @@ Payloads are never logged raw. `obs.redact_payload(payload)` returns the first
 16 hex characters of the SHA-256 digest of the JSON payload, so you can
 correlate lines without exposing content.
 
-Exception text is scrubbed before it reaches span attributes and log fields.
+Exception text is scrubbed before it reaches span attributes, log fields,
+durable worker error messages, readiness `/ready` bodies, and admin detail
+pages.
 A workflow's `redact=` hook runs on failure text; if the hook raises or returns
 a non-string, the write stores `[redacted: redaction hook failed]` and logs
 `workflow-redact-hook-failed`.

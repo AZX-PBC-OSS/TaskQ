@@ -1,10 +1,13 @@
-"""Credential- and PII-safe exception text for telemetry spans and logs.
+"""Credential- and PII-safe exception text for telemetry, durable errors, and probes.
 
-Spans and JSON log lines leave the trust boundary for whatever telemetry
+Telemetry spans and JSON log lines leave the trust boundary for whatever
 backend is configured (Azure Monitor / Application Insights, an OTLP
 collector, a vendor SaaS), so exception text must be scrubbed before it goes
 there -- the same discipline :func:`taskq._dsn.dsn_host` already applies to
-logs, which the span path bypassed entirely.
+logs, which the span path bypassed entirely. The same scrubbed text also feeds
+worker durable error rows, readiness ``/ready`` bodies, and admin detail
+views, so every boundary that reports an exception uses the same redaction
+discipline.
 
 Five concrete leaks, all verified by execution rather than assumed:
 
@@ -244,9 +247,12 @@ _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
 #: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
 #: the one credential family TaskQ widens beyond upstream's rules. The quote
 #: modes are disjoint and tors's replacement preserves the lane's framing, so
-#: one rule masks every shape without corrupting quoted text; the
-#: ``=``-delimited quoted form (``aws_secret_access_key='…'``) lands here first
-#: and the conninfo lane then normalizes it to ``aws_secret_access_key=***``.
+#: one rule masks every shape without corrupting quoted text. This lane runs
+#: after ``scrub_log_text``: its unquoted, space-allowing match could otherwise
+#: consume an escaped line break and the following ``Authorization:`` or
+#: ``DETAIL:`` framing, and the native query/conninfo rules already normalize
+#: the ``=``-delimited forms (including ``aws_secret_access_key='…'``) before
+#: this lane masks the remaining unanchored shapes.
 #:
 #: Both ``aws_secret_access_key`` and ``secret_access_key`` are registered with
 #: trailing-segment matching plus camelCase and separator equivalence, so the
@@ -304,46 +310,16 @@ def set_exception_redaction_enabled(enabled: bool) -> None:
     the modules that depend on ``obs``).
 
     Passing ``False`` disables the DETAIL drop on both the span and the log
-    channel -- they share :func:`_scrub_text`, so the toggle cannot be applied
-    to one and not the other. It does not disable any credential mask.
+    channel -- they share :func:`_scrub_with_log_rules`, so the toggle cannot
+    be applied to one and not the other. It does not disable any credential
+    mask.
     """
     global _redaction_enabled
     _redaction_enabled = enabled
 
 
-def _scrub_credentials(text: str) -> str:
-    """Mask every credential family in *text*, leaving all other text alone.
-
-    The credential half of :func:`_scrub_text`, on its own, for the surfaces
-    that must keep Postgres ``DETAIL:`` row values: the durable
-    ``error_traceback`` column and the authenticated admin traceback view,
-    both inside the trust boundary. Stages 1-3 and the identity check are
-    shared with :func:`_scrub_text` verbatim; the only difference is that the
-    ``tors.scrub_log_text`` chain runs with the DETAIL drop switched off
-    (``_TORS_LOG_RULES_CREDS_ONLY``).
-    """
-    original = text
-    # Why base "str" dispatch on every gate below: a CPython ``__str__`` may
-    # return a ``str`` SUBCLASS, and an actor's exception class is the actor
-    # author's code, so an overridden ``isascii``/``encode`` could skip the
-    # surrogate escape and raise out of the failure path. The gates decide
-    # what the text IS, so they read it as a plain ``str``.
-    if not str.isascii(text):
-        try:
-            str.encode(text, "utf-8")
-        except UnicodeEncodeError:
-            text = sanitize_surrogates(text)
-    text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
-    scrubbed = scrub_log_text(text, rules=_TORS_LOG_RULES_CREDS_ONLY)
-    # Restore the caller's object when every pass is a no-op. Base str equality
-    # is deliberate: a subclass's overridden __eq__ must not be able to vote
-    # changed (and possibly still secret-bearing) text back in.
-    return original if scrubbed is original or str.__eq__(scrubbed, original) is True else scrubbed
-
-
-def _scrub_text(text: str) -> str:
-    """Drop Postgres DETAIL lines and mask every credential family in *text*.
+def _scrub_with_log_rules(text: str, log_rules: tuple[LogRuleName, ...]) -> str:
+    """Run the shared scrub pipeline with *log_rules* as the tors log chain.
 
     Each stage is the identity on text it has nothing to do with, so clean
     text comes back as the caller's own object:
@@ -356,18 +332,21 @@ def _scrub_text(text: str) -> str:
     2. ``tors.scrub_secrets`` rewrites recognized vendor secret-key material
        and marker-scoped bearer JWTs (truncated PEM keys included) into
        ``<head>~<12-hex>`` correlation tokens.
-    3. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
-       shapes no native rule covers -- see
-       :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
-    4. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
-       -- the ``_redaction_enabled`` toggle's only effect -- and masks
-       URI userinfo and libpq credentials, authorization scheme values
-       (including strict fail-closed Digest, Hawk, ApiKey, and AWS4 headers),
-       ``Cookie:``/``Set-Cookie:`` and API-key header values, OAuth token
-       fields (backslash-escaped values included), ``eyJ``-led JWTs and
-       presigned-URL signatures. Its combined fixed point is significant:
-       credential rules can rewrite an escaped DETAIL marker, so a separate
-       post-mask DETAIL drop is not equivalent.
+    3. The canonical ``tors.scrub_log_text`` chain runs with *log_rules*:
+       it drops Postgres DETAIL lines when ``pg_detail_lines`` is selected
+       (the ``_redaction_enabled`` toggle's only effect) and masks URI
+       userinfo and libpq credentials, authorization scheme values
+       (including strict fail-closed Digest, Hawk, ApiKey, and AWS4
+       headers), ``Cookie:``/``Set-Cookie:`` and API-key header values,
+       OAuth token fields (backslash-escaped values included), ``eyJ``-led
+       JWTs and presigned-URL signatures. Its combined fixed point is
+       significant: credential rules can rewrite an escaped DETAIL marker,
+       so a separate post-mask DETAIL drop is not equivalent.
+    4. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the
+       unanchored shapes no native rule covers -- see
+       :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`. Running it after the log
+       chain keeps its unquoted, space-allowing match from consuming an
+       escaped line break and the next marker's framing.
 
     All Rust passes run unconditionally without a hand-maintained Python
     prefilter so newly added upstream secret families are never bypassed.
@@ -384,15 +363,37 @@ def _scrub_text(text: str) -> str:
         except UnicodeEncodeError:
             text = sanitize_surrogates(text)
     text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
-    scrubbed = scrub_log_text(
-        text,
-        rules=_TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY,
-    )
+    scrubbed = scrub_log_text(text, rules=log_rules)
+    scrubbed = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(scrubbed)
     # Restore the caller's object when every pass is a no-op. Base str equality
     # is deliberate: a subclass's overridden __eq__ must not be able to vote
     # changed (and possibly still secret-bearing) text back in.
     return original if scrubbed is original or str.__eq__(scrubbed, original) is True else scrubbed
+
+
+def _scrub_credentials(text: str) -> str:
+    """Mask every credential family in *text*, leaving all other text alone.
+
+    The credential half of :func:`_scrub_text`, on its own, for the surfaces
+    that must keep Postgres ``DETAIL:`` row values: the durable
+    ``error_traceback`` column and the authenticated admin traceback view,
+    both inside the trust boundary. It shares :func:`_scrub_with_log_rules`
+    with :func:`_scrub_text`; the only difference is that the
+    ``tors.scrub_log_text`` chain runs with the DETAIL drop switched off
+    (``_TORS_LOG_RULES_CREDS_ONLY``).
+    """
+    return _scrub_with_log_rules(text, _TORS_LOG_RULES_CREDS_ONLY)
+
+
+def _scrub_text(text: str) -> str:
+    """Drop Postgres DETAIL lines and mask every credential family in *text*.
+
+    Runs :func:`_scrub_with_log_rules` with the combined rule tuple while
+    ``_redaction_enabled`` is true, and the credential-only tuple when the
+    toggle is off.
+    """
+    rules = _TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY
+    return _scrub_with_log_rules(text, rules)
 
 
 def mask_credentials(text: str) -> str:
@@ -437,18 +438,49 @@ def set_exception_message_max_chars(limit: int) -> None:
     _max_message_chars = limit
 
 
+def _escaped_char_len(char: str) -> int:
+    """Length of *char* after the NUL and lone-surrogate escapes."""
+    if char == "\x00":
+        return len("\\x00")
+    codepoint = ord(char)
+    if 0xD800 <= codepoint <= 0xDFFF:
+        return len(char.encode("utf-8", "backslashreplace"))
+    return 1
+
+
 def _bound_message(text: str) -> str:
     """Strip and length-bound scrubbed message text.
 
     Reports the dropped character count, matching ``_truncate_traceback`` in
     the admin UI, a bare "...[truncated]" hides how much is missing, so an
     operator cannot tell whether raising the bound would help.
+
+    The retained prefix is measured after the NUL and lone-surrogate escapes
+    that :meth:`ScrubbedText.nul_escaped` and ``log_escaped`` apply, so those
+    expansions cannot push the kept text past the configured limit and leave
+    a later column cap to cut it without this marker. The message itself
+    keeps raw NULs for the span channel; callers that cross a durable or log
+    boundary apply the escape afterwards. The remainder marker is appended
+    after the retained prefix, matching the admin UI's traceback truncation.
     """
     text = str.strip(text)
-    if len(text) <= _max_message_chars:
+    if not text:
         return text
-    remaining = len(text) - _max_message_chars
-    return text[:_max_message_chars] + f"... ({remaining} more characters)"
+    escaped_total = 0
+    for char in text:
+        escaped_total += _escaped_char_len(char)
+    if escaped_total <= _max_message_chars:
+        return text
+    kept = 0
+    used = 0
+    for char in text:
+        width = _escaped_char_len(char)
+        if used + width > _max_message_chars:
+            break
+        used += width
+        kept += 1
+    remaining = len(text) - kept
+    return text[:kept] + f"... ({remaining} more characters)"
 
 
 class ScrubbedText(str):
