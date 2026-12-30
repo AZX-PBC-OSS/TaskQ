@@ -1,3 +1,4 @@
+# ruff: noqa: S608  # Why: schema is a fixture-derived test identifier, not user input; every value is $-bound.
 """Adversarial review pins for the ``taskq.queue.depth`` gauge's label cardinality.
 
 The job-side instruments bound their ``queue`` label through
@@ -25,14 +26,24 @@ state).
 """
 
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import asyncpg
 import pytest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
+from taskq._ids import new_job_id
 from taskq.testing.otel import collect_metrics
+from taskq.worker._leader_shared import (
+    _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE,
+    _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,
+    _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE,
+)
+from taskq.worker._leader_sweeps import _QUERY_ACTOR_BACKLOG_SQL_TEMPLATE
 
 _CAP = otel_mod._MAX_QUEUE_LABEL_VALUES  # pyright: ignore[reportPrivateUsage]  # Why: the test asserts behaviour at the cap; duplicating the constant would let it drift from the thing it guards.
 _OVERFLOW = "_other_"
@@ -164,3 +175,101 @@ def test_queue_depth_admission_ranks_by_depth_not_name(
         f"expected exactly {_CAP - len(deep)} shallow series admitted after "
         f"the deep ones, got {shallow_admitted}"
     )
+
+
+@pytest.mark.integration
+async def test_leader_queue_gauges_attribute_by_effective_queue(
+    module_pg_schema: Any, clean_pg_conn: asyncpg.Connection
+) -> None:
+    """Queue-depth and per-actor backlog gauges use the effective target:
+    overrides on their target and assignment-routed rows on the actor's
+    current queue, never the recorded placement label."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    now = datetime.now(UTC)
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, max_concurrent, max_pending, queue) '
+        "VALUES ('route_actor', 1, NULL, 'home_q')"
+    )
+
+    async def _insert(
+        *,
+        actor: str,
+        override: str | None,
+        assignment_routed: bool,
+        status: str,
+        scheduled_at: datetime,
+    ) -> None:
+        await conn.execute(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, queue_override, assignment_routed,
+                    payload, max_attempts, retry_kind, status, scheduled_at
+                ) VALUES (
+                    $1, $2, 'placed_q', $3, $4, '{{"v": 1}}'::jsonb, 3, 'transient',
+                    $5::"{schema}".job_status, $6
+                )""",
+            new_job_id(),
+            actor,
+            override,
+            assignment_routed,
+            status,
+            scheduled_at,
+        )
+
+    await _insert(
+        actor="other_actor",
+        override="override_q",
+        assignment_routed=False,
+        status="pending",
+        scheduled_at=now - timedelta(seconds=30),
+    )
+    await _insert(
+        actor="route_actor",
+        override=None,
+        assignment_routed=True,
+        status="pending",
+        scheduled_at=now - timedelta(seconds=30),
+    )
+    await _insert(
+        actor="other_actor",
+        override="override_q",
+        assignment_routed=False,
+        status="scheduled",
+        scheduled_at=now + timedelta(hours=1),
+    )
+    await _insert(
+        actor="route_actor",
+        override=None,
+        assignment_routed=True,
+        status="scheduled",
+        scheduled_at=now + timedelta(hours=1),
+    )
+
+    depth = {
+        str(row["queue"]): int(row["count"])
+        for row in await conn.fetch(_QUERY_QUEUE_DEPTH_SQL_TEMPLATE.format(schema=schema))
+    }
+    assert depth == {"home_q": 2, "override_q": 2}
+
+    due = {
+        str(row["queue"]): int(row["count"])
+        for row in await conn.fetch(_QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE.format(schema=schema))
+    }
+    assert due == {"home_q": 1, "override_q": 1}
+
+    by_status = {
+        (str(row["queue"]), str(row["status"])): int(row["count"])
+        for row in await conn.fetch(_QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE.format(schema=schema))
+    }
+    assert by_status == {
+        ("home_q", "pending"): 1,
+        ("home_q", "scheduled"): 1,
+        ("override_q", "pending"): 1,
+        ("override_q", "scheduled"): 1,
+    }
+
+    actor_backlog = await conn.fetch(_QUERY_ACTOR_BACKLOG_SQL_TEMPLATE.format(schema=schema))
+    assert {(str(row["actor"]), str(row["queue"])): int(row["depth"]) for row in actor_backlog} == {
+        ("other_actor", "override_q"): 1,
+        ("route_actor", "home_q"): 1,
+    }

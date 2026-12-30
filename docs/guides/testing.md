@@ -217,6 +217,18 @@ expired = backend.expire_archived_jobs()
 archived_row = await backend.get_archived(job_id)
 ```
 
+### Queue retirement and override retargeting
+
+`InMemoryBackend` mirrors the PostgreSQL retirement and override seams for
+behavioral tests. Set a queue retiring with `await backend.set_queue_retiring(name,
+True)`, read blockers with `await backend.queue_retirement_status(queue)` or
+`await backend.queue_retirement_statuses(queues)`, and retarget or clear durable
+overrides with `await backend.retarget_queue_overrides(...)`. They return the same
+`QueueRetirementStatus` and `OverrideRetargetResult` value types from
+`taskq.queue_retirement` as the PostgreSQL operator reads, with the same cap and
+validation rules, and the backend fence refuses placements into a retiring queue
+with `QueueRetiringError`.
+
 ### Typing the injected client
 
 Annotate a service's client parameter as `TaskQClient`, the structural protocol satisfied

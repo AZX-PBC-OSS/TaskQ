@@ -7,7 +7,7 @@
 wrappers that delegate.
 """
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,6 +17,7 @@ from uuid import UUID
 
 import structlog
 from asyncpg.exceptions import (
+    CheckViolationError,
     InternalClientError,
     LockNotAvailableError,
     ProtocolViolationError,
@@ -46,6 +47,7 @@ from taskq.backend._records import (
     metadata_jsonb_param,
     payload_jsonb_param,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend._sql_templates import COPY_ENQUEUE_STATUS, SqlTemplates
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -66,6 +68,7 @@ from taskq.exceptions import (
     IdempotencyKeyLockTimeoutError,
     MaxPendingExceededError,
     MaxPendingLockTimeoutError,
+    QueueRetiringError,
     ScopedIdempotencyMigrationPendingError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
@@ -75,6 +78,7 @@ from taskq.obs import (
     record_backpressure_error,
     record_enqueue_dedup,
 )
+from taskq.queue_retirement import retiring_queue_from_detail
 
 if TYPE_CHECKING:
     import asyncpg
@@ -88,6 +92,30 @@ __all__ = [
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+def _raise_queue_retiring_error(
+    exc: CheckViolationError, args_list: Sequence[EnqueueArgs]
+) -> NoReturn:
+    """Translate the placement-fence check violation to QueueRetiringError.
+
+    The mapping decision reads only constraint_name, never the server's
+    message prose. The queue it attributes comes from the fence's
+    structured ``queue: <name>`` DETAIL first - the insert-side fence
+    re-proves an assignment-routed row's effective target, which a stale
+    selection can have moved off the enqueuer's own label - then from the
+    requested label pair when the whole batch agrees, and the bounded
+    trigger message otherwise.
+    """
+    detailed = retiring_queue_from_detail(exc)
+    if detailed is not None:
+        raise QueueRetiringError(detailed) from exc
+    candidates = {effective_routing_queue(args.queue, args.queue_override) for args in args_list}
+    if len(candidates) == 1:
+        raise QueueRetiringError(candidates.pop()) from exc
+    # A multi-queue batch cannot attribute the refused queue from the args
+    # alone; forward the trigger's own bounded message naming it.
+    raise QueueRetiringError(message=str(getattr(exc, "message", exc))) from exc
 
 
 class _StaleCopySchemaError(Exception):
@@ -262,12 +290,32 @@ _SINGLETON_DETAIL_TEMPLATE = "Key (actor)=({actor}) already exists."
 _UNATTRIBUTED_SINGLETON_ACTOR: Final[str] = "<unattributed>"
 
 
+_MISSING_DRIVER_STATE = object()
+_ENQUEUE_SAVEPOINT = "_taskq_enqueue_savepoint"
+
+
 @asynccontextmanager
 async def _optional_savepoint(conn: ConnLike, *, enabled: bool) -> AsyncGenerator[None, None]:
-    if enabled:
-        async with conn.transaction():
+    if not enabled:
+        yield
+        return
+    # Only a raw SQL BEGIN needs the explicit path: autocommit and a raw BEGIN
+    # both leave _top_xact None, but only the raw BEGIN has protocol transaction
+    # state, where asyncpg refuses Connection.transaction(). Managed transactions
+    # and stand-ins without the driver attribute keep using transaction(); on
+    # autocommit it opens the transaction that wraps this savepoint scope.
+    if conn.is_in_transaction() and getattr(conn, "_top_xact", _MISSING_DRIVER_STATE) is None:
+        await conn.execute(f"SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+        try:
             yield
-    else:
+        except BaseException:
+            await conn.execute(f"ROLLBACK TO SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+            await conn.execute(f"RELEASE SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+            raise
+        else:
+            await conn.execute(f"RELEASE SAVEPOINT {_ENQUEUE_SAVEPOINT}")
+        return
+    async with conn.transaction():
         yield
 
 
@@ -947,9 +995,11 @@ async def _enqueue_on_conn(
     """Core enqueue logic running on *conn*.
 
     Includes unique_for preflight, singleton preflight, max_pending
-    count, INSERT (savepoint-isolated on the singleton arm and the
-    bounded idempotency arm, see the collision catches below), and the
-    idempotency-key SELECT on conflict; the wake is the INSERT trigger's,
+    count, INSERT (savepoint-isolated on every arm a caller-owned
+    transaction supplies, plus the bounded idempotency arm's real short
+    transaction over a bare connection, see the collision catches
+    below), and the idempotency-key SELECT on conflict; the wake is the
+    INSERT trigger's,
     not a statement of this function's. Does not acquire
     from ``worker_pool``, the caller supplies the connection. A
     transaction is opened here when the caller-supplied connection
@@ -1207,21 +1257,22 @@ async def _enqueue_on_conn(
     scheduled_at_param: datetime | None = args.scheduled_at
 
     try:
-        # Why the singleton INSERT runs inside a savepoint, and why the
-        # bounded idempotency arm joins it: a savepoint-isolated arm is
-        # for INSERTs whose documented failure mode is a typed
-        # catch-and-continue refusal, the singleton's
+        # Why the savepoint runs for every caller-owned transaction, and
+        # why the singleton INSERT and the bounded idempotency arm join it:
+        # a savepoint-isolated arm is for INSERTs whose documented failure
+        # mode is a typed catch-and-continue refusal. The placement fence's
+        # QueueRetiringError (a caller falls back to another queue inside
+        # the same transaction, the documented recovery), the singleton's
         # SingletonCollisionError on jobs_singleton_uniq, and (below) the
         # idempotency token's IdempotencyKeyLockTimeoutError on a bounded
-        # speculative-lock wait. The raw error is a statement error either
-        # way (UniqueViolationError aborts the surrounding transaction;
-        # 55P03 LockNotAvailableError does the same), and the typed
-        # conversion does not undo that, so the refusal would leave the
-        # caller's transaction dead on this detection path but alive on
-        # the preflight paths. The savepoint rollback restores the scope
-        # before the conversion raises. Every other enqueue keeps the bare
-        # INSERT: their violation outcomes are raw or migration-window
-        # errors, not refusals a caller catches and continues from.
+        # speculative-lock wait are all that shape: the raw error is a
+        # statement error either way (a violation aborts the surrounding
+        # transaction) and the typed conversion does not undo that, so the
+        # refusal would leave the caller's transaction dead on this
+        # detection path but alive on the preflight paths. The savepoint
+        # rollback restores the scope before the conversion raises. A
+        # scope this call owns needs none: a refusal there aborts the
+        # scope outright, which is the same observable outcome.
         idempotency_bounded_wait = (
             args.idempotency_key is not None and idempotency_lock_timeout_ms > 0
         )
@@ -1236,7 +1287,12 @@ async def _enqueue_on_conn(
         if owns_transaction:
             scope_needed = idempotency_bounded_wait and not conn.is_in_transaction()
         else:
-            scope_needed = singleton_enqueue or idempotency_bounded_wait
+            # A caller-owned transaction: always savepoint-scoped, so the
+            # retiring-refusal translation (and every other typed
+            # catch-and-continue refusal this INSERT can raise, the
+            # singleton collision included) leaves the caller's outer
+            # transaction usable for its fallback path.
+            scope_needed = True
         async with _optional_savepoint(conn, enabled=scope_needed):
             # Bound upfront (not only in the branch) so the restore below
             # is provably bound on every path it runs.
@@ -1295,6 +1351,7 @@ async def _enqueue_on_conn(
                 args.retry_cap.total_seconds(),
                 args.retry_backoff,
                 args.retry_jitter,
+                args.queue_override,
                 args.parent_id,
             )
 
@@ -1376,6 +1433,10 @@ async def _enqueue_on_conn(
                 idempotency_scope=args.idempotency_scope,
                 original=exc,
             ) from exc
+        raise
+    except CheckViolationError as exc:
+        if exc.constraint_name == QueueRetiringError.constraint_name:
+            _raise_queue_retiring_error(exc, [args])
         raise
     if rec is not None:
         # The row the statement returned says which arm served it (see
@@ -1772,6 +1833,7 @@ async def _enqueue_batch(
     retry_caps: list[float] = []
     retry_backoffs: list[str] = []
     retry_jitters: list[float] = []
+    queue_overrides: list[str | None] = []
     parent_ids: list[UUID | None] = []
 
     # Why annotate per item during the build: this loop serializes every
@@ -1838,6 +1900,7 @@ async def _enqueue_batch(
         retry_caps.append(args.retry_cap.total_seconds())
         retry_backoffs.append(args.retry_backoff)
         retry_jitters.append(args.retry_jitter)
+        queue_overrides.append(args.queue_override)
         parent_ids.append(args.parent_id)
 
     async def _insert_on_conn(
@@ -1938,8 +2001,9 @@ async def _enqueue_batch(
             retry_caps,
             retry_backoffs,
             retry_jitters,
-            # Trailing, matching enqueue_batch's $27::uuid[] (the
-            # fan-out ledger stamp, one column per item).
+            # Trailing pair, matching enqueue_batch's $27::text[] (durable
+            # override) and $28::uuid[] (the fan-out ledger stamp).
+            queue_overrides,
             parent_ids,
         ]
         if refusals:
@@ -2092,10 +2156,12 @@ async def _enqueue_batch(
             # scope before the lookup (the same discipline the
             # single-enqueue path's savepoint-isolated singleton arm and
             # the COPY path's keyed-batch wrapper follow). The happy path
-            # pays one savepoint/release pair per singleton-carrying
-            # batch; batches without singleton items cannot violate the
-            # partial index (its predicate is metadata @>
-            # '{"singleton": true}') and skip the wrapper entirely.
+            # pays one savepoint/release pair per wrapped batch; batches
+            # without singleton items cannot violate the partial index
+            # (its predicate is metadata @> '{"singleton": true}'), so a
+            # batch that also carries no idempotency keys and runs on no
+            # caller-owned transaction skips the wrapper (the keyed-batch
+            # paragraph below names the other wrapped shapes).
             #
             # A keyed batch on a transaction this call does not own joins
             # the scope for the cross-actor idempotency refusal
@@ -2110,7 +2176,8 @@ async def _enqueue_batch(
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             async with _optional_savepoint(
                 conn,
-                enabled=singleton_batch or (keyed_batch and not owns_transaction),
+                enabled=singleton_batch
+                or (not owns_transaction and (keyed_batch or conn.is_in_transaction())),
             ):
                 returning_recs = await conn.fetch(batch_sql, *insert_cols)
                 result = await _assemble(returning_recs)
@@ -2156,6 +2223,10 @@ async def _enqueue_batch(
                     blocking_job_id=None,
                     retry_after=None,
                 ) from exc
+            raise
+        except CheckViolationError as exc:
+            if exc.constraint_name == QueueRetiringError.constraint_name:
+                _raise_queue_retiring_error(exc, admitted_args)
             raise
 
         return result, refusals, refused_indices
@@ -2376,6 +2447,9 @@ async def _enqueue_batch_fast(
                 False,
                 # Vanilla COPY has no run incarnation; the nullable mirror stays NULL.
                 None,
+                # The durable routing target, immediately before the
+                # fan-out ledger in COPY_ENQUEUE_COLUMNS.
+                args.queue_override,
                 # The fan-out ledger, COPY_ENQUEUE_COLUMNS' trailing
                 # member (COPY_FROM_COLUMNS carries parent_id last and the
                 # enqueue omit-list does not drop it).
@@ -2385,7 +2459,15 @@ async def _enqueue_batch_fast(
 
     async def _copy_on_conn(
         conn: ConnLike,
+        *,
+        owns_transaction: bool,
     ) -> tuple[int, list[MaxPendingExceededError], dict[str, list[int]]]:
+        # owns_transaction: the transaction on *conn* (if any) is this
+        # call's own and ends with it, a refusal may abort it outright.
+        # False on a caller-supplied connection, whose transaction (or
+        # autocommit state) outlives the call - the same contract
+        # _insert_on_conn carries, so the savepoint below can scope the
+        # retiring refusal for exactly the caller-owned transactions.
         # Never raises the partition refusal itself: the caller raises at
         # the transaction boundary so the admitted rows commit first
         # (see _enqueue_batch's _insert_on_conn for the full rationale).
@@ -2435,23 +2517,37 @@ async def _enqueue_batch_fast(
 
         try:
             # Why a savepoint around the COPY when the batch carries
-            # idempotency keys or singleton items: a unique violation is
-            # a statement error that poisons the surrounding transaction,
-            # and the exact attribution below resolves the conflicting
-            # row with a targeted SELECT that must run inside the
-            # caller's scope, the savepoint's rollback restores that
-            # scope before the lookup (the same discipline the
-            # single-enqueue path's savepoint-isolated arms follow). The
-            # happy path pays one savepoint/release pair per batch, never
-            # per row; batches without idempotency keys cannot violate
-            # the partial composite index (its predicate is
-            # idempotency_key is not NULL), batches without singleton
-            # items cannot violate jobs_singleton_uniq (its predicate is
-            # metadata @> '{"singleton": true}'), and a batch with
-            # neither skips the wrapper entirely.
+            # idempotency keys, singleton items, or a caller-owned open
+            # transaction: a unique violation is a statement error that
+            # poisons the surrounding transaction, and the exact
+            # attribution below resolves the conflicting row with a
+            # targeted SELECT that must run inside the caller's scope, the
+            # savepoint's rollback restores that scope before the lookup
+            # (the same discipline the single-enqueue path's
+            # savepoint-isolated arms follow). The placement fence's
+            # QueueRetiringError is the same shape: a caller that catches
+            # it inside its own transaction must find that transaction
+            # usable for its fallback queue, so a caller-owned transaction
+            # always opens the scope. The happy path pays one
+            # savepoint/release pair per batch, never per row; a batch
+            # with no idempotency keys cannot violate the partial
+            # composite index (its predicate is idempotency_key is not
+            # NULL) and one with no singleton items cannot violate
+            # jobs_singleton_uniq (its predicate is metadata @>
+            # '{"singleton": true}'). A keyed or singleton batch wraps
+            # even on a scope this call owns, so the post-abort
+            # attribution always finds a usable scope; a batch carrying
+            # neither shape wraps only when the caller owns an open
+            # transaction, and aborting that scope is not this call's to
+            # do.
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             singleton_batch = any(args.metadata.get("singleton") is True for args in admitted_args)
-            async with _optional_savepoint(conn, enabled=keyed_batch or singleton_batch):
+            async with _optional_savepoint(
+                conn,
+                enabled=keyed_batch
+                or singleton_batch
+                or (not owns_transaction and conn.is_in_transaction()),
+            ):
                 try:
                     result = await conn.copy_records_to_table(
                         "jobs",
@@ -2566,6 +2662,10 @@ async def _enqueue_batch_fast(
                     retry_after=None,
                 ) from exc
             raise
+        except CheckViolationError as exc:
+            if exc.constraint_name == QueueRetiringError.constraint_name:
+                _raise_queue_retiring_error(exc, admitted_args)
+            raise
         count = int(result.split()[-1])
         await conn.execute(
             sql.enqueue_batch_fast_fixup,
@@ -2591,7 +2691,7 @@ async def _enqueue_batch_fast(
         # One attempt's transaction, owned by this call: a failed COPY rolls
         # it back before the stale-schema recovery can retry.
         async with conn.transaction():
-            return await _copy_on_conn(conn)
+            return await _copy_on_conn(conn, owns_transaction=True)
 
     if (
         connection is not None
@@ -2618,7 +2718,7 @@ async def _enqueue_batch_fast(
 
     if connection is not None:
         count, refusals, refused_indices = await _recovering_from_stale_copy_schema(
-            connection, lambda: _copy_on_conn(connection)
+            connection, lambda: _copy_on_conn(connection, owns_transaction=False)
         )
         if refusals:
             # Caller owns this open transaction; its commit/rollback

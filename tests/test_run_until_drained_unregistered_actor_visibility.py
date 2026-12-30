@@ -231,3 +231,48 @@ async def test_mixed_drain_raises_only_for_the_never_registered_actor() -> None:
     ghost_row = await backend.get(ghost_id)
     assert denied_row is not None and denied_row.status in ("scheduled", "pending")
     assert ghost_row is not None and ghost_row.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_run_until_drained_executes_a_job_whose_effective_queue_is_no_rows_label() -> None:
+    """The drain must offer dispatch the queues rows actually route to.
+
+    Before the fix, the offered queue set was the raw placement labels of
+    every stored row, so a job pinned by ``queue_override`` to a queue name
+    that is no row's label (the exact shape ``retarget-overrides`` produces
+    on a fresh target) was never offered to ``dispatch_batch``: the loop
+    saw nothing dispatchable, nothing scheduled, and returned "drained"
+    while the job sat pending forever - the same silent under-drain this
+    module exists to forbid, one routing seam further in.
+    """
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+
+    def ok(payload: dict[str, object], ctx: object) -> None:
+        return None
+
+    backend.register_stub("pinned_actor", ok, payload_type=PassthroughPayload)
+    backend.register_actor_config(actor="pinned_actor", queue="somewhere_else")
+
+    job_id = new_job_id()
+    await backend.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="pinned_actor",
+            queue="the_only_label",
+            queue_override="fresh_target",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_START,
+        )
+    )
+
+    await backend.run_until_drained()
+
+    row = await backend.get(job_id)
+    assert row is not None
+    assert row.status == "succeeded", (
+        "the drain returned without executing the job: its effective target "
+        f"queue was never offered to dispatch (status={row.status!r})"
+    )

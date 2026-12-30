@@ -1140,7 +1140,7 @@ async def test_queue_tick_failure_clears_a_previous_dead_letter_sample(
         pool=_QueryFaultPool(
             clean_jobs_app.deps.dispatcher_pool,  # pyright: ignore[reportPrivateUsage,reportAttributeAccessIssue]  # Why: the fixture's real dispatcher pool is the proxy's delegate.
             RuntimeError("queue-depth read failed"),
-            marker="SELECT queue, count(*) FROM",
+            marker="AS queue, count(*) FROM",
         ),
         wait_for_queue_write=False,
     )

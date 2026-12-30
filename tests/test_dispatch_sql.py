@@ -253,7 +253,7 @@ class TestDispatchStrictFifoSql:
         # Why statement_timestamp (stable), not clock_timestamp (volatile):
         # a volatile bound is never an Index Cond, so the candidates lateral
         # post-scan-filters the pending backlog instead of terminating at
-        # the range boundary on jobs_unrouted_actor_dispatch_idx, pinned
+        # the range boundary on jobs_row_routed_actor_dispatch_idx, pinned
         # by plan in tests/test_sweepaudit_dispatch_bound.py.
         assert "schedule_to_close > statement_timestamp()" in candidates_body
 
@@ -425,19 +425,18 @@ class TestDispatchStrictFifoSql:
         inner path, and the per-queue equality from the round's
         claimable-queue set (_ROUND_QUEUES_SQL) plus the ORDER BY pins the
         probe to an index-ordered first-entry read (LIMIT 1) on
-        jobs_unrouted_actor_dispatch_idx (the
-        marker-partial twin of jobs_actor_dispatch_idx, so the probe
-        never reads a re-pended row).
+        jobs_row_routed_actor_dispatch_idx (the
+        override-widened twin of jobs_actor_dispatch_idx, so the probe
+        never reads an unpinned re-pended row).
 
         Override-safety is the critical half of the shape: the
-        probe must cover exactly the queues in the round's params -
-        not the actor's actor_config home queue - so an
-        ``enqueue(queue=...)`` override that lands a pending job on any
-        subscribed queue keeps that actor probed. An actor filtered here
-        contributes zero candidate rows either way (the lateral's
-        ``j2.queue = sq.queue_name`` equality already annihilated every
-        one of its pairs), so selection, fairness, and the locked/eligible
-        stages are unchanged.
+        probe must cover exactly the effective queues in the round's
+        params - not the actor's actor_config home queue - so a durable
+        override that lands a pending job on any subscribed queue keeps
+        that actor probed. An actor filtered here contributes zero
+        candidate rows either way (the lateral's effective-queue
+        equality already annihilated every one of its pairs), so
+        selection, fairness, and the locked/eligible stages are unchanged.
         """
         for variant, sql in (
             ("strict_fifo", DISPATCH_STRICT_FIFO_SQL),
@@ -454,10 +453,14 @@ class TestDispatchStrictFifoSql:
                 f"{variant}: the probe must fan out over the round's claimable "
                 "queues (the pause-filtered params array)"
             )
-            assert "j.queue = pq.queue_name" in body, (
-                f"{variant}: one plain-equality probe per round queue - a "
-                "queue = ANY(...) array predicate cannot serve the "
-                "ORDER BY that pins the index-ordered read"
+            assert "COALESCE(j.queue_override, j.queue) = pq.queue_name" in body, (
+                f"{variant}: one plain-equality probe per round queue on the "
+                "effective route - a queue = ANY(...) array predicate cannot "
+                "serve the ORDER BY that pins the index-ordered read"
+            )
+            assert "(j.queue_override IS NOT NULL OR NOT j.assignment_routed)" in body, (
+                f"{variant}: the prefilter must count the row-routed population "
+                "only, matching the row-routed partial index"
             )
             assert "ORDER BY j.priority DESC, j.scheduled_at, j.id" in body, (
                 f"{variant}: the ORDER BY + LIMIT 1 pair is what makes the "
@@ -571,7 +574,7 @@ class TestDispatchRoundRobinSql:
             "the single-key ScalarArrayOp: plain equality shares an "
             "EquivalenceClass with the outer key, so the leading ORDER BY term "
             "drops out of the pathkeys and the narrower "
-            "jobs_unrouted_actor_dispatch_idx wins at the cost of a post-index "
+            "jobs_row_routed_actor_dispatch_idx wins at the cost of a post-index "
             "Filter over every other cohort. A bare IS NULL probe cannot share "
             "the keyed cohorts' path either, and IS NOT DISTINCT FROM never "
             "indexes"
@@ -587,7 +590,7 @@ class TestDispatchRoundRobinSql:
             "the probe's ORDER BY must lead with the cohort expression, the "
             "index's third key column: it is what keeps the cohort term in the "
             "pathkeys beside the ScalarArrayOp, so "
-            "jobs_unrouted_round_robin_probe_idx serves the order without a sort"
+            "jobs_row_routed_round_robin_probe_idx serves the order without a sort"
         )
         # The admission LIMIT carries the queue-cap headroom fold:
         # least(pac.residual, queue_cap_headroom) * $5, NULL

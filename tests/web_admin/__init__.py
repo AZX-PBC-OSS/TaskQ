@@ -44,6 +44,7 @@ __all__ = [
     "_stub_job_row",
     "bounded",
     "is_bounded_read_setup",
+    "queue_overview_row",
     "revision_memo",
     "script_progress_state",
 ]
@@ -108,6 +109,27 @@ class ServedPage(HTMLParser):
         return self.islands[island_id]
 
 
+def queue_overview_row(html: str, queue: str) -> dict[str, str]:
+    """Visible cell text of one queue-overview row, keyed by header label."""
+    headers = [
+        re.sub(r"<[^>]+>", "", header).strip()
+        for header in re.findall(r"<th[^>]*>(.*?)</th>", html, re.DOTALL)
+    ]
+    row = next(
+        (
+            block
+            for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+            if f"/queues/{queue}" in block
+        ),
+        None,
+    )
+    assert row is not None, f"row for queue {queue!r} not found"
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
+    return {
+        header: re.sub(r"<[^>]+>", "", cells[index]).strip() for index, header in enumerate(headers)
+    }
+
+
 def is_bounded_read_setup(query: str) -> bool:
     """Whether *query* is the bounded-read contract's per-statement setup.
 
@@ -159,17 +181,45 @@ class StubTransaction:
     asyncpg rather than by inspecting the route's source.
     """
 
-    def __init__(self, *, readonly: bool = False, isolation: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        readonly: bool = False,
+        isolation: str | None = None,
+        connection: StubConnection | None = None,
+    ) -> None:
         self.readonly = readonly
         self.isolation = isolation
         self.exits = 0
+        self._connection = connection
+        self._started = False
+
+    async def start(self) -> None:
+        if not self._started:
+            self._started = True
+            if self._connection is not None:
+                self._connection._txn_depth += 1
 
     async def __aenter__(self) -> None:
+        await self.start()
         return None
 
     async def __aexit__(self, *args: object) -> None:
         self.exits += 1
+        if self._started:
+            self._started = False
+            if self._connection is not None:
+                self._connection._txn_depth -= 1
         return None
+
+    async def commit(self) -> None:
+        if self._started:
+            self._started = False
+            if self._connection is not None:
+                self._connection._txn_depth -= 1
+
+    async def rollback(self) -> None:
+        await self.commit()
 
 
 class StubConnection:
@@ -200,6 +250,13 @@ class StubConnection:
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
         self.transactions: list[StubTransaction] = []
+        self._txn_depth = 0
+
+    def is_in_transaction(self) -> bool:
+        return self._txn_depth > 0
+
+    def is_closed(self) -> bool:
+        return False
 
     def _answer(self, query: str) -> object | None:
         for fragment, answer in self._scripts.items():
@@ -220,7 +277,7 @@ class StubConnection:
         # fleet snapshot opens one READ ONLY transaction per statement; the real
         # connection's block is where atomicity and the flags live, the stub
         # only has to be enterable and to record what was asked of it.
-        transaction = StubTransaction(readonly=readonly, isolation=isolation)
+        transaction = StubTransaction(readonly=readonly, isolation=isolation, connection=self)
         self.transactions.append(transaction)
         return transaction
 
@@ -235,6 +292,8 @@ class StubConnection:
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:
         self.fetch_calls.append((query, args))
         answer = self._answer(query)
+        if callable(answer):
+            answer = answer(args)
         if answer is None:
             return []
         if not isinstance(answer, list):
@@ -247,6 +306,8 @@ class StubConnection:
     async def fetchrow(self, query: str, *args: object) -> StubRecord | None:
         self.fetchrow_calls.append((query, args))
         answer = self._answer(query)
+        if callable(answer):
+            answer = answer(args)
         if answer is None:
             return None
         if isinstance(answer, list):
@@ -315,14 +376,47 @@ class StubAcquireContext:
 # (tests/test_web_admin_integration.py, tests/test_web_admin_actors.py,
 # tests/test_insights.py, tests/web_admin/test_batch_detail_pg.py).
 
+
+def _render_retirement_status_rows(args: tuple[object, ...]) -> list[StubRecord]:
+    """Driver-bound row shape for the retirement-status read in render tests."""
+    names = args[0] if args and isinstance(args[0], list) else []
+    return [
+        StubRecord(
+            queue=str(name),
+            retiring_at=None,
+            actor_assignments=0,
+            override_pending_scheduled=0,
+            override_running=0,
+            override_terminal_retryable=0,
+            producer_pending_scheduled=0,
+            assignment_pending_scheduled=0,
+            assignment_running=0,
+            active_routed_rows=0,
+        )
+        for name in names
+    ]
+
+
 RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # queues page: the per-queue census + the overview aggregates
     "SELECT queue, count(*) FILTER (WHERE status": [],
+    # the bounded retirement-status read behind the queue pages
+    "AS actor_assignments": _render_retirement_status_rows,
+    "current_setting('statement_timeout')": [
+        StubRecord(
+            prev_statement_timeout="0",
+            prev_transaction_timeout="0",
+            prev_transaction_timeout_ms=0,
+            applied_statement_timeout_ms=1750,
+        )
+    ],
     "u.actor,": [],  # the per-actor/queue census join (the u.* aggregate)
     # reservations page: the per-bucket slot summary (its unique column)
     "AS free_count": [],
     # the pages' queue-filter dropdown: the distinct live-queue probe
     "SELECT DISTINCT j.queue FROM": [],
+    # the queues page's orphan census (effective routing target)
+    "SELECT DISTINCT COALESCE(j.queue_override": [],
     # the queues page's stranded-queue census (the unserved-queue warning)
     "SELECT r.routing_queue AS queue, count(*) AS stranded_count": [],
     # the queues page's queues-table reads: the population census and the

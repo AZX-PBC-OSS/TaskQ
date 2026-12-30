@@ -23,6 +23,7 @@ import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
+from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.cron import CronScheduleSpec
@@ -1789,6 +1790,8 @@ class _FakeConnForPrune(FakeConn):
                     }
                 )
             ]
+        if "pg_catalog.pg_attribute" in sql:
+            return _default_prune_catalog_rows()
         if "actor_config" in sql:
             # named shape, never the scripted batches: the config read
             # answers its own scripted rows, or the empty table (a
@@ -2244,6 +2247,18 @@ class _AlwaysFailsPruneConn(_FakeConnForPrune):
         if _is_prune_candidate_sql(sql):
             raise RuntimeError("connection lost")
         return await super().fetch(sql, *args)
+
+
+def _default_prune_catalog_rows() -> list[_FakeRecord]:
+    rows = [
+        _FakeRecord({"relname": relation, "attname": column})
+        for relation in ("jobs", "jobs_archive")
+        for column in COPY_FROM_COLUMNS
+    ]
+    rows.extend(
+        _FakeRecord({"relname": relation, "attname": "id"}) for relation in ("wf_edge", "wf_outbox")
+    )
+    return rows
 
 
 def _is_prune_candidate_sql(sql: str) -> bool:

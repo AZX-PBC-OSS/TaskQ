@@ -32,7 +32,7 @@ cascade is what made those whole-backlog hash joins look affordable.
 The geometry below pins each stage to the round's own constants:
 
 * ``per_actor_capacity`` / ``repend_capacity`` never scan the registry:
-  the label-routed actor set is enumerated from jobs by the variant's
+  the row-routed actor set is enumerated from jobs by the variant's
   keys walk (``pa_keys`` / ``rr_keys``, recursive loose index scans,
   one bounded seek per distinct key on the round's queues) and read
   back through actor_config by primary key, while ``repend_capacity``
@@ -66,14 +66,14 @@ The geometry below pins each stage to the round's own constants:
   identity-duplicate rows, so a post-dedup cut would silently widen it.
 * the per-cohort probes keep their cohort qual as an Index Cond so the
   probe stays an ordered walk that stops at its LIMIT. That is held two
-  ways, by population. The label-routed round-robin arm has a competing
+  ways, by population. The row-routed round-robin arm has a competing
   narrower index, so its shape pins the walk structurally: it matches
   the cohort with the single-key ScalarArrayOp
   ``COALESCE(fairness_key, '__null__') = ANY (ARRAY[k.fkey])`` and leads
   its ORDER BY with the cohort expression, which stops the planner from
   putting the expression and the outer key into one EquivalenceClass.
   Plain equality there collapses the cohort term out of the pathkeys and
-  hands the probe to ``jobs_unrouted_actor_dispatch_idx``, which serves
+  hands the probe to ``jobs_row_routed_actor_dispatch_idx``, which serves
   the remaining order without a sort and then discards every other
   cohort's rows as a Filter (measured at a 100:1 tenant skew: 10,000
   rows removed per round to return the same 100 per cohort probe). The
@@ -221,7 +221,7 @@ count in per_actor_capacity documents for max_concurrent, and
 self-corrects on the next round when the over-claimed jobs fill the
 slots. Static buckets ride the
 per-actor fold directly. Queue-cap buckets ride it scoped to the routing
-queue: ``queue_cap_headroom`` folds into each label-routed candidates
+queue: ``queue_cap_headroom`` folds into each row-routed candidates
 lateral's per-(actor, queue) admission LIMIT and into repend_capacity on
 the actor's assignment queue. A fleet-wide queue cap binds per queue, so
 queue X's saturation must not zero the same actor's admission on queue Y.
@@ -246,16 +246,14 @@ candidate arms' per-cohort admission LIMIT. Absent means full headroom
 (a never-held tenant takes its first claim), and the post-claim acquire
 stays the authority, exactly as for every fold above.
 
-Routing contract (the running-job-tail fix for
-:func:`taskq.actor_config_ops.move_actor_queue`): a pending row's
-dispatch routing queue is decided by its ORIGIN.  A row a producer
-placed (``assignment_routed`` false) routes by its own ``jobs.queue``
-label, producer placement governs, so a stale producer's post-move
-enqueue to a retired source queue stays served by that queue's
-consumers, and an explicit ``enqueue(queue=...)`` override keeps its
-queue.  A row a re-pend handed back (``assignment_routed`` true)
-routes by its actor's CURRENT stored assignment
-(``actor_config.queue``).  Every re-pend path
+Routing contract: a pending row's dispatch routing queue is the durable
+``jobs.queue_override`` when set, otherwise (override NULL) its origin
+decides: a producer-placed row (``assignment_routed`` false) routes by
+its own ``jobs.queue`` label, so a stale producer's post-move enqueue to
+a retired source queue stays served by that queue's consumers, while a
+re-pend that handed the row back (``assignment_routed`` true) routes by
+its actor's CURRENT stored assignment (``actor_config.queue``).  Every
+re-pend path
 (``mark_retry``/``mark_failed_or_retry``, the leader's crash-reclaim
 sweep, the operator ``retry_job``, the snooze/refund deferral arms)
 returns a row to the pending pool still carrying its original queue
@@ -270,10 +268,12 @@ it was ever claimed, a deliberate hand-back that would otherwise
 route by its stale label and strand permanently; ``attempt`` is
 likewise unusable (the snooze/refund arms give the claim's increment
 back, flooring to 0).  The two populations are probed by disjoint arms
-with disjoint partial indexes (``jobs_unrouted_actor_dispatch_idx`` /
-``jobs_unrouted_round_robin_probe_idx`` for producer-placed rows,
-``jobs_assignment_routed_probe_idx`` for re-pended rows, each partial
-on its own population's half of the marker, so neither arm's probe ever
+with disjoint partial indexes (``jobs_row_routed_actor_dispatch_idx`` /
+``jobs_row_routed_round_robin_probe_idx`` for row-routed rows -- durable
+overrides plus producer-placed rows, keyed by
+``COALESCE(queue_override, queue)`` -- and
+``jobs_assignment_routed_unpinned_probe_idx`` for unpinned re-pended
+rows, each partial on its own population, so neither arm's probe ever
 walks the other's rows),
 each arm keeping its own ORDER BY + LIMIT probe so the depth contract
 holds for both; the re-pended arm's cohort enumeration
@@ -286,6 +286,7 @@ and jumps an unclaimable actor's whole cohort range in one seek once
 it is running: a paused queue costs no re-pended depth either way.
 """
 
+import re
 import time
 from collections.abc import Sequence
 from datetime import timedelta
@@ -298,6 +299,13 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from taskq.backend._protocol import ConnLike
 from taskq.backend._sql import strip_sql_comments
+from taskq.backend._sql_fragments import (
+    assignment_routed_unpinned_predicate_sql,
+    cursor_exempt_override_predicate_sql,
+    effective_routing_queue_sql,
+    row_routed_predicate_sql,
+    row_routed_queue_sql,
+)
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
@@ -323,6 +331,30 @@ __all__ = [
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+_ROUTING_TOKEN_RE = re.compile(
+    r"__(ROW_ROUTED_QUEUE|ROW_ROUTED_PREDICATE|ASSIGNMENT_ROUTED_UNPINNED|CURSOR_EXEMPT_OVERRIDE)__\(([A-Za-z_][A-Za-z0-9_]*)\)"
+)
+_ROUTING_RENDERERS = {
+    "ROW_ROUTED_QUEUE": row_routed_queue_sql,
+    "ROW_ROUTED_PREDICATE": row_routed_predicate_sql,
+    "ASSIGNMENT_ROUTED_UNPINNED": assignment_routed_unpinned_predicate_sql,
+    "CURSOR_EXEMPT_OVERRIDE": cursor_exempt_override_predicate_sql,
+}
+
+
+def _expand_routing_tokens(sql: str) -> str:
+    """Resolve the shared routing-fragment tokens for a statement alias."""
+    return _ROUTING_TOKEN_RE.sub(
+        lambda match: _ROUTING_RENDERERS[match.group(1)](match.group(2)), sql
+    )
+
+
+_CLAIMED_ROUTING_QUEUE_SQL: Final[str] = effective_routing_queue_sql(
+    "j",
+    actor_queue_sql=('(SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor)'),
+)
 
 
 # ── the dispatch fence ──────────────────────────────────────────────
@@ -763,7 +795,7 @@ partition_headroom AS MATERIALIZED (
 # (and tests) can ``.format(schema=...)`` at render time; the ``__*__``
 # tokens are substituted by _render_dispatch_sql.
 _DISPATCH_SQL_TEMPLATE = """\
--- WITH RECURSIVE: both variants' label-routed keys enumerations are
+-- WITH RECURSIVE: both variants' row-routed keys enumerations are
 -- recursive loose index scans (pa_keys for strict-FIFO, rr_keys for
 -- round-robin), and a RECURSIVE keyword over a list is a no-op
 -- permission for the non-recursive arms, so one template serves both
@@ -787,9 +819,10 @@ WITH RECURSIVE params AS (
 ),
 __WF_EXEC_CAPABLE_CTE__
 __KEYS_CTE__
--- The round's label-routed actor set: DISTINCT actors holding at least
--- one pending, producer-placed (NOT assignment_routed) row on one of the
--- round's queues. Read off the keys enumeration (one bounded index seek
+-- The round's row-routed actor set: DISTINCT actors holding at least
+-- one pending row-routed row (durable override or producer-placed, not an
+-- unpinned re-pend) on one of the round's queues. Read off the keys
+-- enumeration (one bounded index seek
 -- per distinct key, never a scan) so per_actor_capacity is driven by the
 -- round's own population rather than by a scan of actor_config: the
 -- registry is one row per REGISTERED actor fleet-wide, and a round's
@@ -800,12 +833,12 @@ pa_actors AS (
   SELECT DISTINCT actor FROM __KEYS_SOURCE__
 ),
 -- Re-pended cohort enumeration: the same recursive loose index scan
--- geometry as _RR_KEYS_CTE, over the re-pended population only
--- (pending AND assignment_routed) and keyed on (actor,
--- COALESCE(fairness_key, '__null__')) -- the cohort identity has no
--- queue column because a re-pended row's routing queue is the actor's
+-- geometry as _RR_KEYS_CTE, over the unpinned re-pended population only
+-- (pending AND assignment_routed AND queue_override IS NULL) and keyed on
+-- (actor, COALESCE(fairness_key, '__null__')) -- the cohort identity has
+-- no queue column because a re-pended row's routing queue is the actor's
 -- assignment, one queue per actor, never the row's label. The walk
--- rides jobs_assignment_routed_probe_idx: each step's
+-- rides jobs_assignment_routed_unpinned_probe_idx: each step's
 -- row-compare on the two leading key columns is an Index Cond, one
 -- bounded seek per DISTINCT cohort, so the enumeration's work is
 -- proportional to the re-pended cohort count, never to any cohort's
@@ -858,7 +891,8 @@ rr_tail_keys AS (
              __RR_TAIL_CLAIMABLE__(j5.actor) AS claimable
       FROM "{schema}".jobs j5
       WHERE j5.status = 'pending'
-        AND j5.deps_pending = 0 AND j5.assignment_routed
+        AND j5.deps_pending = 0
+        AND __ASSIGNMENT_ROUTED_UNPINNED__(j5)
       ORDER BY j5.actor, COALESCE(j5.fairness_key, '__null__')
       LIMIT 1
     ) s
@@ -891,7 +925,8 @@ rr_tail_keys AS (
       SELECT j6.actor, COALESCE(j6.fairness_key, '__null__') AS fkey
       FROM "{schema}".jobs j6
       WHERE j6.status = 'pending'
-        AND j6.deps_pending = 0 AND j6.assignment_routed
+        AND j6.deps_pending = 0
+        AND __ASSIGNMENT_ROUTED_UNPINNED__(j6)
         AND (j6.actor, COALESCE(j6.fairness_key, '__null__')) > (cur.actor, cur.fkey)
         AND cur.claimable
       ORDER BY j6.actor, COALESCE(j6.fairness_key, '__null__')
@@ -902,7 +937,8 @@ rr_tail_keys AS (
       SELECT j7.actor, COALESCE(j7.fairness_key, '__null__') AS fkey
       FROM "{schema}".jobs j7
       WHERE j7.status = 'pending'
-        AND j7.deps_pending = 0 AND j7.assignment_routed
+        AND j7.deps_pending = 0
+        AND __ASSIGNMENT_ROUTED_UNPINNED__(j7)
         AND j7.actor > cur.actor
         AND NOT cur.claimable
       ORDER BY j7.actor, COALESCE(j7.fairness_key, '__null__')
@@ -933,7 +969,7 @@ rr_tail_keys AS (
 -- registry lookups.
 --
 -- The driver is the round's OWN live-actor population (pa_actors for
--- the label-routed arm, the DISTINCT actors of rr_tail_keys for the
+-- the row-routed arm, the DISTINCT actors of rr_tail_keys for the
 -- re-pended arm, UNION-deduplicated because one actor can hold both
 -- kinds of pending rows), never a scan of actor_config filtered by
 -- max_concurrent: the registry is one row per REGISTERED actor
@@ -1186,8 +1222,8 @@ queue_cap_headroom AS (
     AND f.active_slots > 0
   GROUP BY h.actor, substring(h.bucket_name from __QUEUE_CAP_QUEUE_START__)
 ),
-__PARTITION_HEADROOM_CTE__-- Per-actor admission for the label-routed arm. The driver is pa_actors
--- (the round's own label-routed population, enumerated from jobs by the
+__PARTITION_HEADROOM_CTE__-- Per-actor admission for the row-routed arm. The driver is pa_actors
+-- (the round's own row-routed population, enumerated from jobs by the
 -- keys walk), NOT a scan of actor_config: actor_config holds one row per
 -- registered actor FLEET-WIDE, sits far below autovacuum's insert
 -- threshold, and is therefore usually never analyzed, so a scan of it is
@@ -1201,16 +1237,17 @@ __PARTITION_HEADROOM_CTE__-- Per-actor admission for the label-routed arm. The d
 --
 -- The has_pending probe is retained as a defense-in-depth re-check of
 -- exactly the population pa_actors already enumerated (pending,
--- NOT assignment_routed, on one of the round's queues): it is a
+-- row-routed, on one of the round's queues): it is a
 -- correlated per-queue LATERAL, not an EXISTS. An EXISTS is a semi-join,
 -- and the planner is free to execute it as a hash semi-join over a Seq
 -- Scan of the entire pending backlog whenever actor_config's row
 -- estimate makes one pass over jobs look cheaper than per-actor probes.
 -- The LATERAL shape removes the planner's option instead of arguing
 -- with its costs: the correlation denies the unparameterized (hashable)
--- inner path, and the per-queue equality from unnest plus the ORDER BY
--- over jobs_unrouted_actor_dispatch_idx's (actor, queue,
--- priority DESC, ...) key pins the probe to an index-ordered
+-- inner path, and the per-queue effective-queue equality from unnest plus
+-- the ORDER BY over jobs_row_routed_actor_dispatch_idx's (actor,
+-- COALESCE(queue_override, queue), priority DESC, ...) key pins the
+-- probe to an index-ordered
 -- first-entry read, bounded by the number of round queues per actor,
 -- never by backlog depth. A
 -- queue = ANY(...) array predicate cannot serve that ORDER BY (an
@@ -1332,22 +1369,22 @@ per_actor_capacity AS (
         __ROUND_QUEUES__
       ) pq
       CROSS JOIN LATERAL (
-        SELECT 1
-        FROM "{schema}".jobs j
-        WHERE j.actor = pa.actor
-          AND j.queue = pq.queue_name
-          AND NOT j.assignment_routed
-          AND j.status = 'pending'
-          AND j.deps_pending = 0
+        (SELECT 1
+           FROM "{schema}".jobs j
+           WHERE j.actor = pa.actor
+             AND __ROW_ROUTED_QUEUE__(j) = pq.queue_name
+             AND __ROW_ROUTED_PREDICATE__(j)
+             AND j.status = 'pending'
+             AND j.deps_pending = 0
         -- NO dispatch fence on this capacity probe, deliberately: it
         -- answers "does the actor hold ANY due routable row" (an
         -- admission-capacity question, one row answers it), never "is
         -- THIS row admitted" — the fence's refusal happens at the
         -- candidates laterals and the lock steps, where the row itself
         -- is read.
-        __CLAIM_CURSOR_BOUND_J__
-        ORDER BY j.priority DESC, j.scheduled_at, j.id
-        LIMIT 1
+           __CLAIM_CURSOR_BOUND_J__
+           ORDER BY j.priority DESC, j.scheduled_at, j.id
+           LIMIT 1)__CLAIM_CURSOR_EXEMPT_UNION_J__
       ) anyq
       LIMIT 1
     ) hp
@@ -1358,8 +1395,8 @@ per_actor_capacity AS (
 -- The assignment-routed half of the routing contract: the actors whose
 -- CURRENT stored assignment is among this round's subscribed queues,
 -- with the same residual arithmetic as per_actor_capacity. The
--- assignment IS the routing here: every re-pended row of such an actor
--- (any queue label, assignment_routed, pending) is a candidate
+-- assignment IS the routing here: every unpinned re-pended row of such an
+-- actor (any queue label, assignment_routed, queue_override NULL, pending) is a candidate
 -- for this round no matter which label it carries -- the
 -- move_actor_queue tail contract.
 --
@@ -1441,16 +1478,16 @@ __REPEND_ROUTING_QUEUE__    -- The same reservation-headroom fold as per_actor_c
   LEFT JOIN reservation_headroom rh ON rh.actor = base.actor
 ),
 -- Two disjoint candidate sources, one per routing population:
---   * the label-routed arm (per_actor_capacity x subscribed queues)
---     matches never-claimed rows by their own queue label -- producer
---     placement governs until first claim;
+--   * the row-routed arm (per_actor_capacity x subscribed queues)
+--     matches durable overrides plus producer-placed rows by their
+--     effective COALESCE(queue_override, queue) label;
 --   * the assignment-routed arm (the repended lateral below, from
---     repend_capacity) matches re-pended rows by their actor's current
---     assignment -- every system re-pend follows the assignment, so a
---     move's running-job tails drain through the target's consumers
+--     repend_capacity) matches unpinned re-pended rows by their actor's
+--     current assignment -- every system re-pend follows the assignment,
+--     so a move's running-job tails drain through the target's consumers
 --     and never strand on a retired source queue.
--- Disjointness is by the assignment_routed discriminator, so no row can
--- reach identity_dedup twice from the two arms.
+-- Override provenance plus the assignment_routed discriminator keep the
+-- arms disjoint, so no row can reach identity_dedup twice.
 candidates AS (
   (SELECT j.id, j.actor, j.identity_key, j.fairness_key,
           __FAIRNESS_RANK_COLUMN__,
@@ -1781,24 +1818,22 @@ __WF_FENCE_J__
 -- The claim-time routing queue: the queue this row is actually routed
 -- through, resolved once here so the consumer's admission gate reads a
 -- projection instead of re-resolving the actor's assignment (a worker
--- holds caps only for its own subscribed queues). A re-pended row
--- follows the actor's CURRENT assignment; its own label stays the
--- immutable historical placement label. The correlated probe is a
--- primary-key lookup and CASE evaluates only the selected arm, so
--- producer-placed rows pay none and re-pended rows pay at most one per
--- claimed row. The InitPlan UPDATE shape above is untouched.
+-- holds caps only for its own subscribed queues). A durable override wins
+-- first; otherwise a re-pended row follows the actor's CURRENT assignment
+-- while its own label stays the recorded placement label. The
+-- correlated probe is a primary-key lookup, and COALESCE/CASE evaluate
+-- lazily, so override rows and producer-placed rows pay none and unpinned
+-- re-pended rows pay at most one per claimed row. The InitPlan UPDATE
+-- shape above is untouched.
 RETURNING j.*,
-  CASE WHEN j.assignment_routed THEN COALESCE(
-    (SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor),
-    j.queue
-  ) ELSE j.queue END AS claimed_routing_queue;
+  __CLAIMED_ROUTING_QUEUE__ AS claimed_routing_queue;
 """
 
 # Round-robin cohort enumeration: a recursive loose index scan over the
-# (actor, queue, COALESCE(fairness_key, '__null__')) prefix of
-# jobs_unrouted_round_robin_probe_idx (the producer-placed twin of
-# jobs_round_robin_probe_idx, partial on the marker so the walk never
-# reads a re-pended row). Postgres 18's B-tree Skip Scan does not
+# (actor, effective queue, COALESCE(fairness_key, '__null__')) prefix of
+# jobs_row_routed_round_robin_probe_idx (the row-routed twin of
+# jobs_round_robin_probe_idx, partial on the row-routed predicate so the
+# walk never reads an unpinned re-pended row). Postgres 18's B-tree Skip Scan does not
 # replace this recursion: skip scan is an index-scan alternative for a
 # query whose equality/range qual omits leading index columns, while
 # `SELECT DISTINCT fairness_key` carries no equality/range qual on that
@@ -1828,9 +1863,10 @@ RETURNING j.*,
 # one cohort seek per paused cohort. Because the array is computed once in
 # ``params``, every step of the walk reads one filter result -- no per-step
 # cost beyond the ScalarArrayOp on the index's leading column. It also
-# narrows the walk to producer-placed rows (not assignment_routed),
-# because this enumeration feeds only the label-routed arm; re-pended
-# cohorts are walked by rr_tail_keys. The candidates lateral below still
+# narrows the walk to row-routed rows (durable overrides plus producer-
+# placed rows; not unpinned re-pends), because this enumeration feeds only
+# the row-routed arm; unpinned re-pended cohorts are walked by
+# rr_tail_keys. The candidates lateral below still
 # joins the result down to each probe's own (actor, queue) pair --
 # in-memory filtering over the materialized output, now bounded by the
 # round's own unpaused cohort count.
@@ -1842,19 +1878,20 @@ RETURNING j.*,
 # exactly. The expression is immutable and the index repeats it
 # verbatim -- an expression index serves a query only when the query
 # carries the identical expression.
-_RR_KEYS_CTE = """\
+_RR_KEYS_CTE = _expand_routing_tokens("""\
 rr_keys AS (
   (
     SELECT s.actor, s.queue, s.fkey
     FROM params p
     CROSS JOIN LATERAL (
-      SELECT j3.actor, j3.queue,
+      SELECT j3.actor, __ROW_ROUTED_QUEUE__(j3) AS queue,
              COALESCE(j3.fairness_key, '__null__') AS fkey
       FROM "{schema}".jobs j3
       WHERE j3.status = 'pending'
-        AND NOT j3.assignment_routed
-        AND j3.queue = ANY(p.queues)
-      ORDER BY j3.actor, j3.queue, COALESCE(j3.fairness_key, '__null__')
+        AND __ROW_ROUTED_PREDICATE__(j3)
+        AND __ROW_ROUTED_QUEUE__(j3) = ANY(p.queues)
+      ORDER BY j3.actor, __ROW_ROUTED_QUEUE__(j3),
+               COALESCE(j3.fairness_key, '__null__')
       LIMIT 1
     ) s
     WHERE cardinality(p.queues) > 0
@@ -1864,24 +1901,25 @@ rr_keys AS (
   FROM rr_keys cur
   CROSS JOIN params p
   CROSS JOIN LATERAL (
-    SELECT j4.actor, j4.queue,
+    SELECT j4.actor, __ROW_ROUTED_QUEUE__(j4) AS queue,
            COALESCE(j4.fairness_key, '__null__') AS fkey
     FROM "{schema}".jobs j4
     WHERE j4.status = 'pending'
-      AND NOT j4.assignment_routed
-      AND j4.queue = ANY(p.queues)
-      AND (j4.actor, j4.queue, COALESCE(j4.fairness_key, '__null__'))
+      AND __ROW_ROUTED_PREDICATE__(j4)
+      AND __ROW_ROUTED_QUEUE__(j4) = ANY(p.queues)
+      AND (j4.actor, __ROW_ROUTED_QUEUE__(j4), COALESCE(j4.fairness_key, '__null__'))
           > (cur.actor, cur.queue, cur.fkey)
-    ORDER BY j4.actor, j4.queue, COALESCE(j4.fairness_key, '__null__')
+    ORDER BY j4.actor, __ROW_ROUTED_QUEUE__(j4),
+             COALESCE(j4.fairness_key, '__null__')
     LIMIT 1
   ) nxt
 ),
-"""
+""")
 
-# Strict-FIFO label-routed (queue, actor) enumeration: the same
-# recursive loose index scan geometry as rr_keys, at (queue, actor)
-# grain instead of (actor, queue, cohort) grain, riding
-# jobs_queue_actor_dispatch_idx. The queue-leading key order is what
+# Strict-FIFO row-routed (effective queue, actor) enumeration: the same
+# recursive loose index scan geometry as rr_keys, at (effective queue,
+# actor) grain instead of (actor, queue, cohort) grain, riding
+# jobs_row_routed_queue_actor_dispatch_idx. The queue-leading key order is what
 # makes the walk fleet-clean here: queue = any($1) is a ScalarArrayOp
 # on the index's leading column, so Postgres drives one index range per
 # round queue, and each step's (queue, actor) > (cur.queue, cur.actor)
@@ -1892,28 +1930,27 @@ rr_keys AS (
 # predicate degrades to a per-entry filter and the walk reads every
 # fleet actor's index entries between matches.)
 #
-# The index is partial on (status = 'pending' and not
-# assignment_routed), exactly this walk's population (the label-routed
-# set per_actor_capacity drives from), so a queue holding only
-# re-pended rows costs the walk nothing; re-pended actors enter the
-# round through repend_capacity instead.
+# The index is partial on the row-routed predicate, exactly this walk's
+# population (the set per_actor_capacity drives from), so a queue holding
+# only unpinned re-pended rows costs the walk nothing; those actors enter
+# the round through repend_capacity instead.
 #
 # The queue predicate rides the pause-filtered ``params.queues``, not $1:
 # paused queues are dropped from the ScalarArrayOp's index ranges before the
 # walk starts, so a stale-cache mixed round never takes an enumeration step
 # per paused (queue, actor) cohort (see _QUEUE_PAUSED_GATE_SQL).
-_PA_KEYS_CTE = """\
+_PA_KEYS_CTE = _expand_routing_tokens("""\
 pa_keys AS (
   (
     SELECT s.queue, s.actor
     FROM params p
     CROSS JOIN LATERAL (
-      SELECT j3.queue, j3.actor
+      SELECT __ROW_ROUTED_QUEUE__(j3) AS queue, j3.actor
       FROM "{schema}".jobs j3
       WHERE j3.status = 'pending'
-        AND NOT j3.assignment_routed
-        AND j3.queue = ANY(p.queues)
-      ORDER BY j3.queue, j3.actor
+        AND __ROW_ROUTED_PREDICATE__(j3)
+        AND __ROW_ROUTED_QUEUE__(j3) = ANY(p.queues)
+      ORDER BY __ROW_ROUTED_QUEUE__(j3), j3.actor
       LIMIT 1
     ) s
     WHERE cardinality(p.queues) > 0
@@ -1923,23 +1960,23 @@ pa_keys AS (
   FROM pa_keys cur
   CROSS JOIN params p
   CROSS JOIN LATERAL (
-    SELECT j4.queue, j4.actor
+    SELECT __ROW_ROUTED_QUEUE__(j4) AS queue, j4.actor
     FROM "{schema}".jobs j4
     WHERE j4.status = 'pending'
-      AND NOT j4.assignment_routed
-      AND j4.queue = ANY(p.queues)
-      AND (j4.queue, j4.actor) > (cur.queue, cur.actor)
-    ORDER BY j4.queue, j4.actor
+      AND __ROW_ROUTED_PREDICATE__(j4)
+      AND __ROW_ROUTED_QUEUE__(j4) = ANY(p.queues)
+      AND (__ROW_ROUTED_QUEUE__(j4), j4.actor) > (cur.queue, cur.actor)
+    ORDER BY __ROW_ROUTED_QUEUE__(j4), j4.actor
     LIMIT 1
   ) nxt
 ),
-"""
+""")
 
 # Two-clock split (same doctrine as taskq.backend._sweeps): the
 # row-selection bounds in the candidates laterals use statement_timestamp()
 # (stable) so the planner can serve them as index-level conditions on
-# jobs_unrouted_actor_dispatch_idx /
-# jobs_unrouted_round_robin_probe_idx. A volatile
+# jobs_row_routed_actor_dispatch_idx /
+# jobs_row_routed_round_robin_probe_idx. A volatile
 # clock_timestamp() bound is only ever a post-scan Filter, and a Filter
 # walks every not-yet-due pending row at the head of the index order
 # before it can collect LIMIT due rows: measured on a 20k-row
@@ -1952,7 +1989,8 @@ pa_keys AS (
 # (started_at / last_heartbeat_at / lock_expires_at) stay
 # clock_timestamp(): they must stay co-monotonic with the rows this
 # statement writes.
-_STRICT_FIFO_CANDIDATES_LATERAL = """\
+_STRICT_FIFO_CANDIDATES_LATERAL = _expand_routing_tokens(
+    """\
     SELECT w.id, w.actor, w.identity_key, w.fairness_key,
            w.priority, w.scheduled_at
     FROM (
@@ -1962,36 +2000,44 @@ _STRICT_FIFO_CANDIDATES_LATERAL = """\
                ORDER BY p.priority DESC, p.scheduled_at, p.id
              ) AS probe_rank
       FROM (
-        SELECT j2.id, j2.actor, j2.identity_key, j2.fairness_key,
-               j2.priority, j2.scheduled_at
-        FROM "{schema}".jobs j2
-        WHERE j2.actor = pac.actor
-          AND j2.queue = sq.queue_name
-          -- Producer-placed rows only: a re-pended row on this label is
-          -- the assignment-routed arm's candidate (see the routing
-          -- contract in the module docstring), never this arm's.
-          AND NOT j2.assignment_routed
-          AND j2.status = 'pending'
-          AND j2.deps_pending = 0
+        (SELECT j2.id, j2.actor, j2.identity_key, j2.fairness_key,
+                j2.priority, j2.scheduled_at
+         FROM "{schema}".jobs j2
+         WHERE j2.actor = pac.actor
+           AND __ROW_ROUTED_QUEUE__(j2) = sq.queue_name
+           -- Row-routed population only: override rows plus
+           -- producer-placed rows. An unpinned re-pended row is the
+           -- assignment-routed arm's candidate, never this arm's.
+           AND __ROW_ROUTED_PREDICATE__(j2)
+           AND j2.status = 'pending'
+           AND j2.deps_pending = 0
 __WF_FENCE__
-          AND j2.scheduled_at <= statement_timestamp()
-          AND (j2.schedule_to_close IS NULL OR j2.schedule_to_close > statement_timestamp())__CLAIM_CURSOR_BOUND_J2__
-        ORDER BY j2.priority DESC, j2.scheduled_at, j2.id
-        -- The scan bound is a pure parameter expression, NEVER
-        -- pac.residual * $5: a LIMIT the planner cannot fold to a
-        -- constant is estimated as a fixed fraction of the scanned
-        -- index range, which keeps the plan's ESTIMATED cost
-        -- depth-proportional even though execution stops at the bound
-        --, and past jit_above_cost that estimate makes Postgres
-        -- JIT-compile the plan on every dispatch round. $2 * $5 folds
-        -- to its value in custom plans (the same doctrine as top_ids),
-        -- so the estimate tracks the bound that actually limits
-        -- execution. The window below CANNOT replace this LIMIT: a
-        -- window function is logically evaluated before LIMIT, so a
-        -- window on the un-bounded probe would read the whole index
-        -- range per (actor, queue), the depth-proportional read the
-        -- round-robin variant's own history documents.
-        LIMIT $2::int * $5::int
+           AND j2.scheduled_at <= statement_timestamp()
+           AND (j2.schedule_to_close IS NULL OR j2.schedule_to_close > statement_timestamp())__CLAIM_CURSOR_BOUND_J2__
+         ORDER BY j2.priority DESC, j2.scheduled_at, j2.id
+         -- The scan bound is a pure parameter expression, NEVER
+         -- pac.residual * $5: a LIMIT the planner cannot fold to a
+         -- constant is estimated as a fixed fraction of the scanned
+         -- index range, which keeps the plan's ESTIMATED cost
+         -- depth-proportional even though execution stops at the bound
+         --, and past jit_above_cost that estimate makes Postgres
+         -- JIT-compile the plan on every dispatch round. $2 * $5 folds
+         -- to its value in custom plans (the same doctrine as top_ids),
+         -- so the estimate tracks the bound that actually limits
+         -- execution. The window below CANNOT replace this LIMIT: a
+         -- window function is logically evaluated before LIMIT, so a
+         -- window on the un-bounded probe would read the whole index
+         -- range per (actor, queue), the depth-proportional read the
+         -- round-robin variant's own history documents.
+         LIMIT $2::int * $5::int)__CLAIM_CURSOR_EXEMPT_UNION_J2__
+        -- The cursor render appends one disjoint UNION ALL arm here: the
+        -- same per-(actor, queue) probe over the cursor-exempt override
+        -- predicate (jobs_cursor_exempt_override_dispatch_idx), bounded
+        -- to j2.id < $6 so it can never overlap this arm's j2.id >= $6
+        -- row-routed probe. Pinned re-pends and retargeted rows re-enter
+        -- pending with ids below the target queue's live cursor; without
+        -- the arm the cursor bound would strand them for a whole reset
+        -- window. The plain renders resolve the hole to nothing.
       ) p
     ) w
     -- The exact per-(actor, queue) admission window, cut AFTER the
@@ -2022,9 +2068,10 @@ __WF_FENCE__
             (SELECT qc.headroom FROM queue_cap_headroom qc
               WHERE qc.actor = pac.actor AND qc.queue = sq.queue_name)
           ) * $5::int""".replace("__WF_FENCE__", _wf_dispatch_fence("j2"))
+)
 
-# The plain render's candidates lateral: the hole resolved exactly as
-# DISPATCH_STRICT_FIFO_SQL resolves it (empty), by the same replace the
+# The plain render's candidates lateral: the holes resolved exactly as
+# DISPATCH_STRICT_FIFO_SQL resolves them (empty), by the same replace the
 # render runs - never a restated resolution. The EXPLAIN pins that probe
 # the standalone fragment against a live planner
 # (tests/test_migration_lock_scope_dead_index.py,
@@ -2033,13 +2080,63 @@ __WF_FENCE__
 # PostgresSyntaxError, the exact defect class the parse-smoke guard
 # exists for (the guard's own registration of this constant keeps the
 # resolution honest - if the plain render and this fragment drift apart,
-# that registration reds). The cursor render resolves the same hole with
-# the bound instead.
+# that registration reds). The cursor render resolves the same holes with
+# the bound and the exempt union arm instead.
 _STRICT_FIFO_CANDIDATES_LATERAL_PLAIN: str = _STRICT_FIFO_CANDIDATES_LATERAL.replace(
     "__CLAIM_CURSOR_BOUND_J2__", ""
-)
+).replace("__CLAIM_CURSOR_EXEMPT_UNION_J2__", "")
 
-_ROUND_ROBIN_CANDIDATES_LATERAL = """\
+#: The cursor render's second, disjoint candidates arm: the same
+#: per-(actor, queue) bounded probe over the cursor-exempt override
+#: population (``jobs_cursor_exempt_override_dispatch_idx``, whose
+#: predicate ``__CURSOR_EXEMPT_OVERRIDE__`` spells verbatim). The bare
+#: ``j2.queue_override = sq.queue_name`` equality (not the COALESCE
+#: routing label) lets the planner bind BOTH leading index columns
+#: directly, and the ``j2.id < $6`` bound keeps the arm disjoint from
+#: the row-routed probe's ``j2.id >= $6`` so a row can never enter the
+#: union twice. Same ORDER BY and the same folded scan bound, so the
+#: union holds the global top rows for the window above it.
+_CURSOR_EXEMPT_UNION_J2: Final[str] = (
+    """
+        UNION ALL
+        (SELECT j2.id, j2.actor, j2.identity_key, j2.fairness_key,
+                j2.priority, j2.scheduled_at
+         FROM "{schema}".jobs j2
+         WHERE j2.actor = pac.actor
+           AND j2.queue_override = sq.queue_name
+           -- Cursor-exempt overrides only: pinned re-pends and
+           -- retargeted rows, never the fresh explicit-queue producer
+           -- shape the row-routed arm above already serves above the
+           -- cursor.
+           AND __CURSOR_EXEMPT_OVERRIDE__(j2)
+           AND j2.deps_pending = 0
+__WF_FENCE__
+           AND j2.scheduled_at <= statement_timestamp()
+           AND (j2.schedule_to_close IS NULL OR j2.schedule_to_close > statement_timestamp())
+           AND j2.id < $6::uuid
+         ORDER BY j2.priority DESC, j2.scheduled_at, j2.id
+         LIMIT $2::int * $5::int)"""
+).replace("__WF_FENCE__", _wf_dispatch_fence("j2"))
+
+#: The cursor render's second, disjoint has_pending arm: one row over the
+#: cursor-exempt override index answers the same admission-capacity
+#: question for an actor whose only due work sits below the cursor.
+#: Existence only, so no ORDER BY; the partial index's small population
+#: is the bound. No dispatch fence, matching the arm above it (an
+#: admission-capacity question, not a claim).
+_CURSOR_EXEMPT_UNION_J: Final[str] = """
+        UNION ALL
+        (SELECT 1
+           FROM "{schema}".jobs j
+           WHERE j.actor = pa.actor
+             AND j.queue_override = pq.queue_name
+             AND __CURSOR_EXEMPT_OVERRIDE__(j)
+             AND j.deps_pending = 0
+             AND j.id < $6::uuid
+           LIMIT 1)"""
+
+_ROUND_ROBIN_CANDIDATES_LATERAL = _expand_routing_tokens(
+    """\
     SELECT w.id, w.actor, w.identity_key, w.fairness_key,
            w.fairness_rank, w.priority, w.scheduled_at
     FROM (
@@ -2056,10 +2153,11 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
       -- bit-identical to the shipped shape while the window's input is
       -- at most cohorts * limit_n * oversample rows for the pair.
       --
-      -- The probes ride jobs_unrouted_round_robin_probe_idx
-      -- (actor, queue, COALESCE(fairness_key, '__null__'),
+      -- The probes ride jobs_row_routed_round_robin_probe_idx
+      -- (actor, COALESCE(queue_override, queue),
+      --  COALESCE(fairness_key, '__null__'),
       --  priority DESC, scheduled_at, id) WHERE status = 'pending'
-      --  AND NOT assignment_routed:
+      --  AND (queue_override IS NOT NULL OR NOT assignment_routed):
       -- the three-column equality prefix is an Index Cond, the
       -- cohort-then-priority order is the index's own, and the STABLE
       -- due bounds are index-level conditions, so each probe is an
@@ -2127,12 +2225,12 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
                      j2.priority, j2.scheduled_at
               FROM "{schema}".jobs j2
               WHERE j2.actor = pac.actor
-                AND j2.queue = sq.queue_name
-                -- Producer-placed rows only: a re-pended row on this
-                -- label is the assignment-routed arm's candidate (see
-                -- the routing contract in the module docstring), never
-                -- this arm's.
-                AND NOT j2.assignment_routed
+                AND __ROW_ROUTED_QUEUE__(j2) = sq.queue_name
+                -- Row-routed population only: override rows plus
+                -- producer-placed rows. An unpinned re-pended row is
+                -- the assignment-routed arm's candidate, never this
+                -- arm's.
+                AND __ROW_ROUTED_PREDICATE__(j2)
                 AND j2.status = 'pending'
                 AND j2.deps_pending = 0
 __WF_FENCE__
@@ -2169,21 +2267,22 @@ __WF_FENCE__
       WHERE k.actor = pac.actor
         AND k.queue = sq.queue_name
     ) w""".replace("__WF_FENCE__", _wf_dispatch_fence("j2")).replace(
-    "__PARTITION_HEADROOM_JOIN__", _partition_headroom_join("sq.queue_name", "k.fkey")
+        "__PARTITION_HEADROOM_JOIN__", _partition_headroom_join("sq.queue_name", "k.fkey")
+    )
 )
 
-# The assignment-routed candidates arm, strict-FIFO variant: re-pended
-# rows (assignment_routed, any queue label) of actors whose
-# current assignment is subscribed this round, admitted per fairness
-# cohort with the same residual * oversample bound as the label-routed
-# arm's probes and carrying no fairness rank (this variant ranks by
-# priority alone downstream). The per-cohort probes ride
-# jobs_assignment_routed_probe_idx: actor equality plus the COALESCE-normalized
-# cohort equality is a two-column Index Cond prefix, the index's own
-# (priority DESC, scheduled_at, id) order serves the probe's ORDER BY
-# without a sort, and the LIMIT stops the scan -- the same depth
-# contract the label-routed arm keeps on
-# jobs_unrouted_actor_dispatch_idx.
+# The assignment-routed candidates arm, strict-FIFO variant: unpinned
+# re-pended rows (assignment_routed AND queue_override IS NULL, any queue
+# label) of actors whose current assignment is subscribed this round,
+# admitted per fairness cohort with the same residual * oversample bound
+# as the row-routed arm's probes and carrying no fairness rank (this
+# variant ranks by priority alone downstream). The per-cohort probes ride
+# jobs_assignment_routed_unpinned_probe_idx: actor equality plus the
+# COALESCE-normalized cohort equality is a two-column Index Cond prefix,
+# the index's own (priority DESC, scheduled_at, id) order serves the
+# probe's ORDER BY without a sort, and the LIMIT stops the scan -- the
+# same depth contract the row-routed arm keeps on
+# jobs_row_routed_actor_dispatch_idx.
 # Ranks are not computed here (the strict variant orders by priority
 # downstream), but the admission stays per-cohort rather than one
 # queue-agnostic probe because the only index over this population is
@@ -2191,7 +2290,7 @@ __WF_FENCE__
 # sort over every due re-pended row of the actor -- depth-proportional
 # work the depth contract forbids.
 #
-# The two-bound split is the label-routed arm's doctrine: the scan bound
+# The two-bound split is the row-routed arm's doctrine: the scan bound
 # ($2 * $5) is a foldable parameter expression so the plan's estimated
 # cost stops tracking the backlog depth (an unfoldable LIMIT is
 # estimated as a fixed fraction of the scanned range, which is what
@@ -2200,7 +2299,8 @@ __WF_FENCE__
 # (residual * oversample) over the bounded probe output, the window
 # cannot share the probe's own level because a window is logically
 # evaluated before LIMIT.
-_REPENDED_STRICT_FIFO_LATERAL = """\
+_REPENDED_STRICT_FIFO_LATERAL = _expand_routing_tokens(
+    """\
     SELECT p.id, p.actor, p.identity_key, p.fairness_key,
            NULL::bigint AS fairness_rank,
            p.priority, p.scheduled_at, rc.residual, rc.actor_claimed_at,
@@ -2221,7 +2321,7 @@ _REPENDED_STRICT_FIFO_LATERAL = """\
                  j2.priority, j2.scheduled_at
           FROM "{schema}".jobs j2
           WHERE j2.actor = rc.actor
-            AND j2.assignment_routed
+            AND __ASSIGNMENT_ROUTED_UNPINNED__(j2)
             AND j2.status = 'pending'
             AND j2.deps_pending = 0
 __WF_FENCE__
@@ -2237,22 +2337,24 @@ __WF_FENCE__
     ) p
     WHERE tk.actor = rc.actor
       AND rc.residual > 0""".replace("__WF_FENCE__", _wf_dispatch_fence("j2"))
+)
 
 # The assignment-routed candidates arm, round-robin variant: the same
 # per-cohort bounded probes, with the fairness window running over the
-# bounded probe union exactly as the label-routed arm's does -- one
-# partition per cohort, ranks computed within the cohort, so a
-# re-pended row gets its cohort turn beside never-claimed rows instead
-# of sorting behind them. A cohort carrying both populations produces
-# two rank series (the label-routed arm ranks its own probe's rows, this
+# bounded probe union exactly as the row-routed arm's does -- one
+# partition per cohort, ranks computed within the cohort, so an
+# unpinned re-pended row gets its cohort turn beside row-routed rows
+# instead of sorting behind them. A cohort carrying both populations
+# produces two rank series (the row-routed arm ranks its own probe's rows, this
 # arm ranks its own); ties interleave by priority in the downstream
 # eligible order, and every cohort's rows from both populations are
 # admitted each round, so neither series can starve the other. The
 # two-bound split (foldable $2 * $5 scan bound, then the exact
 # residual * oversample cohort cut over the cohort_rank window) is the
-# label-routed arm's doctrine, see its comment for why the scan bound
+# row-routed arm's doctrine, see its comment for why the scan bound
 # must fold.
-_REPENDED_ROUND_ROBIN_LATERAL = """\
+_REPENDED_ROUND_ROBIN_LATERAL = _expand_routing_tokens(
+    """\
     SELECT w.id, w.actor, w.identity_key, w.fairness_key,
            w.fairness_rank, w.priority, w.scheduled_at, rc.residual, rc.actor_claimed_at,
            rc.max_concurrent
@@ -2280,7 +2382,7 @@ _REPENDED_ROUND_ROBIN_LATERAL = """\
                    j2.priority, j2.scheduled_at
             FROM "{schema}".jobs j2
             WHERE j2.actor = rc.actor
-              AND j2.assignment_routed
+              AND __ASSIGNMENT_ROUTED_UNPINNED__(j2)
               AND j2.status = 'pending'
               AND j2.deps_pending = 0
 __WF_FENCE__
@@ -2298,14 +2400,15 @@ __WF_FENCE__
               ) * $5::int
       ) c
       -- The actor restriction sits OUTSIDE the probe, same doctrine as
-      -- the label-routed arm: rr_tail_keys is the global cohort
+      -- the row-routed arm: rr_tail_keys is the global cohort
       -- enumeration (the recursive term cannot be correlated), and
       -- this filter narrows it over the materialized recursion output.
       WHERE tk.actor = rc.actor
     ) w
     WHERE rc.residual > 0""".replace("__WF_FENCE__", _wf_dispatch_fence("j2")).replace(
-    "__PARTITION_HEADROOM_JOIN__",
-    _partition_headroom_join("rc.routing_queue", "tk.fkey"),
+        "__PARTITION_HEADROOM_JOIN__",
+        _partition_headroom_join("rc.routing_queue", "tk.fkey"),
+    )
 )
 
 
@@ -2323,18 +2426,20 @@ def _render_dispatch_sql(
     repend_routing_queue: str = "",
     cursor_bound_j2: str = "",
     cursor_bound_j: str = "",
+    cursor_exempt_union_j2: str = "",
+    cursor_exempt_union_j: str = "",
 ) -> str:
     """Substitute the per-variant fragments into the shared dispatch template.
 
     ``{schema}`` placeholders are preserved so the returned constant can be
     rendered with ``.format(schema=...)`` at the call site.  ``keys_cte`` is
-    the variant's label-routed keys enumeration (``pa_keys`` for
+    the variant's row-routed keys enumeration (``pa_keys`` for
     strict-FIFO, ``rr_keys`` for round-robin, the round-robin candidates
     lateral joins that enumeration by name) and ``keys_source`` the CTE name
     ``pa_actors`` reads its DISTINCT actor set from.  ``rr_tail_keys`` (the
     re-pended cohort enumeration) is shared verbatim by both variants in the
     template itself; only the two candidates arms differ per variant,
-    through ``candidates_lateral`` (label-routed) and ``repended_lateral``
+    through ``candidates_lateral`` (row-routed) and ``repended_lateral``
     (assignment-routed).
 
     ``cursor_bound`` is the claim cursor's id lower bound fragments: "" for
@@ -2365,36 +2470,43 @@ def _render_dispatch_sql(
     byte-identical to their pre-partition text and free of partition-slot
     work.
     """
-    return _substitute_queue_paused_gate(
-        strip_sql_comments(
-            template.replace("__FAIRNESS_RANK_COLUMN__", fairness_rank_column)
-            # The round's claimable queues: one definition, both fan-outs (the
-            # per-actor capacity probe and the label-routed candidates arm).
-            .replace("__ROUND_QUEUES__", _ROUND_QUEUES_SQL)
-            .replace("__KEYS_CTE__", keys_cte)
-            .replace("__KEYS_SOURCE__", keys_source)
-            .replace("__CANDIDATES_LATERAL__", candidates_lateral)
-            .replace("__REPENDED_LATERAL__", repended_lateral)
-            .replace("__RANKED_ORDER_BY__", ranked_order_by)
-            .replace("__ELIGIBLE_CANDIDATES_ORDER_BY__", eligible_candidates_order_by)
-            .replace("__QUEUE_CAP_PREFIX__", QUEUE_CONCURRENCY_PREFIX)
-            .replace("__QUEUE_CAP_PREFIX_LEN__", str(len(QUEUE_CONCURRENCY_PREFIX)))
-            .replace("__QUEUE_CAP_QUEUE_START__", str(len(QUEUE_CONCURRENCY_PREFIX) + 1))
-            .replace("__PARTITION_HEADROOM_CTE__", partition_headroom_cte)
-            .replace("__QUEUE_PARTITION_PREFIX__", QUEUE_PARTITION_CONCURRENCY_PREFIX)
-            .replace("__QUEUE_PARTITION_PREFIX_LEN__", str(len(QUEUE_PARTITION_CONCURRENCY_PREFIX)))
-            .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
-            # The dispatch fence: the laterals arrive
-            # pre-fenced (baked at their definitions — the index pins execute
-            # the fragments raw); the template's own sites are the lock steps
-            # (alias j2) and the terminal race guard (alias j).
-            .replace("__WF_FENCE_J2__", _wf_dispatch_fence("j2"))
-            .replace("__WF_FENCE_J__", _wf_dispatch_fence("j"))
-            # The execution fence's data leg (the capability CTE): one named
-            # constant composed after params (see the constant's note).
-            .replace("__WF_EXEC_CAPABLE_CTE__", _WF_EXEC_CAPABLE_CTE)
-            .replace("__CLAIM_CURSOR_BOUND_J2__", cursor_bound_j2)
-            .replace("__CLAIM_CURSOR_BOUND_J__", cursor_bound_j)
+    return _expand_routing_tokens(
+        _substitute_queue_paused_gate(
+            strip_sql_comments(
+                template.replace("__FAIRNESS_RANK_COLUMN__", fairness_rank_column)
+                # The round's claimable queues: one definition, both fan-outs (the
+                # per-actor capacity probe and the row-routed candidates arm).
+                .replace("__ROUND_QUEUES__", _ROUND_QUEUES_SQL)
+                .replace("__KEYS_CTE__", keys_cte)
+                .replace("__KEYS_SOURCE__", keys_source)
+                .replace("__CANDIDATES_LATERAL__", candidates_lateral)
+                .replace("__REPENDED_LATERAL__", repended_lateral)
+                .replace("__RANKED_ORDER_BY__", ranked_order_by)
+                .replace("__ELIGIBLE_CANDIDATES_ORDER_BY__", eligible_candidates_order_by)
+                .replace("__QUEUE_CAP_PREFIX__", QUEUE_CONCURRENCY_PREFIX)
+                .replace("__QUEUE_CAP_PREFIX_LEN__", str(len(QUEUE_CONCURRENCY_PREFIX)))
+                .replace("__QUEUE_CAP_QUEUE_START__", str(len(QUEUE_CONCURRENCY_PREFIX) + 1))
+                .replace("__PARTITION_HEADROOM_CTE__", partition_headroom_cte)
+                .replace("__QUEUE_PARTITION_PREFIX__", QUEUE_PARTITION_CONCURRENCY_PREFIX)
+                .replace(
+                    "__QUEUE_PARTITION_PREFIX_LEN__", str(len(QUEUE_PARTITION_CONCURRENCY_PREFIX))
+                )
+                .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
+                # The dispatch fence: the laterals arrive
+                # pre-fenced (baked at their definitions - the index pins execute
+                # the fragments raw); the template's own sites are the lock steps
+                # (alias j2) and the terminal race guard (alias j).
+                .replace("__WF_FENCE_J2__", _wf_dispatch_fence("j2"))
+                .replace("__WF_FENCE_J__", _wf_dispatch_fence("j"))
+                # The execution fence's data leg (the capability CTE): one named
+                # constant composed after params (see the constant's note).
+                .replace("__WF_EXEC_CAPABLE_CTE__", _WF_EXEC_CAPABLE_CTE)
+                .replace("__CLAIM_CURSOR_BOUND_J2__", cursor_bound_j2)
+                .replace("__CLAIM_CURSOR_BOUND_J__", cursor_bound_j)
+                .replace("__CLAIM_CURSOR_EXEMPT_UNION_J2__", cursor_exempt_union_j2)
+                .replace("__CLAIM_CURSOR_EXEMPT_UNION_J__", cursor_exempt_union_j)
+                .replace("__CLAIMED_ROUTING_QUEUE__", _CLAIMED_ROUTING_QUEUE_SQL)
+            )
         )
     )
 
@@ -2412,20 +2524,24 @@ DISPATCH_STRICT_FIFO_SQL: str = _render_dispatch_sql(
 
 # The strict-FIFO claim with the claim cursor's id lower bound (the
 # worker-side half of the mvcc-horizon hygiene pair). Identical to
-# DISPATCH_STRICT_FIFO_SQL except the two __CLAIM_CURSOR_BOUND__ sites:
-# the label-routed candidates lateral's innermost probe and the
-# has_pending admission probe both gain `AND j2.id >= $6::uuid` / `AND
-# j.id >= $6::uuid`, where $6 is the worker's per-queue high-water mark
-# of successfully-claimed ids (the oldest live cursor among the round's
+# DISPATCH_STRICT_FIFO_SQL except the cursor's four resolutions: the
+# row-routed candidates lateral's innermost probe and the has_pending
+# admission probe both gain `AND j2.id >= $6::uuid` / `AND j.id >=
+# $6::uuid`, where $6 is the worker's per-queue high-water mark of
+# successfully-claimed ids (the oldest live cursor among the round's
 # queues - one scalar, because the seek only materializes from a
 # plan-constant bound; measured: a per-lateral COALESCE(var) bound stays
 # an Index Cond but loses the Index Searches positioning and lands at
-# naive cost). Re-pended rows and round-robin queues are deliberately
-# exempt: re-pended ids predate the cursor (bounding them would burst
-# every snooze/retry path into per-window batches) and rr cohort
-# fairness is id-order-blind by design. The stranding the bound can
-# cause is bounded by the jitter reset (backend/_claim_cursor.py) and
-# pinned end-to-end in tests/test_dispatch_claim_cursor_pg.py.
+# naive cost), and each of those probes also gains its disjoint
+# `id < $6` cursor-exempt override arm (pinned re-pends and retargeted
+# rows, riding jobs_cursor_exempt_override_dispatch_idx - see
+# _CURSOR_EXEMPT_UNION_J2 / _CURSOR_EXEMPT_UNION_J). Unpinned re-pended
+# rows and round-robin queues are deliberately exempt: re-pended ids
+# predate the cursor (bounding them would burst every snooze/retry path
+# into per-window batches) and rr cohort fairness is id-order-blind by
+# design. The stranding the bound can cause is bounded by the jitter
+# reset (backend/_claim_cursor.py) and pinned end-to-end in
+# tests/test_dispatch_claim_cursor_pg.py.
 DISPATCH_STRICT_FIFO_CURSOR_SQL: str = _render_dispatch_sql(
     _DISPATCH_SQL_TEMPLATE,
     fairness_rank_column="NULL::bigint AS fairness_rank",
@@ -2437,6 +2553,8 @@ DISPATCH_STRICT_FIFO_CURSOR_SQL: str = _render_dispatch_sql(
     eligible_candidates_order_by="l.priority DESC, l.scheduled_at",
     cursor_bound_j2="\n          AND j2.id >= $6::uuid",
     cursor_bound_j="\n          AND j.id >= $6::uuid",
+    cursor_exempt_union_j2=_CURSOR_EXEMPT_UNION_J2,
+    cursor_exempt_union_j=_CURSOR_EXEMPT_UNION_J,
 )
 
 DISPATCH_ROUND_ROBIN_SQL: str = _render_dispatch_sql(
@@ -2493,9 +2611,10 @@ DISPATCH_ROUND_ROBIN_SQL: str = _render_dispatch_sql(
 # inner probes carry no ORDER BY: any
 # single matching row answers the question, so the cheapest first match
 # is the correct one.
-DISPATCH_CLAIMABLE_PROBE_SQL: str = _substitute_queue_paused_gate(
-    strip_sql_comments(
-        """\
+DISPATCH_CLAIMABLE_PROBE_SQL: str = _expand_routing_tokens(
+    _substitute_queue_paused_gate(
+        strip_sql_comments(
+            """\
 SELECT 1
 FROM "{schema}".actor_config ac
 WHERE EXISTS (
@@ -2509,13 +2628,10 @@ WHERE EXISTS (
         SELECT 1
         FROM "{schema}".jobs j
         WHERE j.actor = ac.actor
-          AND j.queue = pq.q
-          -- Producer-placed rows only, by the marker, never the
-          -- started_at proxy: an operator-retried row that failed
-          -- before its first claim is assignment_routed with
-          -- started_at still NULL, and the proxy would enumerate its
-          -- stale queue label as routable here.
-          AND NOT j.assignment_routed
+          AND __ROW_ROUTED_QUEUE__(j) = pq.q
+          -- Row-routed population only: override rows and
+          -- producer-placed rows, by their effective route.
+          AND __ROW_ROUTED_PREDICATE__(j)
           AND j.status = 'pending'
           AND j.deps_pending = 0
 __WF_FENCE_J__
@@ -2529,11 +2645,9 @@ OR (
         SELECT 1
         FROM "{schema}".jobs j
         WHERE j.actor = ac.actor
-          -- The assignment-routed half: the marker, not
-          -- started_at IS NOT NULL, same divergent-row shape as
-          -- above, and this arm rides jobs_assignment_routed_probe_idx
-          -- whose partial predicate is the marker itself.
-          AND j.assignment_routed
+          -- The assignment-routed half: re-pended rows without a
+          -- durable override, riding the unpinned partial index.
+          AND __ASSIGNMENT_ROUTED_UNPINNED__(j)
           AND j.status = 'pending'
           AND j.deps_pending = 0
 __WF_FENCE_J__
@@ -2542,6 +2656,7 @@ __WF_FENCE_J__
 )
 LIMIT 1
 """.replace("__WF_FENCE_J__", _wf_probe_fence("j"))
+        )
     )
 )
 
@@ -2556,9 +2671,10 @@ LIMIT 1
 # same scalar the cursor-bounded claim statement receives - the oldest
 # live cursor among the round's queues); a queue without a cursor never
 # reaches this statement (the round runs the plain renders instead).
-DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL: str = _substitute_queue_paused_gate(
-    strip_sql_comments(
-        """\
+DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL: str = _expand_routing_tokens(
+    _substitute_queue_paused_gate(
+        strip_sql_comments(
+            """\
 SELECT 1
 FROM "{schema}".actor_config ac
 WHERE EXISTS (
@@ -2570,19 +2686,34 @@ WHERE EXISTS (
     ) queue_gate
     CROSS JOIN LATERAL (
         SELECT 1
-        FROM "{schema}".jobs j
-        WHERE j.actor = ac.actor
-          AND j.queue = pq.q
-          -- Producer-placed rows only, by the marker, never the
-          -- started_at proxy: an operator-retried row that failed
-          -- before its first claim is assignment_routed with
-          -- started_at still NULL, and the proxy would enumerate its
-          -- stale queue label as routable here.
-          AND NOT j.assignment_routed
-          AND j.status = 'pending'
-          AND j.deps_pending = 0
-          AND j.id >= $2::uuid
+        FROM (
+            (SELECT 1
+              FROM "{schema}".jobs j
+              WHERE j.actor = ac.actor
+                AND __ROW_ROUTED_QUEUE__(j) = pq.q
+                -- Row-routed population only: override rows and
+                -- producer-placed rows, by their effective route.
+                AND __ROW_ROUTED_PREDICATE__(j)
+                AND j.status = 'pending'
+                AND j.deps_pending = 0
+                AND j.id >= $2::uuid
 __WF_FENCE_J__
+                LIMIT 1)
+            UNION ALL
+            (SELECT 1
+              FROM "{schema}".jobs j
+              WHERE j.actor = ac.actor
+                AND j.queue_override = pq.q
+                -- The cursor-exempt override arm: pinned re-pends and
+                -- retargeted rows below the cursor remain routable work
+                -- the expansion arbiter must see (disjoint from the
+                -- bounded arm by the id range).
+                AND __CURSOR_EXEMPT_OVERRIDE__(j)
+                AND j.deps_pending = 0
+                AND j.id < $2::uuid
+__WF_FENCE_J__
+                LIMIT 1)
+        ) hit_union
         LIMIT 1
     ) hit
 )
@@ -2593,11 +2724,9 @@ OR (
         SELECT 1
         FROM "{schema}".jobs j
         WHERE j.actor = ac.actor
-          -- The assignment-routed half: the marker, not
-          -- started_at IS NOT NULL, same divergent-row shape as
-          -- above, and this arm rides jobs_assignment_routed_probe_idx
-          -- whose partial predicate is the marker itself.
-          AND j.assignment_routed
+          -- The assignment-routed half: re-pended rows without a
+          -- durable override, riding the unpinned partial index.
+          AND __ASSIGNMENT_ROUTED_UNPINNED__(j)
           AND j.status = 'pending'
           AND j.deps_pending = 0
           -- The re-pended arm stays CURSOR-UNBOUND even here, matching
@@ -2611,6 +2740,7 @@ __WF_FENCE_J__
 )
 LIMIT 1
 """.replace("__WF_FENCE_J__", _wf_probe_fence("j"))
+        )
     )
 )
 

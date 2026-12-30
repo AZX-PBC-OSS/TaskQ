@@ -50,17 +50,31 @@ while damping a holder actor's re-pended claims on a saturated
 assignment-queue cap.
 """
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
 from uuid import UUID
 
+import asyncpg
 import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config_ops import move_actor_queue
-from taskq.backend._protocol import Backend, CancelPhase, EnqueueArgs, JobFilter, JobId, JobRow
-from taskq.constants import normalize_fairness_key, queue_partition_bucket_name
+from taskq.backend._protocol import (
+    Backend,
+    CancelPhase,
+    EnqueueArgs,
+    ErrorInfo,
+    JobFilter,
+    JobId,
+    JobRow,
+)
+from taskq.constants import (
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+    wake_channel,
+)
+from taskq.dlq import DeadLetterFilter
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.testing._runner import (
@@ -74,9 +88,10 @@ from taskq.worker.queue_ops import (
     get_queue,
     set_queue_max_concurrent_per_key,
 )
-
-if TYPE_CHECKING:
-    import asyncpg
+from tests._dlq_fixtures import ensure_worker, fresh_worker_id
+from tests._dlq_fixtures import failed_job as pg_failed_job
+from tests._dlq_memory import failed_job as memory_failed_job
+from tests._dlq_memory import make_backend as make_memory_dlq_backend
 
 pytestmark = pytest.mark.integration
 
@@ -96,6 +111,10 @@ def _args(
     actor: str,
     queue: str,
     fairness_key: str | None = None,
+    queue_override: str | None = None,
+    max_attempts: int = 3,
+    scheduled_at: datetime = _SCHEDULED_AT,
+    priority: int = 0,
 ) -> EnqueueArgs:
     """Identical enqueue input for both backends - the same explicit id is
     the join key the parity comparison is built on."""
@@ -104,10 +123,12 @@ def _args(
         actor=actor,
         queue=queue,
         payload={},
-        max_attempts=3,
+        max_attempts=max_attempts,
         retry_kind="transient",
-        scheduled_at=_SCHEDULED_AT,
+        scheduled_at=scheduled_at,
         fairness_key=fairness_key,
+        queue_override=queue_override,
+        priority=priority,
     )
 
 
@@ -878,6 +899,34 @@ async def test_paused_queues_seam_answers_identically_on_both_backends(
     assert await mem_backend.paused_queues(queues) == set()
 
 
+async def test_retiring_queues_seam_answers_identically_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``retiring_queues`` selects a subset of the caller's list, so both
+    backends owe the same answer: exactly the queues whose retirement state
+    each write seam recorded."""
+    pg_backend = clean_jobs_app.backend
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    retiring = "rq_retiring"
+    running = "rq_running"
+    unconfigured = "rq_unconfigured"
+
+    await pg_backend.set_queue_retiring(retiring, True)
+    await mem_backend.set_queue_retiring(retiring, True)
+
+    queues = [retiring, running, unconfigured]
+    pg_retiring = await pg_backend.retiring_queues(queues)
+    mem_retiring = await mem_backend.retiring_queues(queues)
+    assert pg_retiring == {retiring}
+    assert mem_retiring == pg_retiring
+
+    await pg_backend.set_queue_retiring(retiring, False)
+    await mem_backend.set_queue_retiring(retiring, False)
+    assert await pg_backend.retiring_queues(queues) == set()
+    assert await mem_backend.retiring_queues(queues) == set()
+
+
 async def test_in_memory_resume_wakes_exactly_the_resumed_queues_subscribers() -> None:
     """The twin's resume sets the wake event of the subscribers polling that
     queue - the wake half PostgreSQL emits through the queue-control
@@ -911,6 +960,69 @@ async def test_in_memory_resume_wakes_exactly_the_resumed_queues_subscribers() -
         "the resume woke a subscriber that does not poll the resumed queue; the wake "
         "must carry the PG notification's queue filter"
     )
+
+
+async def test_redrive_wake_targets_only_the_effective_route_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A redriven clone wakes only its effective route, never its placement label."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    label_queue = "default"
+    target_queue = "parity_redrive_override_target"
+    pg_worker = fresh_worker_id()
+    await ensure_worker(pg_backend, pg_worker)
+
+    pg_job_id = await pg_failed_job(pg_backend, pg_worker, queue_override=target_queue)
+    pg_entry = next(
+        entry
+        for entry in (
+            await pg_backend.list_dead_letters(DeadLetterFilter(), limit=100, cursor=None)
+        ).entries
+        if entry.source_job_id == pg_job_id
+    )
+    memory_backend = make_memory_dlq_backend()
+    memory_job_id, _ = await memory_failed_job(memory_backend, queue_override=target_queue)
+    memory_entry = next(
+        entry
+        for entry in (await memory_backend.list_dead_letters(DeadLetterFilter(), limit=100)).entries
+        if entry.source_job_id == memory_job_id
+    )
+
+    listener = await asyncio.wait_for(asyncpg.connect(module_pg_schema.pg_dsn), timeout=10)
+    pg_payloads: list[str] = []
+    pg_target_wake = asyncio.Event()
+
+    def on_notify(_conn: object, _pid: int, _channel: str, payload: str) -> None:
+        pg_payloads.append(payload)
+        if payload == target_queue:
+            pg_target_wake.set()
+
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+        assert pg_outcome.status == "redriven"
+        await asyncio.wait_for(pg_target_wake.wait(), timeout=2)
+    finally:
+        await listener.close()
+
+    assert target_queue in pg_payloads
+    assert label_queue not in pg_payloads, (
+        f"PostgreSQL redrive woke the placement label instead of only the target: {pg_payloads}"
+    )
+
+    async with (
+        memory_backend.subscribe_wake(queues=[target_queue]) as memory_target_wake,
+        memory_backend.subscribe_wake(queues=[label_queue]) as memory_label_wake,
+    ):
+        memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+        assert memory_outcome.status == "redriven"
+        assert memory_target_wake.is_set()
+        assert not memory_label_wake.is_set(), (
+            "the twin redrive wake woke the placement-label subscriber instead of "
+            "only the override target"
+        )
 
 
 async def test_paused_assignment_queue_withholds_repended_rows_on_either_backend(
@@ -1689,4 +1801,797 @@ async def test_saturated_partition_damps_claims_identically(
     assert {row.id for row in mem_after} == {row.id for row in pg_after}, (
         "InMemoryBackend diverged from PostgresBackend after the partition's "
         f"budget freed: PG claimed {len(pg_after)}, InMemory {len(mem_after)}"
+    )
+
+
+# ── Durable override routing parity ────────────────────────────────────
+
+
+async def _override_claim_only_from_target(
+    backend: Backend,
+    *,
+    job_id: JobId,
+    worker_id: UUID,
+    label_queue: str,
+    target_queue: str,
+) -> JobRow:
+    """The row is invisible to the label queue and claims on the override target."""
+    label_rows = await backend.dispatch_batch(worker_id, [label_queue], 10, _LEASE)
+    assert label_rows == [], (
+        f"{type(backend).__name__} claimed an override row through its placement "
+        f"label {label_queue!r}: {[str(row.id) for row in label_rows]}"
+    )
+    claimed = await backend.dispatch_batch(worker_id, [target_queue], 10, _LEASE)
+    assert [row.id for row in claimed] == [job_id], (
+        f"{type(backend).__name__} did not claim the override row on {target_queue!r}: "
+        f"claimed {[str(row.id) for row in claimed]}"
+    )
+    row = claimed[0]
+    assert row.queue == label_queue
+    assert row.queue_override == target_queue
+    assert row.claimed_routing_queue == target_queue
+    stored = await backend.get(job_id)
+    assert stored is not None
+    assert (stored.queue, stored.queue_override) == (label_queue, target_queue)
+    assert stored.claimed_routing_queue is None, (
+        "a non-claim read must not fabricate the claim-time routing projection"
+    )
+    return row
+
+
+async def _promote_scheduled_due(
+    backend: Backend,
+    schema: str,
+    job_id: JobId,
+    *,
+    pg_pool: object,
+) -> int:
+    if isinstance(backend, InMemoryBackend):
+        backend.advance_clock_to(backend._clock.now() + timedelta(minutes=5))  # pyright: ignore[reportPrivateUsage]  # Why: parity helper drives the fake clock explicitly.
+        return await backend.scheduled_to_pending()
+    async with pg_pool.acquire() as conn:  # type: ignore[attr-defined]  # Why: test helper takes the real asyncpg pool on the PG path.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET scheduled_at = clock_timestamp() - interval '5 seconds' "  # Why: fixture-owned schema identifier; id is bound.
+            "WHERE id = $1 AND status = 'scheduled'",
+            job_id,
+        )
+    return await backend.scheduled_to_pending()
+
+
+async def _make_pending_due(
+    backend: Backend,
+    schema: str,
+    job_id: JobId,
+    *,
+    pg_pool: object,
+) -> None:
+    if isinstance(backend, InMemoryBackend):
+        backend.advance_clock_to(backend._clock.now() + timedelta(minutes=5))  # pyright: ignore[reportPrivateUsage]  # Why: parity helper drives the fake clock explicitly.
+        return
+    async with pg_pool.acquire() as conn:  # type: ignore[attr-defined]  # Why: test helper takes the real asyncpg pool on the PG path.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET scheduled_at = clock_timestamp() - interval '5 seconds' "  # Why: fixture-owned schema identifier; id is bound.
+            "WHERE id = $1",
+            job_id,
+        )
+
+
+async def _expire_running_lock(
+    backend: Backend,
+    schema: str,
+    job_id: JobId,
+    *,
+    pg_pool: object,
+) -> None:
+    if isinstance(backend, InMemoryBackend):
+        row = backend._jobs[job_id]  # pyright: ignore[reportPrivateUsage]  # Why: parity helper simulates an expired lease on the twin's store.
+        backend._jobs[job_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same.
+            row,
+            lock_expires_at=backend._clock.now() - timedelta(seconds=1),  # pyright: ignore[reportPrivateUsage]  # Why: injected clock is the twin's arbiter.
+        )
+        return
+    async with pg_pool.acquire() as conn:  # type: ignore[attr-defined]  # Why: test helper takes the real asyncpg pool on the PG path.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET lock_expires_at = clock_timestamp() - interval '5 seconds' "  # Why: fixture-owned schema identifier; id is bound.
+            "WHERE id = $1",
+            job_id,
+        )
+
+
+async def test_override_row_routes_to_target_across_requeue_lifecycle(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A durable override pins routing across every re-pend/requeue path on both backends."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim.
+    actor = "parity_override_lifecycle"
+    home_queue = "parity_override_lifecycle_home"
+    target_queue = "parity_override_lifecycle_gpu"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with pg_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: real WorkerDeps pool.
+        for queue in (home_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    job_id = new_job_id()
+    enqueue = _args(
+        job_id=job_id,
+        actor=actor,
+        queue=home_queue,
+        queue_override=target_queue,
+        max_attempts=20,
+    )
+    await pg_backend.enqueue(enqueue)
+    await mem_backend.enqueue(enqueue)
+
+    async def claim_both() -> tuple[JobRow, JobRow]:
+        pg_row = await _override_claim_only_from_target(
+            pg_backend,
+            job_id=job_id,
+            worker_id=pg_worker,
+            label_queue=home_queue,
+            target_queue=target_queue,
+        )
+        mem_row = await _override_claim_only_from_target(
+            mem_backend,
+            job_id=job_id,
+            worker_id=mem_worker,
+            label_queue=home_queue,
+            target_queue=target_queue,
+        )
+        return pg_row, mem_row
+
+    error = ErrorInfo(error_class="ValueError", error_message="boom", error_traceback=None)
+
+    pg_row, mem_row = await claim_both()
+
+    # Failure retry through the retryable-failure writer, then promotion.
+    for backend, worker, row in (
+        (pg_backend, pg_worker, pg_row),
+        (mem_backend, mem_worker, mem_row),
+    ):
+        await backend.mark_failed_or_retry(
+            job_id,
+            worker,
+            error,
+            timedelta(0),
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+        )
+    await _promote_scheduled_due(pg_backend, schema, job_id, pg_pool=pg_pool)
+    await _promote_scheduled_due(mem_backend, schema, job_id, pg_pool=pg_pool)
+    pg_row, mem_row = await claim_both()
+
+    # Crash/lease reclaim.
+    await _expire_running_lock(pg_backend, schema, job_id, pg_pool=pg_pool)
+    await _expire_running_lock(mem_backend, schema, job_id, pg_pool=pg_pool)
+    assert (
+        await pg_backend.reclaim_expired_locks(
+            cancel_grace=timedelta(0), cleanup_grace=timedelta(0)
+        )
+        >= 1
+    )
+    assert (
+        await mem_backend.reclaim_expired_locks(
+            cancel_grace=timedelta(0), cleanup_grace=timedelta(0)
+        )
+        >= 1
+    )
+    await _make_pending_due(pg_backend, schema, job_id, pg_pool=pg_pool)
+    await _make_pending_due(mem_backend, schema, job_id, pg_pool=pg_pool)
+    pg_row, mem_row = await claim_both()
+
+    # Admission denial / snooze.
+    for backend, worker, row in (
+        (pg_backend, pg_worker, pg_row),
+        (mem_backend, mem_worker, mem_row),
+    ):
+        outcome = await backend.mark_snoozed(
+            job_id,
+            worker,
+            timedelta(seconds=30),
+            outcome="rate_limit_denied",
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+        )
+        assert outcome == "scheduled"
+    await _promote_scheduled_due(pg_backend, schema, job_id, pg_pool=pg_pool)
+    await _promote_scheduled_due(mem_backend, schema, job_id, pg_pool=pg_pool)
+    pg_row, mem_row = await claim_both()
+
+    # Shutdown release.
+    for backend, worker, row in (
+        (pg_backend, pg_worker, pg_row),
+        (mem_backend, mem_worker, mem_row),
+    ):
+        outcome = await backend.mark_interrupted(
+            job_id,
+            worker,
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+            hold=timedelta(0),
+        )
+        assert outcome == "pending"
+    pg_row, mem_row = await claim_both()
+
+    # Operator retry of a terminal failure.
+    for backend, worker, row in (
+        (pg_backend, pg_worker, pg_row),
+        (mem_backend, mem_worker, mem_row),
+    ):
+        await backend.mark_failed_or_retry(
+            job_id,
+            worker,
+            error,
+            None,
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+        )
+        assert await backend.retry_job(job_id) is True
+    await claim_both()
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_override_rows_obey_target_queue_pause_not_home_queue(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    mode: str,
+) -> None:
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = f"parity_override_pause_{mode}"
+    home_queue = f"parity_override_pause_home_{mode}"
+    target_queue = f"parity_override_pause_target_{mode}"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        for queue in (home_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, mode)
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (home_queue, target_queue):
+        set_queue_mode(mem_backend, queue, mode)
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    first_id, second_id = new_job_id(), new_job_id()
+    first_enqueue = _args(
+        job_id=first_id,
+        actor=actor,
+        queue=home_queue,
+        queue_override=target_queue,
+    )
+    await pg_backend.enqueue(first_enqueue)
+    await mem_backend.enqueue(first_enqueue)
+
+    # A paused home queue must not block the override target.
+    await pg_backend.set_queue_paused(home_queue, True)
+    await mem_backend.set_queue_paused(home_queue, True)
+    pg_first = await _override_claim_only_from_target(
+        pg_backend,
+        job_id=first_id,
+        worker_id=pg_worker,
+        label_queue=home_queue,
+        target_queue=target_queue,
+    )
+    mem_first = await _override_claim_only_from_target(
+        mem_backend,
+        job_id=first_id,
+        worker_id=mem_worker,
+        label_queue=home_queue,
+        target_queue=target_queue,
+    )
+    assert (pg_first.queue_override, mem_first.queue_override) == (
+        target_queue,
+        target_queue,
+    )
+
+    # Pausing the target stops the next override row independently of the home queue.
+    second_enqueue = _args(
+        job_id=second_id,
+        actor=actor,
+        queue=home_queue,
+        queue_override=target_queue,
+    )
+    await pg_backend.enqueue(second_enqueue)
+    await mem_backend.enqueue(second_enqueue)
+    await pg_backend.set_queue_paused(target_queue, True)
+    await mem_backend.set_queue_paused(target_queue, True)
+    await pg_backend.set_queue_paused(home_queue, False)
+    await mem_backend.set_queue_paused(home_queue, False)
+    for backend, worker in ((pg_backend, pg_worker), (mem_backend, mem_worker)):
+        assert await backend.dispatch_batch(worker, [home_queue], 10, _LEASE) == []
+        assert await backend.dispatch_batch(worker, [target_queue], 10, _LEASE) == []
+
+    await pg_backend.set_queue_paused(target_queue, False)
+    await mem_backend.set_queue_paused(target_queue, False)
+    await _override_claim_only_from_target(
+        pg_backend,
+        job_id=second_id,
+        worker_id=pg_worker,
+        label_queue=home_queue,
+        target_queue=target_queue,
+    )
+    await _override_claim_only_from_target(
+        mem_backend,
+        job_id=second_id,
+        worker_id=mem_worker,
+        label_queue=home_queue,
+        target_queue=target_queue,
+    )
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_override_rows_obey_target_queue_cap_not_home_queue_cap(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    mode: str,
+) -> None:
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]
+    actor = f"parity_override_cap_{mode}"
+    home_queue = f"parity_override_cap_home_{mode}"
+    target_queue = f"parity_override_cap_target_{mode}"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with pg_pool.acquire() as conn:  # type: ignore[union-attr]
+        for queue in (home_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, mode)
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (home_queue, target_queue):
+        set_queue_mode(mem_backend, queue, mode)
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    first_id, second_id = new_job_id(), new_job_id()
+    for job_id in (first_id, second_id):
+        enqueue = _args(
+            job_id=job_id,
+            actor=actor,
+            queue=home_queue,
+            queue_override=target_queue,
+        )
+        await pg_backend.enqueue(enqueue)
+        await mem_backend.enqueue(enqueue)
+
+    target_bucket = queue_concurrency_reservation_name(target_queue)
+    home_bucket = queue_concurrency_reservation_name(home_queue)
+    pg_target_cap = ConcurrencyReservation(
+        name=target_bucket, slots=1, lease=timedelta(minutes=10), schema=schema
+    )
+    await pg_target_cap.ensure_slots(pg_pool)  # type: ignore[arg-type]
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(target_bucket, 1)
+
+    pg_holder = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 1, _LEASE)
+    mem_holder = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 1, _LEASE)
+    assert [row.id for row in mem_holder] == [row.id for row in pg_holder]
+    holder_id = pg_holder[0].id
+    remaining_id = second_id if holder_id == first_id else first_id
+
+    pg_slot = await pg_target_cap.acquire(holder_id, pg_worker, pg_pool)  # type: ignore[arg-type]
+    mem_slot = mem_table.acquire(
+        target_bucket, holder_id, mem_worker, timedelta(minutes=10), _IN_MEMORY_NOW
+    )
+    assert mem_slot >= 0
+
+    # A saturated target-queue cap dams the remaining override row on both backends.
+    assert await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE) == []
+    assert await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE) == []
+
+    await pg_target_cap.release(pg_slot, pg_worker, pg_pool)  # type: ignore[arg-type]
+    assert mem_table.release(target_bucket, mem_slot, mem_worker)
+
+    # Saturation on the actor's HOME queue cap must not dam the target-queue row.
+    pg_home_cap = ConcurrencyReservation(
+        name=home_bucket, slots=1, lease=timedelta(minutes=10), schema=schema
+    )
+    await pg_home_cap.ensure_slots(pg_pool)  # type: ignore[arg-type]
+    pg_home_slot = await pg_home_cap.acquire(holder_id, pg_worker, pg_pool)  # type: ignore[arg-type]
+    mem_table.ensure_slots(home_bucket, 1)
+    mem_home_slot = mem_table.acquire(
+        home_bucket, holder_id, mem_worker, timedelta(minutes=10), _IN_MEMORY_NOW
+    )
+    assert mem_home_slot >= 0
+    try:
+        pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+        mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+        assert [row.id for row in pg_claimed] == [remaining_id]
+        assert [row.id for row in mem_claimed] == [remaining_id]
+        assert all(row.claimed_routing_queue == target_queue for row in pg_claimed + mem_claimed)
+    finally:
+        await pg_home_cap.release(pg_home_slot, pg_worker, pg_pool)  # type: ignore[arg-type]
+        assert mem_table.release(home_bucket, mem_home_slot, mem_worker)
+
+
+async def test_override_rows_obey_target_queue_partition_budget_not_home_partition(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]
+    actor = "parity_override_partition"
+    home_queue = "parity_override_partition_home"
+    target_queue = "parity_override_partition_gpu"
+    tenant = "tenant_gpu"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with pg_pool.acquire() as conn:  # type: ignore[union-attr]
+        for queue in (home_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, "round_robin")
+            await set_queue_max_concurrent_per_key(conn, queue, 1, schema=schema)
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (home_queue, target_queue):
+        set_queue_mode(mem_backend, queue, "round_robin")
+        set_queue_max_concurrent_per_key_in_memory(mem_backend, queue, 1)
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    holder_id, remaining_id = new_job_id(), new_job_id()
+    for job_id in (holder_id, remaining_id):
+        enqueue = _args(
+            job_id=job_id,
+            actor=actor,
+            queue=home_queue,
+            queue_override=target_queue,
+            fairness_key=tenant,
+        )
+        await pg_backend.enqueue(enqueue)
+        await mem_backend.enqueue(enqueue)
+
+    pg_holder = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 1, _LEASE)
+    mem_holder = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 1, _LEASE)
+    assert [row.id for row in mem_holder] == [row.id for row in pg_holder]
+    claimed_holder = pg_holder[0].id
+    still_pending = remaining_id if claimed_holder == holder_id else holder_id
+
+    target_bucket = queue_partition_bucket_name(target_queue, normalize_fairness_key(tenant))
+    home_bucket = queue_partition_bucket_name(home_queue, normalize_fairness_key(tenant))
+    pg_partition = ConcurrencyReservation(
+        name=target_bucket,
+        slots=1,
+        lease=timedelta(minutes=10),
+        schema=schema,
+        keyed=True,
+    )
+    await pg_partition.ensure_slots(pg_pool)  # type: ignore[arg-type]
+    pg_slot = await pg_partition.acquire(claimed_holder, pg_worker, pg_pool)  # type: ignore[arg-type]
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(target_bucket, 1, keyed=True)
+    mem_slot = mem_table.acquire(
+        target_bucket, claimed_holder, mem_worker, timedelta(minutes=10), _IN_MEMORY_NOW
+    )
+    assert mem_slot >= 0
+
+    assert await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE) == []
+    assert await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE) == []
+
+    await pg_partition.release(pg_slot, pg_worker, pg_pool)  # type: ignore[arg-type]
+    assert mem_table.release(target_bucket, mem_slot, mem_worker)
+
+    # Saturated partition on the actor's home queue must not dam the target queue.
+    pg_home_partition = ConcurrencyReservation(
+        name=home_bucket,
+        slots=1,
+        lease=timedelta(minutes=10),
+        schema=schema,
+        keyed=True,
+    )
+    await pg_home_partition.ensure_slots(pg_pool)  # type: ignore[arg-type]
+    pg_home_slot = await pg_home_partition.acquire(claimed_holder, pg_worker, pg_pool)  # type: ignore[arg-type]
+    mem_table.ensure_slots(home_bucket, 1, keyed=True)
+    mem_home_slot = mem_table.acquire(
+        home_bucket, claimed_holder, mem_worker, timedelta(minutes=10), _IN_MEMORY_NOW
+    )
+    assert mem_home_slot >= 0
+    try:
+        pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+        mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+        assert [row.id for row in pg_claimed] == [still_pending]
+        assert [row.id for row in mem_claimed] == [still_pending]
+        assert all(row.claimed_routing_queue == target_queue for row in pg_claimed + mem_claimed)
+    finally:
+        await pg_home_partition.release(pg_home_slot, pg_worker, pg_pool)  # type: ignore[arg-type]
+        assert mem_table.release(home_bucket, mem_home_slot, mem_worker)
+
+
+async def test_scheduled_promotion_wakes_override_target_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_sweep_override"
+    home_queue = "parity_sweep_override_home"
+    target_queue = "parity_sweep_override_gpu"
+    job_id = new_job_id()
+    future = datetime.now(UTC) + timedelta(hours=1)
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        for queue in (home_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    enqueue = _args(
+        job_id=job_id,
+        actor=actor,
+        queue=home_queue,
+        queue_override=target_queue,
+        scheduled_at=future,
+    )
+    await pg_backend.enqueue(enqueue)
+    await mem_backend.enqueue(enqueue)
+
+    async with (
+        mem_backend.subscribe_wake(queues=[target_queue]) as mem_target_wake,
+        mem_backend.subscribe_wake(queues=[home_queue]) as mem_home_wake,
+    ):
+        mem_backend.advance_clock_to(future + timedelta(minutes=1))
+        assert await mem_backend.scheduled_to_pending() == 1
+        assert mem_target_wake.is_set(), "the twin promotion did not wake the override target"
+        assert not mem_home_wake.is_set(), "the twin promotion woke the placement label"
+
+    listener = await asyncio.wait_for(asyncpg.connect(module_pg_schema.pg_dsn), timeout=10)
+    pg_payloads: list[str] = []
+    pg_target_wake = asyncio.Event()
+
+    def on_notify(_conn: object, _pid: int, _channel: str, payload: str) -> None:
+        pg_payloads.append(payload)
+        if payload == target_queue:
+            pg_target_wake.set()
+
+    try:
+        await listener.add_listener(wake_channel(schema), on_notify)
+        async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET scheduled_at = clock_timestamp() - interval '5 seconds' "
+                "WHERE id = $1",
+                job_id,
+            )
+        assert await pg_backend.scheduled_to_pending() == 1
+        await asyncio.wait_for(pg_target_wake.wait(), timeout=2)
+    finally:
+        await listener.close()
+
+    assert pg_payloads.count(target_queue) == 1
+    assert home_queue not in pg_payloads, (
+        f"the promotion woke the placement label instead of the override target: {pg_payloads}"
+    )
+
+
+async def test_override_rows_follow_target_round_robin_fairness_cohort(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_override_round_robin"
+    home_queue = "parity_override_round_robin_home"
+    target_queue = "parity_override_round_robin_gpu"
+    high_id = JobId(UUID(int=101))
+    same_cohort_second_id = JobId(UUID(int=102))
+    other_cohort_id = JobId(UUID(int=103))
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, home_queue, "strict_fifo")
+        await _setup_pg_queue(conn, schema, target_queue, "round_robin")
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    set_queue_mode(mem_backend, target_queue, "round_robin")
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+
+    for enqueue in (
+        _args(
+            job_id=high_id,
+            actor=actor,
+            queue=home_queue,
+            queue_override=target_queue,
+            fairness_key="cohort_a",
+            priority=10,
+        ),
+        _args(
+            job_id=same_cohort_second_id,
+            actor=actor,
+            queue=home_queue,
+            queue_override=target_queue,
+            fairness_key="cohort_a",
+            priority=0,
+        ),
+        _args(
+            job_id=other_cohort_id,
+            actor=actor,
+            queue=home_queue,
+            queue_override=target_queue,
+            fairness_key="cohort_b",
+            priority=0,
+        ),
+    ):
+        await pg_backend.enqueue(enqueue)
+        await mem_backend.enqueue(enqueue)
+
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 2, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 2, _LEASE)
+    expected = {high_id, other_cohort_id}
+    assert {row.id for row in pg_claimed} == expected, (
+        "round-robin target queue must interleave the two fairness cohorts for "
+        f"override rows, got {[str(row.id) for row in pg_claimed]}"
+    )
+    assert {row.id for row in mem_claimed} == expected
+    for row in (*pg_claimed, *mem_claimed):
+        assert row.claimed_routing_queue == target_queue
+
+
+async def test_override_claim_advances_only_the_target_queue_cursor(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A mixed-round override claim must not strand later work on its label queue."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_override_cursor"
+    home_queue = "parity_override_cursor_home"
+    target_queue = "parity_override_cursor_target"
+    override_id = JobId(UUID(int=200))
+    lower_home_id = JobId(UUID(int=100))
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, home_queue, "strict_fifo")
+        await _setup_pg_queue(conn, schema, target_queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=home_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=home_queue)
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0  # pyright: ignore[reportPrivateUsage]  # Why: parity setup enables the same live-cursor configuration as PG.
+
+    override = _args(
+        job_id=override_id,
+        actor=actor,
+        queue=home_queue,
+        queue_override=target_queue,
+    )
+    await pg_backend.enqueue(override)
+    await mem_backend.enqueue(override)
+    pg_override = await pg_backend.dispatch_batch(new_uuid(), [home_queue, target_queue], 1, _LEASE)
+    mem_override = await mem_backend.dispatch_batch(
+        new_uuid(), [home_queue, target_queue], 1, _LEASE
+    )
+    assert [row.id for row in pg_override] == [override_id]
+    assert [row.id for row in mem_override] == [override_id]
+
+    # A skewed producer can mint a lower id after the mixed claim. Polling the
+    # placement queue alone must remain unbounded: the override was claimed
+    # from the target queue and is not evidence of progress on this queue.
+    lower_home = _args(job_id=lower_home_id, actor=actor, queue=home_queue)
+    await pg_backend.enqueue(lower_home)
+    await mem_backend.enqueue(lower_home)
+    pg_home = await pg_backend.dispatch_batch(new_uuid(), [home_queue], 1, _LEASE)
+    mem_home = await mem_backend.dispatch_batch(new_uuid(), [home_queue], 1, _LEASE)
+
+    assert (
+        [row.id for row in pg_home],
+        [row.id for row in mem_home],
+    ) == ([lower_home_id], [lower_home_id])
+
+
+async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Both cursor-exempt override shapes claim below a live cursor on both
+    backends: re-pends whose override survives or retargets (assignment_routed)
+    and a pure retarget whose override differs from its placement label while
+    still not assignment-routed.
+    """
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_exempt_cursor"
+    schema = clean_jobs_app.deps.settings.schema_name
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _ensure_pg_actor(conn, schema, actor)
+
+    pinned = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="default",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
+    retargeted = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="origin_label_q",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
+    pure_retarget = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="origin_label_q",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
+    producer = _args(job_id=new_job_id(), actor=actor, queue="default")
+    assert (
+        pinned.id < producer.id and retargeted.id < producer.id and pure_retarget.id < producer.id
+    )
+    args_list = [pinned, retargeted, producer]
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    mem_backend = await _make_in_memory(args_list)
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0
+
+    # Round 1 claims every row and arms the cursor at the newest id.
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+    pg_rows = await pg_backend.dispatch_batch(pg_worker, ["default"], 10, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(mem_worker, ["default"], 10, _LEASE)
+    assert len(pg_rows) == 3 and len(mem_rows) == 3
+
+    # The pure-retarget row arrives pending below the live cursor without
+    # assignment routing, so only the override-vs-label predicate leg admits it.
+    await pg_backend.enqueue(pure_retarget)
+    await mem_backend.enqueue(pure_retarget)
+    for backend in (pg_backend, mem_backend):
+        stored = await backend.get(pure_retarget.id)
+        assert stored is not None
+        assert stored.queue_override != stored.queue
+        assert stored.assignment_routed is False
+        assert stored.status == "pending"
+
+    # Both re-pended override rows re-enter through the production retry seam;
+    # the producer row stays claimed so the cursor stays armed above them.
+    pg_by_id = {row.id: row for row in pg_rows}
+    mem_by_id = {row.id: row for row in mem_rows}
+    for backend, by_id, worker in (
+        (pg_backend, pg_by_id, pg_worker),
+        (mem_backend, mem_by_id, mem_worker),
+    ):
+        for row_id in (pinned.id, retargeted.id):
+            outcome = await backend.mark_retry_after(
+                row_id,
+                worker,
+                timedelta(0),
+                attempt=by_id[row_id].attempt,
+                claim_epoch=by_id[row_id].claim_epoch,
+            )
+            assert outcome in {"pending", "scheduled"}, outcome
+
+    # After the first dispatch, every exempt override row must claim on both
+    # backends without waiting out a reset window.
+    expected = {pinned.id, retargeted.id, pure_retarget.id}
+    pg_round2 = await pg_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    mem_round2 = await mem_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    assert {row.id for row in pg_round2} == expected, (
+        f"PG must claim every cursor-exempt override row; got {[r.id for r in pg_round2]!r}"
+    )
+    assert {row.id for row in mem_round2} == expected, (
+        "the InMemory twin diverged from PG on the cursor-exempt override "
+        f"rows: claimed {[r.id for r in mem_round2]!r}"
     )

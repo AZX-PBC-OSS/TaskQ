@@ -23,24 +23,37 @@ from taskq.constants import MIN_DEFERRAL_INTERVAL, WF_LOOP_ESCALATION_STEP_KEY
 
 __all__ = [
     "ADMIN_SNOOZE_EVENT_REASON",
+    "ASSIGNMENT_ROUTED_UNPINNED_PREDICATE_SQL",
     "ATTEMPT_REFUND_SQL",
     "CALLER_EMIT_HOLD_ROW_SQL",
+    "CURSOR_EXEMPT_OVERRIDE_PREDICATE_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
     "DEADLINE_RETRY_EXCEEDED_MESSAGE",
+    "EFFECTIVE_ROUTING_QUEUE_SQL",
     "JOB_FENCE_BOUND_SQL",
     "JOB_FENCE_SQL",
     "LEASE_CLEAR_SQL",
     "MIN_DEFERRAL_INTERVAL_SQL",
     "PROGRESS_MERGE_SQL",
     "RECLAIM_CANCEL_LADDER_SQL",
+    "ROW_ROUTED_PREDICATE_SQL",
+    "ROW_ROUTED_QUEUE_SQL",
     "WORKFLOW_CANCEL_EXCLUDED_ROW_SQL",
     "WORKFLOW_NODE_ROW_SQL",
     "WORKFLOW_RETRY_EXCLUDED_ROW_SQL",
+    "assignment_routed_unpinned_predicate_sql",
+    "claim_cursor_exempt_row",
+    "cursor_exempt_override_predicate_sql",
+    "cursor_exempt_override_row",
     "double_braces",
+    "effective_routing_queue",
+    "effective_routing_queue_sql",
     "emit_park_marker_core",
     "emit_park_predicate",
     "emit_park_predicate_qualified",
     "queue_cap_slot_counts_sql",
+    "row_routed_predicate_sql",
+    "row_routed_queue_sql",
     "workflow_cancel_excluded_row",
     "workflow_node_row_sql",
     "workflow_retry_excluded_row",
@@ -463,6 +476,174 @@ def queue_cap_slot_counts_sql(
         f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL) AS {held_as}, "
         f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL AND {prefix}draining) AS {draining_as}"
     )
+
+
+def effective_routing_queue_sql(
+    job_alias: str = "j",
+    actor_config_alias: str = "ac",
+    *,
+    actor_queue_sql: str | None = None,
+) -> str:
+    """Render the single-source effective routing expression for a job row.
+
+    The precedence is the durable override first, then the assignment-routed
+    actor's current queue falling back to the row's label, then the row's own
+    placement label. Downstream live dispatch, wake, read, and diagnostic
+    surfaces must use this expression verbatim so the two backends and the SQL
+    statements cannot drift on where a job routes.
+
+    *actor_queue_sql* overrides the default ``<actor_config_alias>.queue``
+    reference for RETURNING clauses that cannot join actor_config and must
+    supply a correlated subquery expression instead.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    ac = f"{actor_config_alias}." if actor_config_alias else ""
+    actor_queue = actor_queue_sql if actor_queue_sql is not None else f"{ac}queue"
+    return (
+        f"COALESCE({j}queue_override, CASE WHEN {j}assignment_routed "
+        f"THEN COALESCE({actor_queue}, {j}queue) ELSE {j}queue END)"
+    )
+
+
+#: The canonical default-alias spelling of the effective routing
+#: expression: ``COALESCE(j.queue_override, CASE WHEN j.assignment_routed THEN
+#: COALESCE(ac.queue, j.queue) ELSE j.queue END)``. Kept as a module constant
+#: so every SQL consumer splices the identical expression the partial indexes
+#: are built on.
+EFFECTIVE_ROUTING_QUEUE_SQL: Final[str] = effective_routing_queue_sql()
+
+
+def row_routed_queue_sql(job_alias: str = "j") -> str:
+    """The row-routed dispatch arm's effective queue label.
+
+    Under the row-routed arm predicate the override always wins, so the arm
+    matches its partial index key expression verbatim: the index expression
+    and query expression must stay identical byte-for-byte for the planner.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    return f"COALESCE({j}queue_override, {j}queue)"
+
+
+#: Default-alias spelling of :func:`row_routed_queue_sql`; matches the
+#: ``(COALESCE(queue_override, queue), ...)`` key expressions of the
+#: ``01.00.61`` row-routed partial indexes.
+ROW_ROUTED_QUEUE_SQL: Final[str] = row_routed_queue_sql()
+
+
+def row_routed_predicate_sql(job_alias: str = "j") -> str:
+    """The disjoint row-routed dispatch population predicate.
+
+    Rows carrying a durable override plus never-re-pended producer rows. Must
+    stay verbatim-identical to the partial-index predicate in ``01.00.61``.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    return f"({j}queue_override IS NOT NULL OR NOT {j}assignment_routed)"
+
+
+#: Default-alias spelling of :func:`row_routed_predicate_sql`.
+ROW_ROUTED_PREDICATE_SQL: Final[str] = row_routed_predicate_sql()
+
+
+def assignment_routed_unpinned_predicate_sql(job_alias: str = "j") -> str:
+    """The disjoint assignment-routed dispatch population predicate.
+
+    Re-pended rows whose override is absent, routed by the actor's current
+    stored assignment. Must stay verbatim-identical to the
+    ``01.00.61`` assignment-routed unpinned partial-index predicate.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    return f"({j}assignment_routed AND {j}queue_override IS NULL)"
+
+
+def cursor_exempt_override_predicate_sql(job_alias: str = "j") -> str:
+    """The claim-cursor-exempt override population predicate.
+
+    Pending override rows the strict-FIFO claim cursor must never hide:
+    pinned re-pends (``assignment_routed`` set by a retry) and rows whose
+    override retargets them off their placement label (a
+    ``retarget_queue_overrides`` move, or a low-level enqueue carrying a
+    mismatched override). Both shapes re-enter the pending population with
+    ids that predate the target queue's live cursor, so the cursor bound
+    would strand them for a whole reset window. Must stay
+    verbatim-identical to the partial-index predicate of
+    ``jobs_cursor_exempt_override_dispatch_idx`` (``01.00.61_15``); the
+    fresh explicit-queue client shape (``queue_override = queue AND NOT
+    assignment_routed``) deliberately stays OUT so the cursor's dead-tuple
+    protection keeps covering the hot producer path.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    return (
+        f"({j}status = 'pending' AND {j}queue_override IS NOT NULL "
+        f"AND ({j}assignment_routed OR {j}queue_override <> {j}queue))"
+    )
+
+
+#: Default-alias spelling of :func:`cursor_exempt_override_predicate_sql`;
+#: matches the ``jobs_cursor_exempt_override_dispatch_idx`` partial-index
+#: predicate verbatim (``01.00.61_15``).
+CURSOR_EXEMPT_OVERRIDE_PREDICATE_SQL: Final[str] = cursor_exempt_override_predicate_sql()
+
+
+def cursor_exempt_override_row(
+    *,
+    queue: str,
+    queue_override: str | None,
+    assignment_routed: bool,
+    status: str,
+) -> bool:
+    """Pure-Python projection of :func:`cursor_exempt_override_predicate_sql`.
+
+    The in-memory dispatch twin uses this one spelling so the SQL predicate
+    and the Python exemption cannot drift apart. Post-claim cursor
+    advancement uses :func:`claim_cursor_exempt_row` instead, whose
+    provenance rule also covers unpinned assignment-routed re-pends.
+    """
+    return (
+        status == "pending"
+        and queue_override is not None
+        and (assignment_routed or queue_override != queue)
+    )
+
+
+def claim_cursor_exempt_row(
+    *,
+    queue: str,
+    queue_override: str | None,
+    assignment_routed: bool,
+) -> bool:
+    """Whether a claimed row must not advance the strict-FIFO claim cursor.
+
+    Unpinned re-pends are exempt because the assignment-routed claim arm has
+    no cursor bound. Pinned re-pends and retargeted or mismatched overrides
+    are exempt because their ids can predate the target queue's live cursor.
+    This is the status-free post-claim counterpart of
+    :func:`cursor_exempt_override_row`, whose pending predicate selects the
+    below-cursor SQL probe population.
+    """
+    return assignment_routed or (queue_override is not None and queue_override != queue)
+
+
+#: Default-alias spelling of :func:`assignment_routed_unpinned_predicate_sql`.
+ASSIGNMENT_ROUTED_UNPINNED_PREDICATE_SQL: Final[str] = assignment_routed_unpinned_predicate_sql()
+
+
+def effective_routing_queue(
+    queue: str,
+    queue_override: str | None = None,
+    *,
+    assignment_routed: bool = False,
+    actor_queue: str | None = None,
+) -> str:
+    """Pure-Python projection of :data:`EFFECTIVE_ROUTING_QUEUE_SQL`.
+
+    The in-memory twin and placement fence resolve routing through this
+    function so the Python and SQL spellings share one precedence rule.
+    """
+    if queue_override is not None:
+        return queue_override
+    if assignment_routed and actor_queue is not None:
+        return actor_queue
+    return queue
 
 
 def double_braces(text: str) -> str:

@@ -21,6 +21,7 @@ from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.doctor.pg_engine import PgEngineSnapshot, pg_engine_findings
 from taskq.insights import INSIGHTS_WINDOWS, StrandedActorJobs
+from taskq.queue_retirement import QueueRetirementStatus
 from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSettings
 from taskq.timescale import STORAGE_MODE_SUMMARY, StorageMode
 from taskq.worker._stall_tally import remedy_for_kind
@@ -125,6 +126,7 @@ class DoctorReads:
 
     actor_rows: Sequence[ActorConfigRow]
     queues: Sequence[QueueRow]
+    retirement_statuses: Sequence[QueueRetirementStatus]
     stranded: Sequence[StrandedActorJobs]
     worker_stalls: Sequence[tuple[str, Mapping[str, object]]]
     imbalance_rows: Sequence[Mapping[str, Any]]
@@ -729,6 +731,66 @@ def _stranded_findings(
     return findings
 
 
+def _retirement_findings(
+    retirement_statuses: Sequence[QueueRetirementStatus],
+) -> list[str]:
+    """The queue-retirement family: retiring queues and their remaining blockers.
+
+    Read from the same bounded grouped retirement-status core the CLI and
+    Admin queue pages consume, so every surface reports the same blocker
+    categories and cap semantics. A retiring queue with no blockers is still
+    surfaced because the operator can now safely stop its consumers; a
+    blocked retiring queue names the exact categories still keeping it open
+    and the CLI remedies that clear each one.
+    """
+    findings: list[str] = []
+    for status in sorted(retirement_statuses, key=lambda s: s.queue):
+        if status.retiring_at is None:
+            continue
+        if status.safe_to_stop_consumers:
+            findings.append(
+                f"queue {status.queue!r}: RETIRING, no blockers remain; safe to stop consuming. "
+                f"Confirm with `taskq queues retirement-status {status.queue}`."
+            )
+            continue
+        breakdown_parts: list[str] = []
+        if status.actor_assignments:
+            breakdown_parts.append(f"{status.actor_assignments} actor assignment(s)")
+        if status.override_pending_scheduled:
+            breakdown_parts.append(
+                f"{status.override_pending_scheduled} override pending/scheduled"
+            )
+        if status.override_running:
+            breakdown_parts.append(f"{status.override_running} override running")
+        if status.override_terminal_retryable:
+            breakdown_parts.append(
+                f"{status.override_terminal_retryable} override terminal retryable"
+            )
+        if status.producer_pending_scheduled:
+            breakdown_parts.append(
+                f"{status.producer_pending_scheduled} non-override pending/scheduled"
+            )
+        if status.assignment_pending_scheduled:
+            breakdown_parts.append(
+                f"{status.assignment_pending_scheduled} assignment-routed pending/scheduled"
+            )
+        breakdown = ", ".join(breakdown_parts)
+        capped_note = (
+            " Counts are capped at the retirement-status cap; at least this many remain."
+            if status.capped
+            else ""
+        )
+        findings.append(
+            f"queue {status.queue!r}: RETIRING with {status.blocking} blocker(s) remaining "
+            f"({breakdown}).{capped_note} "
+            f"Prove the queue drained with `taskq queues retirement-status {status.queue}`, "
+            "move assigned actors with `taskq actor-config move-queue ACTOR NEW_QUEUE`, "
+            f"and retarget pinned overrides with `taskq queues retarget-overrides --from "
+            f"{status.queue} --to NEW` (or --clear)."
+        )
+    return findings
+
+
 def _worker_stall_findings(
     worker_stalls: Sequence[tuple[str, Mapping[str, object]]],
 ) -> list[str]:
@@ -878,6 +940,7 @@ def doctor_report(ctx: DoctorContext) -> DoctorReport:
                 "raising the actor cap alone changes nothing."
             )
 
+    findings.extend(_retirement_findings(reads.retirement_statuses))
     findings.extend(_stranded_findings(reads.stranded, ctx.registry))
     findings.extend(_worker_stall_findings(reads.worker_stalls))
 

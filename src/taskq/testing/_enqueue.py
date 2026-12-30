@@ -25,9 +25,11 @@ from taskq.backend._protocol import (
     first_singleton_collision_actor,
 )
 from taskq.backend._records import item_jsonb_param, item_tags_jsonb_param
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.exceptions import (
     BatchMaxPendingExceededError,
     MaxPendingExceededError,
+    QueueRetiringError,
     SingletonCollisionError,
 )
 from taskq.obs import record_backpressure_error
@@ -114,6 +116,20 @@ def _scan_singleton_preflight(self: "InMemoryBackend", args: EnqueueArgs) -> Job
     return None
 
 
+def _refuse_retiring_placement(self: "InMemoryBackend", args_list: list[EnqueueArgs]) -> None:
+    """Refuse any placement targeting a retiring queue, before storing.
+
+    Mirrors the PostgreSQL placement fence eagerly: one batch is one
+    statement there, so a single retiring target aborts the whole write with
+    nothing stored, and this preflight runs before the first row mutates the
+    in-memory store.
+    """
+    for args in args_list:
+        target = effective_routing_queue(args.queue, args.queue_override)
+        if target in self._retiring_queues:
+            raise QueueRetiringError(target)
+
+
 async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
     # Why a function-level import: the shared dedup-log helper lives with
     # the PG enqueue path (taskq.backend._enqueue), whose module scope
@@ -124,6 +140,36 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
         _log_enqueue_dedup,
         _refuse_cross_actor_idempotency_hit,
     )
+
+    # The single arm's terminal-batch guard, guard parity with the PG
+    # single path's membership lock (which covers this write site for the
+    # sub-job enqueuer's fallback arm and the buffer flush, whose
+    # client-level get_batch preflights are check-then-act with awaits
+    # between the check and each write). There is no await between this
+    # read and the store below, so on the twin the check-then-write is
+    # atomic per event-loop step, the mirror of PG's lock-held-to-commit.
+    # A missing batch row (the bulk-import shape) refuses nothing, an
+    # active row appends (resumption), and a terminal row raises before
+    # dedup or any later preflight can return, exactly as PG's lock does.
+    raw_batch_id = args.metadata.get("batch_id")
+    if raw_batch_id is not None:
+        try:
+            batch_id = UUID(str(raw_batch_id))
+        except ValueError:
+            # A reserved-key value that does not parse as a UUID cannot
+            # name a batches row (the store's keys are UUID), so there is
+            # no row to read and no terminal refusal can apply: it rides
+            # as opaque metadata, the shape the batch_id read filter
+            # accepts as a plain containment key. Any spelling that does
+            # parse (braces, urn:) reads the parsed row, so the guard
+            # stays airtight for every id that can name one.
+            batch_id = None
+        if batch_id is not None:
+            batch_row = self._batches.get(batch_id)
+            if batch_row is not None and batch_row.status != "active":
+                from taskq.exceptions import BatchIdExistsError
+
+                raise BatchIdExistsError(batch_id, reason="terminal")
 
     if args.unique_for is not None and args.identity_key is not None:
         now = self._clock.now()
@@ -184,6 +230,11 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
                 current_count=current_count,
                 max_pending=args.max_pending,
             )
+
+    # A unique_for hit above returned without an INSERT on PostgreSQL too.
+    # Singleton and cap preflights likewise run before PostgreSQL's INSERT
+    # trigger, so the mirror fences only once those refusals have had their say.
+    _refuse_retiring_placement(self, [args])
 
     # PG binds payload/metadata through jsonb_param → dumps_jsonb_str at
     # INSERT time, after the preflights above, before any idempotency
@@ -284,38 +335,8 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
         # parent_id column (a plain column on both; the twin counts
         # pending children by it exactly like PG's partial-index walk).
         parent_id=args.parent_id,
+        queue_override=args.queue_override,
     )
-
-    # The single arm's terminal-batch guard, guard parity with the PG
-    # single path's membership lock (which covers this write site for the
-    # sub-job enqueuer's fallback arm and the buffer flush, whose
-    # client-level get_batch preflights are check-then-act with awaits
-    # between the check and each write). There is no await between this
-    # read and the store below, so on the twin the check-then-write is
-    # atomic per event-loop step, the mirror of PG's lock-held-to-commit.
-    # A missing batch row (the bulk-import shape) refuses nothing, an
-    # active row appends (resumption), a terminal row raises the bulk
-    # arms' typed refusal; a batch-stamped row that dedup-hits above
-    # never reaches this store, so no refusal fires for it.
-    raw_batch_id = args.metadata.get("batch_id")
-    if raw_batch_id is not None:
-        try:
-            batch_id = UUID(str(raw_batch_id))
-        except ValueError:
-            # A reserved-key value that does not parse as a UUID cannot
-            # name a batches row (the store's keys are UUID), so there is
-            # no row to read and no terminal refusal can apply: it rides
-            # as opaque metadata, the shape the batch_id read filter
-            # accepts as a plain containment key. Any spelling that does
-            # parse (braces, urn:) reads the parsed row, so the guard
-            # stays airtight for every id that can name one.
-            batch_id = None
-        if batch_id is not None:
-            batch_row = self._batches.get(batch_id)
-            if batch_row is not None and batch_row.status != "active":
-                from taskq.exceptions import BatchIdExistsError
-
-                raise BatchIdExistsError(batch_id, reason="terminal")
 
     # Layer 2, the jobs_singleton_uniq twin: the INSERT-time re-check of
     # the same predicate the preflight scanned. PG's partial unique index
@@ -378,13 +399,22 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
     # fixup: only newly pending rows wake subscribers (future-dated rows
     # stay silent until scheduled_to_pending promotes them), and a
     # subscriber registered with a queue set wakes only for queues it serves
-    # (None = wake on everything).
+    # (None = wake on everything). The durable override wins over the
+    # placement label; an assignment-routed row follows its actor's current
+    # assignment, exactly as dispatch does.
     if row.status == "pending":
+        actor_config = self._actor_configs_meta.get(row.actor)
+        wake_queue = effective_routing_queue(
+            row.queue,
+            row.queue_override,
+            assignment_routed=row.assignment_routed,
+            actor_queue=actor_config.queue if actor_config is not None else None,
+        )
         for event, queues in self._wake_queues.items():
-            if queues is None or args.queue in queues:
+            if queues is None or wake_queue in queues:
                 notify_queue = getattr(event, "notify_queue", None)
                 if callable(notify_queue):
-                    notify_queue(args.queue)
+                    notify_queue(wake_queue)
                 else:
                     event.set()
 
@@ -551,6 +581,8 @@ async def _enqueue_batch(
     # statement abort on PG (the arbiter skips the row; the assembly
     # raises), so it is exactly the error a clean-statement batch raises.
     violation = _first_row_violation(self, admitted_args, pairs_raise=False)
+    if violation == "retiring":
+        _refuse_retiring_placement(self, admitted_args)
     if violation == "pkey":
         _check_batch_job_ids(self, admitted_args)
     if violation == "singleton":
@@ -674,7 +706,8 @@ def _first_row_violation(
     pairs_raise: bool,
 ) -> str | None:
     """The first row-order violation the PG bulk statement would abort on,
-    as one of ``"pkey"``, ``"singleton"``, ``"duplicate"``, or ``None``.
+    as one of ``"retiring"``, ``"pkey"``, ``"singleton"``, ``"duplicate"``,
+    or ``None``.
 
     A bulk write (the unnest INSERT, the COPY) visits items in batch order
     and aborts at the first row that violates an index it enforces; no
@@ -689,6 +722,9 @@ def _first_row_violation(
 
     Per-row precedence, verified against live PG (18.6):
 
+    - The placement fence is a BEFORE INSERT trigger, so a retiring target
+      on a row precedes both the pair arbiter and every index violation on
+      that row. A later row's retirement never hides an earlier row's error.
     - On the unnest tier the pair arbiter's ``DO NOTHING`` suppresses the
       ROW entirely: a row whose pair is already stored dedupes even when
       its id collides (the exact-same-args re-run dedupes cleanly), so
@@ -716,6 +752,9 @@ def _first_row_violation(
         and row.metadata.get("singleton") is True
     }
     for args in admitted_args:
+        target = effective_routing_queue(args.queue, args.queue_override)
+        if target in self._retiring_queues:
+            return "retiring"
         pair = (
             (args.idempotency_scope, args.idempotency_key)
             if args.idempotency_key is not None
@@ -1021,6 +1060,8 @@ async def _enqueue_batch_fast(
     # only runs when the duplicate row is the one the COPY reaches
     # first (see _first_row_violation).
     violation = _first_row_violation(self, admitted_args, pairs_raise=True)
+    if violation == "retiring":
+        _refuse_retiring_placement(self, admitted_args)
     if violation == "pkey":
         _check_batch_job_ids(self, admitted_args)
     if violation == "singleton":

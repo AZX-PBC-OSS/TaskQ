@@ -70,6 +70,7 @@ from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._args import (
     UniqueForNoIdentityWarner,
     apply_actor_snapshot_overrides,
+    batch_cap_refs,
     build_batch_args,
     build_enqueue_args,
     build_extras_batch_row,
@@ -150,6 +151,12 @@ if TYPE_CHECKING:
 __all__ = ["JobsClient"]
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
+
+
+def _validate_durable(durable: object) -> None:
+    if not isinstance(durable, bool):
+        raise TypeError(f"durable must be a bool, got {type(durable).__name__}")
+
 
 _NONE_RESULT_ADAPTER: TypeAdapter[None] = TypeAdapter(type(None))
 """Status-only adapter for :meth:`JobsClient.get` when no ``result_adapter`` is supplied.
@@ -624,6 +631,7 @@ class JobsClient:
         payload: P,
         *,
         queue: QueueName | None = None,
+        durable: bool = True,
         allow_unregistered: bool = False,
         scheduled_at: datetime | None = None,
         priority: int | None = None,
@@ -792,6 +800,16 @@ class JobsClient:
           need for callers to inspect the row's ``created_at`` to detect a
           dedup return.
 
+        **durable:**
+
+        - Applies only when an explicit ``queue=`` is given. ``durable=True``
+          (the default) writes ``queue_override`` so the job stays pinned to
+          that queue for its life; ``durable=False`` keeps the legacy
+          first-placement-only behavior. Omitting ``queue`` ignores
+          ``durable``, uses ``ref.queue`` for first placement with no override,
+          and follows the actor's stored assignment after a re-pend. Must be a
+          ``bool``; any other value raises ``TypeError`` before backend I/O.
+
         **allow_unregistered:**
 
         - The per-submit escape from ``TASKQ_QUEUES_STRICT``: with strict
@@ -803,9 +821,10 @@ class JobsClient:
           NOTE still fires (the diagnostic sits below the gate), so a
           typo'd name stays visible even on an escaped call. With strict
           off the flag changes nothing. The batch arms carry no per-item
-          flag: their queues are the items' actors' own declared routes,
-          the thing registration populates; use single enqueues for
-          dynamic names.
+          escape: omitted item queues use the actors' declared routes and
+          ``EnqueueItem.queue`` supplies a durable override, with both checked
+          against the same snapshot. Use single enqueues for dynamic names
+          that need this escape.
 
         **connection (transactional enqueue):**
 
@@ -860,6 +879,7 @@ class JobsClient:
           exclusive with ``connection=``. Omitted, the backend keeps its existing
           unbounded acquire.
         """
+        _validate_durable(durable)
         if connection is not None and acquire_timeout is not None:
             raise ValueError(
                 "connection and acquire_timeout are mutually exclusive; "
@@ -868,6 +888,7 @@ class JobsClient:
         if acquire_timeout is not None:
             validate_acquire_timeout(acquire_timeout)
         resolved_queue = queue if queue is not None else ref.queue
+        queue_override = resolved_queue if queue is not None and durable else None
         identity_key_str = str(identity_key) if identity_key is not None else ""
 
         with enqueue_span(ref.name, resolved_queue, identity_key=identity_key_str) as (
@@ -918,6 +939,7 @@ class JobsClient:
                 ref,
                 payload,
                 queue=queue,
+                queue_override=queue_override,
                 scheduled_at=scheduled_at,
                 priority=priority,
                 default_priority=default_priority,
@@ -1138,9 +1160,10 @@ class JobsClient:
             stamp_root_job_id=root_job_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
+            allow_queue_override=True,
         )
 
-        queue = items[0].actor_ref.queue
+        queue = items[0].queue if items[0].queue is not None else items[0].actor_ref.queue
         has_batch_extras = failure_policy is not None or finalizer is not None
 
         # Build finalizer EnqueueArgs (without batch_id stamping, deadlock prevention).
@@ -1152,6 +1175,7 @@ class JobsClient:
                 parent_id=parent_id,
                 stamp_root_job_id=root_job_id,
                 item_index=len(items),
+                allow_queue_override=True,
             )
 
         # Build BatchRow when failure_policy or finalizer is set (the class law:
@@ -1183,9 +1207,9 @@ class JobsClient:
         # (including the finalizer when present) so same-name variants with
         # different declared caps cannot depend on item order, while a stored
         # operator override keeps precedence over every literal.
-        cap_refs = [item.actor_ref for item in items]
+        cap_refs = batch_cap_refs(items)
         if finalizer is not None:
-            cap_refs.append(finalizer.actor_ref)
+            cap_refs.extend(batch_cap_refs([finalizer]))
         effective_mp = await self._capacity_cache.resolve_batch_max_pending(cap_refs)
 
         # Stamp the resolved snapshot onto the already-built args: building
@@ -1389,6 +1413,7 @@ class JobsClient:
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=current_parent_id(),
                 stamp_root_job_id=current_root_job_id(),
+                allow_queue_override=True,
             )
 
         # Build a lazy generator of EnqueueArgs. The payload is validated
@@ -1434,7 +1459,7 @@ class JobsClient:
                 if not chunk_items:
                     break
                 self._capacity_cache.resolve_batch_max_pending_sync(
-                    (ci.actor_ref for ci in chunk_items),
+                    batch_cap_refs(chunk_items),
                     effective=effective_mp,
                 )
                 for item in chunk_items:
@@ -1449,6 +1474,8 @@ class JobsClient:
                     args = build_enqueue_args(
                         ref,
                         item.payload,
+                        queue=item.queue,
+                        queue_override=item.queue,
                         scheduled_at=item.scheduled_at,
                         priority=item.priority,
                         default_priority=default_priority,
@@ -1482,8 +1509,8 @@ class JobsClient:
                     item_meta.append((ref, args.id))
                     yield args
 
-        # Determine queue from the first item.
-        queue = first_item.actor_ref.queue
+        # Determine the batch row's placement label from the first item.
+        queue = first_item.queue if first_item.queue is not None else first_item.actor_ref.queue
 
         # Build BatchRow when failure_policy or finalizer is set (the class law:
         # finalizer-only batches also need a row for list_batches
@@ -1525,9 +1552,9 @@ class JobsClient:
             # actor the stream later introduces resolves from that snapshot
             # via the synchronous cap and actor-defaults peeks. A failed
             # refresh fails open to literals, exactly like every other arm.
-            pre_refs = [first_item.actor_ref]
+            pre_refs = batch_cap_refs([first_item])
             if finalizer is not None:
-                pre_refs.append(finalizer.actor_ref)
+                pre_refs.extend(batch_cap_refs([finalizer]))
             await self._capacity_cache.resolve_batch_max_pending(pre_refs, effective=effective_mp)
             if finalizer is not None and finalizer_args is not None:
                 finalizer_args = apply_actor_snapshot_overrides(
@@ -1612,6 +1639,7 @@ class JobsClient:
                             stamp_root_job_id=ambient_root_job_id,
                             idempotency_max_bytes=self._idempotency_max_bytes,
                             item_index_base=chunk_offset,
+                            allow_queue_override=True,
                         )
                         # Refresh the snapshot if stale (even when every actor
                         # is already memoized from an earlier chunk), tighten
@@ -1619,7 +1647,7 @@ class JobsClient:
                         # defaults so a slow stream never carries expired caps
                         # or defaults forward.
                         await self._capacity_cache.resolve_batch_max_pending(
-                            (ci.actor_ref for ci in chunk_items),
+                            batch_cap_refs(chunk_items),
                             effective=effective_mp,
                         )
                         chunk_args = apply_actor_snapshot_overrides(
@@ -1852,15 +1880,14 @@ class JobsClient:
             stamp_root_job_id=current_root_job_id(),
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
+            allow_queue_override=True,
         )
 
         # Resolve the strictest effective cap per actor, the same resolution and
         # rationale as enqueue_batch (see the comment there): stored operator
         # overrides and stricter same-name variants must be visible to the
         # backend's cap groups regardless of item order.
-        effective_mp = await self._capacity_cache.resolve_batch_max_pending(
-            item.actor_ref for item in items
-        )
+        effective_mp = await self._capacity_cache.resolve_batch_max_pending(batch_cap_refs(items))
         args_list = apply_actor_snapshot_overrides(
             args_list, items, capacity=self._capacity_cache, max_pending_by_actor=effective_mp
         )
@@ -1950,16 +1977,20 @@ class JobsClient:
         Per queue (see :class:`~taskq.types.QueueBackpressure`):
 
         * ``depth`` — jobs holding a pending slot IN THIS QUEUE
-          (pending + scheduled), the queue-local ops view, one indexed
-          aggregate for the whole call
-          (``count_pending_jobs_by_queue``, the ``count_active_jobs``
-          pattern). The worker-side leader sampler's cache is
-          in-process on the worker and not readable cross-process; the
-          depth here is a real count, not a pretense. REPORTED, not
-          verdict-bearing — the admission cap is per-ACTOR and governs
-          the actor's count across ALL queues, so a queue-local count
-          against an actor cap would false-OK exactly when an actor's
-          traffic splits across queues.
+          (pending + scheduled), attributed to the queue that will
+          dispatch each row (the effective routing queue: a durable
+          override or a re-pended assignment-routed row counts under
+          its target, never its placement label), the queue-local ops
+          view, one grouped aggregate for the whole call
+          (``count_pending_jobs_by_queue``, with selective queue/actor
+          access paths). The worker-side leader
+          sampler's cache is in-process on the worker and not readable
+          cross-process; the depth here is a real count, not a
+          pretense. REPORTED, not verdict-bearing - the admission cap
+          is per-ACTOR and governs the actor's count across ALL
+          queues, so a queue-local count against an actor cap would
+          false-OK exactly when an actor's traffic splits across
+          queues.
         * ``binding_actor`` / ``admission_load`` /
           ``effective_max_pending`` — the VERDICT's basis: the routing
           actor with the smallest headroom (its own pending+scheduled
@@ -1972,13 +2003,14 @@ class JobsClient:
           (*parent_id*, or the ambient worker context
           ``current_parent_id()``), the parent's pending children
           OUTSIDE the queue, exact via the ``parent_id`` ledger stamp
-          (01.00.23_01). REPORTED, not verdict-bearing: every pending
-          child already counts toward its own actor's cap (wherever it
-          sits), which is the number admission enforces — the fan-out
-          pressure reaches the verdict through the routing actors'
-          admission loads, and this field is the parent-attributed
-          ledger view of the same rows. Children already in the queue
-          are in its ``depth`` and never counted twice.
+          (01.00.23_01) and attributed, like ``depth``, to each child's
+          effective routing queue. REPORTED, not verdict-bearing: every
+          pending child already counts toward its own actor's cap
+          (wherever it sits), which is the number admission enforces -           the fan-out pressure reaches the verdict through the routing
+          actors' admission loads, and this field is the
+          parent-attributed ledger view of the same rows. Children
+          already in the queue are in its ``depth`` and never counted
+          twice.
         * ``state`` — ``over`` when any routing actor's own count is at
           or over its cap (the next enqueue for that actor is likely
           refused with ``MaxPendingExceededError``), ``ok`` only when

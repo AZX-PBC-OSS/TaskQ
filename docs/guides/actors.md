@@ -92,7 +92,7 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | `str \| None` | `fn.__qualname__` | Name stored in `actor_config` and on every job row. Override it when the qualified name would change across refactors. |
-| `queue` | `str` | `"default"` | Queue this actor is dispatched on. Must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`; `:` is excluded because it separates segments in the `taskq:global:queue:` concurrency-cap namespace. Can be overridden per enqueue. |
+| `queue` | `str` | `"default"` | Queue this actor is dispatched on. Must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`; `:` is excluded because it separates segments in the `taskq:global:queue:` concurrency-cap namespace. An explicit per-enqueue `queue=` is a durable override by default; `durable=False` keeps first-placement-only routing. |
 | `retry` | `RetryPolicy \| None` | `RetryPolicy()` | Retry policy. `None` resolves to the default. |
 | `result_ttl` | `timedelta \| None` | `None` | How long the result JSONB is kept after success. `None` keeps it indefinitely. Under the default `capacity_owner="operator"` this is a seed value only; see [Who owns capacity](#who-owns-capacity). |
 | `singleton` | `bool` | `False` | Allow at most one active job of this actor across the whole fleet. See [Singleton actors](#singleton-actors). |
@@ -158,8 +158,8 @@ with stored `actor_tags`, inherited parent tags, and per-call tags.
 `max_concurrent`, `max_pending`, and `result_ttl` are stored in the
 `actor_config` table. With the default `capacity_owner="operator"`, the
 decorator values are seeds: they are written when the row is first created, and
-the stored values win from then on. The operator-owned startup UPSERT omits those
-columns from its `DO UPDATE SET` clause.
+the stored values win from then on. The startup UPSERT never rewrites the
+capacity columns of an operator-owned row.
 
 The consequence is worth knowing before it bites you. On any deployment where
 the actor has booted once under `capacity_owner="operator"`, editing
@@ -605,7 +605,7 @@ the second positional parameter when it declares `ctx: JobContext[YourPayload]`.
 | --- | --- | --- |
 | `job_id` | `UUID` | The job's identifier |
 | `actor` | `str` | Actor name |
-| `queue` | `str` | Queue the job is running on |
+| `queue` | `str` | Recorded placement label (`jobs.queue`), not the effective route when a durable `queue_override` or actor move routes the job elsewhere |
 | `attempt` | `int` | Current attempt, 1-indexed |
 | `worker_id` | `UUID` | The worker running this attempt |
 | `payload` | `P` | Fully validated payload instance |
@@ -1074,7 +1074,11 @@ async def process_batch(payload: BatchPayload, ctx: JobContext[BatchPayload]) ->
 ```
 
 `ctx.jobs` also exposes `enqueue_batch()` with the same signature as
-`JobsClient.enqueue_batch()`. See
+`JobsClient.enqueue_batch()`. Sub-jobs stay unpinned (`queue_override = NULL`),
+using the actor's declared queue for first placement and its stored assignment
+after a re-pend. `SubJobEnqueuer` has no queue parameter and rejects any
+`EnqueueItem` carrying `queue` with `ValueError` before any backend write or
+buffer mutation. See
 [Jobs and Clients: SubJobEnqueuer](jobs-clients.md#subjobenqueuer).
 
 ### Transaction semantics
@@ -1409,7 +1413,10 @@ Terminal job history is never deleted. `jobs.actor` is plain text rather than a
 foreign key, so terminal rows stay queryable by actor name.
 
 Pass `purge_queue=True` to delete the `queues` row when no other `actor_config`
-shares that queue. A shared queue is never purged.
+shares that queue, no hot job has a `queue_override` pointing at it in any
+status, and no pending, scheduled, or running non-override job is effectively
+routed to it. A shared or still-referenced queue is never purged, and the result
+reports `queue_purged`.
 
 ### Refusals and the return value
 

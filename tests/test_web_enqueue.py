@@ -59,6 +59,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     MaxPendingLockTimeoutError,
     PayloadValidationError,
+    QueueRetiringError,
     SchemaNotMigratedError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
@@ -1333,6 +1334,16 @@ async def test_max_pending_exceeded_maps_to_429_with_retry_after() -> None:
             id="unknown-queue",
         ),
         pytest.param(
+            lambda: QueueRetiringError(
+                "gpu", message="INSERT INTO taskq.jobs failed: internal SQL detail"
+            ),
+            409,
+            "queue_retiring",
+            None,
+            "target queue is retiring and refuses new job placements",
+            id="queue-retiring",
+        ),
+        pytest.param(
             lambda: ValueError("invalid queue name"),
             422,
             "validation_error",
@@ -1702,6 +1713,7 @@ async def test_stored_queue_resolves_and_follows_move_queue() -> None:
     assert second.json()["queue"] == "moved_queue"
     rows = await backend.list_jobs(JobFilter())
     assert {row.queue for row in rows} == {"stored_queue", "moved_queue"}
+    assert {row.queue_override for row in rows} == {None}
 
 
 async def test_missing_stored_actor_row_uses_declared_queue() -> None:
@@ -1713,7 +1725,7 @@ async def test_missing_stored_actor_row_uses_declared_queue() -> None:
     assert response.status_code == 201
     assert response.json()["queue"] == "declared_queue"
     rows = await backend.list_jobs(JobFilter())
-    assert [row.queue for row in rows] == ["declared_queue"]
+    assert [(row.queue, row.queue_override) for row in rows] == [("declared_queue", None)]
 
 
 async def test_explicit_queue_bypasses_strict_resolver() -> None:
@@ -1728,7 +1740,30 @@ async def test_explicit_queue_bypasses_strict_resolver() -> None:
     assert response.status_code == 201
     assert response.json()["queue"] == "explicit_queue"
     rows = await backend.list_jobs(JobFilter())
-    assert [row.queue for row in rows] == ["explicit_queue"]
+    assert [(row.queue, row.queue_override) for row in rows] == [
+        ("explicit_queue", "explicit_queue")
+    ]
+
+
+async def test_post_jobs_targeting_retiring_queue_answers_409_queue_retiring() -> None:
+    queued = _make_queued_actor("retiring_order", "retiring_queue")
+    app, backend, _client = _make_jobs_app([queued])
+    await backend.set_queue_retiring("retiring_queue", True)
+
+    async with _asgi_client(app) as client:
+        explicit = await client.post(
+            "/v1/jobs", json=_job_body(actor=queued.name, queue="retiring_queue")
+        )
+        omitted = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+
+    expected = {
+        "error": "queue_retiring",
+        "detail": "target queue is retiring and refuses new job placements",
+    }
+    for response in (explicit, omitted):
+        assert response.status_code == 409
+        assert response.json() == expected
+    assert await _job_count(backend) == 0
 
 
 async def test_actor_queue_unavailable_on_cold_refresh_failure() -> None:
@@ -2332,6 +2367,7 @@ class TestEnqueuePostgresIntegration:
                 first_row = await tq.get_row(UUID(first.json()["job_id"]))
                 assert first_row is not None
                 assert first_row.queue == "first_queue"
+                assert first_row.queue_override is None
                 assert first_row.priority == 6
                 assert first_row.tags == ("stored-a", "stored-b", "call-one")
 
@@ -2357,6 +2393,7 @@ class TestEnqueuePostgresIntegration:
                 second_row = await tq.get_row(UUID(second.json()["job_id"]))
                 assert second_row is not None
                 assert second_row.queue == "second_queue"
+                assert second_row.queue_override is None
                 assert second_row.priority == 3
                 assert second_row.tags == ("converged", "call-two")
 
@@ -2407,9 +2444,51 @@ class TestEnqueuePostgresIntegration:
                 row = await tq.get_row(UUID(response.json()["job_id"]))
                 assert row is not None
                 assert row.queue == "explicit_queue"
+                assert row.queue_override == "explicit_queue"
                 assert row.priority == 5
                 assert row.tags == ("stored", "explicit-call")
                 assert await tq.resolve_actor_queue(override_actor) == "stored_queue"
+
+    async def test_post_jobs_targeting_retiring_queue_answers_409_on_postgres(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        from taskq.worker.queue_ops import set_queue_retiring
+
+        schema = module_pg_schema.schema_name
+        explicit_queue = "pg_retiring_explicit"
+        stored_queue = "pg_retiring_stored"
+
+        @actor(name="pg_retiring_actor", queue="pg_retiring_declared")
+        async def retiring_actor(payload: _OrderPayload) -> None:
+            pass
+
+        await seed_actors(clean_pg_conn, schema, actors=[retiring_actor])
+        await move_actor_queue(clean_pg_conn, retiring_actor.name, stored_queue, schema=schema)
+        await set_queue_retiring(clean_pg_conn, explicit_queue, True, schema=schema)
+        await set_queue_retiring(clean_pg_conn, stored_queue, True, schema=schema)
+
+        async with TaskQ(
+            settings={"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema},
+            enable_redis=False,
+        ) as tq:
+            app = _make_pg_app(tq, [retiring_actor])
+            async with _asgi_client(app) as client:
+                explicit = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=retiring_actor.name, queue=explicit_queue),
+                )
+                omitted = await client.post("/v1/jobs", json=_job_body(actor=retiring_actor.name))
+            assert await _pg_jobs_for(tq, retiring_actor.name) == []
+
+        expected = {
+            "error": "queue_retiring",
+            "detail": "target queue is retiring and refuses new job placements",
+        }
+        for response in (explicit, omitted):
+            assert response.status_code == 409
+            assert response.json() == expected
 
     async def test_unmigrated_schema_during_queue_resolution_answers_actor_queue_unavailable(
         self,

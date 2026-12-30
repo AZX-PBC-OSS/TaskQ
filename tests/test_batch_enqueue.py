@@ -11,7 +11,8 @@ from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
-from taskq.exceptions import PayloadValidationError
+from taskq.exceptions import PayloadValidationError, QueueRetiringError, UnknownQueueError
+from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
@@ -428,3 +429,110 @@ async def test_scope_with_key_is_accepted_on_the_batch_arm() -> None:
     )
 
     assert len(handle.job_handles) == 1
+
+
+# ── Durable queue overrides on EnqueueItem ─────────────────────────────
+
+
+class TestBatchItemQueueOverrides:
+    async def test_item_queue_pins_and_none_stays_unpinned(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = [
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=0), queue="gpu"),
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1)),
+        ]
+
+        handle = await client.enqueue_batch(items, finalizer=_make_finalizer(UUID(int=0)))
+
+        rows = [await backend.get(h.job_id) for h in handle.item_handles]
+        assert rows[0] is not None and rows[1] is not None
+        assert (rows[0].queue, rows[0].queue_override) == ("gpu", "gpu")
+        assert (rows[1].queue, rows[1].queue_override) == (_test_actor.queue, None)
+        assert handle.finalizer_handle is not None
+        finalizer_row = await backend.get(handle.finalizer_handle.job_id)
+        assert finalizer_row is not None
+        assert finalizer_row.queue == _finalizer_actor.queue
+        assert finalizer_row.queue_override is None
+
+    async def test_finalizer_queue_is_a_durable_override(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        finalizer = EnqueueItem(
+            actor_ref=_finalizer_actor,
+            payload=_FinalizerPayload(),
+            queue="final_gpu",
+        )
+
+        handle = await client.enqueue_batch([_make_item()], finalizer=finalizer)
+
+        assert handle.finalizer_handle is not None
+        row = await backend.get(handle.finalizer_handle.job_id)
+        assert row is not None
+        assert (row.queue, row.queue_override) == ("final_gpu", "final_gpu")
+
+    @pytest.mark.parametrize("bad_queue", ["bad:queue", "bad\x00queue"])
+    async def test_invalid_item_queue_is_refused_before_any_write(self, bad_queue: str) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        with pytest.raises(ValueError, match="invalid queue name"):
+            await client.enqueue_batch(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue=bad_queue)]
+            )
+
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refused input writes no rows.
+
+    async def test_item_queue_still_applies_strict_queue_validation(self) -> None:
+        backend = _make_backend()
+        backend.register_actor_config(actor=_test_actor.name, queue="served_queue")
+        client = JobsClient(
+            backend=backend,
+            clock=FakeClock(start=_START),
+            settings=TaskQSettings.load_from_dict({"TASKQ_QUEUES_STRICT": "true"}),
+        )
+
+        with pytest.raises(UnknownQueueError):
+            await client.enqueue_batch(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="ghost_queue")]
+            )
+        with pytest.raises(UnknownQueueError):
+            await client.enqueue_batch(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="served_queue")],
+                finalizer=EnqueueItem(
+                    actor_ref=_finalizer_actor,
+                    payload=_FinalizerPayload(),
+                    queue="ghost_queue",
+                ),
+            )
+
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: strict refusal writes no rows.
+
+    @pytest.mark.parametrize("target", ["member", "finalizer"], ids=["member", "finalizer"])
+    async def test_retiring_override_refuses_whole_managed_batch(self, target: str) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        await backend.set_queue_retiring("retiring", True)
+        member_queue = "retiring" if target == "member" else None
+        finalizer_queue = "retiring" if target == "finalizer" else None
+
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await client.enqueue_batch(
+                [
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(),
+                        queue=member_queue,
+                    )
+                ],
+                failure_policy=AbortBatchAfter(1),
+                finalizer=EnqueueItem(
+                    actor_ref=_finalizer_actor,
+                    payload=_FinalizerPayload(),
+                    queue=finalizer_queue,
+                ),
+            )
+
+        assert exc_info.value.queue == "retiring"
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: atomic refusal writes no rows.
+        assert backend._batches == {}  # type: ignore[reportPrivateUsage]  # Why: atomic refusal writes no batch row.

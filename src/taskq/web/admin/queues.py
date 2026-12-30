@@ -18,9 +18,19 @@ from taskq.backend._dispatch import (
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would violate the admin package's import boundary.
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
-from taskq.backend._sql_fragments import queue_cap_slot_counts_sql
+from taskq.backend._sql_fragments import (
+    assignment_routed_unpinned_predicate_sql,
+    effective_routing_queue_sql,
+    queue_cap_slot_counts_sql,
+    row_routed_queue_sql,
+)
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_PARTITION_DIGEST_LOG_CHARS
 from taskq.insights import fetch_queue_partitions
+from taskq.queue_retirement import (
+    QueueRetirementStatus,
+    queue_retirement_status,
+    queue_retirement_statuses,
+)
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -70,6 +80,10 @@ _QUEUE_PARTITIONS_PAGE_SIZE: int = 20
 # the same cap: high queue-label cardinality is unbounded otherwise.
 _QUEUE_ROW_CAP: int = 200
 
+# The shared live routing target on every admin queue projection. Terminal
+# history stays keyed on the recorded ``jobs.queue`` placement label.
+_ROUTED_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
+
 # The configured-queue census: one row per CONFIGURED queue, paused first.
 # Read separately from the jobs-derived census below because the two
 # populations differ both ways: a configured queue may hold no active jobs (it
@@ -91,8 +105,11 @@ _QUEUE_CONFIG_SQL = (
 # that ranks it); this read is what the page actually shows, keyed by the
 # displayed names, so a queue that fell outside the census still renders its
 # real pause state and caps instead of a default that disagrees with the table.
+# retiring_at rides the projection so both the overview and the detail page
+# can scope their retirement-status reads to the queues that are actually
+# retiring (an open queue has no blocker verdict to fetch).
 _QUEUE_STATE_SQL = (
-    "SELECT name, paused_at, max_concurrent, max_concurrent_per_key "
+    "SELECT name, paused_at, max_concurrent, max_concurrent_per_key, retiring_at "
     'FROM "{schema}".queues WHERE name = ANY($1::text[])'
 )
 
@@ -119,17 +136,29 @@ _QUEUE_CAP_SLOTS_SQL = (
     "GROUP BY bucket_name"
 )
 
+# Live pending/scheduled/running counts resolve the effective target (the
+# queue whose workers serve the row); only the terminal failed arm keeps
+# the placement label, so terminal history never joins current actor
+# configuration.
 _QUEUE_OVERVIEW_SQL = (
     "SELECT queue, "
     "count(*) FILTER (WHERE status = 'pending') AS pending_count, "
     "count(*) FILTER (WHERE status = 'scheduled') AS scheduled_count, "
     "count(*) FILTER (WHERE status = 'running') AS running_count, "
     "count(*) FILTER (WHERE status = 'failed') AS failed_count "
-    'FROM "{schema}".jobs '
-    "WHERE status IN ('pending','scheduled','running','failed') "
+    "FROM ("
+    "SELECT __ROUTED_QUEUE__ AS queue, j.status "
+    'FROM "{schema}".jobs j '
+    'LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor '
+    "WHERE j.status IN ('pending', 'scheduled', 'running') "
+    "UNION ALL "
+    "SELECT j.queue, j.status FROM "
+    '"{schema}".jobs j '
+    "WHERE j.status IN ('failed')"
+    ") routed "
     "GROUP BY queue ORDER BY queue "
     f"LIMIT {_QUEUE_ROW_CAP}"
-)
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 # Live workers per subscribed queue - the leader's queue-depth sampler
 # read (worker/_leader_sweeps.py, _QUERY_QUEUE_LIVE_WORKERS_SQL_TEMPLATE):
@@ -152,21 +181,21 @@ _QUEUE_LIVE_WORKERS_SQL = (
 # actor_config row; unserved queue) — it does not implement the dead-stamp
 # leg (stamp_unresolved; not a routing condition) or the run-scoped
 # workflow_root_missing detector; its comment/UI text must not claim the
-# whole detector. The routing discriminator (the actor's stored
-# assignment for a re-pended row, the row's own label otherwise) and the
-# mutual exclusion of the two strand shapes are the detector's own: a row
-# whose actor has no actor_config row counts once in the no-config shape
+# whole detector. The routing discriminator (a durable override first, then
+# the actor's stored assignment for an unpinned re-pended row, then the row's
+# own label) and the mutual exclusion of the two strand shapes are the
+# detector's own: a row whose actor has no actor_config row counts once in the no-config shape
 # and is never tested against the workers table. The pending/scheduled
-# predicate is served index-only by jobs_dispatch_idx /
-# jobs_scheduled_wake_idx (the partial indexes the dispatch CTE uses);
+# predicate is served by jobs_dispatch_idx / jobs_scheduled_wake_idx
+# (the partial indexes the dispatch CTE uses), with actor_config primary-key
+# lookups for the effective routing target;
 # the liveness bound by workers_last_seen_idx. No terminal row enters
 # the read.
 _QUEUE_STRANDED_SQL = f"""\
 SELECT r.routing_queue AS queue, count(*) AS stranded_count
 FROM (
     SELECT j.actor,
-           CASE WHEN j.assignment_routed THEN ac.queue ELSE j.queue END
-             AS routing_queue,
+           __ROUTED_QUEUE__ AS routing_queue,
            NOT EXISTS (
              SELECT 1 FROM "{{schema}}".actor_config ac2 WHERE ac2.actor = j.actor
            ) AS no_actor_config
@@ -185,7 +214,7 @@ WHERE r.no_actor_config
    )
 GROUP BY r.routing_queue
 ORDER BY stranded_count DESC
-LIMIT {_QUEUE_ROW_CAP}"""
+LIMIT {_QUEUE_ROW_CAP}""".replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 # Tied to _QUEUE_ROW_CAP: both the jobs overview census and this read are
 # ordered by queue name, and every orphan queue with pending jobs is a subset
@@ -195,16 +224,17 @@ LIMIT {_QUEUE_ROW_CAP}"""
 _ORPHAN_QUEUES_LIMIT: int = _QUEUE_ROW_CAP
 
 _ORPHAN_QUEUES_SQL = (
-    "SELECT DISTINCT j.queue "
+    "SELECT DISTINCT __ROUTED_QUEUE__ AS queue "
     'FROM "{schema}".jobs j '
+    'LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor '
     "WHERE j.status IN ('pending', 'scheduled') "
     "AND NOT EXISTS ("
     '    SELECT 1 FROM "{schema}".workers w '
-    "    WHERE j.queue = ANY(w.queues) "
+    "    WHERE __ROUTED_QUEUE__ = ANY(w.queues) "
     "    AND w.last_seen_at > clock_timestamp() - make_interval(secs => {live_secs})"
     ") "
-    f"ORDER BY j.queue LIMIT {_ORPHAN_QUEUES_LIMIT + 1}"
-)
+    f"ORDER BY queue LIMIT {_ORPHAN_QUEUES_LIMIT + 1}"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 _QUEUE_HAS_ALIVE_WORKER_SQL = (
     "SELECT EXISTS ("
@@ -214,23 +244,82 @@ _QUEUE_HAS_ALIVE_WORKER_SQL = (
     ")"
 )
 
-_QUEUE_DETAIL_COLS = (
-    "id, queue, actor, status, scheduled_at, attempt, max_attempts, retry_kind, created_at"
+_QUEUE_DETAIL_COL_NAMES = (
+    "id",
+    "queue",
+    "actor",
+    "status",
+    "scheduled_at",
+    "attempt",
+    "max_attempts",
+    "retry_kind",
+    "created_at",
+)
+_QUEUE_DETAIL_COLS = ", ".join(_QUEUE_DETAIL_COL_NAMES)
+_QUEUE_DETAIL_JOB_COLS = ", ".join(f"j.{name}" for name in _QUEUE_DETAIL_COL_NAMES)
+#: The statuses whose rows route through the provenance arms (the page's
+#: live population). Running rides with them so a queue's running tab
+#: lists the rows its workers serve, agreeing with the overview's running
+#: count; every other status is terminal history and keeps the label arm.
+_LIVE_ROUTE_STATUSES_SQL = "('pending', 'scheduled', 'running')"
+_ROW_ROUTED_QUEUE_SQL = row_routed_queue_sql("j")
+_ASSIGNMENT_ROUTED_UNPINNED_SQL = assignment_routed_unpinned_predicate_sql("j")
+
+# Selective provenance arms keep the queue page's keyset seek targeted. A
+# single CASE over a jobs/actor_config join filters only after reading every
+# row of the requested status. Split the disjoint routing cases instead:
+# override, producer, assigned, and assignment-without-config rows can each
+# use their own queue or actor index. Terminal rows keep the placement-label
+# read and never join current actor configuration.
+_QUEUE_DETAIL_ROUTED_FROM = (
+    "FROM ("
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, j.queue AS routing_queue "
+    'FROM "{schema}".jobs j '
+    "WHERE j.queue = $1 AND j.status = $2 "
+    f"AND j.status NOT IN {_LIVE_ROUTE_STATUSES_SQL} "
+    "UNION ALL "
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, {_ROW_ROUTED_QUEUE_SQL} AS routing_queue "
+    'FROM "{schema}".jobs j '
+    "WHERE j.queue_override = $1 AND j.status = $2 "
+    f"AND j.status IN {_LIVE_ROUTE_STATUSES_SQL} "
+    "UNION ALL "
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, {_ROW_ROUTED_QUEUE_SQL} AS routing_queue "
+    'FROM "{schema}".jobs j '
+    "WHERE j.queue = $1 AND j.status = $2 "
+    "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+    f"AND j.status IN {_LIVE_ROUTE_STATUSES_SQL} "
+    "UNION ALL "
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, {_ROUTED_QUEUE_SQL} AS routing_queue "
+    'FROM "{schema}".actor_config ac '
+    "CROSS JOIN LATERAL ("
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, j.queue_override, j.assignment_routed FROM "
+    '"{schema}".jobs j '
+    f"WHERE j.actor = ac.actor AND {_ASSIGNMENT_ROUTED_UNPINNED_SQL} "
+    "AND j.status = $2 "
+    f"AND j.status IN {_LIVE_ROUTE_STATUSES_SQL}"
+    ") j "
+    "WHERE ac.queue = $1 "
+    "UNION ALL "
+    f"SELECT {_QUEUE_DETAIL_JOB_COLS}, {_ROUTED_QUEUE_SQL} AS routing_queue "
+    'FROM "{schema}".jobs j '
+    'LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor '
+    f"WHERE {_ASSIGNMENT_ROUTED_UNPINNED_SQL} AND ac.actor IS NULL "
+    "AND j.queue = $1 AND j.status = $2 "
+    f"AND j.status IN {_LIVE_ROUTE_STATUSES_SQL}"
+    ") routed "
 )
 
 _QUEUE_DETAIL_SQL_FIRST = (
     f"SELECT {_QUEUE_DETAIL_COLS} "
-    'FROM "{schema}".jobs '
-    "WHERE queue = $1 AND status = $2 "
-    "ORDER BY scheduled_at, id LIMIT {limit}"
+    + _QUEUE_DETAIL_ROUTED_FROM
+    + "ORDER BY scheduled_at, id LIMIT {limit}"
 )
 
 # The forward (next) fetch past a cursor.
 _QUEUE_DETAIL_SQL_CURSOR = (
     f"SELECT {_QUEUE_DETAIL_COLS} "
-    'FROM "{schema}".jobs '
-    "WHERE queue = $1 AND status = $2 "
-    "AND (scheduled_at, id) > ($3, $4) "
+    + _QUEUE_DETAIL_ROUTED_FROM
+    + "WHERE (scheduled_at, id) > ($3, $4) "
     "ORDER BY scheduled_at, id LIMIT {limit}"
 )
 
@@ -241,9 +330,8 @@ _QUEUE_DETAIL_SQL_CURSOR = (
 _QUEUE_DETAIL_SQL_CURSOR_BACKWARD = (
     "SELECT * FROM ("
     f"SELECT {_QUEUE_DETAIL_COLS} "
-    'FROM "{schema}".jobs '
-    "WHERE queue = $1 AND status = $2 "
-    "AND (scheduled_at, id) < ($3, $4) "
+    + _QUEUE_DETAIL_ROUTED_FROM
+    + "WHERE (scheduled_at, id) < ($3, $4) "
     "ORDER BY scheduled_at DESC, id DESC LIMIT {limit}"
     ") sub ORDER BY scheduled_at, id"
 )
@@ -396,11 +484,15 @@ def register(router: APIRouter) -> None:
         config_rows: list[asyncpg.Record] = []
         state_rows: list[asyncpg.Record] = []
         cap_slot_rows: list[asyncpg.Record] = []
-        # All seven reads run through the shared bounded-read contract: each
+        retirement_by_queue: dict[str, QueueRetirementStatus] = {}
+        # All reads run through the shared bounded-read contract: each
         # statement in its own READ ONLY transaction under a transaction-local
         # 2 s statement_timeout, the whole sequence under one aggregate 6 s
         # deadline, so a slow or wedged read answers 503 instead of pinning a
-        # pooled connection.
+        # pooled connection. Seven statements always run; the grouped
+        # retirement-status read joins them only when at least one rendered
+        # queue is retiring (its own nested savepoint inside the bounded-read
+        # wrapper).
         async with bounded_reads(
             pool,
             operation="queues-overview",
@@ -421,6 +513,19 @@ def register(router: APIRouter) -> None:
                     cap_slots_sql,
                     [queue_concurrency_reservation_name(name) for name in names],
                 )
+                # The grouped retirement-status read runs only when at least
+                # one rendered queue is actually retiring: an open queue has
+                # no blocker verdict to fetch, and the grouped read's cost is
+                # the one read this page can skip entirely on a healthy
+                # fleet. Non-retiring queues take retiring_at straight from
+                # the state rows and read as zero-blocker/not-capped.
+                retiring_names = [
+                    str(r["name"]) for r in state_rows if r["retiring_at"] is not None
+                ]
+                if retiring_names:
+                    retirement_by_queue = await reads.read(
+                        queue_retirement_statuses, retiring_names, schema=schema
+                    )
             orphan_rows = await reads.fetch(orphan_sql)
             worker_rows = await reads.fetch(
                 live_workers_sql, settings.admin_worker_liveness_seconds
@@ -443,6 +548,14 @@ def register(router: APIRouter) -> None:
             slots = cap_slots_by_bucket.get(queue_concurrency_reservation_name(name))
             q["held_count"] = int(slots["held_count"]) if slots is not None else 0
             q["draining_count"] = int(slots["draining_count"]) if slots is not None else 0
+            retirement = retirement_by_queue.get(name)
+            q["retiring_at"] = (
+                retirement.retiring_at
+                if retirement is not None
+                else (state["retiring_at"] if state is not None else None)
+            )
+            q["retirement_blocking"] = retirement.blocking if retirement is not None else 0
+            q["retirement_capped"] = retirement.capped if retirement is not None else False
         # The orphan banner names at most the read's display cap: row cap + 1
         # existed only to prove there were more. The cut is deterministic (the
         # read's own ORDER BY queue), and the banner says when it happened, so
@@ -731,8 +844,14 @@ def register(router: APIRouter) -> None:
         )
         # The queue name from the path binds as a text parameter in every
         # query below - the same NUL guard the list filters apply, or a
-        # %00 in the URL is an opaque driver 500.
+        # %00 in the URL is an opaque driver 500. The retirement read applies
+        # the canonical queue-name domain, so validate it at this HTTP boundary
+        # rather than leaking its ValueError as a 500.
         parse_text_filter(queue, "queue")
+        try:
+            _validate_queue_name(queue)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
         if status not in _ALLOWED_STATUSES:
             raise HTTPException(status_code=400, detail=f"invalid status filter: {status!r}")
 
@@ -782,12 +901,18 @@ def register(router: APIRouter) -> None:
         has_alive_worker: bool = False
         state: asyncpg.Record | None = None
         cap_slots: asyncpg.Record | None = None
+        retirement_status: QueueRetirementStatus | None = None
         async with pool.acquire() as conn:
             has_alive_worker = await conn.fetchval(has_worker_sql, queue) or False
             state = await conn.fetchrow(state_sql, [queue])
             cap_slots = await conn.fetchrow(
                 cap_slots_sql, [queue_concurrency_reservation_name(queue)]
             )
+            if state is not None and state["retiring_at"] is not None:
+                # The blocker breakdown is a retiring queue's question: an
+                # open queue has no verdict to fetch, so the read is skipped
+                # entirely and the template renders its non-retiring copy.
+                retirement_status = await queue_retirement_status(conn, queue, schema=schema)
             if parsed_at is not None and parsed_id is not None:
                 rows = await conn.fetch(
                     detail_cursor_sql,
@@ -870,6 +995,7 @@ def register(router: APIRouter) -> None:
             max_concurrent_per_key=(state["max_concurrent_per_key"] if state is not None else None),
             held_count=int(cap_slots["held_count"]) if cap_slots is not None else 0,
             draining_count=int(cap_slots["draining_count"]) if cap_slots is not None else 0,
+            retirement_status=retirement_status,
             partitions=partitions_page.partitions,
             partitions_next_after=partitions_page.next_after,
             partitions_paged=partitions_after is not None,

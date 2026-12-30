@@ -1220,6 +1220,7 @@ class DiffSide:
             "id": token,
             "actor": row.actor,
             "queue": row.queue,
+            "queue_override": row.queue_override,
             "identity_key": row.identity_key,
             "fairness_key": row.fairness_key,
             "payload": row.payload,
@@ -1752,6 +1753,7 @@ async def test_job_observable_projects_every_jobrow_field() -> None:
         claim_epoch=7,
         assignment_routed=True,
         archived=True,
+        queue_override="obs_override",
         # Non-default values prove value fidelity, not just key presence.
         parent_id=fanout_parent,
     )
@@ -1780,6 +1782,7 @@ async def test_job_observable_projects_every_jobrow_field() -> None:
     assert obs["interrupt_count"] == 4
     assert obs["claim_epoch"] == 7
     assert obs["assignment_routed"] is True
+    assert obs["queue_override"] == "obs_override"
     assert obs["parent_id"] == fanout_parent
     assert obs["claimed_routing_queue"] is None
 

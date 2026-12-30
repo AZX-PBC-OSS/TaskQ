@@ -3146,6 +3146,140 @@ async def test_enqueue_batch_fast_count_is_items_written(backend_pair: Backend) 
     assert count == 3
 
 
+async def test_single_enqueue_cap_preflight_precedes_retirement_refusal(
+    backend_pair: Backend,
+) -> None:
+    """A capped single enqueue reports its cap before reaching the INSERT fence."""
+    await backend_pair.set_queue_retiring("retiring_q", True)
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="actor_a",
+        queue="retiring_q",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+        max_pending=0,
+    )
+
+    with pytest.raises(MaxPendingExceededError):
+        await backend_pair.enqueue(args)
+
+    assert await backend_pair.get(args.id) is None
+
+
+async def test_single_enqueue_terminal_batch_preflight_precedes_retirement_refusal(
+    backend_pair: Backend,
+) -> None:
+    """A terminal batch refuses membership before the INSERT fence runs."""
+    from taskq.exceptions import BatchIdExistsError
+
+    batch_id = new_uuid()
+    await backend_pair.create_batch(batch_id, "default", 0, None, None, None)
+    await backend_pair.complete_batch(batch_id)
+    await backend_pair.set_queue_retiring("default", True)
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="actor_a",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+        metadata={"batch_id": str(batch_id)},
+    )
+
+    with pytest.raises(BatchIdExistsError):
+        await backend_pair.enqueue(args)
+
+    assert await backend_pair.get(args.id) is None
+
+
+async def test_single_enqueue_singleton_preflight_precedes_retirement_refusal(
+    backend_pair: Backend,
+) -> None:
+    """A singleton preflight reports the existing row before the INSERT fence."""
+    from taskq.exceptions import SingletonCollisionError
+
+    existing = EnqueueArgs(
+        id=new_job_id(),
+        actor="actor_a",
+        queue="singleton_q",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+        metadata={"singleton": True},
+    )
+    await backend_pair.enqueue(existing)
+    await backend_pair.set_queue_retiring("singleton_q", True)
+    duplicate = EnqueueArgs(
+        id=new_job_id(),
+        actor="actor_a",
+        queue="singleton_q",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+        metadata={"singleton": True},
+    )
+
+    with pytest.raises(SingletonCollisionError):
+        await backend_pair.enqueue(duplicate)
+
+    assert await backend_pair.get(duplicate.id) is None
+
+
+@pytest.mark.parametrize("method_name", ["enqueue_batch", "enqueue_batch_fast"])
+@pytest.mark.parametrize("retiring_first", [False, True], ids=["duplicate_first", "retiring_first"])
+async def test_batch_retirement_preserves_row_order_against_other_violations(
+    backend_pair: Backend,
+    method_name: str,
+    retiring_first: bool,
+) -> None:
+    """The first defective row determines the error on both batch tiers."""
+    from asyncpg import UniqueViolationError
+
+    from taskq.exceptions import QueueRetiringError
+
+    existing = await backend_pair.enqueue(
+        EnqueueArgs(
+            id=new_job_id(),
+            actor="actor_a",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_START,
+        )
+    )
+    await backend_pair.set_queue_retiring("retiring_q", True)
+    duplicate = EnqueueArgs(
+        id=existing.id,
+        actor="actor_a",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    retiring = EnqueueArgs(
+        id=new_job_id(),
+        actor="actor_b",
+        queue="retiring_q",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    batch = [retiring, duplicate] if retiring_first else [duplicate, retiring]
+
+    with pytest.raises(QueueRetiringError if retiring_first else UniqueViolationError):
+        await getattr(backend_pair, method_name)(batch)
+
+    assert await backend_pair.get(retiring.id) is None
+
+
 async def test_enqueue_batch_fast_multi_defect_batch_raises_payload_validation(
     backend_pair: Backend,
 ) -> None:

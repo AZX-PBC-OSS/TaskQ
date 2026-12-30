@@ -625,6 +625,7 @@ async def enqueue(
     payload: P,
     *,
     queue: QueueName | None = None,
+    durable: bool = True,
     allow_unregistered: bool = False,
     scheduled_at: datetime | None = None,
     priority: int | None = None,
@@ -651,7 +652,8 @@ typed `JobHandle[R]`.
 | --- | --- | --- | --- |
 | `ref` | `ActorRef[P, R]` | required | The actor to dispatch |
 | `payload` | `P` | required | Payload instance, re-validated through `ref.payload_type` |
-| `queue` | `QueueName \| None` | `ref.queue` | Override the queue for this job's first placement only. See [Queue overrides](#queue-overrides-first-placement-only). |
+| `queue` | `QueueName \| None` | `ref.queue` | Explicit queue placement. By default this is a durable override that pins the job to that queue for its life. See [Durable queue overrides](#durable-queue-overrides). |
+| `durable` | `bool` | `True` | With an explicit `queue=`, `True` writes a durable `queue_override`; `False` keeps first-placement-only routing where re-pends follow the actor's assignment. Ignored when `queue` is omitted. A non-`bool` value raises `TypeError` before backend I/O. |
 | `allow_unregistered` | `bool` | `False` | Per-call escape from `TASKQ_QUEUES_STRICT` for dynamic queue names no registered actor predicts. The unserved-queue warning still logs. Inert when strict mode is off. |
 | `scheduled_at` | `datetime \| None` | `None` | When the job becomes eligible. `None` means now, and the backend's server stamps `scheduled_at` and picks `pending` or `scheduled`. A future value must be timezone-aware; naive datetimes raise `ValueError`. |
 | `priority` | `int \| None` | `None` | Dispatch priority inside the queue. Higher runs first. An explicit value always wins; otherwise the actor's effective default applies. See [Actor defaults](#actor-defaults-priority-and-tags). |
@@ -669,28 +671,66 @@ typed `JobHandle[R]`.
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Your own connection for the INSERT. See [Transactional enqueue](#transactional-enqueue-connection). |
 | `acquire_timeout` | `float \| None` | `None` | Maximum seconds to wait when checking out a pool connection before SQL hits the wire; raises `TimeoutError` on expiry. Must be a finite positive float (not `bool`), and is mutually exclusive with `connection=` (passing both raises `ValueError`). |
 
-### Queue overrides: first placement only
+### Durable queue overrides
 
-A `queue=` override decides where a consumer first claims the job, and nothing
-more. The row is placed on that queue for its first attempt. The moment it goes
-back to the fleet by any other route (a retry, an admission denial, a snooze, a
-crash reclaim, a shutdown interrupt, an operator retry), it is routed by the
-actor's current stored assignment in `actor_config.queue`.
+An explicit `queue=` is a durable placement override by default. The client
+writes both `jobs.queue = X` and `jobs.queue_override = X`. The placement label
+`jobs.queue` stays the job's first-placement and historical label, while
+`queue_override` pins live routing to `X` for the job's whole life. The pin
+survives failure retries, reclaims, snooze and admission denials, shutdown
+interruption, operator retries, and dead-letter redrive clones.
 
-The label stays on the row as the record of first placement, so a job listing
-after a retry shows a queue that will not claim it. The queue that will claim it
-is the actor's current assignment, which is also what the stranded-job detectors
-and the queues overview group by. Fleet-wide queue-cap admission follows the same
-claim-time queue.
+Pass `durable=False` beside an explicit `queue=` to keep the earlier
+first-placement-only behavior. That stores `queue = X` with
+`queue_override = NULL`: the first attempt routes to `X`, and once the row
+re-pends it follows the actor's stored assignment in `actor_config.queue`.
+`durable` is ignored when `queue` is omitted. Python enqueue then uses the
+actor's declared `ref.queue` for first placement with no override; later
+re-pends follow the actor's stored assignment. HTTP enqueue is different: its
+omitted body `queue` resolves the stored assignment before writing, also with
+no override. A non-`bool` value raises `TypeError` before any backend I/O.
 
-So `enqueue(ref, payload, queue="gpu")` for an actor whose home queue is
-`default` puts the first attempt in front of `gpu` consumers, and a failed
-attempt is then claimable only by `default` consumers.
+The effective routing target of a row is the first of these that applies:
 
-If a class of job must run on dedicated consumers for its whole life, put the
-actor on that queue with `@actor(queue="gpu")`, or move it there with
-`taskq actor-config move-queue`. That is the supported way to express resource
-affinity. A per-job override is for steering first placement only.
+1. `jobs.queue_override` when it is set.
+2. For an unpinned re-pended row (`assignment_routed` true), the actor's current
+   `actor_config.queue`.
+3. Otherwise the recorded `jobs.queue` placement label.
+
+Dispatch, queue pauses, concurrency caps, partition budgets, round-robin
+cohorts, scheduled and DLQ wakes, stranded detection, `queue_summary()`, the CLI
+`queues depth`, the Admin queue pages, the Insights queue reads, and the live
+queue gauges all use that effective target. A job with `queue_override="gpu"`
+for an actor whose home queue is `default` is claimed by `gpu` consumers and
+obeys `gpu`'s pause, cap, and fairness settings on every attempt, not just its
+first. Terminal and
+historical analytics stay keyed on the recorded `jobs.queue` placement label.
+Retargeting changes only `queue_override` and preserves the placement label.
+
+`JobRow.queue_override` exposes the durable target. `JobHandle.queue` and
+`JobContext.queue` remain the placement label, so read `handle.row.queue_override`
+when you need the durable target rather than the label. The admin job page shows
+the override beside the placement label.
+
+Rows written before the `01.00.61` migration have `queue_override = NULL` and
+keep their original behavior. An explicit `enqueue(queue=...)` made before the
+upgrade stays first-placement-only; the migration does not backfill.
+
+An actor move (`taskq actor-config move-queue`) never rewrites or carries
+override rows. They stay pinned to the source queue and the move reports them as
+`override_jobs_on_old_queue`; retarget or clear them with
+`taskq queues retarget-overrides --from OLD --to NEW` or `--clear` before
+retiring that queue. An actor move also refuses a retiring target queue.
+
+A queue with `retiring_at` set refuses new placements with
+`QueueRetiringError`. Existing rows continue to drain. The same error is raised
+by an enqueue, a batch item, a dead-letter redrive clone, or an operator move
+or retarget that targets a retiring queue.
+
+Workflow node queues, cron fires, and `SubJobEnqueuer` stay out of scope and
+write no `queue_override`. `SubJobEnqueuer` has no queue parameter and rejects
+any `EnqueueItem` carrying `queue` with `ValueError` before any backend write or
+buffered mutation.
 
 ### Enqueue evaluation order
 
@@ -728,7 +768,8 @@ rest.
    same actor, the client returns that handle with `was_existing=True`. A match
    on another actor's row raises `IdempotencyKeyActorMismatchError`.
 6. **INSERT.** A new row is written and the handle reports
-   `was_existing=False`.
+   `was_existing=False`. A placement into a retiring queue raises
+   `QueueRetiringError` and writes nothing.
 
 Bulk paths (`enqueue_batch`, `enqueue_batch_fast`) and cron suppression
 deliberately skip the `max_pending` lock: their aggregated pre-insert count is
@@ -1028,7 +1069,7 @@ handle: JobHandle[OrderResult] = await client.enqueue(process_order, payload)
 | --- | --- | --- |
 | `job_id` | `UUID` | The job's identifier |
 | `actor_name` | `str` | The actor this job targets |
-| `queue` | `str` | The queue the job was enqueued on |
+| `queue` | `str` | The recorded placement label (`jobs.queue`), not necessarily the live effective route when `queue_override` is set or an actor move routes the job. See [Durable queue overrides](#durable-queue-overrides). |
 | `row` | `JobRow` | The last row this handle observed. Seeded at construction by the row `enqueue()` or `get()` fetched, advanced by `refresh()`, `status()`, `poll_result()`, and `wait()`, and free to read with no round trip. `progress_stream()` does not advance it. Read-only. |
 | `was_existing` | `bool` | `True` when the handle wraps a deduplicated job rather than a fresh insert |
 
@@ -1200,7 +1241,9 @@ handle = await client.get(job_id, result_adapter=TypeAdapter(type(None)))
 `get_row()` returns the raw `JobRow` with no handle and no adapter. It is one
 backend call with the same hot-then-archive lookup, and `None` when the row is
 in neither retained tier. This is the direct call for code that never needs the
-typed-result machinery.
+typed-result machinery. `JobRow.queue` is the placement label and
+`JobRow.queue_override` is the durable routing target, `None` when the job is
+unpinned.
 
 ```python no-exec - fragment, names bound by an earlier fence
 row = await client.get_row(job_id)
@@ -1452,7 +1495,10 @@ types are importable from `taskq`.
 nothing is due), `expired_lease_jobs`, `queues` (at most `limit`
 `QueueDepthSummary` rows, paused queues first), and `truncated`. Each
 `QueueDepthSummary` carries the queue name, live `pending`, `scheduled`, and
-`running` counts, and its stored `paused` and `max_concurrent`.
+`running` counts, and its stored `paused` and `max_concurrent`. Every live
+status is attributed to its effective routing queue (durable override, then
+actor assignment for an unpinned re-pended row, then placement label), so one
+queue row's three counts describe the same routing population.
 
 `WorkerFleetSummary` carries `captured_at`, `workers`, `active_count`,
 `stale_count`, `has_live_leader`, `liveness_window_seconds`, and `truncated`.
@@ -1651,9 +1697,15 @@ Each `QueueBackpressure` entry reports three things:
 
 | Field | Meaning |
 | --- | --- |
-| `depth` | Jobs holding a pending slot in this queue (`pending` plus `scheduled`). This is the queue-local ops view, reported and not verdict-bearing. |
+| `depth` | Jobs holding a pending slot in this queue (`pending` plus `scheduled`), grouped by effective routing queue so a durable override or a re-pended assignment-routed row counts under the queue that will dispatch it. This is the queue-local ops view, reported and not verdict-bearing. |
 | `binding_actor`, `admission_load`, `effective_max_pending` | The verdict's basis. The cap is per actor and governs that actor's `pending + scheduled` count across every queue. The binding actor is the queue's routing actor with the least headroom, `admission_load` is its count, and `effective_max_pending` is its stored cap from the client's capacity cache. |
-| `children_depth` | The fan-out parent's pending children outside this queue. Reported, not verdict-bearing: every pending child already counts toward its own actor's cap. |
+| `children_depth` | The fan-out parent's pending children outside this queue, grouped by effective routing queue like `depth`. Reported, not verdict-bearing: every pending child already counts toward its own actor's cap. |
+
+`backpressure()` reads stored actor assignments and routes every reported
+count through the effective routing queue, so a retargeted override counts
+under its new target and a queue never reports occupancy for work its
+workers will never serve. It does not credit a queue with actors assigned
+elsewhere.
 
 `state` is `"over"` when any routing actor's all-queue count is at or over its
 stored cap, so the next enqueue for that actor will probably be refused with
@@ -1767,7 +1819,9 @@ async def enqueue(
 
 It accepts the same options as `JobsClient.enqueue()` except:
 
-- No `queue` override; sub-jobs use the actor's declared queue.
+- No `queue` or `durable` override; sub-jobs stay unpinned (`queue_override =
+  NULL`), use the actor's declared queue for first placement, and follow its
+  stored assignment after a re-pend.
 - No explicit `trace_id` or `span_id`; they come from the active OTel span.
 - `connection` selects a specific connection instead of the LOOP-scope one.
   Overlapping writes on one in-flight connection raise
@@ -1867,6 +1921,11 @@ if batch.finalizer_handle is not None:
     await batch.finalizer_handle.wait()
 ```
 
+`SubJobEnqueuer.enqueue_batch()` takes no queue parameter and has no durable
+opt-out. Passing an `EnqueueItem` with `queue` set, as a member or as the
+finalizer, raises `ValueError` before any backend write or transactional buffer
+mutation, because sub-job fan-out stays unpinned.
+
 With `failure_policy` or `finalizer` set, the batch row, its members, and the
 finalizer are one atomic unit through `enqueue_batch_atomic` on every connection
 mode. A cap refusal surfaces as plain `MaxPendingExceededError` with nothing
@@ -1899,6 +1958,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     MaxPendingLockTimeoutError,
     PayloadValidationError,
+    QueueRetiringError,
     ResultUnavailable,
     SingletonCollisionError,
 )
@@ -1912,6 +1972,7 @@ from taskq.exceptions import (
 | `BatchMaxPendingExceededError` | A bulk enqueue partitioned admission per actor and refused some. The within-cap items were inserted first. Fields: `refusals`, `refused_indices`, `admitted_count`, `admitted_rows` (the stored rows the admitted items resolved to, in admitted order; empty on the COPY fast path and the chunked streaming remap, which return no per-item rows). |
 | `SingletonCollisionError` | `enqueue()` ran for a singleton actor that already has an active job. Fields: `actor`, `blocking_job_id`, `retry_after`. |
 | `PayloadValidationError` | Pydantic validation failed at enqueue or dispatch. Non-retryable. Fields: `actor`, `payload_schema_ver`, `validation_errors`, `item_index`. |
+| `QueueRetiringError` | An explicit `queue=` or an effective routing target names a queue whose `retiring_at` is set. Fields: `queue` when the target is attributable. |
 | `JobFailed` | `wait()` or `poll_result()` observed a non-success terminal status. Field: `row`. |
 | `ResultUnavailable` | `wait()` or `poll_result()` saw `succeeded` but no usable result is stored. Fields: `row`, `reason`. |
 

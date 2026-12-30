@@ -322,13 +322,17 @@ groups:
           description: >-
             Sweep batches are being aborted by errors the deadline family does
             not name: a constraint violation, a connection reset, any fault
-            that is not a statement cancel. The deadline family lands on
-            TaskQSweepTimeouts; everything else that aborts a prune-family
-            batch lands here, because the sweep's own row counters and
-            success stamps only move on success, so a drain stopped by this
+            that is not a statement cancel. Expected archive compatibility
+            misses (an old archive schema that lacks a column or workflow
+            relation) are handled inside compatibility retry selection and do
+            not increment this counter or the batch-size breaker; real
+            failures still do. The deadline family lands on
+            TaskQSweepTimeouts; the remaining unexpected failures on a
+            prune-family batch land here, because the sweep's own row counters
+            and success stamps only move on success, so a drain stopped by this
             class reads healthy on every other plane. Cardinality: one
-            increment per aborted batch, and the first aborted batch ends
-            the sweep attempt, so the rate tracks the prune retry ladder
+            increment per counted aborted batch, and the first counted abort
+            ends the sweep attempt, so the rate tracks the prune retry ladder
             (60s doubling to a 1800s cap), the same per-attempt cadence
             TaskQSweepTimeouts already alerts on. Runbook:
             docs/guides/runbooks.md#taskqsweepunexpectederrors.

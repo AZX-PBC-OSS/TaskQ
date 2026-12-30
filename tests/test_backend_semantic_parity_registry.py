@@ -72,6 +72,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "cancel_where": "tests/test_in_memory_dispatch_parity.py",
     "list_cancel_candidates": "tests/test_in_memory_dispatch_parity.py",
     "paused_queues": "tests/test_in_memory_dispatch_parity.py",
+    "retiring_queues": "tests/test_in_memory_dispatch_parity.py",
     "snooze_job": "tests/test_operator_snooze_pg.py",
     "snooze_job_with_conn": "tests/test_operator_snooze_pg.py",
     "heartbeat_jobs": "tests/test_heartbeat_seam_parity.py",
@@ -164,6 +165,13 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "seam: ``paused_queues`` answers membership, and the pause AGE is a "
         "PostgreSQL operator/gauge read (taskq.worker.queue_ops, the leader "
         "sampler) that no backend seam exposes"
+    ),
+    "set_queue_retiring": (
+        "keyed single queue row named by the caller. The two implementations "
+        "differ in HOW they remember the state (PG stores the retirement "
+        "instant, the mirror a set), and that difference is unobservable "
+        "through any backend seam: ``retiring_queues`` answers membership, "
+        "and the retirement AGE is a PostgreSQL operator read"
     ),
     "append_decision_event": (
         "keyed single event append named by job id; both backends persist the "

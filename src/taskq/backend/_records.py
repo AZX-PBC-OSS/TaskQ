@@ -321,6 +321,7 @@ def _job_row_from_record(rec: "asyncpg.Record") -> JobRow:
         # archive tiers alike (the archive mirror carries the column).
         parent_id=rec["parent_id"],
         claimed_routing_queue=claimed_routing_queue,
+        queue_override=rec["queue_override"],
     )
 
 

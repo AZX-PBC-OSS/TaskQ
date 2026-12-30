@@ -1001,7 +1001,11 @@ class SubJobEnqueuer:
 
         Raises ``ValueError`` when ``items`` is empty or exceeds
         ``MAX_BATCH_SIZE`` — before any connection is resolved, so the
-        refusal costs nothing. The backend binds every item as 27
+        refusal costs nothing. It also raises ``ValueError`` when any member
+        or the finalizer sets ``EnqueueItem.queue``: sub-jobs stay routed by
+        the actor's queue and cannot pin a durable queue override, so the
+        refusal fires before any backend I/O or transactional buffer
+        mutation. The backend binds every item as 28
         parallel array parameters to a bulk ``unnest`` INSERT in one
         transaction, so an uncapped batch enqueued from inside a job body
         is unbounded fan-out that bypasses the client-side guardrail. This
@@ -1038,6 +1042,17 @@ class SubJobEnqueuer:
                 f"this in-actor guardrail stays capped at {MAX_BATCH_SIZE}: split larger "
                 "fan-outs across successor jobs or enqueue from a client with "
                 "TaskQ.enqueue_batch_streaming()"
+            )
+        for position, item in enumerate(items):
+            if item.queue is not None:
+                raise ValueError(
+                    f"EnqueueItem.queue is not supported for sub-job batch item {position}: "
+                    "sub-jobs stay routed by the actor's queue"
+                )
+        if finalizer is not None and finalizer.queue is not None:
+            raise ValueError(
+                "EnqueueItem.queue is not supported for a sub-job batch finalizer: "
+                "sub-jobs stay routed by the actor's queue"
             )
 
         resolved_batch_id = batch_id if batch_id is not None else UUID(bytes=new_job_id().bytes)
@@ -1615,4 +1630,5 @@ class SubJobEnqueuer:
             # transaction commits, a parent_id it omits would make the
             # ledger lie on the transactional sub-enqueue path.
             parent_id=args.parent_id,
+            queue_override=args.queue_override,
         )

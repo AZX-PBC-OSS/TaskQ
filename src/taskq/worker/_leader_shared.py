@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from uuid import UUID
 
 import asyncpg
@@ -25,6 +26,7 @@ from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
 from taskq.backend._protocol import Backend, ConnLike
 from taskq.backend._retention_floor import retention_policy_floor
+from taskq.backend._sql_fragments import effective_routing_queue_sql
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import (
     SweepBatchSizer,
@@ -287,10 +289,18 @@ async def cleanup_stale_workers(
     return int(tag.rsplit(" ", 1)[-1]) if tag else 0
 
 
-_QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (
-    'SELECT queue, count(*) FROM "{schema}".jobs '
-    "WHERE status IN ('pending', 'scheduled') GROUP BY queue"
+_ROUTED_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
+_ROUTED_ACTOR_JOIN_SQL = (
+    'LEFT JOIN LATERAL (SELECT ac.queue FROM "{schema}".actor_config ac '
+    "WHERE ac.actor = j.actor) ac "
+    "ON j.assignment_routed AND j.queue_override IS NULL "
 )
+
+_QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (
+    'SELECT __ROUTED_QUEUE__ AS queue, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status IN ('pending', 'scheduled') GROUP BY __ROUTED_QUEUE__"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 #: Queue pause state: one row per configured queue, the flag and the
 #: seconds since it was paused (NULL while running). Read in the same tick
@@ -323,10 +333,11 @@ _QUERY_QUEUE_PAUSED_SQL_TEMPLATE = (
 #: scheduled_at) WHERE status = 'pending' — the same two-clock rule as
 #: every sibling sampler here.
 _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE = (
-    'SELECT queue, count(*) FROM "{schema}".jobs '
-    "WHERE status = 'pending' AND scheduled_at <= statement_timestamp() "
-    "GROUP BY queue"
-)
+    'SELECT __ROUTED_QUEUE__ AS queue, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status = 'pending' AND j.scheduled_at <= statement_timestamp() "
+    "GROUP BY __ROUTED_QUEUE__"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 #: The length of the reserved tenant-partition prefix, pinned beside the
 #: predicates that repeat it verbatim (a partial index serves a query only
 #: when the planner can prove the query implies its predicate).
@@ -435,9 +446,10 @@ _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE = (
 #: statement_timestamp() vs clock_timestamp(): no time bound here (the
 #: two statuses are the population), matching the depth read above.
 _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE = (
-    'SELECT queue, status, count(*) FROM "{schema}".jobs '
-    "WHERE status IN ('pending', 'scheduled') GROUP BY queue, status"
-)
+    'SELECT __ROUTED_QUEUE__ AS queue, j.status, count(*) FROM "{schema}".jobs j '
+    + _ROUTED_ACTOR_JOIN_SQL
+    + "WHERE j.status IN ('pending', 'scheduled') GROUP BY __ROUTED_QUEUE__, j.status"
+).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 #: The retry ladder's per-actor read: one grouped aggregate over the
 #: non-terminal population past its first attempt, producing both haunt
@@ -1014,37 +1026,94 @@ _ARCHIVE_CTE_SQL = _ARCHIVE_CTE_CORE_SQL.replace(
 
 _DB_NOW_SQL = "SELECT clock_timestamp()"
 
-#: The workflow-era columns the loop-budget round added (01.00.27 jobs,
-#: 01.00.31 the archive mirror): the columns the pre-budget schemas (the
-#: rolling-deploy tolerance's own target, 01.00.24_01) do not carry.
-_BUDGET_ERA_JOBS_COLUMNS = frozenset({"budget_deadline", "budget_paused", "budget_remaining_ms"})
-# This compatibility list is read by the pre-budget fallback against even
-# older rolling-deploy shapes. 01.00.38's nullable capability column and
-# 01.00.41's run incarnation are also absent there; legacy rows have no
-# guard to archive and no epoch to preserve, so the old-shape write omits
-# them and lets both sides retain their identical historical column set.
-_JOBS_PRE_BUDGET_COLUMNS = tuple(
-    c
-    for c in COPY_FROM_COLUMNS
-    if c not in _BUDGET_ERA_JOBS_COLUMNS and c not in {"required_worker_schema", "run_epoch"}
+#: Mirrored columns added after the 01.00.24_01 workflow-column shape. The
+#: archive write mirrors the intersection of these with the columns both
+#: tables actually carry, selected from pg_catalog before execution: a schema
+#: in the 01.00.31-01.00.37 era already has the budget trio, 01.00.38-01.00.40
+#: also carries required_worker_schema, 01.00.41-01.00.60 adds run_epoch, and
+#: 01.00.61 adds queue_override. Omitting a present column would silently NULL
+#: it (or false budget_paused) on archived rows.
+_ARCHIVE_OPTIONAL_COLUMNS: frozenset[str] = frozenset(
+    {
+        "budget_deadline",
+        "budget_paused",
+        "budget_remaining_ms",
+        "required_worker_schema",
+        "run_epoch",
+        "queue_override",
+    }
+)
+_ARCHIVE_BASE_COLUMNS = tuple(c for c in COPY_FROM_COLUMNS if c not in _ARCHIVE_OPTIONAL_COLUMNS)
+_ARCHIVE_BASE_COLUMN_SET: frozenset[str] = frozenset(_ARCHIVE_BASE_COLUMNS)
+
+#: The order the compatibility retry drops optional columns in when an
+#: unexpected miss reaches execution despite the catalog selection: newest
+#: column group first, budget last, matching the rolling-deploy release order.
+_ARCHIVE_OPTIONAL_DROP_ORDER: tuple[tuple[str, ...], ...] = (
+    ("queue_override",),
+    ("run_epoch",),
+    ("required_worker_schema",),
+    ("budget_deadline", "budget_paused", "budget_remaining_ms"),
 )
 
-#: The archive write's pre-budget variant (the rolling-deploy tolerance's
-#: write half): the CORE statement (hold-free — a schema without the
-#: workflow tables has no ``wf_outbox`` to resolve, and the unguarded
-#: candidate window already ran the hold where it could) with the column
-#: lists minus the budget trio. A schema the budget round has not landed on
-#: cannot mirror columns it does not have, and the mirror's own law (name
-#: exactly the columns both sides carry) makes the variant the honest write
-#: there. The qualified list replaces first (the ``j.`` prefixes make it
-#: unambiguous), the plain list second.
-_ARCHIVE_CTE_PRE_BUDGET_SQL = _ARCHIVE_CTE_CORE_SQL.replace(
-    _JOBS_COLUMNS_QUALIFIED_CSV,
-    ", ".join(f"j.{c}" for c in _JOBS_PRE_BUDGET_COLUMNS),
-).replace(
-    _JOBS_COLUMNS_CSV,
-    ", ".join(_JOBS_PRE_BUDGET_COLUMNS),
+_ARCHIVE_COMPATIBILITY_ERRORS: tuple[type[Exception], ...] = (
+    asyncpg.UndefinedTableError,
+    asyncpg.UndefinedColumnError,
 )
+
+#: Privilege-blind catalog probe: pg_catalog reads need no table grants, the
+#: same property the workflow warning's to_regclass probe relies on. One
+#: statement returns both relation presence and the mirrored column list.
+_ARCHIVE_CATALOG_SQL = (
+    "SELECT c.relname, a.attname "
+    "FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "LEFT JOIN pg_catalog.pg_attribute a "
+    "  ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+    "WHERE n.nspname = $1 AND c.relname = ANY($2::text[])"
+)
+
+
+@lru_cache(maxsize=64)
+def _archive_write_sql(columns: tuple[str, ...], *, workflow_guarded: bool) -> str:
+    """Render the archive write CTE for *columns*.
+
+    The explicit column lists keep the mirror law: the INSERT names exactly
+    the columns the live and archive tables both carry, in the canonical
+    COPY_FROM_COLUMNS order. Workflow-enabled schemas keep the liveness holds
+    on every column variant; only the relation probe chooses guarded vs core.
+    """
+    template = _ARCHIVE_CTE_SQL if workflow_guarded else _ARCHIVE_CTE_CORE_SQL
+    sql = template.replace(
+        _JOBS_COLUMNS_QUALIFIED_CSV,
+        ", ".join(f"j.{c}" for c in columns),
+    )
+    return sql.replace(_JOBS_COLUMNS_CSV, ", ".join(columns))
+
+
+async def _archive_catalog_state(
+    conn: ConnLike, *, schema: str, include_workflow_relations: bool
+) -> tuple[frozenset[str], list[str]]:
+    require_schema(schema)
+    relations = (
+        ("jobs", "jobs_archive", "wf_edge", "wf_outbox")
+        if include_workflow_relations
+        else ("jobs", "jobs_archive")
+    )
+    rows = await conn.fetch(_ARCHIVE_CATALOG_SQL, schema, list(relations))
+    by_relation: dict[str, set[str]] = {"jobs": set(), "jobs_archive": set()}
+    present: set[str] = set()
+    for row in rows:
+        relation = str(row["relname"])
+        present.add(relation)
+        if relation in by_relation and row["attname"] is not None:
+            by_relation[relation].add(str(row["attname"]))
+    existing_wf = (
+        [relation for relation in ("wf_edge", "wf_outbox") if relation in present]
+        if include_workflow_relations
+        else []
+    )
+    return frozenset(by_relation["jobs"] & by_relation["jobs_archive"]), existing_wf
 
 
 # The expire_at bound is statement_timestamp() (stable) for the same
@@ -1198,6 +1267,7 @@ async def _run_prune_archive_batch(
     statement_timeout_ms: int,
     sweep_name: str,
     sizer: SweepBatchSizer | None,
+    ignored_errors: tuple[type[Exception], ...] = (),
 ) -> Sequence[asyncpg.Record]:
     """Run one archive batch: the candidate window, then the lock-bearing
     write, inside one transaction.
@@ -1230,7 +1300,10 @@ async def _run_prune_archive_batch(
     ``record_sweep_unexpected_error`` under *sweep_name*, and the
     exception re-raises - the shared
     :func:`taskq.backend._sweeps._run_bounded_batch` body with the
-    candidate window + write as its *work*.
+    candidate window + write as its *work*. Expected archive compatibility
+    exceptions passed via *ignored_errors* propagate without breaker or
+    unexpected-error accounting; every other aborted batch keeps that
+    failure accounting.
 
     Returns the write statement's
     deleted groups (empty when the window found nothing eligible, and
@@ -1256,7 +1329,197 @@ async def _run_prune_archive_batch(
         statement_count=2,
         sweep_name=sweep_name,
         sizer=sizer,
+        ignored_errors=ignored_errors,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveSqlSelection:
+    candidate_sql: str
+    write_sql: str
+    columns: tuple[str, ...]
+    workflow_guarded: bool
+    supported: bool
+
+
+def _archive_variant_name(selection: _ArchiveSqlSelection) -> str:
+    if not selection.supported:
+        return "unsupported"
+    if selection.columns == COPY_FROM_COLUMNS:
+        return "current"
+    dropped = {c for c in COPY_FROM_COLUMNS if c not in selection.columns}
+    if "budget_deadline" in dropped:
+        return "pre-budget"
+    if "required_worker_schema" in dropped:
+        return "pre-required-worker-schema"
+    if "run_epoch" in dropped:
+        return "pre-run-epoch"
+    if "queue_override" in dropped:
+        return "pre-queue-override"
+    return "compatibility"
+
+
+async def _select_archive_sql(
+    conn: ConnLike,
+    *,
+    schema: str,
+    workflows_enabled: bool,
+    actor: str | None,
+    excluded_columns: frozenset[str] = frozenset(),
+) -> _ArchiveSqlSelection:
+    """Select the archive candidate and write for the current catalog state.
+
+    Column compatibility and relation compatibility are independent: the
+    relation probe decides whether the workflow liveness holds can run, while
+    the column intersection names exactly the mirrored columns both tables
+    carry. A schema older than the supported 01.00.24_01 floor keeps the full
+    write so the missing column surfaces loudly instead of silently dropping
+    stored values.
+    """
+    common, existing_wf = await _archive_catalog_state(
+        conn, schema=schema, include_workflow_relations=workflows_enabled
+    )
+    workflow_guarded = len(existing_wf) == 2
+    if workflows_enabled and not workflow_guarded:
+        _log_workflow_guard_fallback_once()
+    if workflow_guarded:
+        candidate_template = (
+            _ARCHIVE_CANDIDATE_ACTOR_SQL if actor is not None else _ARCHIVE_CANDIDATE_SQL
+        )
+        candidate_sql = candidate_template.format(schema=schema)
+    else:
+        candidate_sql = (
+            _unguarded_candidate_actor_sql(schema)
+            if actor is not None
+            else _unguarded_candidate_sql(schema)
+        )
+    supported = common >= _ARCHIVE_BASE_COLUMN_SET
+    if supported:
+        columns = tuple(c for c in COPY_FROM_COLUMNS if c in common and c not in excluded_columns)
+    else:
+        columns = COPY_FROM_COLUMNS
+    write_sql = _archive_write_sql(columns, workflow_guarded=workflow_guarded).format(schema=schema)
+    return _ArchiveSqlSelection(
+        candidate_sql=candidate_sql,
+        write_sql=write_sql,
+        columns=columns,
+        workflow_guarded=workflow_guarded,
+        supported=supported,
+    )
+
+
+class _ArchiveCompatibilityRunner:
+    """Own archive compatibility selection and retries for one prune run.
+
+    Selection probes the catalog per batch so a mid-drain migration is picked
+    up without dropping the workflow holds. An execution-time compatibility
+    miss (catalog raced with DDL) retries with the next narrower column set;
+    because the selection is expected on a rolling-deploy schema, those misses
+    are excluded from the breaker and unexpected-error accounting.
+    """
+
+    def __init__(self, *, schema: str, workflows_enabled: bool) -> None:
+        self._schema = schema
+        self._workflows_enabled = workflows_enabled
+        self._logged: set[tuple[tuple[str, ...], bool]] = set()
+
+    def _log_variant_once(self, selection: _ArchiveSqlSelection) -> None:
+        key = (selection.columns, selection.workflow_guarded)
+        if key in self._logged:
+            return
+        self._logged.add(key)
+        dropped = [c for c in COPY_FROM_COLUMNS if c not in selection.columns]
+        compatibility = (
+            not selection.supported
+            or selection.columns != COPY_FROM_COLUMNS
+            or (self._workflows_enabled and not selection.workflow_guarded)
+        )
+        log_fn = log.info if compatibility else log.debug
+        log_fn(
+            "prune-archive-variant",
+            kind="prune_archive_variant",
+            schema=self._schema,
+            variant=_archive_variant_name(selection),
+            workflow_holds=selection.workflow_guarded,
+            dropped_columns=dropped,
+        )
+
+    async def _next_excluded(
+        self,
+        conn: ConnLike,
+        *,
+        actor: str | None,
+        selection: _ArchiveSqlSelection,
+        excluded: frozenset[str],
+    ) -> frozenset[str] | None:
+        reprobed = await _select_archive_sql(
+            conn,
+            schema=self._schema,
+            workflows_enabled=self._workflows_enabled,
+            actor=actor,
+            excluded_columns=excluded,
+        )
+        if (reprobed.candidate_sql, reprobed.write_sql) != (
+            selection.candidate_sql,
+            selection.write_sql,
+        ):
+            return excluded
+        for group in _ARCHIVE_OPTIONAL_DROP_ORDER:
+            if any(c in selection.columns and c not in excluded for c in group):
+                return excluded | frozenset(group)
+        return None
+
+    async def run_batch(
+        self,
+        conn: ConnLike,
+        *,
+        status: str,
+        retention: timedelta,
+        size: int,
+        archive_interval: timedelta,
+        actor: str | None,
+        statement_timeout_ms: int,
+        sweep_name: str,
+        sizer: SweepBatchSizer | None,
+    ) -> Sequence[asyncpg.Record]:
+        excluded: frozenset[str] = frozenset()
+        while True:
+            selection = await _select_archive_sql(
+                conn,
+                schema=self._schema,
+                workflows_enabled=self._workflows_enabled,
+                actor=actor,
+                excluded_columns=excluded,
+            )
+            self._log_variant_once(selection)
+            ignored = _ARCHIVE_COMPATIBILITY_ERRORS if selection.supported else ()
+            try:
+                return await _run_prune_archive_batch(
+                    conn,
+                    candidate_sql=selection.candidate_sql,
+                    write_sql=selection.write_sql,
+                    status=status,
+                    retention=retention,
+                    size=size,
+                    archive_interval=archive_interval,
+                    actor=actor,
+                    statement_timeout_ms=statement_timeout_ms,
+                    sweep_name=sweep_name,
+                    sizer=sizer,
+                    ignored_errors=ignored,
+                )
+            except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                if not selection.supported:
+                    raise
+                next_excluded = await self._next_excluded(
+                    conn,
+                    actor=actor,
+                    selection=selection,
+                    excluded=excluded,
+                )
+                if next_excluded is None:
+                    raise
+                excluded = next_excluded
 
 
 async def prune_terminal_jobs(
@@ -1335,6 +1598,7 @@ async def prune_terminal_jobs(
     cutoffs: dict[str, datetime] = {}
     archive_interval = archive_retention
     failed = False
+    archive_compat = _ArchiveCompatibilityRunner(schema=schema, workflows_enabled=workflows_enabled)
 
     try:
         # Anchored to the database clock, not this process's: the archive
@@ -1349,55 +1613,23 @@ async def prune_terminal_jobs(
         for status in TERMINAL_STATUSES:
             retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
             cutoffs[status] = db_now - retention
-            candidate_sql = (
-                _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
-                if workflows_enabled
-                else _unguarded_candidate_sql(schema)
-            )
-            write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
-                schema=schema
-            )
 
             while True:
                 if drain_gate is not None and not drain_gate():
                     break
                 size = _effective_prune_batch_size(batch_size, sizer)
                 _record_prune_batch_size("prune", size, sizer)
-                try:
-                    rows = await _run_prune_archive_batch(
-                        conn,
-                        candidate_sql=candidate_sql,
-                        write_sql=write_sql,
-                        status=status,
-                        retention=retention,
-                        size=size,
-                        archive_interval=archive_interval,
-                        actor=None,
-                        statement_timeout_ms=statement_timeout_ms,
-                        sweep_name="prune",
-                        sizer=sizer,
-                    )
-                except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                    # A schema without wf_edge cannot evaluate the workflow
-                    # liveness guard, and a pre-budget schema lacks the budget
-                    # columns on jobs/jobs_archive. Fall back per batch to the
-                    # unguarded candidate and pre-budget mirror write, logged
-                    # once per process so the next batch retries guarded if a
-                    # migration lands mid-prune.
-                    _log_workflow_guard_fallback_once()
-                    rows = await _run_prune_archive_batch(
-                        conn,
-                        candidate_sql=_unguarded_candidate_sql(schema),
-                        write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                        status=status,
-                        retention=retention,
-                        size=size,
-                        archive_interval=archive_interval,
-                        actor=None,
-                        statement_timeout_ms=statement_timeout_ms,
-                        sweep_name="prune",
-                        sizer=sizer,
-                    )
+                rows = await archive_compat.run_batch(
+                    conn,
+                    status=status,
+                    retention=retention,
+                    size=size,
+                    archive_interval=archive_interval,
+                    actor=None,
+                    statement_timeout_ms=statement_timeout_ms,
+                    sweep_name="prune",
+                    sizer=sizer,
+                )
                 if not rows:
                     break
                 batch_total = 0
@@ -1417,14 +1649,6 @@ async def prune_terminal_jobs(
 
         if actor_overrides:
             for actor_name, actor_retention in actor_overrides.items():
-                candidate_sql = (
-                    _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
-                    if workflows_enabled
-                    else _unguarded_candidate_actor_sql(schema)
-                )
-                write_sql = (
-                    _ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL
-                ).format(schema=schema)
                 for status in TERMINAL_STATUSES:
                     if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
                         continue
@@ -1433,37 +1657,17 @@ async def prune_terminal_jobs(
                             break
                         size = _effective_prune_batch_size(batch_size, sizer)
                         _record_prune_batch_size("prune", size, sizer)
-                        try:
-                            rows = await _run_prune_archive_batch(
-                                conn,
-                                candidate_sql=candidate_sql,
-                                write_sql=write_sql,
-                                status=status,
-                                retention=actor_retention,
-                                size=size,
-                                archive_interval=archive_interval,
-                                actor=actor_name,
-                                statement_timeout_ms=statement_timeout_ms,
-                                sweep_name="prune",
-                                sizer=sizer,
-                            )
-                        except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                            # Same per-batch fallback for schemas missing
-                            # wf_edge or budget columns.
-                            _log_workflow_guard_fallback_once()
-                            rows = await _run_prune_archive_batch(
-                                conn,
-                                candidate_sql=_unguarded_candidate_actor_sql(schema),
-                                write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                                status=status,
-                                retention=actor_retention,
-                                size=size,
-                                archive_interval=archive_interval,
-                                actor=actor_name,
-                                statement_timeout_ms=statement_timeout_ms,
-                                sweep_name="prune",
-                                sizer=sizer,
-                            )
+                        rows = await archive_compat.run_batch(
+                            conn,
+                            status=status,
+                            retention=actor_retention,
+                            size=size,
+                            archive_interval=archive_interval,
+                            actor=actor_name,
+                            statement_timeout_ms=statement_timeout_ms,
+                            sweep_name="prune",
+                            sizer=sizer,
+                        )
                         if not rows:
                             break
                         batch_total = 0

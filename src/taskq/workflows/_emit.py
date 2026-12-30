@@ -1808,8 +1808,9 @@ async def wake_emit_backpressure(
                 total += 1
                 bump_emit_census("fitted_grants")
                 # NOTIFY accelerates an already durable pending transition.
-                # The effective actor assignment, not a stale original label,
-                # is named.
+                # The shared effective routing expression (a durable
+                # override first, then the actor's current assignment, not
+                # a stale original label) is named.
                 await conn.execute(
                     "SELECT pg_notify($1, $2)",
                     wake_channel(wsql.schema),

@@ -181,11 +181,15 @@ taskq worker --actors myapp.actors:registry --queues default --queues priority -
 TASKQ_QUEUES=default,priority taskq worker --actors myapp.actors:registry
 ```
 
-The dispatch query filters `jobs.queue = ANY($queues)`, so one process serves any
-subset of queues per polling round. Actors choose their queue with
-`@actor(queue="...")`; a worker that does not subscribe to that queue never claims
-those jobs. Pass `--queues` once per name; use `TASKQ_QUEUES` for comma-separated
-input.
+The dispatch query filters each job's effective routing queue against the requested
+set. A durable `queue_override` wins. Without one, a re-pended
+(`assignment_routed`) row follows the actor's stored assignment, while other rows
+use `jobs.queue`. An override row obeys its target queue's pause state,
+concurrency cap, partition budget, and round-robin cohort, not the actor's home
+queue settings. One process serves any subset of queues per polling round. Actors
+choose their home queue with `@actor(queue="...")`; a worker that does not subscribe
+to a job's effective queue never claims that job. Pass `--queues` once per name;
+use `TASKQ_QUEUES` for comma-separated input.
 
 ### Actors on unconsumed queues
 
@@ -204,6 +208,10 @@ own subscription logs one warning:
 ```
 actors-on-unconsumed-queues  actors={"mailer": "email", "nightly": "cron"}  queues=["cron", "email"]  worker_queues=["default"]
 ```
+
+The bootstrap warning and `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` read stored
+actor assignments; a durable override pinned to an unconsumed queue is reported
+by stranded detection and `taskq doctor` instead.
 
 Finding and fixing stranding:
 
@@ -277,13 +285,20 @@ The change lands within the 30-second cache TTL; no restart is needed.
     Confirm cohorts exist before trusting the mode:
 
     ```sql
-    SELECT coalesce(fairness_key, '__null__') AS cohort, count(*)
-    FROM {schema}.jobs
-    WHERE queue = 'multi' AND status = 'pending'
+    SELECT coalesce(j.fairness_key, '__null__') AS cohort, count(*)
+    FROM {schema}.jobs j
+    LEFT JOIN {schema}.actor_config ac ON ac.actor = j.actor
+    WHERE COALESCE(j.queue_override,
+                   CASE WHEN j.assignment_routed
+                        THEN COALESCE(ac.queue, j.queue)
+                        ELSE j.queue END) = 'multi'
+      AND j.status = 'pending'
     GROUP BY 1 ORDER BY 2 DESC;
     ```
 
     A single `__null__` row is the signature of an inert `round_robin` queue.
+    The query covers producer-placed rows, durable override rows, and unpinned
+    re-pended rows whose actors moved.
 
 **`dispatch_oversample`.** The dispatch query gathers `residual × oversample`
 candidates per actor, where `residual` is the actor's remaining capacity. The
@@ -437,10 +452,10 @@ dedicated direct connection on `wake_channel(schema)` (see
 [NOTIFY / Wake Mechanism](../architecture/dispatch-and-scheduling.md#notify-wake-mechanism)):
 a queue-named payload (from an insert, a scheduled promotion, or a COPY batch
 fixup) wakes only subscribers serving that routing queue, while an empty payload
-(from lock-expiry reclaim or admin retry, where re-pended rows follow the actor's
-current queue assignment rather than a retained label, or from an older producer
-or trigger in a rolling deploy, a manual wake, or the reconnect backfill) wakes
-every subscriber.
+(from lock-expiry reclaim or admin retry, where an unpinned re-pended row follows
+the actor's current queue assignment and an override row keeps its durable target,
+or from an older producer or trigger in a rolling deploy, a manual wake, or the
+reconnect backfill) wakes every subscriber.
 
 External code can wake sleeping workers without going through the enqueue path. The
 channel name embeds a hash of the schema, so it fits Postgres's 63-byte identifier
@@ -626,9 +641,9 @@ The elected leader:
   `04:00` UTC), hard-deleting expired archive rows;
 - runs the stranded-jobs detector every 60 s, warning (never deleting or
   reassigning) on four reasons: jobs for an actor with no `actor_config` row, jobs
-  whose routing queue no live worker serves, `stamp_unresolved` rows carrying a dead
-  `metadata.hold` stamp, and `workflow_root_missing` nodes whose run lost its
-  `__flow__` root;
+  whose effective routing queue no live worker serves, `stamp_unresolved` rows
+  carrying a dead `metadata.hold` stamp, and `workflow_root_missing` nodes whose
+  run lost its `__flow__` root;
 - samples queue depth and reservation slots every 15 s for OTel gauges. The backlog
   detector is deliberately not leader-gated, so every worker samples it.
 
@@ -844,7 +859,8 @@ actor. The row's fields fall into four ownership families:
     `@actor(...)` literal only seeds the value when the row is first created (an
     omitted cap seeds SQL `NULL`). On later boots the stored value wins: a differing
     explicit literal logs `actor-config-capacity-override` at info, while an omitted
-    cap logs nothing. The UPSERT omits these columns from `DO UPDATE SET`.
+    cap logs nothing. The UPSERT never rewrites these columns for an operator-owned
+    row, so a stored value survives every boot.
   - Under `capacity_owner="code"` the boot converges declared capacity and logs each
     change at WARNING (`actor-config-capacity-code-change`): `result_ttl` always
     converges, an explicit `max_concurrent=N` or `max_pending=N` writes `N`, an
@@ -937,15 +953,62 @@ longer than its TTL still gets a full result lifetime.
 taskq actor-config move-queue mailer email_tier
 ```
 
-The backlog is rewritten onto the target queue in bounded committed batches, then one
-transaction flips the stored assignment. The target inherits the old queue's `queues`
-row (mode, `max_concurrent`, pause) first when it has no row of its own. Running jobs
-finish where they were claimed; any that re-pend keep their old queue label as an
-audit trail but route by the actor's current assignment. Cron fires follow the moved
-assignment from the flip on. Deploy the matching `@actor(queue=...)` literal before,
-during, or after the move, and keep workers on the old queue until every producer
-runs the new literal. A per-job `enqueue(queue=...)` override places the first attempt
-only; see [Queue overrides](jobs-clients.md#queue-overrides-first-placement-only).
+The actor's non-override pending and scheduled backlog is rewritten onto the target
+queue in bounded committed batches, then one transaction flips the stored assignment.
+The target inherits the old queue's `queues` row (mode, `max_concurrent`,
+`max_concurrent_per_key`, and pause state) first when it has no row of its own.
+Running jobs finish where they were claimed; any non-override rows that re-pend keep
+their old queue label as an audit trail but route by the actor's current assignment.
+Durable queue-override rows are never rewritten or carried by the move: they stay
+pinned to the source queue and are reported as `override_jobs_on_old_queue` (hot
+rows of any status pinned to the source queue). Retarget or clear them with
+`taskq queues retarget-overrides`, then prove the queue safe with
+`taskq queues retirement-status`. A retiring target queue refuses the move. Cron
+fires follow the moved assignment from the flip on. Deploy the matching
+`@actor(queue=...)` literal before, during, or after the move, and keep workers on the
+old queue until every producer runs the new literal. See [Durable queue
+overrides](jobs-clients.md#durable-queue-overrides) in the jobs clients guide.
+
+**Retiring a queue:** decommissioning a queue is an operator lifecycle over the
+same worker fleet. Existing rows keep draining while retirement only closes new
+placements. Apply the `01.00.61` post phase after the previous release's workers
+are gone and before starting this procedure; `taskq queues retire` refuses until
+its assignment fence exists.
+
+1. Move every actor off the queue with `taskq actor-config move-queue ACTOR
+   NEW_QUEUE`. `taskq queues retire QUEUE` refuses while any `actor_config.queue`
+   row still assigns it. The move leaves override rows pinned and reports their
+   count.
+2. Retarget or clear the pinned overrides with `taskq queues retarget-overrides
+   --from QUEUE --to NEW` or `--from QUEUE --clear`. The command updates only
+   `queue_override` in bounded committed batches, wakes the target queue (or
+   broadcasts on clear), and is safe to re-run after an aborted batch. A retiring
+   target queue is refused.
+3. Announce retirement with `taskq queues retire QUEUE`. The `jobs` placement
+   fence now refuses new placements into the queue, including batch, COPY, raw
+   SQL, workflow and cron inserts, and DLQ redrive clones. Which callers see
+   the typed refusal depends on the boundary: TaskQ's enqueue and operator
+   paths raise `QueueRetiringError`, a cron fire records a schedule strike,
+   and raw SQL or a raw workflow insert raises the database's own `23514`
+   `jobs_queue_not_retiring` check violation. Re-pend updates do not touch
+   `queue` or `queue_override`, so rows already placed drain freely.
+4. Keep consumers running and prove the queue drained with `taskq queues
+   retirement-status QUEUE`. It exits `0` - and reports
+   `safe_to_stop_consumers: true` in `--json` - only when the queue is
+   retiring and no blocker remains, and `1` when the queue is not retiring
+   (it still accepts new placements) or while blockers remain. Blockers
+   include actor assignments, hot override rows in any status, non-override
+   producer pending or scheduled rows, and assignment-routed pending or
+   scheduled rows. Per-category counts are bounded (`1000` by default) and
+   flag `capped`; a reported `blocking` of `0` is exact.
+5. Stop the queue's consumers once the status command exits `0`. To reopen the
+   queue instead, run `taskq queues unretire QUEUE`.
+
+The Admin UI shows retiring state, blocker counts, and capped flags read-only on
+the queues pages, and `taskq doctor` reports each retiring queue with its blocker
+breakdown and CLI remedies. Neither writes retirement state; the lifecycle stays
+on the CLI operator verbs. See [CLI](cli.md#retire-a-queue-and-retarget-overrides)
+and [Operations](ops.md#retiring-a-queue).
 
 Structural drift is checked on `metadata` only. Actor renames have no detection; they
 require a migration.
@@ -1276,7 +1339,10 @@ exit_code = worker_main(settings, actor_registry=registry, until_idle=True)
 The worker polls its queues every `idle_poll_interval` (default 1 s). When no
 pending, scheduled, or running jobs remain for the settle window
 (`idle_settle_window`, default 2 s), it triggers a normal graceful shutdown.
-`--idle-max-runtime` (or `TASKQ_IDLE_MAX_RUNTIME`) forces exit code 4 if the drain
+The count is by effective routing queue: a durable override or a re-pended
+row following a moved actor counts under the queue that will dispatch it, so
+the drain neither exits while routed work is still waiting nor waits on rows
+those queues will never serve. `--idle-max-runtime` (or `TASKQ_IDLE_MAX_RUNTIME`) forces exit code 4 if the drain
 takes too long.
 
 Scheduled jobs count as active: the worker waits for them to become due and processes

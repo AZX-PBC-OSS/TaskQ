@@ -8,9 +8,10 @@ type.
 
 The design, stated once here:
 
-* DEPTH — one indexed aggregate per call
-  (``count_pending_jobs_by_queue``, grouped by queue over pending +
-  scheduled) — the queue-local OPS view, a REPORTED field. It is not
+* DEPTH - one grouped aggregate per call
+  (``count_pending_jobs_by_queue``, grouped by each row's effective
+  routing queue through selective provenance arms) - the queue-local OPS
+  view, a REPORTED field. It is not
   the verdict's basis: the admission cap is PER-ACTOR and governs the
   actor's count across ALL queues (``enqueue_max_pending_count``, WHERE
   actor = $1 — _sql_templates.py), so a queue-local count against an

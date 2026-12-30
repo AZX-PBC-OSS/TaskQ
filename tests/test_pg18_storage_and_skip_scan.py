@@ -552,11 +552,13 @@ async def test_large_columns_are_toasted_with_lz4(storage_schema: str, pg_dsn: s
 async def test_due_depth_gauge_is_served_by_dispatch_skip_scan(
     due_backlog_schema: tuple[str, str],
 ) -> None:
-    """The leader's due-depth gauge is an index scan on ``jobs_dispatch_idx``
-    with ``scheduled_at`` as an Index Cond and more than one index search -
-    the PG 18 skip scan descending once per distinct ``(queue, priority)``
-    instead of walking every pending entry - never a sequential scan and
-    never a post-scan Filter.
+    """The leader's due-depth gauge is still served by the PG 18 skip scan
+    on ``jobs_dispatch_idx``: ``scheduled_at`` is an Index Cond and the
+    index is searched once per distinct leading key (more than one index
+    search), never a sequential scan of ``jobs`` and never a post-scan
+    Filter. Under effective-routing grouping the index node can be a
+    Bitmap Index Scan atop a Bitmap Heap Scan, which keeps the same skip
+    scan counters.
     """
     gauge_dsn, schema = due_backlog_schema
     conn = await asyncpg.connect(gauge_dsn)
@@ -569,14 +571,24 @@ async def test_due_depth_gauge_is_served_by_dispatch_skip_scan(
 
     plan: Any = json.loads(rec[0])[0]
     plan_json = json.dumps(plan["Plan"], default=str)
-    assert '"Node Type": "Seq Scan"' not in plan_json, f"whole-table walk:\n{plan_json}"
+    assert not [
+        node
+        for node in _walk(plan["Plan"])
+        if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs"
+    ], f"whole-table walk over jobs:\n{plan_json}"
 
     scan = next(
         (
             node
             for node in _walk(plan["Plan"])
-            if node.get("Node Type") in ("Index Scan", "Index Only Scan")
-            and node.get("Relation Name") == "jobs"
+            if (
+                node.get("Node Type") in ("Index Scan", "Index Only Scan")
+                and node.get("Relation Name") == "jobs"
+            )
+            or (
+                node.get("Node Type") == "Bitmap Index Scan"
+                and node.get("Index Name") == "jobs_dispatch_idx"
+            )
         ),
         None,
     )

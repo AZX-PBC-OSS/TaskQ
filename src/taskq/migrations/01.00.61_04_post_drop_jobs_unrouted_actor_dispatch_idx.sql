@@ -1,0 +1,47 @@
+-- Retire the superseded producer-placed actor dispatch index.
+-- Forward-only; there is no down migration. To revert, recreate it with the
+-- definition below. The literal "{schema}" token is substituted at apply time
+-- by the migration runner.
+--
+-- WHY. 01.00.61_04:pre builds jobs_row_routed_actor_dispatch_idx over the
+-- widened row-routed population (durable override rows plus producer-placed
+-- rows, keyed by COALESCE(queue_override, queue)). Once workers and producers
+-- run the override-aware release, the legacy producer-only index has no
+-- reader left. Keeping it would pay an extra pending-row index entry on every
+-- enqueue and claim for the life of the schema.
+--
+-- WHY --phase post, AND WHY PAIRED WITH 01.00.61_04:pre. A schema that has
+-- only applied the pre phase is the rolling-deploy window, and an old worker
+-- still runs the producer-only dispatch statement that needs this index.
+-- Pairing the drop at the same version as the pre-phase index build makes the
+-- runner's same-version pre-before-post rule (src/taskq/migrate.py) refuse
+-- `migrate up --phase post` until 01.00.61_04:pre has applied, so the drop
+-- always runs after its own replacement build. That rule orders this pair,
+-- not the whole 01.00.61 pre phase: a plain `migrate up` (no --phase)
+-- interleaves same-version pre/post pairs in one run (04:pre, then 04:post,
+-- then 05:pre), so a rolling deploy that needs the whole pre window before
+-- any post drop runs `taskq migrate up --phase pre` first and holds
+-- `--phase post` until the rollout completes; the operator running
+-- `--phase post` selectively after a partial pre phase owns that ordering.
+--
+-- ── Why CONCURRENTLY, and why the no-transaction directive ──
+-- A plain DROP INDEX takes ACCESS EXCLUSIVE on jobs, queuing behind every
+-- in-flight statement and blocking all later ones. DROP INDEX CONCURRENTLY
+-- takes ShareUpdateExclusive instead, waits only on transactions holding a
+-- lock on the table or index, and never blocks writers. The file is a single
+-- statement, so an interrupted drop leaves at most an INVALID index that
+-- IF EXISTS cleans up on the next run.
+--
+-- OPS NOTE (locks): on regular tables the runner bounds the concurrent drop's
+-- lock wait. On a hypertable or partitioned table the blocking fallback runs a
+-- plain DROP INDEX in one lock-bounded transaction; that fallback queues
+-- writers for the drop's brief lock hold.
+--
+-- Revert DDL:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_unrouted_actor_dispatch_idx
+--       ON "{schema}".jobs (actor, queue, priority DESC, scheduled_at, id)
+--       WHERE status = 'pending' AND NOT assignment_routed;
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_unrouted_actor_dispatch_idx;

@@ -1,21 +1,21 @@
 """The capacity owner's sync pins (the code-deploy opt-in).
 
-``sync_actor_config``'s UPSERT deliberately omits the capacity columns
-from the ``DO UPDATE SET`` clause: an existing row's
-``max_concurrent``/``max_pending``/``result_ttl`` survive every
-subsequent boot (the operator-owns law). Consequence: for an actor whose
-capacity terms ride the CODE — best-effort dampers riding
-``max_concurrent`` — a changed literal deploys NOTHING after first
-boot; editing code silently does nothing.
+``sync_actor_config``'s upsert never rewrites the capacity columns of an
+operator-owned row: an existing row's ``max_concurrent`` /
+``max_pending`` / ``result_ttl`` survive every subsequent boot (the
+operator-owns law). Consequence: for an actor whose capacity terms ride
+the CODE - best-effort dampers riding ``max_concurrent`` - a changed
+literal deploys NOTHING after first boot; editing code silently does
+nothing.
 
 The opt-in is per-actor: ``@actor(capacity_owner="code")`` /
 ``@app.actor(capacity_owner="code")``. For code-owned actors the
-upsert's SET clause INCLUDES the explicitly declared ``max_concurrent``
-and ``result_ttl`` (the retry contract's own law, on the capacity axes);
-``max_pending`` converges whenever it is explicitly declared, an omitted
-(``UNSET``) ``max_concurrent`` or ``max_pending`` keeps the stored value,
-and the queue stays operator-owned for both owners. With no code-owned
-rows the statement is byte-identical to the operator's alone.
+statement's conflict arm rewrites the explicitly declared
+``max_concurrent`` and ``result_ttl`` (the retry contract's own law, on
+the capacity axes); ``max_pending`` converges whenever it is explicitly
+declared, an omitted (``UNSET``) ``max_concurrent`` or ``max_pending``
+keeps the stored value, and the queue stays operator-owned for both
+owners.
 
 Pins here:
 * a code-owned actor's capacity change deploys by code after first boot
@@ -25,8 +25,8 @@ Pins here:
 * a default actor's row is untouched by a code change (real PG);
 * the seed INSERT path is unchanged (real PG);
 * the declaration surface accepts and rejects the right shapes;
-* the operator statement is byte-identical when code-owned rows ride
-  along (the statement partition).
+* the single boot statement binds the exact per-owner capacity sets
+  (the write shape).
 """
 
 from __future__ import annotations
@@ -79,6 +79,7 @@ class FakeAsyncpgConnection:
     def __init__(self) -> None:
         self._select_rows: list[FakeRecord] = []
         self._transaction_count: int = 0
+        self._transaction_depth: int = 0
         self._fetch_calls: list[tuple[str, list[Any]]] = []
         self._execute_calls: list[tuple[str, list[Any]]] = []
 
@@ -87,6 +88,11 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *params: Any) -> list[FakeRecord]:
         self._fetch_calls.append((query, list(params)))
+        if "SELECT name, retiring_at FROM" in query:
+            # The retirement check reads queues, not the actor_config rows
+            # this double was seeded with; no stored queue is retiring in
+            # these boot cases.
+            return []
         if query.lstrip().startswith("INSERT"):
             # The upsert, whose RETURNING reports one row per registered
             # actor. Recorded in ``_execute_calls`` — that list is "the
@@ -101,28 +107,47 @@ class FakeAsyncpgConnection:
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
-        self._execute_calls.append((query, list(params)))
+        if "pg_advisory_xact_lock" not in query:
+            # The retirement preflight's advisory lock is a lifecycle
+            # statement, not one of "the upsert statements this boot ran".
+            self._execute_calls.append((query, list(params)))
         return "OK"
+
+    async def fetchval(self, query: str, *params: Any) -> object:
+        if "transaction_isolation" in query:
+            # Every unit-tier boot here runs READ COMMITTED, the level the
+            # fresh-read half of the retirement check decides by.
+            return "read committed"
+        raise AssertionError(f"unexpected fetchval: {query}")
 
     def transaction(self) -> FakeTransaction:
         return FakeTransaction(self)
 
 
 class FakeTransaction:
-    """Async context manager that records enter/exit."""
+    """Async context manager that records enter/exit.
+
+    ``transaction_count`` counts top-level transactions only: a context
+    entered while another is open is a savepoint inside it, exactly as
+    asyncpg models nesting, so the retirement check's own savepoint does
+    not read as a second boot transaction.
+    """
 
     def __init__(self, fake_conn: FakeAsyncpgConnection) -> None:
         self._conn = fake_conn
         self._entered = False
 
     async def __aenter__(self) -> FakeTransaction:
-        self._conn._transaction_count += 1
+        self._conn._transaction_depth += 1
+        if self._conn._transaction_depth == 1:
+            self._conn._transaction_count += 1
         self._entered = True
         return self
 
     async def __aexit__(self, *args: object) -> None:
         if not self._entered:
             raise RuntimeError("transaction exited without entering")
+        self._conn._transaction_depth -= 1
 
 
 def _make_record(
@@ -183,7 +208,7 @@ def _make_config(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Unit-tier: the statement partition (fake connection)
+# Unit-tier: the statement's write shape (fake connection)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -232,10 +257,12 @@ async def test_omitted_max_concurrent_skips_drift_log_for_both_owners(
 
 
 @pytest.mark.asyncio
-async def test_a_mixed_code_owned_sync_runs_one_statement_per_declared_face() -> None:
-    """The partition's write shape, count-shaped: the operator row and each
-    distinct code-owned declaration face ride one statement apiece (five here:
-    operator plus all four code-owned faces), never one statement per actor."""
+async def test_a_mixed_code_owned_sync_binds_one_statement_and_exact_owner_sets() -> None:
+    """The write shape: the operator row and every code-owned declaration
+    face ride ONE statement, whose three owner sets name exactly the
+    code-owned actors that declared each tri-state cap (and every
+    code-owned actor for result_ttl) - never one statement per actor or
+    per face."""
     fake_conn = FakeAsyncpgConnection()
     fake_conn.set_select_rows(
         [
@@ -256,7 +283,29 @@ async def test_a_mixed_code_owned_sync_runs_one_statement_per_declared_face() ->
         ],
     )
 
-    assert len(fake_conn._execute_calls) == 5
+    assert len(fake_conn._execute_calls) == 1
+    _sql, params = fake_conn._execute_calls[0]
+    assert params[0] == [
+        "code_both",
+        "code_both_two",
+        "code_mc",
+        "code_mp",
+        "code_omitted",
+        "op",
+    ], "the one statement binds its actors in strict ascending codepoint order"
+    assert params[14] == ["code_both", "code_both_two", "code_mc"], (
+        "the max_concurrent set names exactly the code-owned actors that declared it"
+    )
+    assert params[15] == ["code_both", "code_both_two", "code_mp"], (
+        "the max_pending set names exactly the code-owned actors that declared it"
+    )
+    assert params[16] == [
+        "code_both",
+        "code_both_two",
+        "code_mc",
+        "code_mp",
+        "code_omitted",
+    ], "the result_ttl set names every code-owned actor"
 
 
 @pytest.mark.asyncio
@@ -1039,11 +1088,10 @@ async def test_the_seed_insert_writes_null_for_an_undeclared_cap(
 
 
 @pytest.mark.asyncio
-async def test_sync_orders_statements_globally_by_actor_across_mixed_owners_and_faces() -> None:
-    """Upsert runs execute in global ascending actor order (codepoint /
-    ``COLLATE "C"``) while batching consecutive rows that share a statement,
-    so concurrent rolling deploys lock rows in one total order and homogeneous
-    runs stay batched."""
+async def test_sync_binds_its_one_statement_in_global_actor_order() -> None:
+    """The one upsert binds its actors in global ascending actor order
+    (codepoint / ``COLLATE "C"``), so concurrent boots - mixed-owner or
+    homogeneous - lock rows in one total order."""
     fake_conn = FakeAsyncpgConnection()
     configs = [
         _make_config("d", max_concurrent=UNSET, capacity_owner="operator"),
@@ -1059,50 +1107,13 @@ async def test_sync_orders_statements_globally_by_actor_across_mixed_owners_and_
         configs,
     )
 
-    batches = [list(params[0]) for _sql, params in fake_conn._execute_calls]
-    assert batches == [["B"], ["a"], ["b"], ["c", "d"]], (
-        "actors must execute in strict codepoint order, with consecutive "
-        "operator-owned actors batched into a single statement"
+    assert len(fake_conn._execute_calls) == 1
+    sql, params = fake_conn._execute_calls[0]
+    assert params[0] == ["B", "a", "b", "c", "d"], (
+        "the statement's bind order must be strict codepoint order, the order "
+        'its unnest body\'s ORDER BY actor COLLATE "C" locks rows in'
     )
-    for sql, _params in fake_conn._execute_calls:
-        assert 'ORDER BY actor COLLATE "C"' in sql
-
-
-class _SynchronizedUpsertConn:
-    """Proxy over a real ``asyncpg.Connection`` that synchronizes two concurrent
-    ``sync_actor_config`` boots at their first upsert statement without
-    replacing PostgreSQL execution or transaction semantics."""
-
-    def __init__(
-        self,
-        conn: asyncpg.Connection,
-        *,
-        ready_for_upsert: asyncio.Event,
-        peer_ready_for_upsert: asyncio.Event,
-        first_upsert_done: asyncio.Event,
-        proceed_to_second_upsert: asyncio.Event,
-    ) -> None:
-        self._conn = conn
-        self._ready_for_upsert = ready_for_upsert
-        self._peer_ready_for_upsert = peer_ready_for_upsert
-        self._first_upsert_done = first_upsert_done
-        self._proceed_to_second_upsert = proceed_to_second_upsert
-        self._upsert_count = 0
-
-    def transaction(self) -> Any:
-        return self._conn.transaction()
-
-    async def fetch(self, query: str, *args: object) -> list[asyncpg.Record]:
-        if query.lstrip().startswith("INSERT"):
-            self._upsert_count += 1
-            if self._upsert_count == 1:
-                self._ready_for_upsert.set()
-                await self._peer_ready_for_upsert.wait()
-                rows = await self._conn.fetch(query, *args)
-                self._first_upsert_done.set()
-                await self._proceed_to_second_upsert.wait()
-                return rows
-        return await self._conn.fetch(query, *args)
+    assert 'ORDER BY actor COLLATE "C"' in sql
 
 
 @pytest.mark.asyncio
@@ -1111,10 +1122,12 @@ async def test_overlapping_boots_with_swapped_faces_commit_without_deadlock(
     pg_conn: asyncpg.Connection,
     settings: object,
 ) -> None:
-    """Two workers booting concurrently during a mixed-version rolling deploy
-    that swaps two actors across code-owned faces must acquire ``actor_config``
-    row locks in one global ascending actor order, both commit cleanly without
-    ``DeadlockDetectedError``, and converge both rows."""
+    """Two mixed-version boots with swapped faces commit and converge.
+
+    Queue lifecycle locks may serialize the boots before their first upsert,
+    so the test drives the real connections concurrently without requiring an
+    impossible simultaneous-upsert interleaving.
+    """
     schema = f"tacs_{new_base62()}".lower()
     await _ensure_schema(pg_conn, schema)
     await sync_actor_config(
@@ -1126,105 +1139,23 @@ async def test_overlapping_boots_with_swapped_faces_commit_without_deadlock(
         schema=schema,
     )
 
+    old_configs = [
+        _make_config("x", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+        _make_config("y", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
+    ]
+    new_configs = [
+        _make_config("x", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
+        _make_config("y", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+    ]
     dsn = str(settings.pg_dsn)  # pyright: ignore[reportAttributeAccessIssue]
     conn_old = await asyncpg.connect(dsn)
     conn_new = await asyncpg.connect(dsn)
     try:
-        pid_old: int = await conn_old.fetchval("SELECT pg_backend_pid()")
-        pid_new: int = await conn_new.fetchval("SELECT pg_backend_pid()")
-
-        old_ready = asyncio.Event()
-        new_ready = asyncio.Event()
-        old_first_done = asyncio.Event()
-        new_first_done = asyncio.Event()
-        old_proceed = asyncio.Event()
-        new_proceed = asyncio.Event()
-        both_finished = asyncio.Event()
-
-        old_proxy = _SynchronizedUpsertConn(
-            conn_old,
-            ready_for_upsert=old_ready,
-            peer_ready_for_upsert=new_ready,
-            first_upsert_done=old_first_done,
-            proceed_to_second_upsert=old_proceed,
-        )
-        new_proxy = _SynchronizedUpsertConn(
-            conn_new,
-            ready_for_upsert=new_ready,
-            peer_ready_for_upsert=old_ready,
-            first_upsert_done=new_first_done,
-            proceed_to_second_upsert=new_proceed,
-        )
-
-        async def _release_once_peer_progresses_or_waits(
-            *,
-            self_done: asyncio.Event,
-            peer_done: asyncio.Event,
-            peer_pid: int,
-            release: asyncio.Event,
-        ) -> None:
-            await self_done.wait()
-            while not release.is_set() and not both_finished.is_set():
-                if peer_done.is_set():
-                    release.set()
-                    return
-                waiting = await pg_conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
-                    peer_pid,
-                )
-                if waiting:
-                    release.set()
-                    return
-                await asyncio.sleep(0.01)
-
-        old_configs = [
-            _make_config("x", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
-            _make_config("y", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
-        ]
-        new_configs = [
-            _make_config("x", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
-            _make_config("y", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
-        ]
-
         async with asyncio.timeout(20):
-            watchers = [
-                asyncio.create_task(
-                    _release_once_peer_progresses_or_waits(
-                        self_done=old_first_done,
-                        peer_done=new_first_done,
-                        peer_pid=pid_new,
-                        release=old_proceed,
-                    )
-                ),
-                asyncio.create_task(
-                    _release_once_peer_progresses_or_waits(
-                        self_done=new_first_done,
-                        peer_done=old_first_done,
-                        peer_pid=pid_old,
-                        release=new_proceed,
-                    )
-                ),
-            ]
-            try:
-                await asyncio.gather(
-                    sync_actor_config(
-                        old_proxy,  # pyright: ignore[reportArgumentType]  # Why: thin real-PG proxy implementing ConnLike.
-                        old_configs,
-                        schema=schema,
-                    ),
-                    sync_actor_config(
-                        new_proxy,  # pyright: ignore[reportArgumentType]  # Why: thin real-PG proxy implementing ConnLike.
-                        new_configs,
-                        schema=schema,
-                    ),
-                )
-            finally:
-                both_finished.set()
-                old_first_done.set()
-                new_first_done.set()
-                old_proceed.set()
-                new_proceed.set()
-                await asyncio.gather(*watchers, return_exceptions=True)
+            await asyncio.gather(
+                sync_actor_config(conn_old, old_configs, schema=schema),
+                sync_actor_config(conn_new, new_configs, schema=schema),
+            )
     finally:
         await conn_old.close()
         await conn_new.close()

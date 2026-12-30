@@ -150,6 +150,7 @@ repend_history AS (
 repended AS (
     UPDATE {schema}.jobs AS j
     SET status = 'scheduled',
+        assignment_routed = true,
         locked_by_worker = NULL,
         lock_expires_at = NULL,
         scheduled_at = now() + ((SELECT backoff_s FROM params) * interval '1 second'),

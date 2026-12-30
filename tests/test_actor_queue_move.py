@@ -39,6 +39,7 @@ dispatch paths.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,7 @@ from typing import Any, cast
 import asyncpg
 import pytest
 import structlog
+import structlog.types
 import typer
 from typer.testing import CliRunner
 
@@ -62,7 +64,7 @@ from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend._protocol import EnqueueArgs
 from taskq.backend._sql_templates import render
 from taskq.cli import app
-from taskq.exceptions import ActorConfigDriftList, ActorNotFoundError
+from taskq.exceptions import ActorConfigDriftList, ActorNotFoundError, QueueRetiringError
 from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import (
@@ -70,9 +72,13 @@ from taskq.worker.queue_ops import (
     set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
+    set_queue_retiring,
 )
 from taskq.worker.startup import sync_actor_config
+from taskq.workflows import retry_workflow_node
 
+from ._pg_locks import wait_for_lock_waiter
+from ._wf_fixtures import seed_flow
 from .test_rt_cron_harness import cron_settings, make_backend
 
 runner = CliRunner()
@@ -108,14 +114,33 @@ class _FakeRecord:
 class _FakeConn:
     """Test double for ``asyncpg.Connection`` recording SELECT/UPSERT calls."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        batch_error: BaseException | None = None,
+        batch_error_after: int = 0,
+    ) -> None:
         self._select_rows: list[_FakeRecord] = []
         self.execute_calls: list[tuple[str, list[Any]]] = []
+        self.batch_error = batch_error
+        self.batch_error_after = batch_error_after
+        self.batch_attempts = 0
 
     def set_select_rows(self, rows: list[_FakeRecord]) -> None:
         self._select_rows = list(rows)
 
     async def fetch(self, query: str, *params: Any) -> list[_FakeRecord]:
+        if "current_setting('statement_timeout')" in query:
+            return [
+                _FakeRecord(
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": 1750,
+                    }
+                )
+            ]
         if query.lstrip().startswith("INSERT"):
             # The upsert, whose RETURNING reports one row per registered
             # actor. Recorded in ``execute_calls`` - "the upsert statements
@@ -126,19 +151,56 @@ class _FakeConn:
             return [
                 _FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
             ]
+        if "SELECT name, retiring_at FROM" in query:
+            # The retirement check reads queues, not the actor_config rows
+            # this double was seeded with. No stored queue is retiring in
+            # these boot-consistency cases.
+            return []
         return list(self._select_rows)
+
+    async def fetchval(self, query: str, *params: Any) -> object:
+        if "transaction_isolation" in query:
+            # Every unit-tier boot here runs READ COMMITTED, the level the
+            # fresh-read half of the retirement check decides by.
+            return "read committed"
+        if "retiring_at" in query:
+            return None
+        if "SELECT queue FROM" in query and "actor_config" in query:
+            return _OLD_QUEUE
+        raise AssertionError(f"unexpected fetchval: {query}")
+
+    async def fetchrow(self, query: str, *params: Any) -> _FakeRecord:
+        assert "WITH matching AS MATERIALIZED" in query
+        self.batch_attempts += 1
+        if self.batch_error is not None and self.batch_attempts > self.batch_error_after:
+            raise self.batch_error
+        return _FakeRecord({"matched_count": 1, "moved_count": 1})
 
     async def execute(self, query: str, *params: Any) -> str:
         self.execute_calls.append((query, list(params)))
+        if "INSERT INTO" in query and ".queues" in query:
+            return "INSERT 0"
         return "OK"
 
     def transaction(self) -> _FakeTransaction:
         return _FakeTransaction()
 
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
 
 class _FakeTransaction:
     def __init__(self) -> None:
         self._entered = False
+
+    async def start(self) -> None: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...
 
     async def __aenter__(self) -> _FakeTransaction:
         self._entered = True
@@ -199,12 +261,17 @@ async def test_mid_transition_boot_succeeds_and_preserves_assignment() -> None:
             force=False,
         )
 
-    # Booted: the upsert ran (no refusal, no force flag needed).
-    assert len(fake_conn.execute_calls) == 1
+    # Booted: the upsert ran (no refusal, no force flag needed). The
+    # retirement preflight's advisory lock is a separate expected call.
+    upsert_calls = [
+        call for call in fake_conn.execute_calls if call[0].lstrip().startswith("INSERT")
+    ]
+    assert len(upsert_calls) == 1
     # The assignment is preserved: the conflict clause never rewrites the
-    # stored queue, so a stale-literal worker cannot undo the move.
-    sql, _params = fake_conn.execute_calls[0]
-    on_conflict = sql.split("DO UPDATE SET", 1)[1]
+    # stored queue, so a stale-literal worker cannot undo the move. (The
+    # RETURNING projection's NEW.queue read-back is not a write.)
+    sql, _params = upsert_calls[0]
+    on_conflict = sql.split("DO UPDATE SET", 1)[1].split("RETURNING", 1)[0]
     assert "queue" not in on_conflict
     # Relocated detection: the mismatch is a named, warn-level event.
     override = [e for e in logs if e["event"] == "actor-config-queue-override"]
@@ -225,7 +292,10 @@ async def test_queue_only_mismatch_never_refuses_but_metadata_drift_still_does()
         [_config(_ACTOR, queue=_OLD_QUEUE)],
         force=False,
     )
-    assert len(fake_conn.execute_calls) == 1
+    upsert_calls = [
+        call for call in fake_conn.execute_calls if call[0].lstrip().startswith("INSERT")
+    ]
+    assert len(upsert_calls) == 1
 
     fake_conn = _FakeConn()
     fake_conn.set_select_rows([_stored_row(_ACTOR, queue=_NEW_QUEUE, metadata={"team": "ops"})])
@@ -251,6 +321,7 @@ async def _enqueue(
     queue: str,
     count: int = 1,
     scheduled_at: datetime = _DUE,
+    queue_override: str | None = None,
 ) -> None:
     """Enqueue due (or scheduled) jobs through the production path, pool-free."""
     settings = cron_settings(schema)
@@ -260,6 +331,7 @@ async def _enqueue(
             id=new_job_id(),
             actor=actor,
             queue=queue,
+            queue_override=queue_override,
             payload={"probe": actor},
             max_attempts=3,
             retry_kind="transient",
@@ -662,6 +734,62 @@ class TestMoveActorQueue:
             "the target queue never sees it"
         )
 
+    async def test_workflow_retry_after_move_is_claimable_on_the_actors_current_queue(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """A workflow node retried after its actor moves must follow the new assignment."""
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor="wf", max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        flow_id = await seed_flow(conn, schema, status="failed")
+        node_id = new_job_id()
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, "
+            "step_key, metadata, fairness_key, finished_at, error_class, error_message) "
+            "VALUES ($1, 'wf', $2, '{}'::jsonb, 'failed', 1, 3, 'transient', "
+            "'node', $3::jsonb, $4, clock_timestamp(), 'ValueError', 'boom')",
+            node_id,
+            _OLD_QUEUE,
+            json.dumps({"flow_id": str(flow_id)}),
+            str(flow_id),
+        )
+        await move_actor_queue(conn, "wf", _NEW_QUEUE, schema=schema)
+
+        assert (
+            await retry_workflow_node(
+                module_pg_pool,
+                schema=schema,
+                flow_id=flow_id,
+                node_key="node",
+            )
+            == 1
+        )
+        worker_id = new_uuid()
+        await conn.execute(
+            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, metadata) '
+            "VALUES ($1, 'move-test', 1, $2, $3::jsonb)",
+            worker_id,
+            [_NEW_QUEUE],
+            json.dumps({"workflow_execution": True}),
+        )
+        claimed = await dispatch_batch_sql(
+            conn,
+            sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
+            queues=[_NEW_QUEUE],
+            limit_n=10,
+            worker_id=worker_id,
+            lock_lease=_LEASE,
+        )
+        assert {row["id"] for row in claimed} == {node_id}
+
     async def test_move_reports_pending_jobs_still_carrying_the_old_queue(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
     ) -> None:
@@ -843,6 +971,21 @@ class TestMoveActorQueue:
         )
 
 
+async def test_cancellation_logs_committed_progress_and_reraises() -> None:
+    conn = _FakeConn(batch_error=asyncio.CancelledError(), batch_error_after=1)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, batch_size=1)
+
+    aborts = [e for e in logs if e["event"] == "actor-queue-move-aborted"]
+    assert len(aborts) == 1
+    assert aborts[0]["jobs_moved"] == 1
+    assert aborts[0]["error_class"] == "CancelledError"
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CLI tier: `taskq actor-config move-queue ACTOR NEW_QUEUE`
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -889,12 +1032,70 @@ def test_cli_move_queue_reports_result(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "tqm_old" in plain_cli_output(result.stderr)
 
 
+def test_cli_move_queue_reports_override_residual_and_next_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moved = ActorQueueMoveResult(
+        actor=_ACTOR,
+        from_queue=_OLD_QUEUE,
+        to_queue=_NEW_QUEUE,
+        jobs_moved=2,
+        running_jobs_left=1,
+        queues_row_carried=True,
+        override_jobs_on_old_queue=3,
+    )
+    _patch_move(monkeypatch, result=moved)
+
+    result = runner.invoke(app, ["actor-config", "move-queue", _ACTOR, _NEW_QUEUE])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "override_jobs_on_old_queue=3" in plain_cli_output(result.stdout)
+    stderr = plain_cli_output(result.stderr)
+    assert "3 job(s) carry a durable queue override pinned to 'tqm_old'" in stderr
+    assert "taskq queues retarget-overrides --from tqm_old --to NEW" in stderr
+    assert "taskq queues retirement-status tqm_old" in stderr
+
+
 def test_cli_move_queue_unknown_actor_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_move(monkeypatch, exc=ActorNotFoundError("tqm_ghost"))
 
     result = runner.invoke(app, ["actor-config", "move-queue", "tqm_ghost", _NEW_QUEUE])
 
     assert result.exit_code == 3
+
+
+def test_cli_move_queue_retiring_target_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_move(monkeypatch, exc=QueueRetiringError(_NEW_QUEUE))
+
+    result = runner.invoke(app, ["actor-config", "move-queue", _ACTOR, _NEW_QUEUE])
+
+    assert result.exit_code == 2
+    assert "retiring" in plain_cli_output(result.stderr)
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
+def test_cli_move_queue_mid_run_refusal_reports_partial_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-run refusal's committed progress is the operator's evidence:
+    exit 2 plus the not-flipped guidance naming the re-run contract."""
+    _patch_move(
+        monkeypatch,
+        exc=QueueRetiringError(
+            _NEW_QUEUE,
+            committed_rows=2,
+            committed_batches=2,
+            queues_row_carried=True,
+        ),
+    )
+
+    result = runner.invoke(app, ["actor-config", "move-queue", _ACTOR, _NEW_QUEUE])
+
+    assert result.exit_code == 2
+    stderr = plain_cli_output(result.stderr)
+    assert "The actor's assignment was NOT flipped" in stderr
+    assert "continue from the committed progress" in stderr
+    assert "Traceback" not in plain_cli_output(result.output)
 
 
 def test_cli_move_queue_refusal_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -943,6 +1144,29 @@ def test_cli_move_queue_statement_timeout_uses_documented_exit_code(
         "an aborted drain must tell the operator the move is incomplete and "
         f"safe to re-run; stderr={result.stderr!r}"
     )
+
+
+def test_cli_move_queue_transaction_timeout_uses_documented_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The batch transaction deadline is the same re-runnable abort as a statement deadline."""
+    _patch_move(
+        monkeypatch,
+        exc=asyncpg.exceptions.TransactionTimeoutError(
+            "canceling statement due to transaction timeout"
+        ),
+    )
+
+    result = runner.invoke(app, ["actor-config", "move-queue", _ACTOR, _NEW_QUEUE])
+
+    assert result.exit_code == 2
+    assert isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "re-run" in stderr
+    # The deadline branch also names the carry's durable footprint: the
+    # target queue's configuration row, if the carry committed it, is real
+    # state the re-run lands on.
+    assert "configuration row" in stderr
 
 
 def test_cli_move_queue_client_side_timeout_uses_documented_exit_code(
@@ -1154,3 +1378,213 @@ def test_queue_migrate_requires_the_target_queue_to_be_named_explicitly() -> Non
         "the target queue must be named by an explicit --to option, so the "
         "actor and the queue can never be transposed"
     )
+
+
+class TestMoveActorQueueOverrides:
+    """Durable override rows are never rewritten by an actor move, and a
+    retiring target refuses the move before any write."""
+
+    pytestmark = pytest.mark.integration
+
+    async def test_move_leaves_override_rows_reports_them_and_excludes_them_from_residual(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(
+            conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=1, queue_override=_OLD_QUEUE
+        )
+        claimed = await _dispatch(conn, schema, [_OLD_QUEUE], 1)
+        assert len(claimed) == 1 and claimed[0]["queue_override"] == _OLD_QUEUE
+        await _enqueue(
+            conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=1, queue_override=_OLD_QUEUE
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+
+        result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
+
+        assert result.jobs_moved == 2
+        assert result.pending_jobs_on_old_queue == 0
+        assert result.override_jobs_on_old_queue == 2
+        override_rows = await conn.fetch(
+            f'SELECT status::text AS status, queue, queue_override FROM "{schema}".jobs '  # Why: schema is fixture-derived and values are $1-bound.
+            "WHERE actor = $1 AND queue_override = $2",
+            _ACTOR,
+            _OLD_QUEUE,
+        )
+        assert {row["status"] for row in override_rows} == {"pending", "running"}
+        assert all(row["queue"] == _OLD_QUEUE for row in override_rows)
+        assert all(row["queue_override"] == _OLD_QUEUE for row in override_rows)
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 1
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 2
+        )
+
+    async def test_move_refuses_a_retiring_target_before_any_write(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        await set_queue_retiring(conn, _NEW_QUEUE, True, schema=schema)
+
+        with pytest.raises(QueueRetiringError) as excinfo:
+            await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
+        assert excinfo.value.queue == _NEW_QUEUE
+        assert (
+            await conn.fetchval(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # Why: schema is fixture-derived and values are $1-bound.
+                _ACTOR,
+            )
+            == _OLD_QUEUE
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 2
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 0
+        )
+
+    async def test_mid_run_refusal_reports_committed_progress(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+        structlog_capture: list[structlog.types.EventDict],
+    ) -> None:
+        """A retirement committing mid-drain refuses the move with its
+        committed progress attached and logged.
+
+        The carry's queue row and batch 1's moved job are already durable,
+        so the typed refusal and the abort event must both name them: that
+        is the evidence a re-run continues rather than restarts. The stored
+        assignment stays on the source queue (the flip never ran).
+        """
+        schema = module_pg_schema.schema_name
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        # The source queues row the Step 1 carry copies to the target: a
+        # source with no row leaves the carry a no-op, and this pin is about
+        # the carried row's committed footprint.
+        await set_queue_mode(clean_pg_conn, _OLD_QUEUE, "round_robin", schema=schema)
+        await _enqueue(clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        job_ids = await clean_pg_conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE actor = $1 AND queue = $2 '
+            "AND status = 'pending' ORDER BY id",
+            _ACTOR,
+            _OLD_QUEUE,
+        )
+        assert len(job_ids) == 2
+        # The drain walks ids ascending with batch_size=1, so locking the
+        # second row parks batch 2 only after batch 1 committed.
+        parked_id = job_ids[1]["id"]
+
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+                parked_id,
+            )
+            async with module_pg_pool.acquire() as move_conn:
+                move_task = asyncio.create_task(
+                    move_actor_queue(move_conn, _ACTOR, _NEW_QUEUE, schema=schema, batch_size=1)
+                )
+                # Batch 2 is parked on the held row lock, which names the
+                # drain statement itself in pg_stat_activity.
+                await wait_for_lock_waiter(
+                    blocker,
+                    query_fragment=["WITH matching AS MATERIALIZED", "SET queue = $3"],
+                    schema=schema,
+                    timeout_s=10.0,
+                )
+                # The retiring marker commits with the row lock's release,
+                # so batch 2 unblocks onto a retiring target and the jobs
+                # placement fence refuses it mid-drain.
+                await set_queue_retiring(blocker, _NEW_QUEUE, True, schema=schema)
+                await blocker.execute("COMMIT")
+                with pytest.raises(QueueRetiringError) as excinfo:
+                    await asyncio.wait_for(move_task, timeout=10.0)
+        finally:
+            if move_task is not None and not move_task.done():
+                move_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await move_task
+            await blocker.close()
+
+        refusal = excinfo.value
+        assert refusal.queue == _NEW_QUEUE
+        assert refusal.committed_rows == 1
+        assert refusal.committed_batches == 1
+        assert refusal.queues_row_carried is True
+        assert refusal.has_committed_progress is True
+        aborts = [e for e in structlog_capture if e["event"] == "actor-queue-move-aborted"]
+        assert len(aborts) == 1
+        assert aborts[0]["jobs_moved"] == 1
+        assert aborts[0]["drain_batches"] == 1
+        assert aborts[0]["queues_row_carried"] is True
+        assert aborts[0]["error_class"] == "QueueRetiringError"
+        # The durable partial progress the fields name.
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending"
+            )
+            == 1
+        )
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending"
+            )
+            == 1
+        )
+        carried = await clean_pg_conn.fetchrow(
+            f'SELECT name FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+        )
+        assert carried is not None
+        assert (
+            await clean_pg_conn.fetchval(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',
+                _ACTOR,
+            )
+            == _OLD_QUEUE
+        ), "the refused flip must leave the stored assignment on the source queue"
+
+    async def test_move_off_a_retiring_source_queue_is_allowed(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        target = "tqm_retire_target"
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        await set_queue_retiring(conn, _OLD_QUEUE, True, schema=schema)
+
+        result = await move_actor_queue(conn, _ACTOR, target, schema=schema)
+        assert result.jobs_moved == 2
+        assert (
+            await conn.fetchval(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # Why: schema is fixture-derived and values are $1-bound.
+                _ACTOR,
+            )
+            == target
+        )

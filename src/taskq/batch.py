@@ -36,6 +36,7 @@ from taskq.backend._protocol import (
     IdempotencyKey,
     IdentityKey,
     JobRow,
+    QueueName,
 )
 from taskq.backend._records import _batch_row_from_record
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -116,6 +117,11 @@ class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 para
     validated by the actor's ``payload_type`` inside
     :meth:`~taskq.client.JobsClient.enqueue_batch` before any INSERT.
 
+    ``queue`` is an optional durable queue override for this item; an
+    explicit value pins the job to that queue for its life while ``None``
+    leaves the item unpinned and uses the actor's declared queue for first
+    placement.
+
     ``metadata`` is merged with the library-injected ``batch_id`` key
     before the row is written; callers MUST not set ``metadata.batch_id``
     manually.
@@ -127,6 +133,7 @@ class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 para
     payload: BaseModel
     scheduled_at: datetime | None = None
     priority: int | None = None
+    queue: QueueName | None = None
     fairness_key: str | None = None
     idempotency_key: IdempotencyKey | str | None = None
     idempotency_scope: str | None = None

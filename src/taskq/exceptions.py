@@ -59,6 +59,9 @@ __all__ = [
     "PgCapabilityProbeError",
     "ProgressTooLarge",
     "ProgressTreeTooLargeError",
+    "QueueRetirementBlockedError",
+    "QueueRetirementSchemaError",
+    "QueueRetiringError",
     "RateLimitBucketKindConflictError",
     "RateLimitCostError",
     "RateLimitCostExceededError",
@@ -1881,6 +1884,126 @@ class ActorQueueResolutionUnavailableError(TaskQError):
         self.actor = actor
         self.reason = reason
         super().__init__(f"cannot resolve stored queue for actor {actor!r}: {reason}")
+
+
+class QueueRetirementBlockedError(TaskQError):
+    """Raised when retiring a queue while actors are still assigned to it.
+
+    ``retire_queue`` refuses until every ``actor_config.queue`` row naming
+    the queue is moved away, so an operator cannot close placement on a queue
+    whose actors would then fail on their next enqueue. ``actor_assignments``
+    is the count still assigned to ``queue``.
+    """
+
+    def __init__(self, queue: str, actor_assignments: int = 0) -> None:
+        self.queue = queue
+        self.actor_assignments = actor_assignments
+        super().__init__(
+            f"queue {queue!r} still has {actor_assignments} actor assignment(s); "
+            "move every actor off the queue with 'taskq actor-config move-queue ACTOR NEW_QUEUE' "
+            "before retiring it"
+        )
+
+
+class QueueRetirementSchemaError(TaskQError):
+    """Raised when retiring a queue on a schema without the assignment fence.
+
+    ``retire_queue``'s proof that no actor is still assigned serializes with
+    assignment writers through the ``01.00.61_12`` assignment fence (its
+    trigger takes the queue lifecycle lock for every ``actor_config`` write).
+    On a schema that predates it (the rolling-deploy pre window) the
+    previous release's boot sync takes no lifecycle lock, so its uncommitted
+    assignment insert is invisible to any count the schema can offer and
+    neither writer waits for the other. The guard refuses instead of
+    committing a retirement whose proof the schema cannot make; the
+    low-level ``set_queue_retiring`` marker write stays available for an
+    operator who accepts fencing placements without the assignment proof.
+    """
+
+    def __init__(self, queue: str, *, schema: str) -> None:
+        self.queue = queue
+        self.schema = schema
+        super().__init__(
+            f"retiring queue {queue!r} needs the 01.00.61 assignment fence, "
+            f"which schema {schema!r} does not have yet: on this schema an "
+            "in-flight assignment writer is invisible to the no-assignment "
+            "proof. Run 'taskq migrate up --phase pre' if the 01.00.61 pre "
+            "phase has not applied, then 'taskq migrate up --phase post' "
+            "once the previous release's workers are gone, and retry; or "
+            "write the low-level marker with set_queue_retiring if fencing "
+            "placements without the assignment proof is acceptable"
+        )
+
+
+class QueueRetiringError(TaskQError):
+    """Raised when a job placement targets a queue that is retiring.
+
+    The database placement fence refuses the insert or queue/queue_override
+    update with SQLSTATE 23514 constraint ``jobs_queue_not_retiring``; every
+    backend enqueue path and the in-memory mirror translate that refusal into
+    this typed error. Operator verbs (``move_actor_queue``,
+    ``retarget_queue_overrides``) raise it directly when their target queue is
+    retiring. ``queue`` is the effective target queue when the caller
+    can attribute it; a mixed-queue batch leaves it ``None`` and carries the
+    trigger's bounded message instead.
+
+    Bounded operator verbs commit per batch, so a refusal that arrives
+    mid-run can land after earlier batches already committed. Such a
+    refusal carries its committed progress: ``committed_rows``,
+    ``committed_batches``, and ``queues_row_carried`` (the move's target
+    queue configuration row its first step wrote). ``has_committed_progress``
+    derives the verdict, and the message then says the writes that remain
+    committed, so a caller that only prints ``str(exc)`` still tells the
+    operator the run is resumable rather than a zero-write refusal. The
+    server's DETAIL text is never echoed: it can quote row values.
+    """
+
+    constraint_name = "jobs_queue_not_retiring"
+
+    def __init__(
+        self,
+        queue: str | None = None,
+        *,
+        message: str | None = None,
+        committed_rows: int = 0,
+        committed_batches: int = 0,
+        queues_row_carried: bool = False,
+    ) -> None:
+        self.queue = queue
+        self.committed_rows = committed_rows
+        self.committed_batches = committed_batches
+        self.queues_row_carried = queues_row_carried
+        if message is None:
+            if queue is not None:
+                message = (
+                    f"queue {queue!r} is retiring and refuses new job placements; "
+                    "unretire the queue or choose another queue"
+                )
+            else:
+                message = (
+                    "queue is retiring and refuses new job placements; "
+                    "unretire the queue or choose another queue"
+                )
+        if self.has_committed_progress:
+            carried = (
+                " and the target queue's configuration row was carried"
+                if queues_row_carried
+                else ""
+            )
+            batches_note = (
+                f" across {committed_batches} committed batch(es)" if committed_batches else ""
+            )
+            message += (
+                f"; {committed_rows} row(s){batches_note}{carried} already "
+                "committed and remain in place - the run is incomplete and "
+                "safe to re-run once the target is unretired or changed"
+            )
+        super().__init__(message)
+
+    @property
+    def has_committed_progress(self) -> bool:
+        """Whether any durable write preceded this refusal."""
+        return self.committed_rows > 0 or self.queues_row_carried
 
 
 class UnknownQueueError(TaskQError):

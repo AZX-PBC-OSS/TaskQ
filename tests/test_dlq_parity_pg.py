@@ -24,9 +24,11 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq.actor import actor
 from taskq.actor_config import actor_config_from_ref
+from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import ErrorInfo
 from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import DeadLetterFilter
+from taskq.exceptions import QueueRetiringError
 from taskq.retry import RetryPolicy
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
@@ -149,6 +151,132 @@ async def test_redrive_outcome_parity(
     assert memory_clone.metadata["redriven_from_job_id"] == str(memory_job)
     assert await _pg_entry(pg_backend) == []
     assert await _memory_entry(memory_backend) == []
+
+
+async def test_redrive_preserves_queue_override_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The clone keeps the durable target and the source placement label."""
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    await _pg_failed_job(pg_backend, worker_id, queue_override="pinned_q")
+    await memory_failed_job(memory_backend, queue_override="pinned_q")
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+    memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+
+    assert (pg_outcome.status, memory_outcome.status) == ("redriven", "redriven")
+    pg_clone = await pg_backend.get(pg_outcome.redriven_job_id)  # type: ignore[arg-type]  # Why: a redriven outcome proves the optional clone id is set.
+    memory_clone = await memory_backend.get(memory_outcome.redriven_job_id)  # type: ignore[arg-type]  # Why: same proof for the in-memory clone.
+    assert pg_clone is not None and memory_clone is not None
+    assert pg_clone.queue == memory_clone.queue == "default"
+    assert pg_clone.queue_override == memory_clone.queue_override == "pinned_q"
+
+    # The clone's durable override routes it: its placement label does not
+    # claim it, the pinned target does, and both project the claim route.
+    for backend in (pg_backend, memory_backend):
+        assert (
+            await backend.dispatch_batch(new_uuid(), ["default"], 10, timedelta(seconds=30)) == []
+        )
+    pg_claimed = await pg_backend.dispatch_batch(
+        new_uuid(), ["pinned_q"], 10, timedelta(seconds=30)
+    )
+    memory_claimed = await memory_backend.dispatch_batch(
+        new_uuid(), ["pinned_q"], 10, timedelta(seconds=30)
+    )
+    assert [row.id for row in pg_claimed] == [pg_outcome.redriven_job_id]
+    assert [row.id for row in memory_claimed] == [memory_outcome.redriven_job_id]
+    for row in (*pg_claimed, *memory_claimed):
+        assert (row.queue, row.queue_override, row.claimed_routing_queue) == (
+            "default",
+            "pinned_q",
+            "pinned_q",
+        )
+
+
+async def test_redrive_refuses_a_retiring_override_target_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    await _pg_failed_job(pg_backend, worker_id, queue_override="pinned_retiring")
+    await memory_failed_job(memory_backend, queue_override="pinned_retiring")
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    await pg_backend.set_queue_retiring("pinned_retiring", True)
+    await memory_backend.set_queue_retiring("pinned_retiring", True)
+    try:
+        with pytest.raises(QueueRetiringError) as pg_exc:
+            await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+        with pytest.raises(QueueRetiringError) as memory_exc:
+            await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+    finally:
+        await pg_backend.set_queue_retiring("pinned_retiring", False)
+        await memory_backend.set_queue_retiring("pinned_retiring", False)
+    assert pg_exc.value.queue == memory_exc.value.queue == "pinned_retiring"
+
+
+async def test_redrive_refuses_a_retiring_actor_assignment_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """An unpinned clone follows the actor's new queue, so that queue fences it."""
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    await _pg_failed_job(pg_backend, worker_id)
+    await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    async with pg_backend._worker_pool.acquire() as move_conn:
+        await move_actor_queue(
+            move_conn,
+            "test_actor",
+            "retiring_assignment",
+            schema=pg_backend._schema_name,
+        )
+    memory_backend.register_actor_config(actor="test_actor", queue="retiring_assignment")
+    await pg_backend.set_queue_retiring("retiring_assignment", True)
+    await memory_backend.set_queue_retiring("retiring_assignment", True)
+    try:
+        with pytest.raises(QueueRetiringError) as pg_exc:
+            await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+        with pytest.raises(QueueRetiringError) as memory_exc:
+            await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+    finally:
+        await pg_backend.set_queue_retiring("retiring_assignment", False)
+        await memory_backend.set_queue_retiring("retiring_assignment", False)
+    assert pg_exc.value.queue == memory_exc.value.queue == "retiring_assignment"
+
+
+async def test_memory_redrive_wakes_override_target_not_actor_queue() -> None:
+    memory_backend = make_memory_backend()
+    await memory_failed_job(memory_backend, queue_override="pinned_wake_q")
+    entry = (await _memory_entry(memory_backend))[0]
+    memory_backend.register_actor_config(actor="test_actor", queue="moved_actor_q")
+
+    async with (
+        memory_backend.subscribe_wake(queues=["pinned_wake_q"]) as target_wake,
+        memory_backend.subscribe_wake(queues=["moved_actor_q"]) as moved_wake,
+    ):
+        outcome = await memory_backend.redrive_dead_letter(entry.dead_letter_id)
+        assert outcome.status == "redriven"
+        assert target_wake.is_set(), "the twin redrive wake missed the override target"
+        assert not moved_wake.is_set(), (
+            "the twin redrive wake woke the actor's assignment instead of the "
+            "row's durable override target"
+        )
 
 
 async def test_bulk_redrive_parity(
@@ -545,3 +673,32 @@ async def test_redrive_default_max_attempts_from_actor_config_parity(
     memory_clone = await memory_backend.get(memory_outcome.redriven_job_id)
     assert pg_clone is not None and memory_clone is not None
     assert (pg_clone.max_attempts, memory_clone.max_attempts) == (5, 5)
+
+
+async def test_redrive_refuses_a_retiring_target_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    await _pg_failed_job(pg_backend, worker_id)
+    await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    await pg_backend.set_queue_retiring("default", True)
+    await memory_backend.set_queue_retiring("default", True)
+
+    with pytest.raises(QueueRetiringError) as pg_exc:
+        await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+    with pytest.raises(QueueRetiringError) as memory_exc:
+        await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+    assert pg_exc.value.queue == memory_exc.value.queue == "default"
+
+    await pg_backend.set_queue_retiring("default", False)
+    await memory_backend.set_queue_retiring("default", False)
+    pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+    memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+    assert (pg_outcome.status, memory_outcome.status) == ("redriven", "redriven")

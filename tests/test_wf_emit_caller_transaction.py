@@ -123,9 +123,14 @@ class _Claim:
         return (o["stages"], int(o["children"]), int(o["edges"]), o["cursor"], bool(o["holds"]))
 
 
-async def _locks(conn: Any) -> int:
-    q = "SELECT count(*) FROM pg_catalog.pg_locks WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory'"
-    return int(await conn.fetchval(q))
+async def _locks(conn: Any, flow_id: JobId) -> int:
+    q = (
+        "SELECT count(*) FROM pg_catalog.pg_locks "
+        "WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory' "
+        "AND objsubid = 1 "
+        "AND ((classid::bigint << 32) | objid::bigint) = pg_catalog.hashtext($1::text)::bigint"
+    )
+    return int(await conn.fetchval(q, str(flow_id)))
 
 
 async def _status_holds(conn: Any, schema: str, job_id: JobId) -> tuple[str, bool]:
@@ -251,7 +256,7 @@ async def test_savepoint_rollback_keeps_outer_tx_usable_and_releases_lock(
             await c.emit([*page_children([0], c.flow_id), poison], {"page": 0}, conn=caller)
         with pytest.raises(emit_mod.EmitFencedError):
             await c.emit([0], {"page": 0}, conn=caller, attempt=c.attempt + 9)
-        assert await _locks(caller) == 0
+        assert await _locks(caller, c.flow_id) == 0
     assert await c.summary(wf_conn) == (["sp-a"], 0, 0, None, False)
 
     await c.emit([0], {"page": 0}, lease=None)
@@ -259,7 +264,7 @@ async def test_savepoint_rollback_keeps_outer_tx_usable_and_releases_lock(
         await c.stage(caller, "sp-b")
         with pytest.raises(emit_mod.PageDivergedError):
             await c.emit([0], {"page": 99}, conn=caller)
-        assert await _locks(caller) == 0
+        assert await _locks(caller, c.flow_id) == 0
     assert await c.summary(wf_conn) == (["sp-a", "sp-b"], 1, 1, {"page": 0}, False)
 
 
@@ -323,7 +328,7 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
             await other.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
             with pytest.raises(wf.EmitTransactionError, match="postgres"):
                 await c.emit([0], {"page": 0}, conn=other)
-            assert await _locks(other) == 0
+            assert await _locks(other, c.flow_id) == 0
     finally:
         await other.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
         await other.close()
@@ -346,7 +351,7 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
             await caller.execute(f'SET LOCAL search_path = "{trig}", pg_catalog')
             with pytest.raises(wf.EmitTransactionError, match="search_path"):
                 await c.emit([0], {"page": 0}, conn=caller)
-            assert await _locks(caller) == 0
+            assert await _locks(caller, c.flow_id) == 0
     finally:
         await caller.close()
         await wf_conn.execute(
@@ -582,19 +587,21 @@ async def test_admission_lock_outlives_the_page_savepoint_until_the_outer_commit
     c = await _claim(wf_conn, wf_pool, wf_schema, wf_sql)
     ctx = c.ctx()
     async with wf_pool.acquire() as caller:
-        assert await _locks(caller) == 0
+        assert await _locks(caller, c.flow_id) == 0
         async with caller.transaction():
             await c.emit([0], {"page": 0}, conn=caller)
-            assert await _locks(caller) == 1, "the page's savepoint released the run's lock"
-        assert await _locks(caller) == 0
+            assert await _locks(caller, c.flow_id) == 1, (
+                "the page's savepoint released the run's lock"
+            )
+        assert await _locks(caller, c.flow_id) == 0
         async with caller.transaction():
             assert await ctx.cursor(conn=caller) == {"page": 0}
-        assert await _locks(caller) == 0
+        assert await _locks(caller, c.flow_id) == 0
 
     with pytest.raises(RuntimeError, match="abort"):
         async with wf_pool.acquire() as caller, caller.transaction():
             await c.emit([1], {"page": 1}, conn=caller)
-            assert await _locks(caller) == 1
+            assert await _locks(caller, c.flow_id) == 1
             raise RuntimeError("abort")
     assert await c.summary(wf_conn) == ([], 1, 1, {"page": 0}, True)
 

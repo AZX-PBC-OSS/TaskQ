@@ -100,6 +100,7 @@ def _full_record(*, job_id: UUID | None = None) -> dict[str, object]:
         "retry_backoff": "exponential",
         "retry_jitter": 0.2,
         "assignment_routed": False,
+        "queue_override": None,
     }
 
 

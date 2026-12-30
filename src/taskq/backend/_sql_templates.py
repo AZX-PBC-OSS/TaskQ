@@ -45,6 +45,8 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_CANCEL_EXCLUDED_ROW_SQL,
     WORKFLOW_NODE_ROW_SQL,
     WORKFLOW_RETRY_EXCLUDED_ROW_SQL,
+    effective_routing_queue_sql,
+    row_routed_queue_sql,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
@@ -142,9 +144,12 @@ COPY_FROM_COLUMNS: Final[tuple[str, ...]] = (
     # (test_copy_from_columns_match_jobs_table_exactly) needs them here; the
     # workflow-aware pruner defines their retention. THE TRAILING LAW
     # (93b255ff's restoration, carried): parent_id is the LIST'S LAST member —
-    # the record builder writes it last (the ARITY pin's coherence: 40-wide
-    # records against 40 columns), the pin
+    # the record builder writes it last (the ARITY pin's coherence), the pin
     # test_copy_from_columns_carries_parent_id holds the position.
+    # queue_override (01.00.61_01) sits immediately before parent_id so the
+    # archive mirror carries the durable routing target and parent_id stays
+    # the trailing column.
+    "queue_override",
     "parent_id",
 )
 
@@ -404,8 +409,9 @@ INSERT INTO "{s}".jobs
  schedule_to_close, start_to_close, heartbeat_timeout,
  scheduled_at,
  idempotency_scope, idempotency_key, trace_id, span_id, metadata, result_expires_at, tags,
- retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id)
-VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27)
+ retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter,
+ queue_override, parent_id)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27, $28)
 {on_conflict}"""
 
 
@@ -424,7 +430,8 @@ INSERT INTO "{s}".jobs (
     schedule_to_close, start_to_close, heartbeat_timeout,
     scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
     result_expires_at, tags,
-    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id
+    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter,
+    queue_override, parent_id
 )
 SELECT
     t.id,
@@ -468,6 +475,7 @@ SELECT
     t.retry_cap,
     t.retry_backoff,
     t.retry_jitter,
+    t.queue_override,
     t.parent_id
 FROM unnest(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
@@ -476,14 +484,15 @@ FROM unnest(
     $11::interval[], $12::interval[], $13::interval[],
     $14::timestamptz[], $15::jsonb[], $16::text[], $17::text[], $18::text[], $19::text[],
     $20::interval[], $21::jsonb[], $22::timestamptz[],
-    $23::float[], $24::float[], $25::text[], $26::float[], $27::uuid[]
+    $23::float[], $24::float[], $25::text[], $26::float[],
+    $27::text[], $28::uuid[]
 ) AS t(id, actor, queue, identity_key, fairness_key,
     payload, payload_schema_ver,
     priority, max_attempts, retry_kind,
     stc_interval, start_to_close, heartbeat_timeout,
     scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
     result_ttl, tags_jsonb, stc_raw,
-    retry_base, retry_cap, retry_backoff, retry_jitter, parent_id)
+    retry_base, retry_cap, retry_backoff, retry_jitter, queue_override, parent_id)
 {on_conflict}"""
 
 
@@ -566,6 +575,7 @@ def render(schema: str) -> SqlTemplates:
     require_schema(schema)
 
     s = schema
+    live_queue = effective_routing_queue_sql("j", "ac")
 
     # ── The get-or-create conflict clauses ─────────────────────────────
     # One core INSERT per shape below, two conflict clauses. On PG 18 the
@@ -2197,11 +2207,15 @@ WHERE actor = ANY($1::text[])
             # above), which is what makes a NULL ("immediate") scheduled_at
             # safe on this path too.  An UPDATE never fires the INSERT trigger,
             # so the wake for the rows this statement makes runnable is its
-            # own: one pg_notify per distinct queue that received a 'pending'
-            # row, on $6 (the wake channel), matching WAKE_NOTIFY_QUEUES_SQL's
-            # queue-named payload contract in taskq.backend._sql. A batch
-            # spanning queues wakes each of them once and no worker outside
-            # them; a batch with no pending row notifies nothing.
+            # own: one pg_notify per distinct EFFECTIVE route
+            # (COALESCE(queue_override, queue)) that received a 'pending'
+            # row, on $6 (the wake channel), matching
+            # WAKE_NOTIFY_QUEUES_SQL's queue-named payload contract in
+            # taskq.backend._sql - a backend caller may place a row on one
+            # queue while its durable override routes it to another, and
+            # the workers that must claim it listen on the override. A
+            # batch spanning routes wakes each of them once and no worker
+            # outside them; a batch with no pending row notifies nothing.
             enqueue_batch_fast_fixup=f"""\
 WITH params AS (
     SELECT * FROM unnest(
@@ -2219,7 +2233,7 @@ fixed AS (
                                  ELSE clock_timestamp() + p.result_ttl END
     FROM params p
     WHERE j.id = p.id
-    RETURNING j.status, j.queue
+    RETURNING j.status, {row_routed_queue_sql("j")} AS queue
 )
 SELECT pg_notify($6, q) FROM (SELECT DISTINCT queue AS q FROM fixed WHERE status = 'pending') AS queues""",
             # ── Read SQL templates ─────────────────────────────────────
@@ -2406,38 +2420,112 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
                 f"AND status IN ('pending', 'scheduled') "
                 f"GROUP BY actor"
             ),
+            # The drain monitor's occupancy read: non-terminal rows whose
+            # EFFECTIVE routing queue is one of the consumed queues, so a
+            # worker polling --until-idle sees every row it will actually be
+            # served and neither shuts down early nor waits on label ghosts.
+            # Disjoint provenance arms preserve that exact routing law
+            # without filtering a fleet-wide live-index walk: override and
+            # producer rows seek their queue keys, configured assignments
+            # drive per-actor seeks, and an assignment without actor_config
+            # falls back to its placement label. Producer/fallback rows split
+            # pending+scheduled from running so each side rides its partial
+            # queue index. The arms are mutually exclusive, so UNION ALL
+            # cannot double-count a row.
             count_active_jobs=(
-                f'SELECT count(*)::int FROM "{s}".jobs '
-                f"WHERE queue = ANY($1::text[]) "
-                f"AND status IN ('pending', 'scheduled', 'running')"
+                f"SELECT count(*)::int FROM ("
+                f'SELECT 1 FROM "{s}".jobs j '
+                f"WHERE j.queue_override = ANY($1::text[]) "
+                f"AND j.status IN ('pending', 'scheduled', 'running') "
+                f"UNION ALL "
+                f'SELECT 1 FROM "{s}".jobs j '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.queue_override IS NULL AND NOT j.assignment_routed "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"UNION ALL "
+                f'SELECT 1 FROM "{s}".jobs j '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.queue_override IS NULL AND NOT j.assignment_routed "
+                f"AND j.status = 'running' "
+                f"UNION ALL "
+                f'SELECT 1 FROM "{s}".actor_config ac '
+                f'CROSS JOIN LATERAL (SELECT 1 FROM "{s}".jobs j '
+                f"WHERE j.actor = ac.actor "
+                f"AND j.assignment_routed AND j.queue_override IS NULL "
+                f"AND j.status IN ('pending', 'scheduled', 'running')) j "
+                f"WHERE ac.queue = ANY($1::text[]) "
+                f"UNION ALL "
+                f'SELECT 1 FROM "{s}".jobs j '
+                f'LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.assignment_routed AND j.queue_override IS NULL "
+                f"AND ac.actor IS NULL "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"UNION ALL "
+                f'SELECT 1 FROM "{s}".jobs j '
+                f'LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.assignment_routed AND j.queue_override IS NULL "
+                f"AND ac.actor IS NULL AND j.status = 'running'"
+                f") active"
             ),
             # ── the backpressure read ───────────────────────────
-            # The depth half: grouped by queue over exactly the statuses the
-            # admission cap counts (enqueue_max_pending_count's
-            # pending+scheduled), so the snapshot's "over" compares the cap
-            # against the number that cap actually governs. One indexed
-            # aggregate per call (the queue index serves the any match), a
-            # missing queue reads 0 client-side.
+            # The depth half: grouped by the queue that will dispatch each
+            # row over exactly the statuses the admission cap counts
+            # (enqueue_max_pending_count's pending+scheduled). Four disjoint
+            # provenance arms implement the shared routing law while keeping
+            # the requested queues as index-level queue/actor conditions;
+            # filtering one effective-routing expression would instead walk
+            # every queue's live backlog on each backpressure call. A missing
+            # queue reads 0 client-side.
             count_pending_jobs_by_queue=(
-                f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
-                f"WHERE queue = ANY($1::text[]) "
-                f"AND status IN ('pending', 'scheduled') "
-                f"GROUP BY queue"
+                f"SELECT queue, sum(cnt)::int AS cnt FROM ("
+                f'SELECT j.queue_override AS queue, count(*)::int AS cnt FROM "{s}".jobs j '
+                f"WHERE j.queue_override = ANY($1::text[]) "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"GROUP BY j.queue_override "
+                f"UNION ALL "
+                f'SELECT j.queue, count(*)::int FROM "{s}".jobs j '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.queue_override IS NULL AND NOT j.assignment_routed "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"GROUP BY j.queue "
+                f"UNION ALL "
+                f'SELECT ac.queue, j.cnt FROM "{s}".actor_config ac '
+                f'CROSS JOIN LATERAL (SELECT count(*)::int AS cnt FROM "{s}".jobs j '
+                f"WHERE j.actor = ac.actor "
+                f"AND j.assignment_routed AND j.queue_override IS NULL "
+                f"AND j.status IN ('pending', 'scheduled')) j "
+                f"WHERE ac.queue = ANY($1::text[]) AND j.cnt > 0 "
+                f"UNION ALL "
+                f'SELECT j.queue, count(*)::int FROM "{s}".jobs j '
+                f'LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor '
+                f"WHERE j.queue = ANY($1::text[]) "
+                f"AND j.assignment_routed AND j.queue_override IS NULL "
+                f"AND ac.actor IS NULL "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"GROUP BY j.queue"
+                f") routed GROUP BY queue"
             ),
             # The fan-out half: the parent's pending children, exact (the
-            # parent_id ledger, 01.00.23_01) — grouped by queue so the
-            # snapshot can attribute each queue's own children to its depth
-            # and only the outside children to the fan-out inflow. Served by
-            # the partial index jobs_parent_pending_idx (the count's quals
-            # repeat its predicate verbatim); the walk grows with the child
-            # population only, never with the hot table. no join to the
-            # parent row: a purged parent's pending children are a defined,
-            # harmless state (plain column, no FK).
+            # parent_id ledger, 01.00.23_01) - grouped by each child's
+            # effective routing queue (the shared expression, so the
+            # snapshot can attribute each queue's own children to its
+            # depth and only the outside children to the fan-out inflow).
+            # Served by the partial index jobs_parent_pending_idx (the
+            # count's quals repeat its predicate verbatim, the
+            # actor_config join a per-row primary-key lookup); the walk
+            # grows with the child population only, never with the hot
+            # table. no join to the parent row: a purged parent's pending
+            # children are a defined, harmless state (plain column, no
+            # FK).
             count_pending_children_by_queue=(
-                f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
-                f"WHERE parent_id = $1 "
-                f"AND status IN ('pending', 'scheduled') "
-                f"GROUP BY queue"
+                f"SELECT {live_queue} AS queue, count(*)::int AS cnt "
+                f'FROM "{s}".jobs j '
+                f'LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor '
+                f"WHERE j.parent_id = $1 "
+                f"AND j.status IN ('pending', 'scheduled') "
+                f"GROUP BY {live_queue}"
             ),
             # The root-tree liveness read: the expression equality, the marker
             # existence check, and the byte-length guard are exactly the
@@ -2510,9 +2598,13 @@ CROSS JOIN expired e""",
             # status's predicate so it walks only that status's index range
             # (jobs_dispatch_idx serves the pending leg; the scheduled and
             # running legs take the cheapest index over their status range).
-            # Terminal rows are never read. Row 0 (is_total = true) carries
-            # fleet-wide pending/scheduled/running sums across every live
-            # queue; the remaining rows (capped at $1 = limit + 1) carry the
+            # Every live leg resolves the shared effective routing
+            # expression (override first, then the actor's assignment, then
+            # the label) so one queue row's pending, scheduled, and running
+            # counts describe the same routing population. Terminal rows are
+            # never read. Row 0 (is_total = true) carries fleet-wide
+            # pending/scheduled/running sums across every live queue; the
+            # remaining rows (capped at $1 = limit + 1) carry the
             # paused-first page ordered with C collation so ties match Python's
             # codepoint ordering on every database, including numeric ICU
             # locales.
@@ -2523,14 +2615,24 @@ WITH per_queue AS MATERIALIZED (
            sum(scheduled)::int AS scheduled,
            sum(running)::int AS running
     FROM (
-        SELECT queue, count(*)::int AS pending, 0::int AS scheduled, 0::int AS running
-        FROM "{s}".jobs WHERE status = 'pending' GROUP BY queue
+        SELECT {live_queue} AS queue, count(*)::int AS pending,
+               0::int AS scheduled, 0::int AS running
+        FROM "{s}".jobs j
+        LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor
+        WHERE j.status = 'pending'
+        GROUP BY {live_queue}
         UNION ALL
-        SELECT queue, 0::int, count(*)::int, 0::int
-        FROM "{s}".jobs WHERE status = 'scheduled' GROUP BY queue
+        SELECT {live_queue}, 0::int, count(*)::int, 0::int
+        FROM "{s}".jobs j
+        LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor
+        WHERE j.status = 'scheduled'
+        GROUP BY {live_queue}
         UNION ALL
-        SELECT queue, 0::int, 0::int, count(*)::int
-        FROM "{s}".jobs WHERE status = 'running' GROUP BY queue
+        SELECT {live_queue}, 0::int, 0::int, count(*)::int
+        FROM "{s}".jobs j
+        LEFT JOIN "{s}".actor_config ac ON ac.actor = j.actor
+        WHERE j.status = 'running'
+        GROUP BY {live_queue}
     ) legs
     GROUP BY queue
 ),

@@ -42,6 +42,7 @@ from taskq.backend._protocol import (
     QueueMode,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule, shared with the operator seam so the twin cannot accept a name production rejects.
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, decide_batch_status
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_CONCURRENCY_PREFIX
@@ -763,6 +764,24 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
                     event.set()
 
 
+def set_queue_retiring(backend: "InMemoryBackend", queue_name: str, retiring: bool) -> None:
+    """Mark a queue retiring or clear its retirement (test-only).
+
+    The twin of ``queues.retiring_at`` and the operator
+    ``set_queue_retiring`` seam: validates the queue name through the same
+    rule PostgreSQL applies, records the queue as configured, and preserves
+    the first retiring instant across repeated retirement writes exactly as
+    the UPSERT does.
+    """
+    _validate_queue_name(queue_name)
+    backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a retirement write upserts the `queues` row and unretiring leaves it in place.
+    if retiring:
+        if queue_name not in backend._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+            backend._retiring_queues[queue_name] = backend._clock.now()  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern; the twin's clock mirrors clock_timestamp().
+    else:
+        backend._retiring_queues.pop(queue_name, None)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern matching set_queue_paused above.
+
+
 def set_queue_max_concurrent(
     backend: "InMemoryBackend", queue_name: str, max_concurrent: int | None
 ) -> None:
@@ -1234,9 +1253,11 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
     test-only method that should not be called with a real clock.
 
     Dispatch uses ``dispatch_batch(self.worker_id, queues, limit=1,
-    lock_lease=timedelta(seconds=60))`` where *queues* is derived from
-    the set of queues currently in use (all unique queue names from
-    ``_jobs.values()``).  This mirrors the single-worker model.
+    lock_lease=timedelta(seconds=60))`` where *queues* is the set of every
+    row's effective routing target (durable override first, then the
+    actor's stored assignment, falling back to the placement label), so
+    work pinned to a queue no raw placement label names still dispatches.
+    This mirrors the single-worker model.
 
     ``cancel_polling``: opt-in. When set, the drain drives
     ``tick_cancel_polling`` itself, both between iterations and, while an
@@ -1286,8 +1307,27 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
             # the arbiter, no caller-supplied now).
             await backend.scheduled_to_pending()
 
-            # Step 2: dispatch one job
-            queues = list({r.queue for r in backend._jobs.values()})  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+            # Step 2: dispatch one job. The offered set is every row's
+            # EFFECTIVE routing target (override first, then the actor's
+            # stored assignment), never the raw placement labels: a
+            # retargeted override or a re-pended row following a moved
+            # actor dispatches from a queue no raw label names, and the
+            # drain must offer dispatch the queues work actually routes to.
+            queues = sorted(
+                {
+                    effective_routing_queue(
+                        row.queue,
+                        row.queue_override,
+                        assignment_routed=row.assignment_routed,
+                        actor_queue=(
+                            cfg.queue
+                            if (cfg := backend._actor_configs_meta.get(row.actor)) is not None
+                            else None
+                        ),
+                    )
+                    for row in backend._jobs.values()  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+                }
+            )
             dispatched = await backend.dispatch_batch(
                 backend.worker_id,
                 queues,

@@ -66,6 +66,9 @@ _NEW_EXPORTS = [
     "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
+    "QueueRetirementBlockedError",
+    "QueueRetirementSchemaError",
+    "QueueRetiringError",
     "QueueSummary",
     "RateLimitSynchronizationError",
     "RedriveBatchResult",
@@ -122,6 +125,52 @@ def test_progress_tree_too_large_error_carries_its_bound() -> None:
     error = taskq.ProgressTreeTooLargeError(root_job_id, limit=4096, tracked=4096)
     assert (error.root_job_id, error.limit, error.tracked) == (root_job_id, 4096, 4096)
     assert "4096" in str(error)
+
+
+def test_queue_retiring_error_is_one_public_surface() -> None:
+    """The placement-fence error resolves to one class from both public homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetiringError is exc_mod.QueueRetiringError
+    assert "QueueRetiringError" in exc_mod.__all__
+    assert "QueueRetiringError" in taskq.__all__
+    assert issubclass(taskq.QueueRetiringError, taskq.TaskQError)
+
+    error = taskq.QueueRetiringError("retiring_q")
+    assert error.queue == "retiring_q"
+    assert error.constraint_name == "jobs_queue_not_retiring"
+    assert "retiring_q" in str(error)
+
+
+def test_queue_retirement_blocked_error_is_one_public_surface() -> None:
+    """The actor-assignment retirement refusal resolves to one class from both homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetirementBlockedError is exc_mod.QueueRetirementBlockedError
+    assert "QueueRetirementBlockedError" in exc_mod.__all__
+    assert "QueueRetirementBlockedError" in taskq.__all__
+    assert issubclass(taskq.QueueRetirementBlockedError, taskq.TaskQError)
+
+    error = taskq.QueueRetirementBlockedError("retiring_q", 3)
+    assert error.queue == "retiring_q"
+    assert error.actor_assignments == 3
+    assert "retiring_q" in str(error)
+    assert "3 actor" in str(error)
+
+
+def test_queue_retirement_schema_error_is_one_public_surface() -> None:
+    """The pre-fence retirement refusal is catchable from both public homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetirementSchemaError is exc_mod.QueueRetirementSchemaError
+    assert "QueueRetirementSchemaError" in exc_mod.__all__
+    assert "QueueRetirementSchemaError" in taskq.__all__
+    assert issubclass(taskq.QueueRetirementSchemaError, taskq.TaskQError)
+
+    error = taskq.QueueRetirementSchemaError("retiring_q", schema="taskq")
+    assert error.queue == "retiring_q"
+    assert error.schema == "taskq"
+    assert "post" in str(error)
 
 
 def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:

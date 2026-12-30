@@ -201,9 +201,12 @@ The maintenance leader's queue-cap loop reconciles stored caps that were edited
 directly in Postgres.
 
 At dispatch, the worker prepends the routing queue's cap reservation to the job's
-acquire list before running the actor. Workflow rows claim through the same fleet
-dispatch and acquire the same queue-cap reservation, so a capped queue's flows
-run at the cap's cadence rather than in a burst. A claim's reservation-headroom
+acquire list before running the actor. The routing queue is the job's effective
+routing target, so a durable `queue_override` is charged to its target queue's
+cap, pause state, partition budget, and round-robin cohort rather than the
+actor's home queue's. Workflow rows claim through the same fleet dispatch and
+acquire the same queue-cap reservation, so a capped queue's flows run at the
+cap's cadence rather than in a burst. A claim's reservation-headroom
 check also reads queue-cap occupancy, so an actor whose running jobs hold a
 queue's cap slots is admitted nothing on that queue while the bucket is full.
 

@@ -486,6 +486,10 @@ async def _unique_actor(_payload: _Payload) -> None:
     pass
 
 
+class _IntLike(int):
+    """An int subclass that is still not a legitimate ``durable`` bool."""
+
+
 class _RecordingBackend(InMemoryBackend):
     """InMemoryBackend subclass that records autonomous vs connection-bound enqueues."""
 
@@ -785,6 +789,89 @@ async def test_taskq_enqueue_forwards_connection_and_allow_unregistered() -> Non
     assert backend.enqueue_with_conn_calls[0][0] is sentinel_conn
     assert handle.was_existing is False
     assert handle.row.queue == "dynamic_unregistered_queue"
+
+
+@pytest.mark.parametrize(
+    "durable",
+    [1, 0, "true", "false", None, 1.0, _IntLike(1)],
+    ids=["int-one", "int-zero", "truthy-string", "falsy-string", "none", "float", "int-subclass"],
+)
+async def test_durable_rejects_non_bool_before_backend_io(durable: object) -> None:
+    """``durable`` is a strict bool at the client boundary on both entries."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    with pytest.raises(TypeError, match="durable must be a bool"):
+        await client.enqueue(
+            _typed_actor,
+            _Payload(),
+            queue="gpu",
+            durable=durable,  # type: ignore[arg-type]  # Why: invalid runtime values are the boundary contract under test.
+        )
+    with pytest.raises(TypeError, match="durable must be a bool"):
+        await tq.enqueue(
+            _typed_actor,
+            _Payload(),
+            queue="gpu",
+            durable=durable,  # type: ignore[arg-type]  # Why: invalid runtime values are the boundary contract under test.
+        )
+
+    assert backend.snapshot_calls == 0
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+
+
+async def test_jobs_client_and_taskq_forward_durable_queue_override() -> None:
+    """The facade and client encode the same durable override on EnqueueArgs."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    await client.enqueue(_typed_actor, _Payload(), queue="gpu")
+    await client.enqueue(_typed_actor, _Payload(), queue="gpu", durable=False)
+    await tq.enqueue(_typed_actor, _Payload(), queue="gpu", durable=True)
+    await tq.enqueue(_typed_actor, _Payload(), durable=False)
+
+    assert [(args.queue, args.queue_override) for args in backend.enqueue_calls] == [
+        ("gpu", "gpu"),
+        ("gpu", None),
+        ("gpu", "gpu"),
+        (_typed_actor.queue, None),
+    ]
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["durable", "first-placement-only"])
+async def test_scalar_durable_override_still_applies_strict_and_name_validation(
+    durable: bool,
+) -> None:
+    """Both durable spellings hit the same queue-name and strict-queue funnels."""
+    backend = _RecordingBackend(FakeClock(_START))
+    backend.register_actor_config(actor=_typed_actor.name, queue="served_queue")
+    strict_client = JobsClient(
+        backend=backend,
+        clock=SystemClock(),
+        settings=TaskQSettings.load_from_dict({"TASKQ_QUEUES_STRICT": "true"}),
+    )
+    plain_client = JobsClient(backend=backend, clock=SystemClock())
+
+    with pytest.raises(UnknownQueueError):
+        await strict_client.enqueue(
+            _typed_actor, _Payload(), queue="unregistered_queue", durable=durable
+        )
+    for bad_queue in ("bad:queue", "bad\x00queue"):
+        with pytest.raises(ValueError, match="invalid queue name"):
+            await plain_client.enqueue(_typed_actor, _Payload(), queue=bad_queue, durable=durable)
+
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+    assert await backend.list_jobs(JobFilter(limit=50)) == []
 
 
 async def test_in_memory_enqueue_with_connection_parity() -> None:

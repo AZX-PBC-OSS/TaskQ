@@ -39,7 +39,7 @@ correct next action instead of guessing.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import lru_cache, partial
 from typing import Final, Literal
@@ -55,8 +55,14 @@ from taskq.backend._dlq_read import (
     _load_entry_for_update,
     _page_query,
 )
+from taskq.backend._fence_probes import (
+    committed_retiring_queue,
+    snapshot_isolated,
+    stable_current_assignment,
+)
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import parse_rowcount
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
     CheckoutPool,
@@ -81,7 +87,15 @@ from taskq.dlq import (
     classify_redrive_refusal,
     validate_redrive_arguments,
 )
+from taskq.exceptions import QueueRetiringError
 from taskq.obs import get_logger, record_dead_letter_classified
+from taskq.queue_retirement import (
+    ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL,
+    QUEUE_RETIREMENT_LOCKS_SQL,
+    QUEUE_RETIREMENT_SHARED_LOCK_SQL,
+    queue_retirement_lock_key,
+    retiring_queue_from_detail,
+)
 
 __all__ = [
     "_discard_dead_letters",
@@ -103,6 +117,22 @@ _DEADLOCK_RETRIES: Final = 3
 #: the same order of magnitude so a batch that cannot make progress aborts
 #: instead of pinning a connection for minutes.
 _BATCH_STATEMENTS: Final = 8
+
+_BATCH_SOURCE_OVERRIDE_QUEUES_SQL = """\
+WITH locked_hot AS MATERIALIZED (
+    SELECT id, queue_override FROM "{schema}".jobs
+     WHERE id = ANY($1::uuid[]) AND queue_override IS NOT NULL
+     FOR UPDATE
+)
+SELECT queue_override FROM locked_hot
+UNION
+SELECT queue_override FROM "{schema}".jobs_archive
+ WHERE id = ANY($1::uuid[]) AND queue_override IS NOT NULL
+""".strip()
+# Every durable target, with hot sources locked against mid-batch
+# retargeting. The hot-source FOR UPDATE runs before any actor or queue
+# advisory lock, the same row-before-advisory order the override clear takes
+# on its window rows.
 
 #: The prune's own statement budget (see ``bounded_batch_gucs``): the ready
 #: delete, the legacy classify, the legacy delete, plus headroom for the
@@ -146,7 +176,7 @@ INSERT INTO "{schema}".jobs (
     status, priority, attempt, max_attempts, retry_kind, schedule_to_close, start_to_close,
     heartbeat_timeout, scheduled_at, idempotency_scope, idempotency_key,
     metadata, tags, retry_base_seconds, retry_cap_seconds, retry_backoff,
-    retry_jitter, assignment_routed
+    retry_jitter, queue_override, assignment_routed
 )
 SELECT
     pg_catalog.uuidv7(),
@@ -186,6 +216,7 @@ SELECT
     src.retry_cap_seconds,
     src.retry_backoff,
     src.retry_jitter,
+    src.queue_override,
     true
 FROM "{schema}".{table} AS src
 WHERE src.id = $1
@@ -252,20 +283,24 @@ def _close_redriven_sql(schema: str) -> str:
     )
 
 
-async def _wake_moved_clone(conn: ConnLike, schema: str, redriven_job_id: UUID) -> None:
-    """Wake the current assignment when it differs from the insert trigger's queue."""
-    await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), redriven_job_id)
+async def _wake_moved_clone(
+    conn: ConnLike, schema: str, redriven_job_id: UUID, target: str
+) -> None:
+    """Cover legacy insert triggers that wake only the placement label.
+
+    Current triggers already wake this effective route, so the identical
+    notifications coalesce within the redrive transaction.
+    """
+    await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), target, redriven_job_id)
 
 
 @lru_cache(maxsize=64)
 def _wake_moved_clone_sql(schema: str) -> str:
     return f"""\
-SELECT pg_catalog.pg_notify($1, ac.queue)
-FROM "{schema}".actor_config AS ac
-JOIN "{schema}".jobs AS clone
-  ON clone.actor OPERATOR(pg_catalog.=) ac.actor
-WHERE clone.id OPERATOR(pg_catalog.=) $2
-  AND ac.queue OPERATOR(pg_catalog.<>) clone.queue"""
+SELECT pg_catalog.pg_notify($1, $2)
+FROM "{schema}".jobs AS clone
+WHERE clone.id OPERATOR(pg_catalog.=) $3
+  AND clone.queue OPERATOR(pg_catalog.<>) $2"""
 
 
 async def _redrive_locked(
@@ -278,8 +313,18 @@ async def _redrive_locked(
     max_attempts: int | None,
     time_budget: timedelta | None,
     dry_run: bool,
+    resolved_assignments: Mapping[str, str | None] | None = None,
+    is_snapshot_isolated: bool | None = None,
 ) -> RedriveOutcome:
-    """Redrive one locked (or, in a dry run, read-only) open entry."""
+    """Redrive one locked (or, in a dry run, read-only) open entry.
+
+    *resolved_assignments* and *is_snapshot_isolated* are the batch path's
+    frozen pre-computations: the caller's batch pre-acquisition already
+    holds every batch actor's shared assignment lock and resolved each
+    actor's committed queue under it, so an unpinned clone reuses that
+    answer instead of re-proving per entry. A direct single-entry caller
+    omits both and this resolves as always.
+    """
     loaded = await _read_source(conn, schema, entry.source_job_id)
     if loaded is None:
         return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="source_unavailable")
@@ -311,6 +356,90 @@ async def _redrive_locked(
 
     try:
         async with conn.transaction():
+            actor_queue: str | None = None
+            if source["queue_override"] is None:
+                # The effective target of an unpinned clone follows the actor's
+                # assignment, so the selection itself needs the committed
+                # current-assignment proof, not only the selected queue's
+                # retirement: a move committed after this transaction's
+                # snapshot began leaves the visible selection naming the
+                # wrong queue. The resolver takes the actor-scoped SHARED
+                # assignment lock FIRST (the one lock order every writer
+                # takes) and resolves once under it - the lock is held
+                # through this transaction's commit, so the answer is
+                # frozen: no assignment writer for this actor can commit
+                # until the clone and its wake land, and no post-insert
+                # re-resolution is needed. The batch path passes the
+                # window's frozen per-actor answers (resolved under the
+                # batch's pre-acquired shared locks), so the per-entry
+                # resolution pays nothing here; pre-01.00.61_13 schemas
+                # keep the visible read (the shipped proof).
+                source_actor = str(source["actor"])
+                if resolved_assignments is not None and source_actor in resolved_assignments:
+                    actor_queue = resolved_assignments[source_actor]
+                else:
+                    actor_queue = await stable_current_assignment(
+                        conn,
+                        source_actor,
+                        fallback=source["queue"],
+                        schema=schema,
+                        is_snapshot_isolated=is_snapshot_isolated,
+                    )
+            target = effective_routing_queue(
+                source["queue"],
+                source["queue_override"],
+                assignment_routed=True,
+                actor_queue=actor_queue,
+            )
+            # The insert-side fence re-proves an unpinned clone's effective
+            # target under its own queue and actor-scoped locks at the write
+            # itself, so this preflight is advisory: it selects the initial
+            # target and refuses early when that target is retiring. Hold
+            # the target's shared lifecycle lock across this preflight and
+            # the clone insert so retirement cannot move the selected
+            # target between them; the insert's own proof covers an
+            # assignment created or moved after this one.
+            await conn.execute(
+                QUEUE_RETIREMENT_SHARED_LOCK_SQL,
+                queue_retirement_lock_key(schema, target),
+            )
+            try:
+                async with conn.transaction():
+                    retiring_at = await conn.fetchval(
+                        f'SELECT retiring_at FROM "{schema}".queues WHERE name = $1',
+                        target,
+                    )
+            except asyncpg.UndefinedColumnError:
+                # A pre-01.00.61_02 schema has no retirement concept. The
+                # placement fence itself is absent there, so the clone keeps
+                # the rolling-deploy behavior it had before this preflight.
+                retiring_at = None
+            # The batch path already answered the isolation question for
+            # its scope; a direct caller probes as always. The level is a
+            # property of the caller's transaction, not of the entry, so
+            # one answer serves every entry in the window.
+            entry_isolated = (
+                is_snapshot_isolated
+                if is_snapshot_isolated is not None
+                else await snapshot_isolated(conn)
+            )
+            if entry_isolated:
+                # The insert trigger checks the clone's stored labels, not the
+                # actor assignment selected above. Prove that target against
+                # committed retirement too: the fixed snapshot can hide a
+                # retirement or retain one that a committed unretire cleared.
+                try:
+                    committed_retiring = await committed_retiring_queue(
+                        conn, [target], schema=schema
+                    )
+                except asyncpg.UndefinedTableError:
+                    # Pre-01.00.61_03 schema: the visible read is the best
+                    # fence that schema offers (and pre-61_02 has no fence).
+                    committed_retiring = target if retiring_at is not None else None
+                if committed_retiring is not None:
+                    raise QueueRetiringError(target)
+            elif retiring_at is not None:
+                raise QueueRetiringError(target)
             redriven_job_id = await _insert_clone(
                 conn,
                 schema,
@@ -325,6 +454,9 @@ async def _redrive_locked(
                     dead_letter_id=entry.dead_letter_id,
                     status="source_unavailable",
                 )
+            # No post-insert re-resolution: the preflight's actor lock is
+            # held through this commit, so the target it proved is the
+            # target the insert fence accepted and the wake below wakes.
             closed = await _close_redriven(
                 conn,
                 schema,
@@ -341,7 +473,7 @@ async def _redrive_locked(
                     f"redrive lost its open dead letter {entry.dead_letter_id} "
                     f"while holding its row lock"
                 )
-            await _wake_moved_clone(conn, schema, redriven_job_id)
+            await _wake_moved_clone(conn, schema, redriven_job_id, target)
     except asyncpg.UniqueViolationError as exc:
         if exc.constraint_name == "jobs_singleton_uniq":
             return RedriveOutcome(
@@ -349,11 +481,27 @@ async def _redrive_locked(
                 status="skipped_singleton_active",
             )
         raise
+    except asyncpg.CheckViolationError as exc:
+        if exc.constraint_name == QueueRetiringError.constraint_name:
+            # The insert-side fence re-proved this one row's effective
+            # target under its locks, so its structured detail names the
+            # queue it refused - which an assignment created or moved
+            # after the preflight can have moved off the stored label.
+            # The label pair is the fallback for fence bodies that raise
+            # no detail channel.
+            detailed = retiring_queue_from_detail(exc)
+            if detailed is not None:
+                raise QueueRetiringError(detailed) from exc
+            label_target = effective_routing_queue(source["queue"], source["queue_override"])
+            raise QueueRetiringError(
+                label_target, message=str(getattr(exc, "message", exc))
+            ) from exc
+        raise
 
-    # The clone INSERT wakes its retained source queue on commit. Because the
-    # clone is assignment-routed, _wake_moved_clone also wakes the actor's
-    # current queue after a move; its predicate suppresses a duplicate when
-    # both queues are the same.
+    # The current insert trigger wakes the effective route proved above.
+    # _wake_moved_clone covers older trigger bodies that notify only the
+    # retained source queue; on the current body its identical notification
+    # coalesces inside this transaction, so no duplicate delivery results.
     return RedriveOutcome(
         dead_letter_id=entry.dead_letter_id,
         status="redriven",
@@ -441,6 +589,68 @@ async def _one_redrive_batch(
             statement_count=_BATCH_STATEMENTS,
         ):
             records = await conn.fetch(sql, *bound)
+            resolved_assignments: dict[str, str | None] = {}
+            batch_isolated: bool | None = None
+            if not dry_run and records:
+                # The batch's fence pre-acquisitions follow the one global
+                # order every writer takes: row locks first, then the
+                # actor-scoped SHARED assignment locks, then the queue
+                # lifecycle SHARED locks. The source jobs rows are locked
+                # FOR UPDATE before any advisory lock so this batch shares
+                # the override clear's row-before-advisory order; the
+                # actor-scoped SHARED assignment locks for every distinct
+                # batch actor (sorted, COLLATE "C" order) freeze each
+                # actor's assignment through the batch transaction's commit,
+                # and the queue lifecycle SHARED locks for every resolved
+                # target unioned with every entry label and every source's
+                # durable override (one hash-ordered statement) freeze their
+                # retirement. Every L_a and L_q request the per-row jobs
+                # fence makes inside the loop's writes is then a zero-wait
+                # re-entry, and a concurrent move, deregister, boot sync, or
+                # retirement serializes instead of closing a cycle.
+                batch_actors = sorted({str(rec["actor"]) for rec in records})
+                batch_queues = {str(rec["queue"]) for rec in records}
+                source_ids = [rec["source_job_id"] for rec in records]
+                for row in await conn.fetch(
+                    _BATCH_SOURCE_OVERRIDE_QUEUES_SQL.format(schema=schema), source_ids
+                ):
+                    batch_queues.add(str(row["queue_override"]))
+                await conn.execute(ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL, schema, batch_actors)
+                batch_isolated = await snapshot_isolated(conn)
+                if batch_isolated:
+                    batch_labels: dict[str, str] = {}
+                    for rec in records:
+                        batch_labels.setdefault(str(rec["actor"]), str(rec["queue"]))
+                    for batch_actor in batch_actors:
+                        # The window's shared actor locks are already held
+                        # and the batch's isolation is answered, so each
+                        # per-actor probe pays neither elision again; the
+                        # answers are what the per-entry loop below reuses.
+                        resolved_queue = await stable_current_assignment(
+                            conn,
+                            batch_actor,
+                            fallback=batch_labels[batch_actor],
+                            schema=schema,
+                            is_snapshot_isolated=True,
+                            lock_held=True,
+                        )
+                        resolved_assignments[batch_actor] = resolved_queue
+                        if resolved_queue is not None:
+                            batch_queues.add(resolved_queue)
+                else:
+                    # READ COMMITTED: one fresh bulk read under the held
+                    # actor locks is authoritative, including its proof that
+                    # a deregistered actor has no row. Seed every absence so
+                    # the per-entry loop reuses that answer too.
+                    resolved_assignments = dict.fromkeys(batch_actors)
+                    for row in await conn.fetch(
+                        f'SELECT actor, queue FROM "{schema}".actor_config '  # Why: schema is the validated pool schema; actors are $1-bound.
+                        "WHERE actor = ANY($1::text[])",
+                        batch_actors,
+                    ):
+                        resolved_assignments[str(row["actor"])] = str(row["queue"])
+                        batch_queues.add(str(row["queue"]))
+                await conn.execute(QUEUE_RETIREMENT_LOCKS_SQL, schema, [], sorted(batch_queues))
             for rec in records:
                 entry = _entry_from_record(rec)
                 outcome = await _redrive_locked(
@@ -452,6 +662,8 @@ async def _one_redrive_batch(
                     max_attempts=max_attempts,
                     time_budget=time_budget,
                     dry_run=dry_run,
+                    resolved_assignments=resolved_assignments,
+                    is_snapshot_isolated=batch_isolated,
                 )
                 outcomes.append(outcome)
                 if outcome.status == "redriven":

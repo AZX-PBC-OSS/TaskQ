@@ -70,6 +70,7 @@ from taskq.insights import (
     fetch_queue_imbalance,
     fetch_queue_partitions,
     fetch_queue_status_counts,
+    fetch_stranded_jobs,
     fetch_wait_distribution,
     fetch_worker_busy_ratio,
 )
@@ -223,6 +224,7 @@ async def _seed_terminal_job(
     duration_ms: int | None = None,
     metadata: dict[str, Any] | None = None,
     schedule_id: uuid.UUID | None = None,
+    queue_override: str | None = None,
 ) -> uuid.UUID:
     """One terminal job whose wait (started_at - scheduled_at) is
     exactly *wait_s* and which finished *finished_age_s* ago."""
@@ -241,10 +243,10 @@ async def _seed_terminal_job(
         f"""INSERT INTO {schema}.{table} (
                 id, actor, queue, payload, max_attempts, retry_kind,
                 status, created_at, scheduled_at, started_at, finished_at,
-                snooze_count, rate_limit_blocked_count, metadata{expire_clause}
+                snooze_count, rate_limit_blocked_count, metadata, queue_override{expire_clause}
             ) VALUES (
                 $1, $2, $3, '{{"v": 1}}'::jsonb, 3, 'transient',
-                $4::{schema}.job_status, $5, $6, $7, $8, $9, $10, $11::jsonb{expire_value}
+                $4::{schema}.job_status, $5, $6, $7, $8, $9, $10, $11::jsonb, $12{expire_value}
             )""",
         jid,
         actor,
@@ -257,6 +259,7 @@ async def _seed_terminal_job(
         snooze_count,
         rate_limit_blocked_count,
         json.dumps(meta),
+        queue_override,
     )
     if duration_ms is not None:
         attempt_table = "job_attempts_archive" if archived else "job_attempts"
@@ -281,6 +284,8 @@ async def _seed_active_job(
     actor: str,
     status: str,
     scheduled_age_s: float | None,
+    queue_override: str | None = None,
+    assignment_routed: bool = False,
 ) -> uuid.UUID:
     """One pending (when *scheduled_age_s* is set, due in the past) or
     scheduled (None / future) row for the depth and imbalance reads."""
@@ -293,13 +298,17 @@ async def _seed_active_job(
     )
     await conn.execute(
         f"""INSERT INTO {schema}.jobs (
-                id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at
+                id, actor, queue, queue_override, assignment_routed,
+                payload, max_attempts, retry_kind, status, scheduled_at
             ) VALUES (
-                $1, $2, $3, '{{"v": 1}}'::jsonb, 3, 'transient', $4::{schema}.job_status, $5
+                $1, $2, $3, $4, $5, '{{"v": 1}}'::jsonb, 3, 'transient',
+                $6::{schema}.job_status, $7
             )""",
         jid,
         actor,
         queue,
+        queue_override,
+        assignment_routed,
         status,
         scheduled_at,
     )
@@ -1589,6 +1598,131 @@ async def test_queue_imbalance_carries_the_trailing_verdict_facts(
     assert uncapped["effective_capacity"] == 0
     assert uncapped["utilization"] is None
     assert idle_uncapped_q not in by_queue
+
+
+async def test_live_queue_arms_route_live_statuses_by_effective_queue(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """Every live queue arm attributes pending/scheduled/running override and
+    assignment-routed rows to their effective routing target, never to the
+    recorded placement label."""
+    conn, schema = matrix
+    actor = "effective_actor"
+    await _seed_config(conn, schema, actor=actor, queue="home_q", max_concurrent=1)
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="pending",
+        scheduled_age_s=30.0,
+        queue_override="override_q",
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="pending",
+        scheduled_age_s=40.0,
+        assignment_routed=True,
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="scheduled",
+        scheduled_age_s=None,
+        queue_override="override_q",
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="scheduled",
+        scheduled_age_s=None,
+        assignment_routed=True,
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="running",
+        scheduled_age_s=30.0,
+        queue_override="override_q",
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="placed_q",
+        actor=actor,
+        status="running",
+        scheduled_age_s=40.0,
+        assignment_routed=True,
+    )
+
+    imbalance = {r["queue"]: r for r in await fetch_queue_imbalance(conn, schema=schema)}
+    assert imbalance["override_q"]["depth"] == 1
+    assert imbalance["override_q"]["scheduled_depth"] == 1
+    assert imbalance["home_q"]["depth"] == 1
+    assert imbalance["home_q"]["scheduled_depth"] == 1
+    assert "placed_q" not in imbalance
+
+    status_rows = {r["queue"]: r for r in await fetch_queue_status_counts(conn, schema=schema)}
+    assert (
+        status_rows["override_q"]["pending_count"],
+        status_rows["override_q"]["scheduled_count"],
+        status_rows["override_q"]["running_count"],
+    ) == (1, 1, 1)
+    assert (
+        status_rows["home_q"]["pending_count"],
+        status_rows["home_q"]["scheduled_count"],
+        status_rows["home_q"]["running_count"],
+    ) == (1, 1, 1)
+    assert "placed_q" not in status_rows
+
+    drain = {
+        r["queue"]: r
+        for r in await fetch_drain_estimates(conn, schema=schema, window=timedelta(hours=24))
+    }
+    assert drain["override_q"]["depth"] == 1
+    assert drain["override_q"]["scheduled_depth"] == 1
+    assert drain["home_q"]["depth"] == 1
+    assert drain["home_q"]["scheduled_depth"] == 1
+    assert "placed_q" not in drain
+
+    stranded = await fetch_stranded_jobs(
+        conn, schema=schema, worker_liveness_seconds=30, workflows_enabled=False
+    )
+    (entry,) = [e for e in stranded if e.actor == actor]
+    assert entry.unserved_queue == 4
+    assert set(entry.unserved_queues) == {"home_q", "override_q"}
+
+
+async def test_terminal_wait_history_stays_on_placement_label(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """Terminal/wait analytics stay keyed on the recorded ``jobs.queue``
+    placement label even when the row carries a durable override."""
+    conn, schema = matrix
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue="placed_history",
+        actor="hist_actor",
+        wait_s=12.0,
+        finished_age_s=30.0,
+        queue_override="override_history",
+    )
+
+    rows = await fetch_wait_distribution(conn, schema=schema, window=timedelta(hours=1))
+    by_queue = {r["queue"]: r for r in rows}
+
+    assert by_queue["placed_history"]["count"] == 1
+    assert "override_history" not in by_queue
 
 
 # ── Failure windows ─────────────────────────────────────────────────────

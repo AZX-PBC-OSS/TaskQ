@@ -120,6 +120,7 @@ async def enqueue_operations_preserve_their_types(
         produce,
         Payload(value=1),
         queue="default",
+        durable=False,
         allow_unregistered=True,
         scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
         priority=1,
@@ -159,7 +160,7 @@ async def enqueue_operations_preserve_their_types(
     assert_type(snapshot, BackpressureSnapshot)
 
     row_count = await client.enqueue_batch_fast(
-        [EnqueueItem(actor_ref=produce, payload=Payload(value=2))],
+        [EnqueueItem(actor_ref=produce, payload=Payload(value=2), queue="default")],
         batch_id=new_uuid(),
         connection=None,
     )
@@ -172,7 +173,7 @@ async def batch_operations_preserve_their_types(
 ) -> tuple[BatchHandle[Result], BatchRow | None, BatchLookup, list[BatchSummary]]:
     """Green face: the batch operations keep their typed returns."""
     batch = await client.enqueue_batch(
-        [EnqueueItem(actor_ref=produce, payload=Payload(value=3))],
+        [EnqueueItem(actor_ref=produce, payload=Payload(value=3), queue="default")],
         batch_id=new_uuid(),
         connection=None,
         failure_policy=AbortBatchAfter(1),

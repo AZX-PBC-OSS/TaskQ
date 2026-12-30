@@ -55,6 +55,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     PartialBatchError,
     PayloadValidationError,
+    QueueRetiringError,
     SchemaNotMigratedError,
     SingletonCollisionError,
 )
@@ -1009,6 +1010,56 @@ class TestEnqueueWasExisting:
         assert handle1.was_existing is False
         assert handle2.was_existing is True
         assert handle2.job_id == handle1.job_id
+
+
+# ── durable queue overrides ─────────────────────────────────────────────
+
+
+class TestEnqueueDurableQueueOverrides:
+    """Scalar enqueue stamps queue_override only for durable explicit queues."""
+
+    async def test_explicit_queue_is_pinned_by_default(self) -> None:
+        backend, client = _make_client()
+
+        handle = await client.enqueue(_fresh_actor, _DedupPayload(), queue="gpu")
+
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.queue == "gpu"
+        assert row.queue_override == "gpu"
+        assert handle.queue == "gpu"
+
+    async def test_explicit_queue_with_durable_false_stays_first_placement_only(self) -> None:
+        backend, client = _make_client()
+
+        handle = await client.enqueue(_fresh_actor, _DedupPayload(), queue="gpu", durable=False)
+
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.queue == "gpu"
+        assert row.queue_override is None
+
+    @pytest.mark.parametrize("durable", [True, False], ids=["default-durable", "explicit-false"])
+    async def test_omitted_queue_never_pins_regardless_of_durable(self, durable: bool) -> None:
+        backend, client = _make_client()
+
+        handle = await client.enqueue(_fresh_actor, _DedupPayload(), durable=durable)
+
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.queue == _fresh_actor.queue
+        assert row.queue_override is None
+
+    @pytest.mark.parametrize("durable", [True, False], ids=["durable", "first-placement-only"])
+    async def test_retiring_target_refused_via_client(self, durable: bool) -> None:
+        backend, client = _make_client()
+        await backend.set_queue_retiring("retiring", True)
+
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await client.enqueue(_fresh_actor, _DedupPayload(), queue="retiring", durable=durable)
+
+        assert exc_info.value.queue == "retiring"
+        assert await backend.list_jobs(JobFilter(actor=_fresh_actor.name)) == []
 
 
 # ── singleton + unique_for composition ──────────────────────────────────

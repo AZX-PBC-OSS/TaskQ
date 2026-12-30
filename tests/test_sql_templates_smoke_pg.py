@@ -205,20 +205,6 @@ def _render_extra(placeholder: str, owning_module: str, body: str) -> object:
         return value
     if placeholder == "outbox_multiplier":
         return RECLAIM_OUTBOX_RETENTION_MULTIPLIER
-    if placeholder == "capacity_set":
-        # taskq.worker.startup renders its shared actor_config upsert
-        # body's {capacity_set} slot by token replacement with one of five
-        # static face constants (empty for operator-owned, plus the four
-        # code-owned tri-state faces, each also prepared directly via
-        # constant discovery); _CODE_OWNED_CAPACITY_SET fills the raw body
-        # template from the module's own render path.
-        value = getattr(importlib.import_module(owning_module), "_CODE_OWNED_CAPACITY_SET", None)
-        if not isinstance(value, str):
-            raise AssertionError(
-                f"{owning_module}._CODE_OWNED_CAPACITY_SET is no longer a string; "
-                "the actor-config upsert's slot render changed - re-review this resolver"
-            )
-        return value
     if placeholder == "wf_park_core":
         # taskq.backend._sweeps renders _SWEEP_3_BODY's {wf_park_core}
         # slot in two steps: token replacement with the shared renderer's
@@ -288,6 +274,44 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "the shared dispatch template still carries __TOKEN__ fragment holes; "
         "its three rendered variants are the statements production sends "
         "(plain strict-FIFO, round-robin, and the strict-FIFO cursor render)",
+    ),
+    "taskq.worker._leader_shared:_ROUTED_ACTOR_JOIN_SQL": (
+        (
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DEPTH_SQL_TEMPLATE",
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE",
+            "taskq.worker._leader_shared:_QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE",
+        ),
+        "LEFT JOIN LATERAL (SELECT ac.queue",
+        "the actor-assignment LATERAL join shared by the leader's three "
+        "queue-depth gauges so each can project the effective routing queue; "
+        "a join fragment, never a standalone statement, contained verbatim "
+        "by every gauge template that splices it",
+    ),
+    "taskq.backend._sweeps:_SWEEP_3_BODY": (
+        ("taskq.backend._sweeps:_SWEEP_3_SQL",),
+        "WITH snap AS MATERIALIZED (",
+        "the scheduled-wake template before its park-marker core and "
+        "routing-queue token substitutions; its rendered product is the "
+        "statement production sends",
+    ),
+    "taskq.backend._sweeps:_SWEEP_3_EFFECTIVE_QUEUE_SQL": (
+        ("taskq.backend._sweeps:_SWEEP_3_SQL",),
+        "COALESCE(j.queue_override, CASE WHEN j.assignment_routed",
+        "the shared effective-routing expression projected on the scheduled "
+        "wake RETURNING clause; a fragment, never a standalone statement, "
+        "and the containment pin keeps the wake naming the dispatch route",
+    ),
+    "taskq.backend._dispatch_sql:_CLAIMED_ROUTING_QUEUE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "COALESCE(j.queue_override, CASE WHEN j.assignment_routed",
+        "the shared effective-routing expression projected as each dispatch "
+        "claim's claimed_routing_queue; a fragment, never a standalone "
+        "statement, and the containment pin keeps every dispatch render "
+        "carrying the same routing precedence",
     ),
     "taskq.backend._dispatch_sql:_RR_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),
@@ -364,12 +388,28 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     "taskq.backend._dispatch_sql:_STRICT_FIFO_CANDIDATES_LATERAL_PLAIN": (
         ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",),
         None,
-        "the candidates lateral with the claim-cursor hole resolved as the "
-        "plain render resolves it (empty); a fragment, never a standalone "
+        "the candidates lateral with the claim-cursor holes resolved as the "
+        "plain render resolves them (empty); a fragment, never a standalone "
         "statement - the live-planner EXPLAIN pins consume exactly this text, "
         "so the containment demand below keeps the resolution honest: if the "
         "plain render stops carrying the resolved fragment verbatim, this "
         "registration reds",
+    ),
+    "taskq.backend._dispatch_sql:_CURSOR_EXEMPT_UNION_J2": (
+        ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",),
+        "UNION ALL",
+        "the cursor render's second, disjoint candidates arm over the "
+        "cursor-exempt override population; a fragment spliced into the "
+        "strict-FIFO candidates lateral's exempt-union hole, validated by "
+        "the cursor render that carries it",
+    ),
+    "taskq.backend._dispatch_sql:_CURSOR_EXEMPT_UNION_J": (
+        ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",),
+        "UNION ALL",
+        "the cursor render's second, disjoint has_pending arm over the "
+        "cursor-exempt override population; a fragment spliced into the "
+        "shared dispatch template's exempt-union hole, validated by the "
+        "cursor render that carries it",
     ),
     "taskq.backend._dispatch_sql:_ROUND_ROBIN_CANDIDATES_LATERAL": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),

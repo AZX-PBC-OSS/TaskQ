@@ -184,6 +184,18 @@ __all__ = [
 #     mark_cancelled return the JobRow their write produced, or None when
 #     fenced out. A v4 implementation's True would otherwise reach a
 #     lifecycle hook as though it were the terminal row - silent drift.
+#     EnqueueArgs gained trailing defaulted `queue_override`, and the storage
+#     layers (single/batch/COPY insert, archive mirror, DLQ clone) persist it.
+#     A v4 implementation accepts the same args object but ignores
+#     `queue_override`, silently routing a durable override by the actor's
+#     assignment instead of the pinned target. The jobs placement fence also
+#     refuses placements into a retiring queue with QueueRetiringError; a v4
+#     backend has no retirement concept and would accept them.
+#     set_queue_retiring and retiring_queues added (required), the per-queue
+#     retirement seam mirroring set_queue_paused/paused_queues: a pre-v5
+#     implementation lacks both methods, and a caller gating placements on a
+#     queue's retirement raises AttributeError (loud) rather than silently
+#     placing work into a deliberately closed queue.
 # v4 (unreleased): ScheduleCreateArgs, ScheduleUpdateArgs, and
 #     ScheduleRecord gained `overlap`; create_schedule, converge_schedule,
 #     and update_schedule persist and return it, with update's `overlap`
@@ -1155,6 +1167,12 @@ class EnqueueArgs:
     # them, see there for why that is not optional.
     payload_jsonb_memo: str | None = field(default=None, compare=False, repr=False)
     metadata_jsonb_memo: str | None = field(default=None, compare=False, repr=False)
+    # Durable routing target: non-NULL pins the row to this queue for the
+    # job's life (precedence over both the producer label and a re-pend's
+    # actor assignment); NULL keeps today's two-way routing. Trailing
+    # default so existing keyword and positional constructions keep
+    # compiling and pre-upgrade rows read NULL.
+    queue_override: str | None = None
 
     def __post_init__(self) -> None:
         # Why the memos reset here: ``dataclasses.replace`` feeds every
@@ -1171,9 +1189,9 @@ class EnqueueArgs:
                 "if both are desired, pass only schedule_to_close (datetime), "
                 "the interval form is the actor-declaration default."
             )
+        self._check_no_nul_text()
         self._check_column_domains()
         validate_idempotency_pairing(self.idempotency_key, self.idempotency_scope)
-        self._check_no_nul_text()
 
     def _check_column_domains(self) -> None:
         """Reject a value outside the domain of the column it lands in.
@@ -1198,6 +1216,8 @@ class EnqueueArgs:
         """
         check_max_attempts_domain(self.max_attempts)
         check_priority_domain(self.priority)
+        if self.queue_override is not None:
+            _validate_queue_name(self.queue_override)
         if self.unique_for is not None:
             validate_unique_for(self.unique_for, what="unique_for")
         validate_unique_states(self.unique_states, what="unique_states")
@@ -1243,6 +1263,8 @@ class EnqueueArgs:
         """
         check_no_nul_str(self.actor, what="actor")
         check_no_nul_str(self.queue, what="queue")
+        if self.queue_override is not None:
+            check_no_nul_str(self.queue_override, what="queue_override")
         check_no_nul_str(self.idempotency_scope, what="idempotency_scope")
         for value, what in (
             (self.identity_key, "identity_key"),
@@ -1552,13 +1574,15 @@ class JobRow:
     retry_jitter: float = 0.2
     """``RetryPolicy.jitter`` stamped at enqueue time."""
     assignment_routed: bool = False
-    """Whether dispatch routes this row by its actor's stored assignment
+    """Whether an unpinned row routes by its actor's stored assignment
     rather than by its own ``queue`` label.  Producer-placed rows are
-    ``False`` (the label governs, so an explicit ``enqueue(queue=...)``
-    and a stale producer's post-move enqueue both stay where they were
-    put); every re-pend path sets it ``True``, so a row handed back to
-    the fleet follows the actor's current queue instead of stranding on
-    one the operator has retired.  See the routing contract in
+    ``False`` (the label governs, so a first-placement-only
+    ``enqueue(queue=..., durable=False)`` and a stale producer's post-move
+    enqueue stay where they were put); every re-pend path sets it
+    ``True``, so a row handed back to the fleet follows the actor's
+    current queue instead of stranding on one the operator has retired.
+    A non-NULL ``queue_override`` takes precedence over both the label and
+    this marker.  See the routing contract in
     ``taskq/backend/_dispatch_sql.py``.  Trailing default: rows
     materialised before the marker existed read producer-placed.
     """
@@ -1596,17 +1620,23 @@ class JobRow:
     does every row enqueued outside a parent context.
     """
     claimed_routing_queue: str | None = None
-    """The queue a claimed row was ROUTED through: the actor's stored
-    assignment for a re-pended (``assignment_routed``) row, the row's own
-    ``queue`` label otherwise.  Claim-scoped, not a column: only a
+    """The queue a claimed row was ROUTED through: a durable
+    ``queue_override`` when set, otherwise the actor's stored assignment for
+    an unpinned re-pended (``assignment_routed``) row, otherwise the row's
+    own ``queue`` label.  Claim-scoped, not a column: only a
     ``dispatch_batch`` round projects it, and every other read (``get``,
     ``list``, the archive fallback, ``enqueue``) leaves it None.
     Consumers resolve their admission queue as
-    ``claimed_routing_queue or queue``; ``queue`` remains the immutable
-    historical first-placement label everywhere else (job context, logs,
-    metrics, claim-cursor advancement). Trailing default: a row read
-    outside a claim carries no routing projection and falls back to its
-    label.
+    ``claimed_routing_queue or queue``; ``queue`` remains the recorded
+    placement label everywhere else (job context, logs, and terminal
+    analytics). Trailing default: a row read outside a claim
+    carries no routing projection and falls back to its label.
+    """
+    queue_override: str | None = None
+    """Durable routing target for this job, or None when the row routes by
+    the two-way label/assignment rule. ``queue`` remains the placement and
+    historical label when this is set. Trailing default: rows materialised
+    before the column existed read None, as do all pre-upgrade rows.
     """
 
 
@@ -3061,10 +3091,10 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    71 async methods plus five sync methods (``subscribe_wake``,
+    73 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (78 public members) covering enqueue,
+    two class-level capability flags (80 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
@@ -3250,13 +3280,14 @@ class Backend(Protocol):
         respected by the next round in every process.
 
         Every claimed row must project its claim-time routing queue into
-        :attr:`JobRow.claimed_routing_queue`: the actor's stored queue
-        assignment for a re-pended (``assignment_routed``) row, the row's
-        own ``queue`` label otherwise. The field defaults to ``None``, so
-        an implementation that skips the projection silently falls worker
-        admission back to the historical label (the moved-actor queue-cap
+        :attr:`JobRow.claimed_routing_queue`: a durable ``queue_override``
+        when set, otherwise the actor's stored queue assignment for an
+        unpinned re-pended (``assignment_routed``) row, otherwise the row's
+        own ``queue`` label. The field defaults to ``None``, so an
+        implementation that skips the projection silently falls worker
+        admission back to the placement label (the moved-actor queue-cap
         bypass) instead of failing. Every non-claim read leaves the field
-        ``None``; ``queue`` stays the immutable first-placement label.
+        ``None``; ``queue`` stays the recorded placement label.
         """
         ...
 
@@ -3305,6 +3336,25 @@ class Backend(Protocol):
         forgotten pause never resets under a controller that re-asserts the
         state. Raises :class:`ValueError` on a name the rest of TaskQ would
         reject.
+        """
+        ...
+
+    async def retiring_queues(self, queues: Sequence[str]) -> set[str]:
+        """Return the subset of *queues* currently retiring.
+
+        The read half of the retirement contract: an implementation answers
+        from its own store (the ``queues`` table on PostgreSQL, the mirror's
+        retirement set in memory) authoritatively on every call rather than
+        from a cache.
+        """
+        ...
+
+    async def set_queue_retiring(self, name: str, retiring: bool) -> None:
+        """Mark a queue retiring (or clear its retirement), creating its
+        ``queues`` row if absent.
+
+        Repeated retirement preserves the original retiring instant. Raises
+        :class:`ValueError` on a name the rest of TaskQ would reject.
         """
         ...
 
@@ -4044,9 +4094,10 @@ class Backend(Protocol):
         The promotion wakes the wake subscribers serving a promoted
         row's dispatch-routing queue (plus every unscoped subscriber);
         both backends filter on the promoted queues identically, so a
-        worker serving an untouched queue is not woken. A re-pended row
-        routes by its actor's current assignment rather than its retained
-        original queue label.
+        worker serving an untouched queue is not woken. A promoted row's
+        dispatch route is its durable ``queue_override`` first, then the
+        actor's current assignment for an unpinned re-pended row, then its
+        retained placement label.
         """
         ...
 
@@ -4254,11 +4305,15 @@ class Backend(Protocol):
         ...
 
     async def count_active_jobs(self, queues: list[str]) -> int:
-        """Count non-terminal jobs (pending, scheduled, running) in the given queues.
+        """Count non-terminal jobs (pending, scheduled, running) whose
+        effective routing queue is one of the given queues.
 
-        Returns the total count across all specified queues. Used by the
-        drain monitor to detect when queues are empty. An empty queues
-        list returns 0.
+        The effective routing queue is the durable override first, then the
+        assignment-routed actor's stored queue, then the placement label,
+        so a row counts under the queue that will dispatch it, never under
+        its historical label. Returns the total count across all specified
+        queues. Used by the drain monitor to detect when queues are empty.
+        An empty queues list returns 0.
         """
         ...
 

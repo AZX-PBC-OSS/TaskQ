@@ -196,6 +196,15 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_jobs_cancel_pending` | gauge | cancels waiting on a worker |
 | `taskq_jobs_running` | gauge | running rows by actor |
 
+Live queue labels on `taskq_queue_depth`, `taskq_queue_depth_by_status`,
+`taskq_jobs_actor_backlog`, and `taskq_jobs_oldest_pending_age_seconds` use the
+effective routing queue for pending and scheduled rows: durable `queue_override`
+first, then the actor's stored assignment for an unpinned re-pended row, then
+the placement label. Wait metrics keep the recorded `jobs.queue` placement
+label; failure metrics count terminal outcomes without regrouping them by
+queue; running gauges are labeled per actor (the actor holds the slot), never
+by queue.
+
 ### Dispatch and consumption
 
 | Metric | Type | Reads |
@@ -390,6 +399,8 @@ contract is summarized in the
 | `event-loop-stall-attributed` | warning | the watcher attributed a stall to an actor |
 | `queue-cap-refresh-applied` | info | a queue cap change reached the worker |
 | `queue-partition-denied` | info | a tenant partition was at its cap |
+| `actor-queue-move-aborted` | error | an actor queue move aborted after its preflight; carries `actor`, `from_queue`, `to_queue`, `jobs_moved` (rows this call committed onto the target), `drain_batches` (drain batches this call committed), `queues_row_carried` (whether the target inherited the source queue's configuration because it had no row), and `error_class`; any committed rows or carried queue row stay durable and a re-run continues from that progress |
+| `queue-overrides-retarget-aborted` | error | an override retarget run aborted after committed batches; carries `from_queue`, `to_queue`, `cleared`, `taken`, `retargeted`, `batches`, and `error_class`, and a re-run continues from durable progress |
 | `prune-failed` / `archive-expiry-failed` | error | a prune-family batch aborted |
 | `prune-drain-cut-shutdown` / `archive-expiry-drain-cut-shutdown` | info | a leader drain stopped on a shutdown signal, either the graceful shutdown start (rolling deploys and self-isolation arm it first) or the final worker-wide shutdown; the cut can land between batches or just after the final batch before the completion fence; the day is left unstamped and no retry is armed |
 | `prune-drain-cut-demotion` / `archive-expiry-drain-cut-demotion` | warning | a leader drain stopped on demotion outside a shutdown; the day is left unstamped and the intra-day retry ladder is armed |

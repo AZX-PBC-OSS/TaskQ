@@ -3,7 +3,7 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 5
-- All 78 public members present (71 async methods + 5 sync
+- All 80 public members present (73 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
   supports_transactional_simulation + supports_progress_stream)
@@ -17,7 +17,7 @@ Covers the Definition of Done items:
 
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import MISSING, FrozenInstanceError, asdict, fields
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, get_type_hints
 
 import pytest
@@ -148,7 +148,14 @@ class TestProtocolVersion:
         ``True`` for a landed write, and the consumer hands that ``True``
         to a lifecycle hook as the attempt's terminal ``JobRow`` -
         silently misbehaving instead of failing loudly, exactly the drift
-        this constant exists to prevent.
+        this constant exists to prevent. ``EnqueueArgs`` also gained
+        trailing defaulted ``queue_override``, the storage layers persist
+        it, the jobs placement fence refuses retiring queues, and
+        ``set_queue_retiring``/``retiring_queues`` were added. A backend
+        written against v4 accepts the same args object but ignores
+        ``queue_override`` and has no retirement concept, silently routing
+        durable overrides by assignment and accepting placements into a
+        retiring queue - the same drift this constant exists to prevent.
 
         Bump this constant whenever a change alters an existing protocol
         member's observable contract such that an implementation written
@@ -227,9 +234,9 @@ class TestRuntimeCheckable:
 
 
 class TestMethodCount:
-    def test_exactly_seventy_eight_public_members(self) -> None:
+    def test_exactly_eighty_public_members(self) -> None:
         public = [m for m in dir(Backend) if not m.startswith("_")]
-        assert len(public) == 78, f"Expected 78 public members, got {len(public)}: {public}"
+        assert len(public) == 80, f"Expected 80 public members, got {len(public)}: {public}"
 
     def test_all_member_names_present(self) -> None:
         expected = {
@@ -243,6 +250,8 @@ class TestMethodCount:
             "dispatch_budgeted",
             "paused_queues",
             "set_queue_paused",
+            "retiring_queues",
+            "set_queue_retiring",
             "heartbeat_jobs",
             "extend_reservation_leases",
             "mark_succeeded",
@@ -566,8 +575,29 @@ class TestEnqueueArgsRoundTrip:
         # +1 fan-out ledger (parent_id, LIB-2 issue #670): the caller
         # arm reads the ambient parent context and passes it here, the
         # builder stays pure.
-        expected = 32
+        # +1 durable queue override (queue_override): the placement target
+        # pinned for the job's life; NULL keeps two-way routing.
+        expected = 33
         assert len(fields(EnqueueArgs)) == expected
+
+    def test_pre_v5_positional_construction_preserves_the_retry_curve(self) -> None:
+        """The new field must not shift existing positional arguments."""
+        args = _make_enqueue_args(
+            retry_base=timedelta(seconds=7),
+            retry_cap=timedelta(minutes=9),
+            retry_backoff="linear",
+            retry_jitter=0.35,
+        )
+        pre_v5_values = [
+            getattr(args, field.name)
+            for field in fields(EnqueueArgs)
+            if field.name != "queue_override"
+        ]
+
+        rebuilt = EnqueueArgs(*pre_v5_values)
+
+        assert rebuilt == args
+        assert rebuilt.queue_override is None
 
     def test_frozen(self) -> None:
         args = _make_enqueue_args()
@@ -698,8 +728,8 @@ class TestJobRowRoundTrip:
     def test_field_count(self) -> None:
         # Includes the claim-epoch fence, retry-curve scalars,
         # assignment-routed marker, archive-tier marker, fan-out parent
-        # ledger, and claim-scoped routing queue.
-        expected = 50
+        # ledger, claim-scoped routing queue, and durable queue override.
+        expected = 51
         assert len(fields(JobRow)) == expected
 
     def test_frozen(self) -> None:

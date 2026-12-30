@@ -552,6 +552,40 @@ async def test_children_in_the_queried_queue_are_not_double_counted() -> None:
     assert entry.children_depth == 0
 
 
+async def test_depth_and_children_depth_follow_the_effective_route() -> None:
+    """The reported fields answer for the queue that will dispatch the work:
+    a child pinned to the queried queue sits in its depth (never its
+    children_depth), a child pinned elsewhere stays children_depth inflow,
+    and no placement label holds a row the label's queue will never serve."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    backend.register_actor_config(actor="test_actor", queue="target", max_pending=10)
+    parent_id = new_job_id()
+
+    # One child pinned INTO the queried queue, one pinned OUT of it, and one
+    # plain row already on the queue.
+    await backend.enqueue(
+        replace(
+            make_enqueue_args(queue="placed_in", queue_override="target"),
+            parent_id=parent_id,
+        )
+    )
+    await backend.enqueue(
+        replace(
+            make_enqueue_args(queue="placed_out", queue_override="elsewhere"),
+            parent_id=parent_id,
+        )
+    )
+    await backend.enqueue(make_enqueue_args(queue="target"))
+
+    client = JobsClient(backend)
+    snapshot = await client.backpressure(["target", "placed_in"], parent_id=parent_id)
+    target = snapshot.queues["target"]
+    assert target.depth == 2  # the pinned-in child plus the plain row
+    assert target.children_depth == 1  # only the child pinned elsewhere
+    assert target.state == "ok"  # all three are test_actor rows: 3 < 10
+    assert snapshot.queues["placed_in"].depth == 0  # the label never serves the pinned row
+
+
 async def test_no_parent_in_play_children_depth_is_none() -> None:
     """Without a parent, the fan-out half is absent (None), the verdict is depth vs cap."""
     backend = InMemoryBackend(FakeClock(_NOW))

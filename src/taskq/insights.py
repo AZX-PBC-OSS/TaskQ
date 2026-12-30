@@ -103,7 +103,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
-from taskq.backend._sql_fragments import queue_cap_slot_counts_sql
+from taskq.backend._sql_fragments import (
+    effective_routing_queue_sql,
+    queue_cap_slot_counts_sql,
+)
 from taskq.backend.statemachine import (
     TERMINAL_STATUSES,
 )  # Why: the state machine's own closed terminal set — the same encoding the prune sweep archives under — is the authoritative source for every terminal-side union arm; the admin constants' twin would be a second hand-maintained copy and drags FastAPI in.
@@ -224,6 +227,12 @@ _FAILURE_IN = "'failed', 'crashed'"
 # jobs_dispatch_idx (queue, priority desc, scheduled_at).
 _DUE_NOW = "j.scheduled_at <= statement_timestamp()"
 
+# The single-source live routing target for the queue arms. Every live
+# queue projection below resolves pending, scheduled, and running work
+# through this expression; terminal-history arms stay keyed on the
+# recorded ``jobs.queue`` placement label.
+_LIVE_ROUTING_QUEUE_SQL = effective_routing_queue_sql("j", "ac")
+
 # The per-queue CTE arms the three queue-shaped statements compose. The
 # module's statements are designed as recombinations of the same inputs
 # (the docstrings say so: "the imbalance statement's live arm", "the same
@@ -256,28 +265,30 @@ live AS (
 # must never read as a promotion stall, and the split costs no extra scan.
 _ARMED_CTE = """\
 armed AS (
-    SELECT j.queue,
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
            count(*) AS scheduled_depth,
            min(j.scheduled_at) AS wave_min_scheduled_at,
            max(j.scheduled_at) AS wave_max_scheduled_at,
            count(*) FILTER (WHERE {_DUE_NOW}) AS due_scheduled_count,
            min(j.scheduled_at) FILTER (WHERE {_DUE_NOW}) AS oldest_due_scheduled_at
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'scheduled'
-    GROUP BY j.queue
-)"""
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
+)""".replace("__EFFECTIVE_ROUTING_QUEUE__", _LIVE_ROUTING_QUEUE_SQL)
 
 
 # The due-now arm, short form (depth only): pending-and-due depth off
 # jobs_dispatch_idx.
 _DUE_CTE = """\
 due AS (
-    SELECT j.queue, count(*) AS depth
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue, count(*) AS depth
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'pending'
       AND {_DUE_NOW}
-    GROUP BY j.queue
-)"""
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
+)""".replace("__EFFECTIVE_ROUTING_QUEUE__", _LIVE_ROUTING_QUEUE_SQL)
 
 # The terminalisations arm: the two-sided terminal union bounded by the
 # finished_at anchor, grouped by queue.
@@ -433,17 +444,19 @@ async def fetch_wait_distribution(
 
 
 # Per-queue fleet imbalance, one statement, one keys CTE plus four
-# inputs, each shaped to its own index so no arm touches the hot
-# table's heap or a terminal population:
+# inputs, each shaped to its own live-status index so no arm touches a
+# terminal population. Pending/scheduled arms resolve the actor assignment
+# through actor_config's primary key; their routing columns may need heap
+# tuples from the live status range:
 #
 # * ``due``    — pending-and-due depth plus the oldest due stamp, off
 #   jobs_dispatch_idx (queue, priority desc, scheduled_at) WHERE status
-#   = 'pending': index-only scan; the due-now predicate filters inside
-#   the index.
+#   = 'pending': the due-now predicate filters inside the index, and the
+#   effective routing target resolves through actor_config's primary key.
 # * ``armed``  — future-armed depth plus the incoming wave's min/max
 #   scheduled_at, off jobs_scheduled_wake_idx (scheduled_at) WHERE
-#   status = 'scheduled': index-only scan of exactly the armed
-#   population.
+#   status = 'scheduled': exactly the armed population, with the same
+#   bounded actor-assignment lookup.
 # * ``live``   — workers serving each queue, from workers.queues
 #   (text[]) unnested, bounded by workers_last_seen_idx with a stable
 #   statement_timestamp() liveness bound (the admin's own liveness
@@ -475,13 +488,14 @@ async def fetch_wait_distribution(
 # unaffected.
 _QUEUE_IMBALANCE_SQL = """\
 WITH due AS (
-    SELECT j.queue,
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
            count(*) AS depth,
            min(j.scheduled_at) AS oldest_due_at
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'pending'
       AND {_DUE_NOW}
-    GROUP BY j.queue
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 {_ARMED_CTE},
 {_LIVE_CTE},
@@ -520,7 +534,7 @@ LEFT JOIN armed a ON a.queue = q.queue
 LEFT JOIN live l ON l.queue = q.queue
 LEFT JOIN cap c ON c.queue = q.queue
 LEFT JOIN "{schema}".queues qcfg ON qcfg.name = q.queue
-ORDER BY q.queue"""
+ORDER BY q.queue""".replace("__EFFECTIVE_ROUTING_QUEUE__", _LIVE_ROUTING_QUEUE_SQL)
 
 
 def _build_queue_imbalance_sql(schema: str) -> str:
@@ -1165,8 +1179,9 @@ _QUEUE_CAP_BUCKET_EXPR = f"'{QUEUE_CONCURRENCY_PREFIX}' || ql.name"
 # that status, so the census never touches the terminal history:
 #
 # * ``pending``: all pending rows through jobs_dispatch_idx (queue,
-#   priority desc, scheduled_at) WHERE status = 'pending': index-only, and
-#   the same population the per-actor backlog gauge counts.
+#   priority desc, scheduled_at) WHERE status = 'pending': index-served,
+#   with actor_config primary-key lookups for the effective routing target,
+#   and the same population the per-actor backlog gauge counts.
 # * ``scheduled``: all armed rows through jobs_scheduled_wake_idx
 #   (scheduled_at) WHERE status = 'scheduled'.  ``due_scheduled_count`` is
 #   the subset whose scheduled_at has PASSED: rows the sweep has not
@@ -1198,32 +1213,36 @@ _QUEUE_CAP_BUCKET_EXPR = f"'{QUEUE_CONCURRENCY_PREFIX}' || ql.name"
 # therefore reads NULL in every config column, never a fabricated default.
 _QUEUE_STATUS_COUNTS_SQL = """\
 WITH pending AS (
-    SELECT j.queue,
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
            count(*) AS pending_count,
            count(*) FILTER (WHERE {due_now})
                AS due_pending_count,
            min(j.scheduled_at) FILTER (WHERE {due_now})
                AS oldest_due_pending_at
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'pending'
-    GROUP BY j.queue
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 scheduled AS (
-    SELECT j.queue,
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
            count(*) AS scheduled_count,
            count(*) FILTER (WHERE {due_now})
                AS due_scheduled_count,
            min(j.scheduled_at) FILTER (WHERE {due_now})
                AS oldest_due_scheduled_at
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'scheduled'
-    GROUP BY j.queue
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 running AS (
-    SELECT j.queue, count(*) AS running_count
+    SELECT __EFFECTIVE_ROUTING_QUEUE__ AS queue,
+           count(*) AS running_count
     FROM "{schema}".jobs j
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     WHERE j.status = 'running'
-    GROUP BY j.queue
+    GROUP BY __EFFECTIVE_ROUTING_QUEUE__
 ),
 cap AS (
     SELECT ql.name AS queue,
@@ -1266,7 +1285,7 @@ ORDER BY (cfg.paused_at IS NOT NULL) DESC,
          (coalesce(p.pending_count, 0) + coalesce(s.scheduled_count, 0)
           + coalesce(r.running_count, 0)) > 0 DESC,
          u.queue COLLATE "C"
-LIMIT $1"""
+LIMIT $1""".replace("__EFFECTIVE_ROUTING_QUEUE__", _LIVE_ROUTING_QUEUE_SQL)
 
 
 def _build_queue_status_counts_sql(schema: str) -> str:
@@ -1304,7 +1323,9 @@ async def fetch_queue_status_counts(
     * ``scheduled_count`` / ``due_scheduled_count`` /
       ``oldest_due_scheduled_age_s``: armed rows, and the subset already
       past its ``scheduled_at`` whose promotion the sweep has not run.
-    * ``running_count``: in-flight rows.
+    * ``running_count``: in-flight rows, attributed to their effective
+      routing queue like every live status (a claimed override row counts
+      under the target its worker serves, not its placement label).
     * ``mode`` / ``paused_at`` / ``paused_age_s`` / ``max_concurrent`` /
       ``max_concurrent_per_key``: the queue's stored configuration, NULL
       throughout when the queue has no ``queues`` row and runs on the
@@ -1894,8 +1915,7 @@ WITH live_queues AS MATERIALIZED (
 ),
 rows AS MATERIALIZED (
     SELECT j.actor,
-           CASE WHEN j.assignment_routed THEN ac.queue ELSE j.queue END
-             AS routing_queue,
+           __EFFECTIVE_ROUTING_QUEUE__ AS routing_queue,
            ac.actor IS NULL AS no_actor_config_raw,
            wf.flow_id IS NOT NULL AND root.id IS NULL AS workflow_root_missing,
            __STAMP_UNRESOLVED_EXPR__ AS stamp_unresolved_raw,
@@ -1959,7 +1979,7 @@ WHERE s.no_actor_config
    OR s.unserved_queue
    OR s.stamp_unresolved
    OR s.workflow_root_missing
-GROUP BY s.actor"""
+GROUP BY s.actor""".replace("__EFFECTIVE_ROUTING_QUEUE__", _LIVE_ROUTING_QUEUE_SQL)
 
 _STRANDED_STAMP_UNRESOLVED_WITH_WF = """\
 j.step_key IS NOT NULL

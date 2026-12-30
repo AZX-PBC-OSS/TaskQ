@@ -604,6 +604,134 @@ class _RecordingConn:
         return getattr(self._inner, name)
 
 
+async def _run_doctor_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_dsn: str,
+    schema: str,
+    real_connect: Any,
+) -> tuple[list[str], int, str]:
+    """Run doctor against the real schema while capturing every statement."""
+    recorders: list[_RecordingConn] = []
+
+    async def recording_connect(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        recorder = _RecordingConn(inner)
+        recorders.append(recorder)
+        return recorder
+
+    with monkeypatch.context() as m:
+        for name in list(os.environ):
+            if name.startswith("TASKQ_"):
+                m.delenv(name, raising=False)
+        m.setenv("TASKQ_PG_DSN", pg_dsn)
+        m.setenv("TASKQ_SCHEMA_NAME", schema)
+        m.setattr("taskq.doctor.fetchers.asyncpg.connect", recording_connect)
+        result = await asyncio.to_thread(runner.invoke, app, ["doctor", "--actors", _REGISTRY_PATH])
+    exit_code = result.exit_code
+    if exit_code != 0:
+        detail = repr(result.exception) if result.exception else "(no exception)"
+        output = f"{result.output}\n[{detail}]"
+    else:
+        output = plain_cli_output(result.output)
+    return (
+        [statement for recorder in recorders for statement in recorder.statements],
+        exit_code,
+        output,
+    )
+
+
+async def _seed_retiring_override_jobs(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    queue: str,
+    count: int,
+) -> None:
+    """Seed *count* pending override rows, then retire their target queue."""
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs (
+                id, actor, queue, queue_override, payload, max_attempts,
+                retry_kind, status, scheduled_at
+            )
+            SELECT uuidv7(), 'pg_doctor_healthy', 'q_home', $1, '{{}}'::jsonb, 3,
+                   'transient', 'pending'::{schema}.job_status, statement_timestamp()
+            FROM generate_series(1, $2)""",
+        queue,
+        count,
+    )
+    await conn.execute(
+        f"""INSERT INTO {schema}.queues (name, retiring_at)
+            VALUES ($1, clock_timestamp())
+            ON CONFLICT (name) DO UPDATE SET retiring_at = EXCLUDED.retiring_at""",
+        queue,
+    )
+
+
+async def test_doctor_retirement_family_reports_blockers_with_constant_query_count(
+    monkeypatch: pytest.MonkeyPatch,
+    doctor_env: tuple[asyncpg.Connection, str, str],
+) -> None:
+    """The retirement family consumes the grouped read once regardless of
+    how many queues are retiring, and reports blockers plus CLI remedies."""
+    conn, schema, dsn = doctor_env
+    real_connect = asyncpg.connect
+    await _seed_config(conn, schema, actor="pg_doctor_healthy", queue="q_home", max_concurrent=4)
+    await _seed_retiring_override_jobs(conn, schema, queue="retiring_one", count=1)
+
+    first_statements, first_code, first_output = await _run_doctor_recorded(
+        monkeypatch, dsn, schema, real_connect
+    )
+
+    assert first_code == 0, first_output
+    assert "retiring_one" in first_output
+    assert "RETIRING with 1 blocker(s) remaining" in first_output
+    assert "taskq queues retirement-status retiring_one" in first_output
+    assert "taskq actor-config move-queue ACTOR NEW_QUEUE" in first_output
+    assert "taskq queues retarget-overrides --from retiring_one --to NEW" in first_output
+    first_status_queries = [s for s in first_statements if "actor_assignments" in s]
+    assert len(first_status_queries) == 1
+
+    for index in range(2, 6):
+        await _seed_retiring_override_jobs(conn, schema, queue=f"retiring_{index}", count=index)
+    second_statements, second_code, second_output = await _run_doctor_recorded(
+        monkeypatch, dsn, schema, real_connect
+    )
+
+    assert second_code == 0, second_output
+    for index in range(1, 6):
+        name = "retiring_one" if index == 1 else f"retiring_{index}"
+        assert name in second_output
+    second_status_queries = [s for s in second_statements if "actor_assignments" in s]
+    assert len(second_status_queries) == 1
+    assert len(second_statements) == len(first_statements), (
+        "the retirement read must keep the doctor's query count constant across retiring queues"
+    )
+
+
+async def test_doctor_retirement_counts_obey_the_blocker_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    doctor_env: tuple[asyncpg.Connection, str, str],
+) -> None:
+    """More blockers than the cap report the capped count and say so rather
+    than scanning the whole backlog."""
+    conn, schema, dsn = doctor_env
+    real_connect = asyncpg.connect
+    await _seed_config(conn, schema, actor="pg_doctor_healthy", queue="q_home", max_concurrent=4)
+    await _seed_retiring_override_jobs(conn, schema, queue="capped_retiring", count=1001)
+
+    statements, exit_code, output = await _run_doctor_recorded(
+        monkeypatch, dsn, schema, real_connect
+    )
+
+    assert exit_code == 0, output
+    assert "capped_retiring" in output
+    assert "RETIRING with 1000 blocker(s) remaining" in output
+    assert "1000 override pending/scheduled" in output
+    assert "Counts are capped at the retirement-status cap" in output
+    assert "taskq queues retirement-status capped_retiring" in output
+    assert len([s for s in statements if "actor_assignments" in s]) == 1
+
+
 async def test_doctor_issues_only_reads_against_the_real_statement_set(
     monkeypatch: pytest.MonkeyPatch,
     doctor_env: tuple[asyncpg.Connection, str, str],

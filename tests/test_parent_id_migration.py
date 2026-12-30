@@ -62,3 +62,8 @@ def test_copy_from_columns_carries_parent_id() -> None:
     builder's 40-wide record against a 39-column list again."""
     assert "parent_id" in COPY_FROM_COLUMNS
     assert COPY_FROM_COLUMNS[-1] == "parent_id"
+    assert COPY_FROM_COLUMNS[-2:] == ("queue_override", "parent_id"), (
+        "queue_override must sit immediately before parent_id so the archive "
+        "mirror carries the durable override while parent_id keeps the trailing "
+        "position"
+    )

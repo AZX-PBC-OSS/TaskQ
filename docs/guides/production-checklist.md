@@ -58,7 +58,9 @@ the full connection formula.
   then deploy the matching `@actor(queue=...)` or workflow step queue
   declarations and restore `error`. Flipping the stored assignment while
   pods still boot with the old literal or queue set makes every restart a
-  crash loop.
+  crash loop. Before retiring the old queue, retarget or clear any durable
+  override rows it still pins and prove it safe with `taskq queues
+  retirement-status`.
 - [ ] **Check the workflow version stamp before deploying.** Renaming or
   removing a node strands in-flight runs at that node. `taskq flows status
   --app` compares a run's node inventory against the current registry and

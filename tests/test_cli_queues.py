@@ -23,18 +23,65 @@ commands' rendering and error paths are pinned end-to-end while Postgres
 behavior stays out of scope.
 """
 
+import asyncio
+import json
+import os
 import shlex
-from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 from typer.testing import CliRunner
 
+from taskq._ids import new_job_id
+from taskq.backend._protocol import EnqueueArgs
 from taskq.cli import app
+from taskq.exceptions import (
+    QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
+    QueueRetiringError,
+)
+from taskq.queue_retirement import QUEUE_RETIREMENT_BLOCKER_CAP, OverrideRetargetResult
 from taskq.testing.assertions import plain_cli_output
+from taskq.testing.fixtures import ModulePgSchema
+from tests.test_rt_cron_harness import cron_settings, make_backend
 
 runner = CliRunner()
+
+
+def _status_row(
+    queue: str = "tenants",
+    *,
+    retiring_at: datetime | None = None,
+    **counts: int,
+) -> dict[str, Any]:
+    return {
+        "queue": queue,
+        "retiring_at": retiring_at,
+        "actor_assignments": counts.get("actor_assignments", 0),
+        "override_pending_scheduled": counts.get("override_pending_scheduled", 0),
+        "override_running": counts.get("override_running", 0),
+        "override_terminal_retryable": counts.get("override_terminal_retryable", 0),
+        "producer_pending_scheduled": counts.get("producer_pending_scheduled", 0),
+        "assignment_pending_scheduled": counts.get("assignment_pending_scheduled", 0),
+        "assignment_running": counts.get("assignment_running", 0),
+        "active_routed_rows": counts.get("active_routed_rows", 0),
+    }
+
+
+class _FakeTransaction:
+    async def start(self) -> None: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...
+
+    async def __aenter__(self) -> "_FakeTransaction":
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
 
 
 class _FakeConn:
@@ -45,27 +92,73 @@ class _FakeConn:
         *,
         rows: list[dict[str, Any]] | None = None,
         stored_row: dict[str, Any] | None = None,
+        status_rows: list[dict[str, Any]] | None = None,
+        actor_assignments: int = 0,
     ) -> None:
         self.executed: list[str] = []
         self._rows = rows or []
         self._stored_row = stored_row
+        self._status_rows = status_rows
+        self._actor_assignments = actor_assignments
 
-    def transaction(self) -> Any:
-        """The cap setter opens one to keep the row and its slot bucket
-        together; the stand-in's scope has nothing to commit."""
-        return nullcontext()
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def execute(self, query: str, *args: object) -> str:
+        self.executed.append(query)
+        return "OK"
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        self.executed.append(query)
+        if "retiring_at FROM" in query and "queues" in query:
+            return None
+        if "to_regclass" in query:
+            # The retire guard's assignment-fence gate: the marker table exists.
+            return True
+        if "actor_config" in query and "count(*)" in query:
+            return self._actor_assignments
+        return 0
 
     async def fetch(self, query: str, *args: object) -> list[dict[str, Any]]:
         self.executed.append(query)
+        if "current_setting('statement_timeout')" in query:
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 1750,
+                }
+            ]
         if "generate_series" in query:
             # The queue-cap slot reconcile's report row. ``authorized`` is the
             # per-partition authority fence's verdict; a plain queue-cap bucket
             # carries no partition authority, so its sync is always authorized.
             return [{"inserted": [], "deleted": [], "skipped_held": [], "authorized": True}]
+        if "actor_assignments" in query:
+            if self._status_rows is not None:
+                return list(self._status_rows)
+            names = args[0] if args and isinstance(args[0], list) else ["tenants"]
+            # The synthesized default is a RETIRING queue with zero
+            # blockers: retirement-status exits 0 only for that state now
+            # (an open queue refuses), and the pooled-DSN dialing test
+            # below wants the verb to complete cleanly.
+            return [
+                _status_row(str(name), retiring_at=datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC))
+                for name in names
+            ]
         return list(self._rows)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
         self.executed.append(query)
+        if "matched_count" in query:
+            return {"matched_count": 0, "updated_count": 0, "last_id": None}
         return self._stored_row
 
     async def close(self) -> None: ...
@@ -84,6 +177,7 @@ def _stored(
     cap: int | None = None,
     paused_at: datetime | None = None,
     cap_per_key: int | None = None,
+    retiring_at: datetime | None = None,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -91,6 +185,7 @@ def _stored(
         "max_concurrent": cap,
         "paused_at": paused_at,
         "max_concurrent_per_key": cap_per_key,
+        "retiring_at": retiring_at,
     }
 
 
@@ -659,6 +754,10 @@ def test_get_renders_a_paused_row_with_the_pause_instant(
         ["queues", "partitions", "tenants"],
         ["queues", "pause", "tenants"],
         ["queues", "resume", "tenants"],
+        ["queues", "retire", "tenants"],
+        ["queues", "unretire", "tenants"],
+        ["queues", "retirement-status", "tenants"],
+        ["queues", "retarget-overrides", "--from", "tenants", "--to", "other"],
         ["queues", "depth"],
     ],
     ids=[
@@ -670,6 +769,10 @@ def test_get_renders_a_paused_row_with_the_pause_instant(
         "queues_partitions",
         "queues_pause",
         "queues_resume",
+        "queues_retire",
+        "queues_unretire",
+        "queues_retirement_status",
+        "queues_retarget_overrides",
         "queues_depth",
     ],
 )
@@ -701,3 +804,623 @@ def test_queues_verbs_dial_pooled_dsn_in_pooled_only_pod(
     assert calls[0]["dsn"] == pooled_dsn
     assert calls[0]["statement_cache_size"] == 0
     assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
+# ── retirement lifecycle and override retargeting verbs ─────────────────
+
+
+def test_list_and_get_render_the_retiring_instant(monkeypatch: pytest.MonkeyPatch) -> None:
+    retiring_at = datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC)
+    _patch_conn(monkeypatch, _FakeConn(rows=[_stored("tenants", retiring_at=retiring_at)]))
+
+    listed = runner.invoke(app, ["queues", "list"])
+    assert listed.exit_code == 0
+    assert f"retiring_at={retiring_at.isoformat()}" in plain_cli_output(listed.output)
+
+    _patch_conn(monkeypatch, _FakeConn(stored_row=_stored("tenants", retiring_at=retiring_at)))
+    fetched = runner.invoke(app, ["queues", "get", "tenants"])
+    assert fetched.exit_code == 0
+    assert f"retiring_at={retiring_at.isoformat()}" in plain_cli_output(fetched.output)
+
+    _patch_conn(monkeypatch, _FakeConn(stored_row=_stored("tenants", retiring_at=None)))
+    clear = runner.invoke(app, ["queues", "get", "tenants"])
+    assert clear.exit_code == 0
+    assert "retiring_at=-" in plain_cli_output(clear.output)
+
+
+def test_retire_renders_retiring_state_and_points_to_the_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retiring_at = datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC)
+    conn = _FakeConn(stored_row=_stored("tenants", retiring_at=retiring_at))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retire", "tenants"])
+
+    assert result.exit_code == 0, result.stderr
+    assert f"retiring_at={retiring_at.isoformat()}" in plain_cli_output(result.output)
+    assert "retirement-status tenants" in plain_cli_output(result.stderr)
+    assert any("INSERT INTO" in q and "retiring_at" in q for q in conn.executed)
+
+
+def test_retire_blocked_by_actor_assignments_exits_two_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = _FakeConn(actor_assignments=2, stored_row=_stored("tenants"))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retire", "tenants"])
+
+    assert result.exit_code == 2
+    output = plain_cli_output(result.stderr)
+    assert "2 actor assignment" in output
+    assert "move-queue" in output
+    assert "Traceback" not in plain_cli_output(result.output)
+    assert not any("INSERT INTO" in q for q in conn.executed)
+
+
+def test_retire_blocked_error_message_is_surfaced_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        class _Conn:
+            async def close(self) -> None: ...
+
+        return _Conn()
+
+    async def fake_retire(conn: Any, name: str, *, schema: str = "taskq") -> Any:
+        raise QueueRetirementBlockedError(name, 4)
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retire_queue", fake_retire)
+
+    result = runner.invoke(app, ["queues", "retire", "tenants"])
+
+    assert result.exit_code == 2
+    assert "4 actor assignment" in plain_cli_output(result.stderr)
+    assert isinstance(result.exception, SystemExit)
+
+
+def test_retire_schema_refusal_message_is_surfaced_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-fence schema refusal exits 2 with its remedy, never a traceback."""
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        class _Conn:
+            async def close(self) -> None: ...
+
+        return _Conn()
+
+    async def fake_retire(conn: Any, name: str, *, schema: str = "taskq") -> Any:
+        raise QueueRetirementSchemaError(name, schema=schema)
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retire_queue", fake_retire)
+
+    result = runner.invoke(app, ["queues", "retire", "tenants"])
+
+    assert result.exit_code == 2
+    output = plain_cli_output(result.stderr)
+    assert "assignment fence" in output
+    assert "migrate up --phase post" in output
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
+def test_unretire_clears_the_retiring_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_conn(monkeypatch, _FakeConn(stored_row=_stored("tenants", retiring_at=None)))
+
+    result = runner.invoke(app, ["queues", "unretire", "tenants"])
+
+    assert result.exit_code == 0, result.stderr
+    assert "retiring_at=-" in plain_cli_output(result.output)
+
+
+def test_retirement_status_safe_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    retiring_at = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=retiring_at)])
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
+
+    assert result.exit_code == 0, result.stderr
+    output = plain_cli_output(result.output)
+    assert "blocking=0" in output
+    assert "SAFE TO STOP CONSUMING" in output
+    assert any("actor_assignments" in q for q in conn.executed)
+
+
+def test_retirement_status_open_queue_does_not_claim_safe_to_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open (non-retiring) queue with zero blockers is still accepting
+    placements and must not be reported as safe to stop consuming."""
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=None)])
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
+
+    output = plain_cli_output(result.output)
+    assert "retiring_at=not retiring" in output
+    assert result.exit_code == 1
+    assert "SAFE TO STOP CONSUMING" not in output
+
+
+def test_retirement_status_open_queue_json_reports_not_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The --json verdict for an open queue never claims safe-to-stop, while
+    the raw retiring_at and blocking fields stay un-gated so a script can
+    tell the two zero-blocker states apart."""
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=None)])
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants", "--json"])
+
+    assert result.exit_code == 1
+    document = json.loads(plain_cli_output(result.output))
+    assert document["retiring_at"] is None
+    assert document["blocking"] == 0
+    assert document["safe_to_stop_consumers"] is False
+
+
+def test_retirement_status_blockers_exit_nonzero_with_breakdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retiring_at = datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC)
+    _patch_conn(
+        monkeypatch,
+        _FakeConn(
+            status_rows=[
+                _status_row(
+                    "tenants",
+                    retiring_at=retiring_at,
+                    actor_assignments=1,
+                    override_pending_scheduled=2,
+                    override_running=1,
+                    override_terminal_retryable=3,
+                    producer_pending_scheduled=4,
+                    assignment_pending_scheduled=5,
+                    assignment_running=6,
+                    active_routed_rows=9,
+                )
+            ]
+        ),
+    )
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
+
+    assert result.exit_code == 1
+    output = plain_cli_output(result.output)
+    assert "blocking=16" in output
+    assert "override_pending_scheduled=2" in output
+    assert "override_terminal_retryable=3" in output
+    assert "producer_pending_scheduled=4" in output
+    assert "assignment_pending_scheduled=5" in output
+    assert "active_routed_rows=9" in output
+    assert "BLOCKED" in plain_cli_output(result.stderr)
+    assert "retarget-overrides --from tenants" in plain_cli_output(result.stderr)
+
+
+def test_retirement_status_json_prints_derived_verdict_and_still_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retiring_at = datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC)
+    _patch_conn(
+        monkeypatch,
+        _FakeConn(
+            status_rows=[
+                _status_row(
+                    "tenants",
+                    retiring_at=retiring_at,
+                    override_pending_scheduled=2,
+                    active_routed_rows=2,
+                )
+            ]
+        ),
+    )
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants", "--json"])
+
+    assert result.exit_code == 1
+    document = json.loads(plain_cli_output(result.output))
+    assert document["queue"] == "tenants"
+    assert document["retiring_at"].startswith("2026-02-03T04:05:06")
+    assert document["override_pending_scheduled"] == 2
+    assert document["override_rows"] == 2
+    assert document["blocking"] == 2
+    assert document["safe_to_stop_consumers"] is False
+
+
+def test_retirement_status_timeout_exits_two_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_status(conn: Any, name: str, **kwargs: Any) -> Any:
+        raise asyncpg.exceptions.TransactionTimeoutError(
+            "canceling statement due to transaction timeout"
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.queue_retirement_status", fake_status)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
+
+    assert result.exit_code == 2
+    assert isinstance(result.exception, SystemExit)
+    assert "safe to re-run" in plain_cli_output(result.stderr)
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
+def test_retirement_status_invalid_name_exits_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _FakeConn()
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "bad:name"])
+
+    assert result.exit_code == 2
+    assert "invalid queue name" in plain_cli_output(result.stderr)
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--from", "old"], "pass --to NEW or --clear"),
+        (["--from", "old", "--to", "new", "--clear"], "not both"),
+    ],
+)
+def test_retarget_overrides_refuses_ambiguous_flags_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], message: str
+) -> None:
+    called = False
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("no connection may open")
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", *argv])
+
+    assert result.exit_code == 1
+    assert message in plain_cli_output(result.stderr)
+    assert called is False
+
+
+def test_retarget_overrides_reports_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        captured["from_queue"] = from_queue
+        captured["kwargs"] = kwargs
+        return OverrideRetargetResult(
+            from_queue=from_queue,
+            to_queue="new",
+            cleared=False,
+            taken=4,
+            retargeted=4,
+            remaining=0,
+            batches=2,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(
+        app,
+        ["queues", "retarget-overrides", "--from", "old", "--to", "new", "--batch-size", "2"],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert captured == {
+        "from_queue": "old",
+        "kwargs": {
+            "to_queue": "new",
+            "clear": False,
+            "schema": "taskq",
+            "batch_size": 2,
+        },
+    }
+    output = plain_cli_output(result.output)
+    assert "old" in output and "new" in output
+    assert "taken=4 retargeted=4 remaining=0 batches=2" in output
+
+
+def test_retarget_overrides_mid_run_refusal_reports_partial_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-run refusal with committed rows is incomplete, not failed:
+    exit 2 plus the guidance that a re-run continues from the committed
+    batches."""
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        del conn, from_queue, kwargs
+        raise QueueRetiringError(
+            "new",
+            committed_rows=3,
+            committed_batches=2,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 2
+    stderr = plain_cli_output(result.stderr)
+    assert "The retarget is incomplete" in stderr
+    assert "continues from where it stopped" in stderr
+
+
+def test_retarget_overrides_marks_capped_remaining_as_a_lower_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        return OverrideRetargetResult(
+            from_queue=from_queue,
+            to_queue="new",
+            cleared=False,
+            taken=2,
+            retargeted=2,
+            remaining=QUEUE_RETIREMENT_BLOCKER_CAP,
+            batches=1,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 0, result.stderr
+    output = plain_cli_output(result.output)
+    assert f"at least {QUEUE_RETIREMENT_BLOCKER_CAP} row(s) still carry" in output
+
+
+def test_retarget_overrides_reports_clear_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        assert kwargs["clear"] is True and kwargs["to_queue"] is None
+        return OverrideRetargetResult(
+            from_queue=from_queue,
+            to_queue=None,
+            cleared=True,
+            taken=1,
+            retargeted=1,
+            remaining=0,
+            batches=1,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--clear"])
+
+    assert result.exit_code == 0, result.stderr
+    assert "cleared durable overrides pinned to 'old'" in plain_cli_output(result.output)
+
+
+def test_retarget_overrides_refusal_exits_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        raise QueueRetiringError("new")
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 2
+    assert "retiring" in plain_cli_output(result.stderr)
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout"),
+        asyncpg.exceptions.TransactionTimeoutError(
+            "canceling statement due to transaction timeout"
+        ),
+    ],
+    ids=["statement-timeout", "transaction-timeout"],
+)
+def test_retarget_overrides_timeout_exits_two_and_is_rerunnable(
+    monkeypatch: pytest.MonkeyPatch, exception: asyncpg.exceptions.PostgresError
+) -> None:
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        raise exception
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 2
+    assert isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "aborted" in stderr and "re-run" in stderr
+
+
+# ── real PostgreSQL: depth uses effective routing ───────────────────────
+
+
+async def _run_cli_against_pg(
+    monkeypatch: pytest.MonkeyPatch, pg_dsn: str, schema: str, argv: list[str]
+) -> tuple[int, str]:
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+    result = await asyncio.to_thread(runner.invoke, app, argv)
+    return result.exit_code, plain_cli_output(result.output) + plain_cli_output(result.stderr)
+
+
+@pytest.mark.integration
+async def test_queues_depth_groups_live_rows_by_effective_routing_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+        "depth_actor",
+        "home",
+    )
+    future = datetime.now(UTC) + timedelta(hours=1)
+
+    backend = make_backend(cron_settings(schema))
+    await backend.enqueue_batch(
+        [
+            EnqueueArgs(
+                id=new_job_id(),
+                actor="depth_actor",
+                queue="origin",
+                queue_override="pinned",
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=datetime(2020, 1, 1, tzinfo=UTC),
+            ),
+            EnqueueArgs(
+                id=new_job_id(),
+                actor="depth_actor",
+                queue="pinned",
+                queue_override=None,
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=future,
+            ),
+        ],
+        connection=conn,
+    )
+
+    code, output = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "depth"]
+    )
+    assert code == 0, output
+    tokens = output.split()
+    assert "pinned" in tokens, output
+    pinned_index = tokens.index("pinned")
+    assert tokens[pinned_index + 1 : pinned_index + 4] == ["1", "1", "0"], output
+    assert "origin" not in tokens, output
+
+
+@pytest.mark.integration
+async def test_cli_retirement_and_retarget_lifecycle_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+        "lifecycle_actor",
+        "retire_q",
+    )
+    backend = make_backend(cron_settings(schema))
+    await backend.enqueue_batch(
+        [
+            EnqueueArgs(
+                id=new_job_id(),
+                actor="lifecycle_actor",
+                queue="origin",
+                queue_override="retire_q",
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+        ],
+        connection=conn,
+    )
+
+    blocked_code, blocked_out = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "retire", "retire_q"]
+    )
+    assert blocked_code == 2, blocked_out
+    assert "actor assignment" in blocked_out
+
+    move_code, move_out = await _run_cli_against_pg(
+        monkeypatch,
+        module_pg_schema.pg_dsn,
+        schema,
+        ["actor-config", "move-queue", "lifecycle_actor", "home_q"],
+    )
+    assert move_code == 0, move_out
+    assert "override_jobs_on_old_queue=1" in move_out
+
+    code, output = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "retire", "retire_q"]
+    )
+    assert code == 0, output
+    assert "retiring_at=-" not in output
+
+    status_code, status_out = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "retirement-status", "retire_q"]
+    )
+    assert status_code == 1, status_out
+    assert "override_pending_scheduled=1" in status_out
+
+    retarget_code, retarget_out = await _run_cli_against_pg(
+        monkeypatch,
+        module_pg_schema.pg_dsn,
+        schema,
+        ["queues", "retarget-overrides", "--from", "retire_q", "--to", "billing"],
+    )
+    assert retarget_code == 0, retarget_out
+    assert "retargeted=1 remaining=0" in retarget_out
+
+    clear_code, clear_out = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "retirement-status", "retire_q"]
+    )
+    assert clear_code == 0, clear_out
+    assert "SAFE TO STOP CONSUMING" in clear_out
+
+    unretire_code, unretire_out = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["queues", "unretire", "retire_q"]
+    )
+    assert unretire_code == 0, unretire_out
+    assert "retiring_at=-" in unretire_out

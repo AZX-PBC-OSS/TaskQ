@@ -38,6 +38,7 @@ class FakeAsyncpgConnection:
     def __init__(self) -> None:
         self._select_rows: list[FakeRecord] = []
         self._transaction_count: int = 0
+        self._transaction_depth: int = 0
         self._fetch_calls: list[tuple[str, list[Any]]] = []
         self._execute_calls: list[tuple[str, list[Any]]] = []
 
@@ -50,6 +51,11 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *params: Any) -> list[FakeRecord]:
         self._fetch_calls.append((query, list(params)))
+        if "SELECT name, retiring_at FROM" in query:
+            # The retirement check reads queues, not the actor_config rows
+            # this double was seeded with; no stored queue is retiring in
+            # these boot cases.
+            return []
         if query.lstrip().startswith("INSERT"):
             # The upsert, whose RETURNING reports one row per registered
             # actor. Recorded in ``_execute_calls`` — that list is "the
@@ -71,6 +77,14 @@ class FakeAsyncpgConnection:
                         {
                             "created": existing is None,
                             "actor": actor_name,
+                            # NEW.queue: the stored queue for an existing row
+                            # (the conflict arm never writes queue), the
+                            # declared queue for a created one - the field
+                            # the boot's post-upsert retirement check reads
+                            # for its created assignments.
+                            "queue": (
+                                existing["queue"] if existing is not None else str(params[3][index])
+                            ),
                             "stored_default_priority": stored_priority,
                             "registered_default_priority": (
                                 stored_priority if declared_priority is None else declared_priority
@@ -86,28 +100,47 @@ class FakeAsyncpgConnection:
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
-        self._execute_calls.append((query, list(params)))
+        if "pg_advisory_xact_lock" not in query:
+            # The retirement preflight's advisory lock is a lifecycle
+            # statement, not one of "the upsert statements this boot ran".
+            self._execute_calls.append((query, list(params)))
         return "OK"
+
+    async def fetchval(self, query: str, *params: Any) -> object:
+        if "transaction_isolation" in query:
+            # Every unit-tier boot here runs READ COMMITTED, the level the
+            # fresh-read half of the retirement check decides by.
+            return "read committed"
+        raise AssertionError(f"unexpected fetchval: {query}")
 
     def transaction(self) -> "FakeTransaction":
         return FakeTransaction(self)
 
 
 class FakeTransaction:
-    """Async context manager that records enter/exit and can fail."""
+    """Async context manager that records enter/exit and can fail.
+
+    ``transaction_count`` counts top-level transactions only: a context
+    entered while another is open is a savepoint inside it, exactly as
+    asyncpg models nesting, so the retirement check's own savepoint does
+    not read as a second boot transaction.
+    """
 
     def __init__(self, fake_conn: FakeAsyncpgConnection) -> None:
         self._conn = fake_conn
         self._entered = False
 
     async def __aenter__(self) -> "FakeTransaction":
-        self._conn._transaction_count += 1
+        self._conn._transaction_depth += 1
+        if self._conn._transaction_depth == 1:
+            self._conn._transaction_count += 1
         self._entered = True
         return self
 
     async def __aexit__(self, *args: object) -> None:
         if not self._entered:
             raise RuntimeError("transaction exited without entering")
+        self._conn._transaction_depth -= 1
 
 
 def _make_record(
@@ -587,13 +620,16 @@ async def test_capacity_divergence_result_ttl_does_not_raise() -> None:
 
 @pytest.mark.asyncio
 async def test_upsert_sql_preserves_operator_owned_columns_on_conflict() -> None:
-    """The rendered UPSERT's ON CONFLICT clause never assigns the capacity
-    columns or the queue assignment.
+    """The rendered UPSERT's conflict arm rewrites a capacity column only
+    for a code-owned actor that declared it, and never the queue
+    assignment.
 
     This is what actually preserves a stored capacity value - and, across
     the rolling-deploy window of `taskq actor-config move-queue`, the moved
     queue assignment - across startups: a worker still carrying the old
-    literal boots, and its UPSERT cannot flip the row back.
+    literal boots, and its UPSERT cannot flip the row back. The stored
+    values the guards preserve are pinned against real PG below and in
+    test_actor_config_capacity_owner_sync.py.
     """
     fake_conn = FakeAsyncpgConnection()
     fake_conn.set_select_rows([])
@@ -603,11 +639,14 @@ async def test_upsert_sql_preserves_operator_owned_columns_on_conflict() -> None
         [_make_config("X", max_concurrent=3, max_pending=100, result_ttl=60.0)],
     )
 
-    sql, _params = fake_conn._execute_calls[0]
-    on_conflict = sql.split("DO UPDATE SET", 1)[1]
-    assert "max_concurrent" not in on_conflict
-    assert "max_pending" not in on_conflict
-    assert "result_ttl" not in on_conflict
+    sql, params = fake_conn._execute_calls[0]
+    on_conflict = sql.split("DO UPDATE SET", 1)[1].split("RETURNING", 1)[0]
+    # The capacity assignments are CASE-guarded on three bound owner sets
+    # ($15..$17): an operator-owned actor is in none of them, so its
+    # stored capacity survives every boot.
+    assert "max_concurrent = CASE WHEN EXCLUDED.actor = ANY($15::text[])" in on_conflict
+    assert "max_pending    = CASE WHEN EXCLUDED.actor = ANY($16::text[])" in on_conflict
+    assert "result_ttl     = CASE WHEN EXCLUDED.actor = ANY($17::text[])" in on_conflict
     assert "queue" not in on_conflict
     assert "metadata" in on_conflict
     # The retry curve stays seed-only: present in the INSERT list so a first
@@ -617,6 +656,10 @@ async def test_upsert_sql_preserves_operator_owned_columns_on_conflict() -> None
     assert "retry_cap" not in on_conflict
     assert "retry_backoff" not in on_conflict
     assert "retry_jitter" not in on_conflict
+    # The default operator-owned fleet binds three empty owner sets.
+    assert params[14] == []
+    assert params[15] == []
+    assert params[16] == []
 
 
 @pytest.mark.asyncio
@@ -1176,15 +1219,16 @@ async def test_integration_max_pending_none_round_trip(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_integration_boot_line_reports_the_split_across_upsert_partitions(
+async def test_integration_boot_line_reports_the_single_statement_mixed_owner_split(
     pg_conn: asyncpg.Connection,
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
-    """The boot line aggregates both upsert partitions' own verdicts.
+    """The boot line aggregates the one upsert statement's own verdict.
 
-    One operator-owned and one code-owned actor force two statements. Both
-    rows must count as created on the first boot and updated on re-sync;
-    dropping the second statement's RETURNING rows would undercount silently.
+    One operator-owned and one code-owned actor ride the SAME statement.
+    Both rows must count as created on the first boot and updated on
+    re-sync; dropping the statement's RETURNING rows would undercount
+    silently.
     """
     schema = f"tacs_{new_base62()}".lower()
     await _ensure_schema(pg_conn, schema)

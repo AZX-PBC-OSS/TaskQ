@@ -44,6 +44,7 @@ def args(
     retry_kind: str = "transient",
     schedule_to_close: datetime | None = None,
     queue: str = "default",
+    queue_override: str | None = None,
 ) -> EnqueueArgs:
     return EnqueueArgs(
         id=new_job_id(),
@@ -55,6 +56,7 @@ def args(
         scheduled_at=START,
         metadata=metadata if metadata is not None else {},
         schedule_to_close=schedule_to_close,
+        queue_override=queue_override,
     )
 
 
@@ -67,6 +69,7 @@ async def failed_job(
     schedule_to_close: datetime | None = None,
     error_class: str = "ValueError",
     queue: str = "default",
+    queue_override: str | None = None,
 ) -> tuple[JobId, UUID]:
     row = await backend.enqueue(
         args(
@@ -75,10 +78,12 @@ async def failed_job(
             retry_kind=retry_kind,
             schedule_to_close=schedule_to_close,
             queue=queue,
+            queue_override=queue_override,
         )
     )
     worker_id = new_uuid()
-    claimed = await backend.dispatch_batch(worker_id, [queue], 10, timedelta(seconds=60))
+    claim_queues = [queue] if queue_override is None else [queue, queue_override]
+    claimed = await backend.dispatch_batch(worker_id, claim_queues, 10, timedelta(seconds=60))
     assert [job.id for job in claimed] == [row.id]
     await backend.mark_failed_or_retry(
         row.id,

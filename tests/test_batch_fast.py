@@ -21,8 +21,11 @@ from taskq.client._jobs import JobsClient
 from taskq.exceptions import (
     DuplicateIdempotencyKeyError,
     PayloadValidationError,
+    QueueRetiringError,
     SingletonCollisionError,
+    UnknownQueueError,
 )
+from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -606,6 +609,68 @@ class TestTU12SingletonCollisionTypedError:
 
         assert exc_info.value.actor == "batch_fast_test_actor"
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only admission check
+
+
+class TestTU13ItemQueueOverrides:
+    async def test_item_queue_pins_and_none_stays_unpinned(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = [
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), queue="gpu"),
+            EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=2)),
+        ]
+
+        assert await client.enqueue_batch_fast(items) == 2
+
+        rows = sorted(
+            backend._jobs.values(),  # type: ignore[reportPrivateUsage]  # Why: test-only inspection of stored rows.
+            key=lambda row: int(row.payload["value"]),  # type: ignore[arg-type]  # Why: payload values are test-controlled ints.
+        )
+        assert [(row.queue, row.queue_override) for row in rows] == [
+            ("gpu", "gpu"),
+            (_test_actor.queue, None),
+        ]
+
+    @pytest.mark.parametrize("bad_queue", ["bad:queue", "bad\x00queue"])
+    async def test_invalid_item_queue_refused_before_any_write(self, bad_queue: str) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        with pytest.raises(ValueError, match="invalid queue name"):
+            await client.enqueue_batch_fast(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue=bad_queue)]
+            )
+
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refused input writes no rows.
+
+    async def test_item_queue_still_applies_strict_queue_validation(self) -> None:
+        backend = _make_backend()
+        backend.register_actor_config(actor=_test_actor.name, queue="served_queue")
+        client = JobsClient(
+            backend=backend,
+            clock=FakeClock(start=_START),
+            settings=TaskQSettings.load_from_dict({"TASKQ_QUEUES_STRICT": "true"}),
+        )
+
+        with pytest.raises(UnknownQueueError):
+            await client.enqueue_batch_fast(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="ghost_queue")]
+            )
+
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: strict refusal writes no rows.
+
+    async def test_retiring_item_queue_refused(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        await backend.set_queue_retiring("retiring", True)
+
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await client.enqueue_batch_fast(
+                [EnqueueItem(actor_ref=_test_actor, payload=_Payload(), queue="retiring")]
+            )
+
+        assert exc_info.value.queue == "retiring"
+        assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refused COPY writes no rows.
 
 
 # ── Integration tests ─────────────────────────────────────────────────────

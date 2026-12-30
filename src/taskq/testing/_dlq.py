@@ -32,6 +32,7 @@ from taskq.backend._protocol import (
     JobRow,
     validate_dead_letter_summary_bounds,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import validate_positive
 from taskq.dlq import (
@@ -50,6 +51,7 @@ from taskq.dlq import (
     encode_dead_letter_cursor,
     validate_redrive_arguments,
 )
+from taskq.exceptions import QueueRetiringError
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
@@ -356,6 +358,19 @@ def _redrive_entry(
     if dry_run:
         return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="would_redrive")
 
+    # A clone is assignment-routed on INSERT, so its effective target is the
+    # actor's current queue when no durable override pins it. The placement
+    # fence must refuse that target, not merely the source placement label.
+    config = self._actor_configs_meta.get(source.actor)  # pyright: ignore[reportPrivateUsage]
+    target_queue = effective_routing_queue(
+        source.queue,
+        source.queue_override,
+        assignment_routed=True,
+        actor_queue=config.queue if config is not None else None,
+    )
+    if target_queue in self._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: co-located mirror of queues.retiring_at (see _runner.set_queue_retiring).
+        raise QueueRetiringError(target_queue)
+
     clone = _build_clone(
         self,
         source,
@@ -386,13 +401,17 @@ def _redrive_entry(
         closed_by=actor_by,
         close_reason="redriven",
     )
-    # The PG insert trigger wakes the retained source queue. An
-    # assignment-routed clone is claimable on the actor's current queue too,
-    # so a queue move must wake that assignment as well.
-    wake_queues = {clone.queue}
+    # Both the production insert trigger and the moved-clone fallback wake
+    # only the effective route (override target, or the actor's current
+    # assignment when the override is absent), never the placement label.
     config = self._actor_configs_meta.get(clone.actor)  # pyright: ignore[reportPrivateUsage]
-    if config is not None:
-        wake_queues.add(config.queue)
+    effective_queue = effective_routing_queue(
+        clone.queue,
+        clone.queue_override,
+        assignment_routed=clone.assignment_routed,
+        actor_queue=config.queue if config is not None else None,
+    )
+    wake_queues = {effective_queue}
     for event, queues in self._wake_queues.items():  # pyright: ignore[reportPrivateUsage]
         matched = wake_queues if queues is None else (queues & wake_queues)
         if matched:

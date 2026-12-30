@@ -296,6 +296,10 @@ class JobContext[P: BaseModel]:
     root predates the stamp. The values come from the row itself — the
     worker's :func:`~taskq.client._enqueuer.resolve_job_lineage` refuses to
     infer a root from ``parent_id`` alone.
+
+    ``queue`` is the job's recorded placement label (``jobs.queue``), not the
+    live effective route when a durable ``queue_override`` or a moved actor
+    routes the job elsewhere.
     """
 
     job_id: UUID

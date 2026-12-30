@@ -72,6 +72,7 @@ def _reads(**over: Any) -> DoctorReads:
     base: dict[str, Any] = {
         "actor_rows": (),
         "queues": (),
+        "retirement_statuses": (),
         "stranded": (),
         "worker_stalls": (),
         "imbalance_rows": (),

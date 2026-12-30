@@ -56,11 +56,14 @@ from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.exceptions import (
     MaxPendingExceededError,
+    QueueRetiringError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
 )
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import JobsApp
+from taskq.testing.jobs import make_enqueue_args
 
 pytestmark = pytest.mark.integration
 
@@ -313,3 +316,117 @@ async def test_unique_for_lock_budget_exhaustion_returns_bare_caller_conn_clean(
     finally:
         await racer.close()
         await caller.close()
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_retiring_refusal_keeps_caller_transaction_usable(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """Catching QueueRetiringError from scalar, batch, or COPY enqueue inside a
+    caller-owned transaction must leave the outer transaction usable."""
+    backend = clean_jobs_app.backend
+    await backend.set_queue_retiring("retiring_q", True)
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    async with pool.acquire() as conn, conn.transaction():
+        with pytest.raises(QueueRetiringError):
+            if path == "scalar":
+                await _bounded(
+                    backend.enqueue_with_conn(conn, make_enqueue_args(queue="retiring_q"))
+                )
+            elif path == "batch":
+                await _bounded(
+                    backend.enqueue_batch([make_enqueue_args(queue="retiring_q")], connection=conn)
+                )
+            else:
+                await _bounded(
+                    backend.enqueue_batch_fast(
+                        [make_enqueue_args(queue="retiring_q")], connection=conn
+                    )
+                )
+        await _assert_caller_tx_usable(
+            conn, f"retiring refusal on {path} path inside the caller's transaction"
+        )
+        fallback = make_enqueue_args(queue="default")
+        await _bounded(backend.enqueue_with_conn(conn, fallback))
+    assert await _bounded(backend.get(fallback.id)) is not None
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_retiring_refusal_keeps_manual_transaction_usable(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """A caller transaction started with raw BEGIN gets the same refusal
+    isolation: asyncpg cannot nest transaction() there, so the savepoint is
+    explicit SQL and the fallback write still commits."""
+    backend = clean_jobs_app.backend
+    await backend.set_queue_retiring("retiring_q", True)
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    async with pool.acquire() as conn:
+        await conn.execute("BEGIN")
+        try:
+            with pytest.raises(QueueRetiringError):
+                if path == "scalar":
+                    await _bounded(
+                        backend.enqueue_with_conn(conn, make_enqueue_args(queue="retiring_q"))
+                    )
+                elif path == "batch":
+                    await _bounded(
+                        backend.enqueue_batch(
+                            [make_enqueue_args(queue="retiring_q")], connection=conn
+                        )
+                    )
+                else:
+                    await _bounded(
+                        backend.enqueue_batch_fast(
+                            [make_enqueue_args(queue="retiring_q")], connection=conn
+                        )
+                    )
+            await _assert_caller_tx_usable(
+                conn, f"retiring refusal on {path} path in a manually started transaction"
+            )
+            fallback = make_enqueue_args(queue="default")
+            await _bounded(backend.enqueue_with_conn(conn, fallback))
+            await conn.execute("COMMIT")
+        except BaseException:
+            await conn.execute("ROLLBACK")
+            raise
+    assert await _bounded(backend.get(fallback.id)) is not None
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_keyed_autocommit_enqueue_returns_bare_connection_and_persists_row(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """A keyed enqueue on an autocommit caller connection must open a real
+    transaction for its savepoint scope, never emit a bare SAVEPOINT, return
+    the connection bare, and leave the admitted row durable."""
+    backend = clean_jobs_app.backend
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    args = make_enqueue_args(idempotency_key=f"autocommit-{path}-{new_base62()}")
+    async with pool.acquire() as conn:
+        assert conn.is_in_transaction() is False
+        if path == "scalar":
+            row = await _bounded(backend.enqueue_with_conn(conn, args))
+            assert row.id == args.id
+        elif path == "batch":
+            rows = await _bounded(
+                backend.enqueue_batch([args], connection=conn, enforce_max_pending=False)
+            )
+            assert [row.id for row in rows] == [args.id]
+        else:
+            count = await _bounded(
+                backend.enqueue_batch_fast([args], connection=conn, enforce_max_pending=False)
+            )
+            assert count == 1
+        assert conn.is_in_transaction() is False
+        assert await _bounded(conn.fetchval("SELECT 1")) == 1
+
+    stored = await _bounded(backend.get(args.id))
+    assert stored is not None
+    assert stored.idempotency_key == args.idempotency_key

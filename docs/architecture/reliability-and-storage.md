@@ -737,7 +737,10 @@ Each read keeps the same properties:
 - **One snapshot.** `queue_summary` and `list_workers` run in a single repeatable
   read-only transaction, so totals, the page, and the liveness classification
   describe one server-clock instant. `dead_letter_summary` answers depth and oldest
-  age in one statement.
+  age in one statement. In `queue_summary`, every live status (pending,
+  scheduled, and running) is attributed to its effective routing queue (durable
+  override, then actor assignment for an unpinned re-pended row, then placement
+  label), so one queue row's counts describe the same routing population.
 - **Bounded by live state, never by history.** No statement reads a terminal job, an
   archived row, or an attempt. The reads walk the per-status partial indexes, the
   worker liveness index, the running-by-worker index, the one-row leader primary
@@ -891,7 +894,9 @@ observability modules.
 
 `bind_job_context` adds `job_id`, `actor`, `queue`, `attempt`, `identity_key`, and
 `trace_id` to the structlog context for the duration of a job execution, so every
-log line emitted inside an actor or consumer path carries them.
+log line emitted inside an actor or consumer path carries them. The `queue` value
+is the recorded placement label (`jobs.queue`), not a durable `queue_override`
+target.
 
 ### Vendor-neutral by design
 

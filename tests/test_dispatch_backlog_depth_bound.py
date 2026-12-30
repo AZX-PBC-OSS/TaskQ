@@ -462,7 +462,7 @@ async def test_round_robin_cohort_probe_reads_one_window_per_cohort_under_skew(
     Plain cohort equality cost this probe the index it is built for: the
     equality joins the cohort expression to the outer loop's key in one
     EquivalenceClass, so the planner drops the cohort term from the
-    pathkeys, the narrower ``jobs_unrouted_actor_dispatch_idx`` serves the
+    pathkeys, the narrower ``jobs_row_routed_actor_dispatch_idx`` serves the
     remaining order without a sort, and every other cohort's rows are
     discarded as a post-index Filter (measured on this seed: 10,000 rows
     read and discarded, ``Rows Removed by Filter`` 5,000 at two probe
@@ -502,7 +502,7 @@ async def test_round_robin_cohort_probe_reads_one_window_per_cohort_under_skew(
         "the plan or its probe alias was renamed; update "
         f"_label_routed_probe_node with it. Plan:\n{json.dumps(plan, indent=1)}"
     )
-    assert probe.get("Index Name") == "jobs_unrouted_round_robin_probe_idx", (
+    assert probe.get("Index Name") == "jobs_row_routed_round_robin_probe_idx", (
         f"{plan_cache_mode}: the label-routed cohort probe rode "
         f"{probe.get('Index Name')!r} instead of the cohort-keyed marker index. "
         "The probe's ORDER BY must lead with COALESCE(fairness_key, '__null__') "

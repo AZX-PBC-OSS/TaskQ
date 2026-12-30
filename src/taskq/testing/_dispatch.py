@@ -13,6 +13,11 @@ from uuid import UUID
 
 from taskq.actor_config import ActorConfig, Unset
 from taskq.backend._protocol import JobId, JobRow, QueueMode
+from taskq.backend._sql_fragments import (
+    claim_cursor_exempt_row,
+    cursor_exempt_override_row,
+    effective_routing_queue,
+)
 from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
     SMALLINT_MAX,
@@ -37,6 +42,7 @@ __all__ = [
     "_set_queue_max_concurrent_per_key",
     "_set_queue_mode",
     "_set_queue_paused",
+    "_set_queue_retiring",
 ]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
@@ -143,7 +149,7 @@ async def _dispatch_batch(
     #     so queue X's saturation must not zero the actor's claims on
     #     queue Y. The static per-actor map below carries only
     #     non-queue-cap buckets; the per-queue map is folded into both
-    #     arms' admission bounds - each queue's label-routed admission
+    #     arms' admission bounds - each queue's row-routed admission
     #     bound in the actor loop (exactly where PG's candidates laterals
     #     fold queue_cap_headroom into their LIMIT) and the re-pended
     #     arm's bound on the actor's stored assignment (PG's
@@ -270,7 +276,7 @@ async def _dispatch_batch(
 
     # ── claim cursor (backend/_claim_cursor.py) ────────────────────────
     # The twin mirrors the PG claim cursor: the backend's per-queue
-    # high-water mark of successfully-claimed ids bounds the label-routed
+    # high-water mark of successfully-claimed ids bounds the row-routed
     # candidates (PG: the strict-FIFO candidates lateral's innermost probe
     # and the has_pending admission probe, both ``and id >= $6::uuid``).
     # Round-robin is exempt (the id-seek contradicts cohort fairness) and
@@ -289,17 +295,15 @@ async def _dispatch_batch(
     # production). residual = the round's limit when the actor has no
     # max_concurrent, else max(max_concurrent - in_flight, 0).
     #
-    # Routing contract, mirroring PG's two candidate arms: a pending row
-    # routes by its own queue label while producer-placed (not
-    # assignment_routed, producer placement governs, so post-move
-    # strays and enqueue overrides keep their queue), and by the actor's
-    # current stored assignment once a re-pend has handed it back
-    # (assignment_routed, every re-pend path keeps the row's label as
-    # audit trail but follows the assignment, so a move's tails drain
-    # through the target queue's consumers). The marker is written by
-    # the re-pend paths themselves on both backends rather than inferred
-    # from started_at, which would miss an operator retry of a job
-    # terminalized before it was ever claimed.
+    # Routing contract, mirroring PG's two candidate arms and shared
+    # effective-routing helper: the row-routed arm carries durable
+    # override rows plus producer-placed rows, routed by
+    # COALESCE(queue_override, queue); the assignment-routed arm carries
+    # unpinned re-pended rows, routed by the actor's current stored
+    # assignment. The marker is written by the re-pend paths themselves
+    # on both backends rather than inferred from started_at, which would
+    # miss an operator retry of a job terminalized before it was ever
+    # claimed.
     # ── Window-expansion mirror ─────────────────────────────────────
     # PG re-runs an empty claim with a geometrically widened candidate
     # window while routable rows remain (backend/_dispatch.py), gated by
@@ -332,7 +336,7 @@ async def _dispatch_batch(
     # The paused queues this round must not claim from: the mirror of the
     # claim SQL's paused gate (_QUEUE_PAUSED_GATE_SQL), which refutes a
     # paused queue before its candidate arm can read a jobs row. Here the
-    # filter rides the two arms' queue tests below - a paused label-routed
+    # filter rides the two arms' queue tests below - a paused row-routed
     # queue contributes no candidates, and an actor whose stored assignment
     # is a paused queue contributes no re-pended ones - so pause stops new
     # claims and never touches a running row.
@@ -367,19 +371,40 @@ async def _dispatch_batch(
             _by_queue: dict[str, list[JobRow]] = _dd(list)
             _repended_by_fk: dict[str, list[JobRow]] = _dd(list)
             for row in _dispatchable_by_actor.get(_actor, ()):
-                if not row.assignment_routed:
-                    # Label-routed arm: PG's per_actor_capacity x
-                    # unnest(queues) probes, queue label against the
+                _effective_queue = effective_routing_queue(
+                    row.queue,
+                    row.queue_override,
+                    assignment_routed=row.assignment_routed,
+                    actor_queue=_cfg.queue,
+                )
+                _row_routed = row.queue_override is not None or not row.assignment_routed
+                if _row_routed:
+                    # Row-routed arm: PG's per_actor_capacity x
+                    # unnest(queues) probes, effective queue against the
                     # subscription.
-                    if row.queue in queues and row.queue not in _paused:
+                    if _effective_queue in queues and _effective_queue not in _paused:
                         # The claim cursor's bound (strict rounds only):
                         # PG's candidates lateral probes carry
-                        # ``and j2.id >= $6::uuid`` - a below-bound row is
-                        # invisible to the round until the jitter reset.
-                        if _round_bound is not None and row.id < _round_bound:
+                        # ``and j2.id >= $6::uuid`` - a below-bound row
+                        # is invisible to the round until the jitter
+                        # reset - EXCEPT the cursor-exempt override
+                        # population (pinned re-pends and retargeted or
+                        # mismatched overrides), whose disjoint
+                        # ``j2.id < $6`` union arm PG's cursor render
+                        # probes over jobs_cursor_exempt_override_dispatch_idx.
+                        if (
+                            _round_bound is not None
+                            and row.id < _round_bound
+                            and not cursor_exempt_override_row(
+                                queue=row.queue,
+                                queue_override=row.queue_override,
+                                assignment_routed=row.assignment_routed,
+                                status=row.status,
+                            )
+                        ):
                             continue
-                        _by_queue[row.queue].append(row)
-                elif _cfg.queue in queues and _cfg.queue not in _paused:
+                        _by_queue[_effective_queue].append(row)
+                elif _effective_queue in queues and _effective_queue not in _paused:
                     # Assignment-routed arm: PG's repend_capacity gate (the
                     # actor's stored assignment against the subscription) ,
                     # the row's own label is irrelevant once claimed.
@@ -449,10 +474,10 @@ async def _dispatch_batch(
             # Assignment-routed admission, mirroring PG's rr_tail_keys
             # per-cohort probes: the same per-cohort residual * oversample
             # bound (a queue-agnostic global bound would truncate before the
-            # cohort partition, exactly the preemption the label-routed arm's
+            # cohort partition, exactly the preemption the row-routed arm's
             # comment above describes), one rank series per cohort. In
             # round-robin mode the ranks are real, so a re-pended row takes
-            # its cohort turn beside never-claimed rows; a cohort carrying
+            # its cohort turn beside row-routed rows; a cohort carrying
             # both populations has two rank series that interleave by
             # priority downstream, never starving either. In strict-FIFO
             # mode the rank is inert (that variant ranks by priority alone),
@@ -621,13 +646,16 @@ async def _dispatch_batch(
                 replace(
                     _read_copy(updated),
                     # The claim-scoped routing projection, the twin of the
-                    # claim SQL's RETURNING CASE: the actor's stored
-                    # assignment for a re-pended row, the row's own label
-                    # otherwise. It rides the returned copy only, stored
-                    # rows keep None, so get/list can never fabricate a
-                    # routing queue for a pending re-pended row.
-                    claimed_routing_queue=(
-                        actor_config.queue if row.assignment_routed else row.queue
+                    # claim SQL's RETURNING expression: the durable override
+                    # first, then the actor's stored assignment for an
+                    # unpinned re-pended row, then the row's own label. It
+                    # rides the returned copy only, stored rows keep None,
+                    # so get/list can never fabricate a routing queue.
+                    claimed_routing_queue=effective_routing_queue(
+                        row.queue,
+                        row.queue_override,
+                        assignment_routed=row.assignment_routed,
+                        actor_queue=actor_config.queue,
                     ),
                 )
             )
@@ -650,8 +678,20 @@ async def _dispatch_batch(
                 # the next round's bound reads.
                 if _cursor_active:
                     for _row in dispatched:
-                        if _row.queue in _queues_set:
-                            cursor.advance(_row.queue, _row.id)
+                        # Cursor-exempt rows never arm a cursor: unpinned
+                        # re-pends, pinned re-pends, and retargeted or
+                        # mismatched overrides (the status-free
+                        # claim_cursor_exempt_row provenance rule; the
+                        # claimed row is running by now).
+                        if claim_cursor_exempt_row(
+                            queue=_row.queue,
+                            queue_override=_row.queue_override,
+                            assignment_routed=_row.assignment_routed,
+                        ):
+                            continue
+                        _routing_queue = _row.claimed_routing_queue or _row.queue
+                        if _routing_queue in _queues_set:
+                            cursor.advance(_routing_queue, _row.id)
             return dispatched
         expansions += 1
         oversample = _DISPATCH_OVERSAMPLE * (2**expansions)
@@ -723,6 +763,12 @@ def _set_queue_paused(self: "InMemoryBackend", queue_name: str, paused: bool) ->
     from taskq.testing._runner import set_queue_paused as _set_queue_paused_impl
 
     _set_queue_paused_impl(self, queue_name, paused)
+
+
+def _set_queue_retiring(self: "InMemoryBackend", queue_name: str, retiring: bool) -> None:
+    from taskq.testing._runner import set_queue_retiring as _set_queue_retiring_impl
+
+    _set_queue_retiring_impl(self, queue_name, retiring)
 
 
 def _set_queue_max_concurrent(

@@ -110,6 +110,19 @@ def test_queue_detail_nul_in_queue_name_returns_400(
     assert "NUL" in response.text  # pyright: ignore[reportUnknownVariableType]
 
 
+def test_queue_detail_invalid_queue_name_returns_400(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
+) -> None:
+    """A queue name outside the canonical domain is a client error, not a 500."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = make_app()
+
+    response = client.get("/queues/bad%3Aname")  # pyright: ignore[reportUnknownVariableType]
+
+    assert response.status_code == 400  # pyright: ignore[reportUnknownVariableType]
+    assert "invalid queue name" in response.text  # pyright: ignore[reportUnknownVariableType]
+
+
 # ── Queue detail: invalid status filter ────────────────────────────────
 
 
@@ -777,7 +790,9 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     """Every statement the overview runs gets its own READ ONLY transaction,
     each preceded by a transaction-local 2 s statement_timeout: the reads are
     never grouped into one long transaction, and no bound outlives its
-    statement on the pooled connection."""
+    statement on the pooled connection. A page with no retiring queue runs
+    seven statements - the retirement-status read is scoped to retiring
+    queues only, so a healthy fleet skips it entirely."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
         StubRecord(
@@ -795,21 +810,87 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     # One connection minted per checkout; the request's own is the last.
     assert stub_pool.connections, "the overview must check out a connection"
     connection = stub_pool.connections[-1]
-    # A rendered queue makes all seven reads run: overview, configured census,
-    # stored state, cap-slot occupancy, orphans, live workers, and stranded.
+    # A rendered, non-retiring queue makes seven reads run: overview,
+    # configured census, stored state, cap-slot occupancy, orphans, live
+    # workers, and stranded. No queue is retiring, so the grouped
+    # retirement-status read never runs.
     statements = 7
-    assert len(connection.transactions) == statements, (
+    readonly_transactions = [t for t in connection.transactions if t.readonly]
+    assert len(readonly_transactions) == statements, (
         "one READ ONLY transaction per statement, never one grouped "
         "transaction over the whole read sequence"
     )
-    assert all(transaction.readonly for transaction in connection.transactions)
-    assert [transaction.exits for transaction in connection.transactions] == [1] * statements
+    assert len(connection.transactions) == statements
+    assert [transaction.exits for transaction in readonly_transactions] == [1] * statements
     timeouts = [
         args
         for query, args in connection.executed_calls
         if "set_config('statement_timeout'" in query
     ]
-    assert timeouts == [("2000ms",)] * statements
+    assert timeouts.count(("2000ms",)) == statements
+    # No retirement-status read ran, so no per-batch GUC restore follows:
+    # the whole sequence is the seven read-only statements above.
+
+
+def test_queue_overview_with_a_retiring_queue_reads_its_blocker_breakdown(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any], stub_pool: _StubPool
+) -> None:
+    """A retiring queue among the rendered rows adds exactly one more
+    read-only statement - the grouped retirement-status read - whose own
+    savepoint nests inside it: eight statements, nine transaction exits.
+    The page shows the blocker breakdown for retiring queues and reads
+    nothing extra for a healthy fleet."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
+        StubRecord(
+            queue="default",
+            pending_count=1,
+            scheduled_count=0,
+            running_count=0,
+            failed_count=0,
+        )
+    ]
+    retiring_at = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    stub_pool.scripts["SELECT name, paused_at"] = [
+        StubRecord(
+            name="default",
+            paused_at=None,
+            max_concurrent=None,
+            max_concurrent_per_key=None,
+            retiring_at=retiring_at,
+        )
+    ]
+    stub_pool.scripts["AS actor_assignments"] = [
+        StubRecord(
+            queue="default",
+            retiring_at=retiring_at,
+            actor_assignments=0,
+            override_pending_scheduled=0,
+            override_running=0,
+            override_terminal_retryable=0,
+            producer_pending_scheduled=0,
+            assignment_pending_scheduled=0,
+            assignment_running=0,
+            active_routed_rows=0,
+        )
+    ]
+    client = make_app()
+    response = client.get("/queues")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    assert "Retiring since" in response.text  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    connection = stub_pool.connections[-1]
+    statements = 8
+    readonly_transactions = [t for t in connection.transactions if t.readonly]
+    assert len(readonly_transactions) == statements
+    assert len(connection.transactions) == statements + 1
+    timeouts = [
+        args
+        for query, args in connection.executed_calls
+        if "set_config('statement_timeout'" in query
+    ]
+    assert timeouts.count(("2000ms",)) == statements
+    assert ("0",) in timeouts
 
 
 def test_queue_overview_page_uses_exactly_one_refresh_transport_per_mode(

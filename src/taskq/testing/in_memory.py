@@ -126,6 +126,7 @@ from taskq.backend._protocol import (
     validate_list_workers_bounds,
     validate_schedule_key,
 )
+from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
@@ -134,6 +135,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
@@ -164,6 +166,11 @@ from taskq.queue_capacity import (
     QueueCapacityBudgets,
     QueueWakeSignal,
 )
+from taskq.queue_retirement import (
+    QUEUE_RETIREMENT_BLOCKER_CAP,
+    OverrideRetargetResult,
+    QueueRetirementStatus,
+)
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._batch import (
     _abort_batch,
@@ -186,6 +193,7 @@ from taskq.testing._dispatch import (
     _set_queue_max_concurrent_per_key,
     _set_queue_mode,
     _set_queue_paused,
+    _set_queue_retiring,
 )
 from taskq.testing._dlq import (
     _dead_letter_summary,
@@ -231,6 +239,11 @@ from taskq.testing._reads import (
     _read_job_lineage_children,
     _read_job_lineage_descendants,
     _schedule_read_copy,
+)
+from taskq.testing._retirement import (
+    _queue_retirement_status,
+    _queue_retirement_statuses,
+    _retarget_queue_overrides,
 )
 from taskq.testing._runner import (
     PassthroughPayload,
@@ -522,6 +535,11 @@ class InMemoryBackend:
         # nothing on the claim path reads a pause's age (the age belongs to
         # the admin UI and the gauge, both PG reads).
         self._paused_queues: set[str] = set()
+        # The retiring queue map: queue name -> the first retiring instant,
+        # the mirror of `queues.retiring_at`. Placement is fenced eagerly
+        # against its membership; dispatch remains open for rows already
+        # placed.
+        self._retiring_queues: dict[str, datetime] = {}
         # The mirror of `queues.max_concurrent_per_key`: a queue absent from
         # this map has no per-partition cap. Keyed by queue name because the
         # column lives on the queue row; partition slot rows live in the slot
@@ -888,10 +906,10 @@ class InMemoryBackend:
         """Register one actor configuration row, the mirror of ``actor_config``.
 
         ``queue`` is the actor's stored routing assignment: dispatch routes
-        re-pended (``assignment_routed``) rows through it, damps their
-        queue-cap headroom against it, and projects it as
-        ``JobRow.claimed_routing_queue`` on claims — the in-memory twin of
-        the PostgreSQL gate's ``actor_config.queue`` read. ``default_priority``
+        unpinned re-pended (``assignment_routed``) rows through it, while a
+        durable ``queue_override`` takes precedence, and projects the
+        effective route as ``JobRow.claimed_routing_queue`` on claims (the
+        in-memory twin of the PostgreSQL gate's ``actor_config.queue`` read). ``default_priority``
         and ``actor_tags`` feed ``get_actor_snapshots`` the way the persisted
         columns feed the PostgreSQL folded read; both are validated and
         normalized by :class:`~taskq.actor_config.ActorConfig`.
@@ -959,6 +977,71 @@ class InMemoryBackend:
 
     async def paused_queues(self, queues: Sequence[str]) -> set[str]:
         return {queue for queue in queues if queue in self._paused_queues}
+
+    async def set_queue_retiring(self, name: str, retiring: bool) -> None:
+        """Mark a queue retiring or clear its retirement (the mirror of
+        ``queues.retiring_at``).
+
+        Validates the queue name through the same rule the PostgreSQL
+        operator seam applies. Once retiring, every enqueue path refuses new
+        placements into the queue with :class:`QueueRetiringError`; existing
+        rows keep draining.
+        """
+        _set_queue_retiring(self, name, retiring)
+
+    async def retiring_queues(self, queues: Sequence[str]) -> set[str]:
+        return {queue for queue in queues if queue in self._retiring_queues}
+
+    async def queue_retirement_statuses(
+        self,
+        queues: Sequence[str] | None = None,
+        *,
+        cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> dict[str, QueueRetirementStatus]:
+        """In-memory mirror of the bounded grouped retirement-status read.
+
+        The same cap semantics and blocker categories as the PostgreSQL
+        operator read, over this backend's job and actor-config stores.
+        """
+        return await _queue_retirement_statuses(
+            self, queues, cap=cap, statement_timeout_ms=statement_timeout_ms
+        )
+
+    async def queue_retirement_status(
+        self,
+        queue: str,
+        *,
+        cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> QueueRetirementStatus:
+        """In-memory mirror of the single-queue retirement-status wrapper."""
+        return await _queue_retirement_status(
+            self, queue, cap=cap, statement_timeout_ms=statement_timeout_ms
+        )
+
+    async def retarget_queue_overrides(
+        self,
+        from_queue: str,
+        *,
+        to_queue: str | None = None,
+        clear: bool = False,
+        batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+        statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    ) -> OverrideRetargetResult:
+        """In-memory mirror of bounded override retargeting and clearing.
+
+        Updates only ``queue_override``, preserving the placement label, and
+        mirrors the target wake or broadcast clear wake.
+        """
+        return await _retarget_queue_overrides(
+            self,
+            from_queue,
+            to_queue=to_queue,
+            clear=clear,
+            batch_size=batch_size,
+            statement_timeout_ms=statement_timeout_ms,
+        )
 
     def set_queue_max_concurrent(self, queue_name: str, max_concurrent: int | None) -> None:
         """Set or clear a queue's concurrency cap (test-only).
@@ -1561,36 +1644,60 @@ class InMemoryBackend:
     async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
         return await _count_pending_jobs(self, actors)
 
+    def _effective_routing_queue(self, row: JobRow) -> str:
+        """The row's effective routing queue from this backend's stores.
+
+        The Python twin of the shared SQL expression: the durable override
+        first, then the assignment-routed actor's stored queue, then the
+        placement label. One spelling for every in-memory read that needs a
+        routing answer, so the twin cannot hand-roll a second formula.
+        """
+        config = self._actor_configs_meta.get(row.actor)
+        return effective_routing_queue(
+            row.queue,
+            row.queue_override,
+            assignment_routed=row.assignment_routed,
+            actor_queue=config.queue if config is not None else None,
+        )
+
     async def count_active_jobs(self, queues: list[str]) -> int:
+        """Non-terminal rows whose effective routing queue is one of
+        *queues* (the drain monitor's occupancy read, the twin of
+        ``sql.count_active_jobs``)."""
         if not queues:
             return 0
         queue_set = set(queues)
         return sum(
-            1 for r in self._jobs.values() if r.queue in queue_set and r.status in ACTIVE_STATUSES
+            1
+            for r in self._jobs.values()
+            if self._effective_routing_queue(r) in queue_set and r.status in ACTIVE_STATUSES
         )
 
     async def count_pending_jobs_by_queue(self, queues: list[str]) -> dict[str, int]:
-        """Grouped pending+scheduled counts per queue, the admission count the
-        max_pending cap governs (the backpressure read's DEPTH half).
+        """Grouped pending+scheduled counts per effective routing queue, the
+        admission count the max_pending cap governs (the backpressure read's
+        DEPTH half).
 
         The in-memory twin of ``sql.count_pending_jobs_by_queue``: same
         statuses (pending + scheduled, exactly what
-        ``enqueue_max_pending_count`` counts), grouped per queue, absent
-        queues read 0 client-side.
+        ``enqueue_max_pending_count`` counts), grouped per queue that will
+        dispatch each row, absent queues read 0 client-side.
         """
         if not queues:
             return {}
         queue_set = set(queues)
         counts: dict[str, int] = {}
         for r in self._jobs.values():
-            if r.queue in queue_set and r.status in ("pending", "scheduled"):
-                counts[r.queue] = counts.get(r.queue, 0) + 1
+            if r.status in ("pending", "scheduled"):
+                effective = self._effective_routing_queue(r)
+                if effective in queue_set:
+                    counts[effective] = counts.get(effective, 0) + 1
         return counts
 
     async def count_pending_children_by_queue(self, parent_id: JobId) -> dict[str, int]:
-        """The parent's pending children, exact and grouped by queue (the
-        backpressure read's FAN-out half), the in-memory twin of
-        ``sql.count_pending_children_by_queue``.
+        """The parent's pending children, exact and grouped by each child's
+        effective routing queue (the backpressure read's FAN-out half), the
+        in-memory twin of ``sql.count_pending_children_by_queue``.
 
         ``parent_id`` is a plain column, no FK: a purged or never-existed
         parent is the same defined-empty result.
@@ -1598,7 +1705,8 @@ class InMemoryBackend:
         counts: dict[str, int] = {}
         for r in self._jobs.values():
             if r.parent_id == parent_id and r.status in ("pending", "scheduled"):
-                counts[r.queue] = counts.get(r.queue, 0) + 1
+                effective = self._effective_routing_queue(r)
+                counts[effective] = counts.get(effective, 0) + 1
         return counts
 
     async def get_actor_max_pending(self) -> dict[str, int | None]:

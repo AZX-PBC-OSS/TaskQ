@@ -107,7 +107,7 @@ are refused.
 |---|---|---|
 | `actor` | string, required | Registered actor name. Unknown names answer `404 unknown_actor`. |
 | `payload` | object, required | Validated against the actor's payload model; a mismatch answers `422 validation_error` and never echoes your values back. |
-| `queue` | string | Explicit queue override. Omit it to land on the actor's currently configured queue (the resolution honors queue moves). By default an explicit queue no fleet `actor_config` row routes to is stored and logs an advisory when a queue snapshot is available. With `TASKQ_QUEUES_STRICT=true`, a confirmed unknown queue answers `422 unknown_queue`; empty or unavailable snapshots and queues declared through `TASKQ_QUEUES` remain fail-open during deployment ambiguity. |
+| `queue` | string | Explicit durable queue override. The job stores `queue` as its placement label and `queue_override` as its durable routing target, so every retry, reclaim, snooze, operator retry, and DLQ redrive stays on that queue. Omit it to resolve the actor's stored queue; that resolved queue is written with `durable=False`, so it never becomes a pin. By default an explicit queue no fleet `actor_config` row routes to is stored and logs an advisory when a queue snapshot is available. With `TASKQ_QUEUES_STRICT=true`, a confirmed unknown queue answers `422 unknown_queue`; empty or unavailable snapshots and queues declared through `TASKQ_QUEUES` remain fail-open during deployment ambiguity. A placement into a queue whose `retiring_at` is set answers `409 queue_retiring`. |
 | `priority` | integer | Overrides the actor's configured default priority. |
 | `scheduled_at` | RFC 3339 timestamp with offset | Future timestamps store the job as `scheduled`; the server clock is authoritative. |
 | `identity_key` | string | Logical entity key; required for the actor's `unique_for` dedup to apply, and used by fairness scheduling. |
@@ -224,6 +224,7 @@ routers in the same process, so changing it adjusts all of them together.
 | 404 | `unknown_actor` | Actor is not in the router's registry. |
 | 409 | `singleton_collision` | A singleton job is already active (includes `Retry-After` when the server can estimate one). |
 | 409 | `idempotency_key_actor_mismatch` | The key belongs to another actor's job. |
+| 409 | `queue_retiring` | The explicit `queue` or the resolved actor queue is retiring (`queues.retiring_at` is set), so the placement fence refuses the job and nothing is written. Unretire the queue or choose another queue. |
 | 413 | `payload_too_large` | Body exceeds `max_body_bytes` (reported in the error). |
 | 415 | `unsupported_media_type` | `Content-Type` is not JSON. |
 | 422 | `validation_error` | Payload or field validation failed; `detail` lists sanitized `loc`, `msg`, `type` entries. |
@@ -370,6 +371,8 @@ Python client and the HTTP surface and are **not** enforced by
 | No `singleton` | No active-singleton preflight; two inserts both land. |
 | No workflow columns | The six reserved metadata keys are stripped, so workflow provenance cannot be minted and workflow features cannot be driven from this path. |
 | No producer metrics | No OpenTelemetry `PRODUCER` span and no `messaging.client.published.messages` counter are emitted; propagate traces by binding `$14` and `$15`. |
+| No durable queue override | The statement writes the actor's `actor_config.queue` as the placement label and leaves `queue_override` NULL; a per-job durable override requires the HTTP or Python enqueue surface. |
+| No typed retirement error | The placement fence still refuses an insert into a retiring queue with SQLSTATE `23514` and constraint name `jobs_queue_not_retiring`; map that constraint yourself. |
 
 Everything else is first-class: rows inserted this way are dispatched by the
 regular worker fleet, honor the actor's retry curve and priority defaults, wake

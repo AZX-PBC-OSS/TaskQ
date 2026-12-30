@@ -277,12 +277,13 @@ def _effective_reservations(
     Two internal terms, in this order, ahead of the actor's own declarations:
 
     - the queue-wide cap (the claim-time routing queue the caller resolves as
-      ``job.claimed_routing_queue or job.queue``: the actor's stored assignment
-      for a re-pended row, the row's own label otherwise; set via the
-      ``max_concurrent`` column on the queues table, read at worker startup and
-      re-read live on every queue-control notification, see
-      ``taskq.worker.queue_caps``), so :meth:`RateLimitRegistry.acquire_for_actor`
-      acquires a slot before the actor runs. This caps total concurrent jobs for
+      ``job.claimed_routing_queue or job.queue``: a durable ``queue_override``
+      first, otherwise the actor's stored assignment for an unpinned re-pended
+      row, otherwise the row's own label; set via the ``max_concurrent``
+      column on the queues table, read at worker startup and re-read live on
+      every queue-control notification, see ``taskq.worker.queue_caps``), so
+      :meth:`RateLimitRegistry.acquire_for_actor` acquires a slot before the
+      actor runs. This caps total concurrent jobs for
       this queue across all workers, not just this one.
     - the queue partition's budget for this row's *fairness_key* (the
       ``max_concurrent_per_key`` column, only settable on a round-robin queue),

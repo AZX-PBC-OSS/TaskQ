@@ -187,6 +187,38 @@ async def test_a_multi_queue_copy_batch_notifies_each_pending_queue_once(
         )
 
 
+@pytest.mark.parametrize("enqueue_kind", ["scalar", "batch"])
+async def test_an_insert_with_mismatched_override_wakes_the_override_queue(
+    clean_jobs_app: JobsApp, enqueue_kind: str
+) -> None:
+    """Scalar and unnest inserts wake the durable target, not the placement label."""
+    async with _listener(clean_jobs_app) as listener:
+        args = make_enqueue_args(queue="origin_q", queue_override="override_q")
+        if enqueue_kind == "scalar":
+            await clean_jobs_app.backend.enqueue(args)
+        else:
+            await clean_jobs_app.backend.enqueue_batch([args])
+        await listener.settled()
+        assert Counter(listener.payloads) == Counter({"override_q": 1}), (
+            f"{enqueue_kind} insert woke the wrong route: {listener.payloads!r}"
+        )
+
+
+async def test_a_copy_batch_with_mismatched_override_wakes_the_override_queue(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A COPY batch row carrying a queue_override different from its placement
+    queue must wake listeners on the effective routing queue (queue_override)."""
+    async with _listener(clean_jobs_app) as listener:
+        await clean_jobs_app.backend.enqueue_batch_fast(
+            [make_enqueue_args(queue="origin_q", queue_override="override_q")]
+        )
+        await listener.settled()
+        assert Counter(listener.payloads) == Counter({"override_q": 1}), (
+            f"expected wake on effective route 'override_q'; got {listener.payloads!r}"
+        )
+
+
 async def test_a_copy_batch_wakes_only_the_subscriber_serving_its_queue(
     clean_jobs_app: JobsApp,
 ) -> None:

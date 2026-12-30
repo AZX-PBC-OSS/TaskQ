@@ -40,6 +40,7 @@ from taskq.backend._protocol import (
 from taskq.backend._records import (
     _job_row_from_record,
 )
+from taskq.backend._sql_fragments import claim_cursor_exempt_row
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded acquire/release helper; the all-paused resolve rides it so a paused-queue check cannot park on a dead pool connection.
@@ -80,11 +81,13 @@ __all__ = [
     "_dispatch_budgeted",
     "_paused_queues",
     "_resolve_queue_modes",
+    "_retiring_queues",
     "invalidate_queue_state_caches",
     "set_queue_max_concurrent",
     "set_queue_max_concurrent_per_key",
     "set_queue_mode",
     "set_queue_paused",
+    "set_queue_retiring",
 ]
 
 
@@ -359,7 +362,21 @@ async def _claim_on_conn(
         )
     if claim_cursor is not None and records:
         for rec in records:
-            rec_queue = rec["queue"]
+            # Cursor-exempt rows never arm a cursor: unpinned re-pends
+            # (assignment_routed, no override) keep their old ids, and
+            # so do the pinned re-pends and retargeted/mismatched
+            # overrides the cursor-exempt arm claims below the bound -             # advancing on their ids would misattribute the queue's
+            # high-water mark to the retry/retarget stream instead of
+            # the fresh producer stream the bound exists to bound. The
+            # claimed row is running by now, so this is the status-free
+            # claim_cursor_exempt_row provenance rule.
+            if claim_cursor_exempt_row(
+                queue=rec["queue"],
+                queue_override=rec["queue_override"],
+                assignment_routed=rec["assignment_routed"],
+            ):
+                continue
+            rec_queue = rec["claimed_routing_queue"] or rec["queue"]
             if rec_queue in round_queues:
                 claim_cursor.advance(rec_queue, rec["id"])
     return await _decode_claimed_rows(conn, sql, records, worker_id, effective_queue_attr)
@@ -905,7 +922,9 @@ async def _fail_corrupt_claimed_row(
     )
 
 
-_QUEUE_ROW_RETURNING: Final[str] = "name, mode, max_concurrent, paused_at, max_concurrent_per_key"
+_QUEUE_ROW_RETURNING: Final[str] = (
+    "name, mode, max_concurrent, paused_at, max_concurrent_per_key, retiring_at"
+)
 """The column list every queue setter returns, the projection
 ``worker.queue_ops.QueueRow`` reads. One spelling so a column added to the row
 view cannot be returned by some setters and missed by others."""
@@ -1017,6 +1036,44 @@ async def set_queue_paused(
         f"RETURNING {_QUEUE_ROW_RETURNING}",
         name,
         paused,
+    )
+    assert row is not None  # RETURNING on an upsert always yields a row
+    invalidate_queue_state_caches()
+    return row
+
+
+async def set_queue_retiring(
+    conn: ConnLike,
+    name: str,
+    retiring: bool,
+    *,
+    schema: str,
+) -> asyncpg.Record:
+    """Mark (or unmark) *name*'s queue retiring, creating its row if absent.
+
+    Returns the stored queue row. UPSERT for the same reason every queue setter
+    is one: nothing in TaskQ seeds the ``queues`` table. A repeated retirement
+    preserves the original instant so the retirement age never resets under a
+    controller that re-asserts the state; unretiring clears it. The queue sync
+    trigger takes the lifecycle lock exclusively during the UPSERT, after the
+    queue row lock, matching raw SQL writers. An already-accepted transactional
+    placement therefore commits or rolls back before retirement can complete.
+    Invalidates every live queue-state cache in this process.
+    """
+    _validate_queue_name(name)
+    require_schema(schema)
+    row = await conn.fetchrow(
+        f'INSERT INTO "{schema}".queues (name, retiring_at) VALUES '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+        "($1, CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END) "
+        "ON CONFLICT (name) DO UPDATE SET "
+        "retiring_at = CASE "
+        "WHEN $2::boolean AND queues.retiring_at IS NOT NULL THEN queues.retiring_at "
+        "WHEN $2::boolean THEN clock_timestamp() "
+        "ELSE NULL END, "
+        "updated_at = clock_timestamp() "
+        f"RETURNING {_QUEUE_ROW_RETURNING}",
+        name,
+        retiring,
     )
     assert row is not None  # RETURNING on an upsert always yields a row
     invalidate_queue_state_caches()
@@ -1205,6 +1262,32 @@ async def set_queue_max_concurrent_per_key(
         raise ValueError(msg)
     invalidate_queue_state_caches()
     return row
+
+
+async def _retiring_queues(
+    dispatcher_pool: "asyncpg.Pool",
+    queues: list[str],
+    schema: str,
+    *,
+    acquire_timeout: float | None = None,
+) -> set[str]:
+    """The subset of *queues* currently retiring, read authoritatively.
+
+    Same contract as :func:`_paused_queues`: never served from a cache, and
+    a resolve failure propagates rather than guessing an empty set.
+    """
+    if not queues:
+        return set()
+    async with _bounded_checkout(
+        dispatcher_pool, "retiring_queues", acquire_timeout=acquire_timeout
+    ) as conn:
+        require_schema(schema)
+        rows = await conn.fetch(
+            f'SELECT name FROM "{schema}".queues '  # Why: schema re-validated against _IDENT_RE immediately above; asyncpg cannot bind identifiers as parameters.
+            "WHERE name = ANY($1) AND retiring_at IS NOT NULL",
+            queues,
+        )
+    return {str(row["name"]) for row in rows}
 
 
 async def _resolve_queue_states_by_queue(

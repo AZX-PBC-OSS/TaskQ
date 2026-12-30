@@ -35,14 +35,17 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 import uuid_utils
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config_ops import move_actor_queue
+from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_CURSOR_SQL
 from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.testing.fixtures import JobsApp
+from taskq.worker.queue_ops import retarget_queue_overrides
 
 pytestmark = pytest.mark.integration
 
@@ -70,7 +73,12 @@ def _args(actor: str, queue: str = "default") -> EnqueueArgs:
     )
 
 
-def _skewed_args(actor: str, queue: str, behind_seconds: float) -> EnqueueArgs:
+def _skewed_args(
+    actor: str,
+    queue: str,
+    behind_seconds: float,
+    queue_override: str | None = None,
+) -> EnqueueArgs:
     """A row whose UUIDv7 mints BEHIND the worker's cursor: the skewed-
     producer shape. uuid7's 48-bit ms clock rewound by *behind_seconds*."""
     from uuid import UUID as _UUID
@@ -82,6 +90,7 @@ def _skewed_args(actor: str, queue: str, behind_seconds: float) -> EnqueueArgs:
         id=_UUID(bytes=minted.bytes),
         actor=actor,
         queue=queue,
+        queue_override=queue_override,
         payload={},
         max_attempts=3,
         retry_kind="transient",
@@ -245,6 +254,67 @@ async def test_cursor_claim_projects_the_assignment_queue_for_a_repended_row(
     assert reclaimed[0].claimed_routing_queue == target
 
 
+async def test_repended_pinned_override_claims_below_live_cursor(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A durable-override job re-pended below a live strict-FIFO cursor must
+    claim immediately, matching the unpinned re-pend exemption."""
+    app = clean_jobs_app
+    app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    queue = "override_cursor_q"
+    actor = "override_cursor_actor"
+    await _ensure_actor(app, actor, queue=queue)
+
+    pinned = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue=queue,
+        queue_override=queue,
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_PAST,
+    )
+    producer = _args(actor, queue)
+    assert pinned.id < producer.id, "pinned id must precede producer id so the cursor sits above it"
+    await app.backend.enqueue(pinned)
+    await app.backend.enqueue(producer)
+
+    # Claim both so the cursor advances to the newer id, then re-pend both
+    # through the production retry seam. Both ids now sit below the cursor.
+    worker = new_uuid()
+    claimed = await app.backend.dispatch_batch(worker, [queue], 10, _LEASE)
+    assert {row.id for row in claimed} == {pinned.id, producer.id}
+    by_id = {row.id: row for row in claimed}
+    for row in (by_id[pinned.id], by_id[producer.id]):
+        outcome = await app.backend.mark_retry_after(
+            row.id,
+            worker,
+            timedelta(0),
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+        )
+        assert outcome in {"pending", "scheduled"}, outcome
+
+    # The re-pended rows return to the claimable population as pending, not
+    # scheduled: an immediately-due re-pend that landed as scheduled would
+    # strand the rows behind a due window instead of the cursor.
+    statuses: list[JobRow | None] = [
+        await app.backend.get(row_id) for row_id in (pinned.id, producer.id)
+    ]
+    assert [r.status if r is not None else None for r in statuses] == [
+        "pending",
+        "pending",
+    ], statuses
+
+    again = await app.backend.dispatch_batch(new_uuid(), [queue], 10, _LEASE)
+    assert {row.id for row in again} == {pinned.id, producer.id}, (
+        "both re-pended rows sit below the live strict-FIFO cursor and must "
+        "claim immediately without waiting for the cursor reset window; "
+        f"got {[row.id for row in again]!r}"
+    )
+
+
 # ── 3. selection parity: cursor on vs off under monotone FIFO ─────────
 
 
@@ -338,3 +408,148 @@ async def test_reset_seconds_zero_runs_the_naive_shape(
         "immediately: the off switch is the naive shape, the stranding "
         "trade vanishes"
     )
+
+
+async def test_retargeted_override_row_claims_below_the_live_cursor(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A never-claimed row retargeted onto a queue by retarget_queue_overrides
+    carries an id that predates the target queue's live cursor; the
+    cursor-exempt arm must claim it immediately, matching the pinned re-pend
+    exemption."""
+    app = clean_jobs_app
+    app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    queue = "retarget_cursor_q"
+    actor = "retarget_cursor_actor"
+    await _ensure_actor(app, actor, queue=queue)
+
+    # The skewed producer row: a real UUIDv7 whose timestamp predates every
+    # id this test mints afterwards, so the row's id lands below the queue's
+    # cursor no matter which fresh rows are claimed first. Its placement
+    # label sits off the target queue and its override still pins it to the
+    # origin queue, so no round can claim it before the retarget.
+    skewed = _skewed_args(
+        actor, "origin_label_q", behind_seconds=60.0, queue_override="origin_pin_q"
+    )
+    await app.backend.enqueue(skewed)
+
+    # Arm the target queue's live cursor above the skewed row's id: the
+    # later-id producer claims ALONE (the skewed row is not on this queue
+    # yet), parking the cursor at producer.id above skewed.id.
+    producer = _args(actor, queue)
+    assert skewed.id < producer.id
+    await app.backend.enqueue(producer)
+    worker = new_uuid()
+    arming = await app.backend.dispatch_batch(worker, [queue], 10, _LEASE)
+    assert [row.id for row in arming] == [producer.id], (
+        "the arming round must claim the producer alone: a skewed claim here "
+        "would mean the cursor was never armed above the skewed row's id"
+    )
+
+    # Retarget the pin onto the target queue: the row keeps its placement
+    # label, so queue_override <> queue now holds - the exact cursor-exempt
+    # override shape (an override equal to the label stays OUT of the arm).
+    async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await retarget_queue_overrides(
+            conn,
+            "origin_pin_q",
+            to_queue=queue,
+            schema=app.deps.settings.schema_name,
+        )
+
+    claimed = await app.backend.dispatch_batch(worker, [queue], 10, _LEASE)
+    assert [row.id for row in claimed] == [skewed.id], (
+        "the retargeted below-cursor row must claim through the exempt arm "
+        f"immediately; got {[row.id for row in claimed]!r}"
+    )
+
+
+async def test_cursor_exempt_arm_binds_actor_and_override_in_the_dispatch_index(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The cursor render's exempt union arm must be served by
+    jobs_cursor_exempt_override_dispatch_idx with BOTH leading key columns
+    (actor, queue_override) as Index Conds, never a heap-filtered walk of
+    the below-cursor range."""
+    import json
+
+    app = clean_jobs_app
+    schema = app.deps.settings.schema_name
+    queue = "explain_exempt_q"
+    actors = [f"explain_exempt_actor_{n}" for n in range(200)]
+
+    async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        # A realistic population: 200 actors x 10 pending override rows each
+        # whose override retargets off the placement label (the exempt
+        # shape), plus their actor_config rows, so the planner sees the
+        # per-(actor, override) probes the index serves.
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, max_concurrent, queue, metadata) '  # noqa: S608  # Why: schema is fixture-derived (validated at settings load); every value is $-bound.
+            "SELECT a, NULL, $1, '{}'::jsonb FROM unnest($2::text[]) AS a "
+            "ON CONFLICT (actor) DO NOTHING",
+            queue,
+            actors,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived (validated at settings load); every value is $-bound.
+            "(id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+            "retry_kind, status, scheduled_at) "
+            "SELECT uuidv7(), a, $2, $1, false, '{}'::jsonb, 3, 'transient', "
+            f"'pending'::\"{schema}\".job_status, $3 "
+            "FROM unnest($4::text[]) AS a CROSS JOIN generate_series(1, 10) AS g",
+            queue,
+            "origin_label_q",
+            _PAST,
+            actors,
+        )
+        # The cursor lands BETWEEN the two populations: minted after the
+        # exempt rows and before the fresh backlog, exactly the live-cursor
+        # state a running worker holds.
+        cursor = uuid_utils.uuid7(  # noqa: TID251  # Why: the explicit-timestamp uuid7 form is what places the cursor between the two seeded populations; new_job_id() is the now-minting seam.
+            nanoseconds=int(time.time() * 1e9)
+        )
+        # The fresh producer backlog the bounded arm serves: 100 rows per
+        # actor above the cursor, the shape that makes a heap-filtering
+        # walk of the below-cursor range cost real work and the exempt
+        # index the cheap path.
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived (validated at settings load); every value is $-bound.
+            "(id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+            "retry_kind, status, scheduled_at) "
+            "SELECT uuidv7(), a, $1, NULL, false, '{}'::jsonb, 3, 'transient', "
+            f"'pending'::\"{schema}\".job_status, $2 "
+            "FROM unnest($3::text[]) AS a CROSS JOIN generate_series(1, 100) AS g",
+            queue,
+            _PAST,
+            actors,
+        )
+        await conn.execute(f'ANALYZE "{schema}".jobs')
+        raw = await conn.fetchval(
+            "EXPLAIN (FORMAT JSON) " + DISPATCH_STRICT_FIFO_CURSOR_SQL.format(schema=schema),
+            [queue],
+            10,
+            new_uuid(),
+            _LEASE,
+            2,
+            cursor,
+        )
+    plan = json.loads(raw)[0]["Plan"] if isinstance(raw, str) else raw[0]["Plan"]
+
+    exempt_nodes = [
+        node
+        for node in _walk_plan_nodes(plan)
+        if node.get("Index Name") == "jobs_cursor_exempt_override_dispatch_idx"
+    ]
+    assert exempt_nodes, "the cursor render must probe the cursor-exempt index"
+    for node in exempt_nodes:
+        cond = str(node.get("Index Cond") or "")
+        assert "actor" in cond and "queue_override" in cond, (
+            f"both leading key columns must bind as Index Conds; got {cond!r}"
+        )
+
+
+def _walk_plan_nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = [node]
+    for child in node.get("Plans") or []:
+        out.extend(_walk_plan_nodes(child))
+    return out

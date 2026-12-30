@@ -15,6 +15,7 @@ from typing import Final
 
 from taskq.backend._sql_fragments import (
     double_braces,
+    effective_routing_queue_sql,
     emit_park_predicate,
     emit_park_predicate_qualified,
 )
@@ -1239,6 +1240,21 @@ WHERE j.id = (SELECT job_id FROM params)
 """
 
 
+#: The actor-assignment arm of the effective routing expression in the
+#: promotion CAS's RETURNING clause: the statement cannot join
+#: actor_config (it is an UPDATE ... RETURNING), so the arm's queue
+#: arrives as the correlated subquery spelling the shared fragment's
+#: *actor_queue_sql* hook accepts. Rendered through
+#: :func:`effective_routing_queue_sql` so this wake reads the ONE routing
+#: formula: a durable override would win if a workflow row ever carried
+#: one (none does today, the workflow node queue surface is deliberately
+#: non-override), and the UPDATE itself stamps ``assignment_routed =
+#: true``, so RETURNING's new row always resolves through this arm to the
+#: actor's current assignment falling back to the row's label.
+_EMIT_WAKE_ACTOR_QUEUE_SQL: Final[str] = (
+    "(SELECT ac.queue FROM {schema}.actor_config AS ac WHERE ac.actor = j.actor)"
+)
+
 #: The promotion CAS (the one commit-acknowledged, run-targeted promotion
 #: primitive's row law): a fitted waiter's exact real row goes ``scheduled ->
 #: pending`` and carries a durable page-width RESERVATION — a woken source
@@ -1286,10 +1302,7 @@ WHERE j.id = $1
         AND root.step_key = '__flow__'
         AND root.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
   )
-RETURNING COALESCE(
-    (SELECT ac.queue FROM {{schema}}.actor_config AS ac WHERE ac.actor = j.actor),
-    j.queue
-) AS effective_queue
+RETURNING {effective_routing_queue_sql("j", actor_queue_sql=_EMIT_WAKE_ACTOR_QUEUE_SQL)} AS effective_queue
 """
 FORK_JOIN_NODE_SQL = """\
 INSERT INTO {schema}.jobs

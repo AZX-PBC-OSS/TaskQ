@@ -98,7 +98,7 @@ immediately.
 ## The claim pipeline
 
 Both variants render from one shared template. The per-mode differences are the
-label-routed key enumeration, the round-robin-only `partition_headroom` step and
+row-routed key enumeration, the round-robin-only `partition_headroom` step and
 its routing projection, the `fairness_rank` the two candidate branches produce,
 and the `ORDER BY` prefixes in `ranked` and `eligible_candidates`.
 
@@ -110,12 +110,13 @@ params               → $1 queues (pause-filtered: paused queues leave the arra
                        $5 oversample
 wf_exec_capable      → this round's worker's workflow-execution capability
 pa_keys / rr_keys    → recursive loose index scans enumerating the round's
-                       producer-placed (queue, actor) [strict_fifo] or
-                       (actor, queue, fairness cohort) [round_robin] keys:
+                       row-routed (effective queue, actor) [strict_fifo] or
+                       (actor, effective queue, fairness cohort) [round_robin] keys:
                        one bounded index seek per distinct key, never a backlog scan
 pa_actors            → the DISTINCT actor set of that enumeration
-rr_tail_keys         → the same geometry over the re-pended population (pending
-                       rows carrying assignment_routed), keyed (actor, cohort)
+rr_tail_keys         → the same geometry over the unpinned re-pended population
+                       (pending rows with assignment_routed and no override),
+                       keyed (actor, cohort)
 capped_running       → one row per live actor; the running-count subplan executes
                        only for capped actors, so an uncapped fleet pays zero
                        running-row work per round
@@ -129,25 +130,59 @@ queue_cap_headroom   → per-(actor, queue) MIN of acquirable slots across held
                        QUEUE-CAP buckets
 partition_headroom   → (round_robin only) per-partition remaining
                        max_concurrent_per_key budget across polled queues
-per_actor_capacity   → label-routed per-actor residual: max_concurrent − in_flight
+per_actor_capacity   → row-routed per-actor residual: max_concurrent − in_flight
                        (or limit_n when uncapped), LEAST-ed with static reservation
                        headroom
 repend_capacity      → the same residual for re-pended actors, additionally
                        LEAST-ed with the assignment queue's cap headroom
 ```
 
-`candidates` then reads two disjoint populations, which is the routing contract. A
-producer-placed row routes by its own queue label. A re-pended row routes by its
-actor's current assignment in `actor_config.queue`, so a moved actor's pending
-work drains through the target queue's consumers instead of stranding on a retired
-queue.
+`candidates` then reads two disjoint populations, which is the routing contract.
+A row with a durable `queue_override` routes to that override target regardless of
+how it was placed or re-pended. With no override, a producer-placed row routes by
+its own queue label, while a re-pended row routes by its actor's current
+assignment in `actor_config.queue`, so a moved actor's pending work drains through
+the target queue's consumers instead of stranding on a retired queue.
+
+An explicit `enqueue(queue=X)` writes `queue = X` and `queue_override = X` by
+default; `durable=False` keeps the legacy first-placement-only behavior and
+leaves `queue_override` NULL. An omitted queue and rows written before
+`01.00.61` leave it NULL as well. Re-pends never update `queue` or
+`queue_override`, and retargeting updates only `queue_override`, so the placement
+label stays as history while live dispatch reads the effective target. The same
+effective routing expression drives pause, cap, partition, round-robin, wake,
+and live read surfaces.
+
+The two arms ride the `01.00.61` partial indexes:
+`jobs_row_routed_actor_dispatch_idx`,
+`jobs_row_routed_round_robin_probe_idx`, and
+`jobs_row_routed_queue_actor_dispatch_idx` for the row-routed population, and
+`jobs_assignment_routed_unpinned_probe_idx` for unpinned re-pended rows.
+`jobs_queue_override_retarget_idx` serves override retargeting,
+`jobs_queue_override_status_idx` serves the bounded retirement-status counts,
+`jobs_unpinned_queue_backlog_idx` and `jobs_unpinned_queue_running_idx` serve
+the non-override retirement probes, and
+`jobs_unpinned_actor_queue_backlog_idx` serves the actor-move drain.
+`jobs_queue_running_idx` gives the admin queue pages' running listings the same
+queue-keyed seek `jobs_queue_active_idx` gives their pending and scheduled
+listings. On strict-FIFO queues the claim cursor bounds the row-routed probes
+at the worker's last claimed id; the cursor-rendered statements union a
+disjoint below-cursor probe over `jobs_cursor_exempt_override_dispatch_idx`,
+whose predicate covers exactly the two override shapes that re-enter pending
+below a live cursor - pinned re-pends and retargeted rows - so they claim
+immediately instead of stranding for a reset window, while the fresh
+explicit-queue producer path keeps the cursor's MVCC dead-tuple protection.
+The same version's post phase drops the four superseded pre-`01.00.61` dispatch
+indexes. See the [migration notes](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061)
+for rollout and revert DDL.
 
 ```text
-candidates → label-routed branch: per_actor_capacity × the round's queues × a
-             per-(actor, queue) LATERAL subquery
+candidates → row-routed branch: per_actor_capacity × the round's queues × a
+             per-(actor, effective queue) LATERAL subquery (override rows plus
+             producer-placed rows, keyed by COALESCE(queue_override, queue))
              UNION ALL
-             assignment-routed branch: repend_capacity × rr_tail_keys cohorts,
-             the same bound
+             assignment-routed branch: repend_capacity × rr_tail_keys cohorts
+             (unpinned re-pended rows only), the same bound
 ```
 
 `strict_fifo` sorts each candidate read by `priority DESC, scheduled_at, id` and leaves
@@ -162,7 +197,7 @@ Every candidate read carries two bounds in different units:
 - The admission window, `residual * oversample`, re-imposed by a rank-window cut
   over the bounded candidate output.
 
-Label-routed probes first take the lesser of the residual and that `(actor,
+Row-routed probes first take the lesser of the residual and that `(actor,
 queue)` pair's cap headroom. The re-pended residual already includes its
 assignment queue's headroom. On round-robin queues carrying
 `max_concurrent_per_key`, both branches also fold in `partition_headroom`. The rank
@@ -199,8 +234,10 @@ UPDATE jobs         → WHERE j.id = ANY(ARRAY(SELECT id FROM eligible))
 
 One more render hangs off the same template: `DISPATCH_STRICT_FIFO_CURSOR_SQL` adds
 a `$6::uuid` id lower bound, the worker's per-queue claim cursor, to the strict-FIFO
-label-routed and capacity probes. Re-pended rows stay exempt from that bound. The
-standalone `DISPATCH_CLAIMABLE_PROBE_SQL` and `DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL`
+row-routed and capacity probes. Unpinned re-pended rows stay exempt from that bound.
+Row-routed claims advance the cursor for their effective routing queue; unpinned
+re-pended claims do not advance any cursor. The standalone
+`DISPATCH_CLAIMABLE_PROBE_SQL` and `DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL`
 statements answer "does any routable row remain" for the window-expansion loop in
 invariant 5; they are not renders of the claim template.
 
@@ -231,7 +268,7 @@ invariant 5; they are not renders of the claim template.
 5. Per-candidate oversampling absorbs filtering from caps, reservation headroom, and
    identity serialization. `residual` is the actor's remaining dispatch slots this
    attempt: capacity minus in-flight, LEAST-ed with static reservation headroom,
-   then with the pair's queue-cap headroom on the label-routed branch, and with
+   then with the pair's queue-cap headroom on the row-routed branch, and with
    `partition_headroom` on partitioned round-robin queues. Oversampling reads a
    multiple of that per-candidate residual, not a multiple of the overall `limit_n`.
    If every candidate shares an already-running identity, the claimable check still
@@ -290,9 +327,12 @@ targeted delivery without a fleet-wide fan-out.
 
 The wake comes from the `tr_notify_job_insert` row trigger:
 `AFTER INSERT ON jobs ... WHEN (NEW.status = 'pending')`. It issues
-`pg_notify(wake_channel(schema), NEW.queue)` for every row a worker can claim on
-arrival: `status = 'pending'`, `deps_pending = 0`, and not the workflow run's
-`__flow__` root. The payload names the row's queue, which the listener filters on.
+`pg_notify(wake_channel(schema), effective_queue)` for every row a worker can
+claim on arrival: `status = 'pending'`, `deps_pending = 0`, and not the workflow
+run's `__flow__` root. The effective queue is the durable `queue_override` when
+set, otherwise the current actor assignment for an assignment-routed unpinned
+row, otherwise the placement label. The listener filters on that routing queue,
+not merely `NEW.queue`.
 An insert that lands unclaimable, such as a dependency-blocked row or a root,
 issues no wake. A dependency-blocked row later becomes claimable through an
 `UPDATE`, which this insert trigger never saw, and a root stays a state container.
@@ -315,13 +355,13 @@ reclaim (`reclaim_expired_locks`), admin retry (`retry_job`), an older producer 
 trigger in a rolling deploy, a manual wake, or the reconnect backfill's simulated
 wake. A non-empty payload is the row's routing queue. Lock-expiry reclaim and admin
 retry re-pend rows by update, which the insert trigger does not observe, and
-broadcast an empty payload because a re-pended row follows its actor's current
-queue assignment, just as dispatch does, rather than its retained original queue
+broadcast an empty payload because a re-pended row follows the shared effective
+routing rule, just as dispatch does, rather than its retained original queue
 label. The scheduled promotion sweep resolves the promoted rows' distinct
-dispatch-routing queues (following the actor's current assignment for re-pended
-rows) and issues one queue-named notification per distinct queue in a single
-`pg_notify` statement, so a worker serving an untouched queue is not woken by a
-promotion elsewhere.
+dispatch-routing queues (durable override first, then the actor's current
+assignment for an unpinned re-pended row, then the placement label) and issues one
+queue-named notification per distinct queue in a single `pg_notify` statement, so a
+worker serving an untouched queue is not woken by a promotion elsewhere.
 
 ### Consumer path
 

@@ -304,9 +304,26 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "set_queue_max_concurrent": "returns None; scalar arguments",
     "set_queue_max_concurrent_per_key": "returns None; scalar arguments",
     "set_queue_paused": "returns None; scalar arguments",
+    "set_queue_retiring": "returns None; scalar arguments",
+    "retiring_queues": (
+        "returns a fresh set of queue names derived from the retirement set - "
+        "strings, never stored objects, so mutating it cannot reach storage"
+    ),
     "paused_queues": (
         "returns a fresh set of queue names derived from the pause set - "
         "strings, never stored objects, so mutating it cannot reach storage"
+    ),
+    "queue_retirement_status": (
+        "returns a freshly built frozen QueueRetirementStatus of scalar counts - "
+        "no stored object escapes and no caller-held mutable is kept"
+    ),
+    "queue_retirement_statuses": (
+        "returns a freshly built dict of frozen QueueRetirementStatus value objects - "
+        "scalars copied out of the store, never stored rows or caller-held mutables"
+    ),
+    "retarget_queue_overrides": (
+        "returns a freshly built frozen OverrideRetargetResult of scalar counts - "
+        "the updated rows are internal copies, no caller-held object is stored"
     ),
     "write_cancel_escalation": "returns bool; scalar arguments",
     "write_cancel_request": "returns bool; builds its own event detail",

@@ -136,7 +136,11 @@ The rolling sequence:
 
 1. Apply `taskq migrate up --phase pre` as a pre-deploy job or init container.
 2. Roll the fleet and wait until every pod runs the new release.
-3. Apply `taskq migrate up --phase post` once, by hand or from a manually
+3. Deploy any producers the release's migration notes call out for that
+   window. For `01.00.61`, deploy producers that write durable queue overrides
+   after every worker runs the new release; see [the migration
+   notes](upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
+4. Apply `taskq migrate up --phase post` once, by hand or from a manually
    triggered one-off job.
 
 Never wire the `post` phase to an init container, a pod lifecycle hook, or any

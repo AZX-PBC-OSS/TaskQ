@@ -32,7 +32,7 @@
 
 {% if queues %}
 {% call styled_table() %}
-    {{ table_header(["Queue", "State", "Capacity", "Pending", "Scheduled", "Running", "Failed", "Live Workers", "Stranded"]) }}
+    {{ table_header(["Queue", "State", "Retirement", "Capacity", "Pending", "Scheduled", "Running", "Failed", "Live Workers", "Stranded"]) }}
     {% call table_body() %}
     {% for q in queues %}
         {% call table_row() %}
@@ -63,6 +63,24 @@
                         {{ 'Resume' if q.paused_at else 'Pause' }}
                     </button>
                 </form>
+                {% endif %}
+            </td>
+            <td class="px-4 py-2.5">
+                {% if q.retiring_at %}
+                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+                      title="Retiring since {{ q.retiring_at | iso_attr }} - new placements are refused while existing work drains">
+                    Retiring {{ q.retiring_at | time_ago }}
+                </span>
+                {% set blockers = q.retirement_blocking | default(0) %}
+                {% if blockers > 0 %}
+                <span class="ml-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    {{ blockers }} blocker{{ '' if blockers == 1 else 's' }}{% if q.retirement_capped | default(false) %} (capped){% endif %}
+                </span>
+                {% else %}
+                <span class="ml-1 text-xs font-medium text-green-700 dark:text-green-300">Safe to stop consumers</span>
+                {% endif %}
+                {% else %}
+                <span class="text-xs text-slate-600 dark:text-slate-400">Not retiring</span>
                 {% endif %}
             </td>
             <td class="px-4 py-2.5">

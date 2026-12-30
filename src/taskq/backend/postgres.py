@@ -88,12 +88,16 @@ from taskq.backend._dispatch import (
     _dispatch_budgeted,
     _paused_queues,
     _resolve_queue_modes,
+    _retiring_queues,
 )
 from taskq.backend._dispatch import (
     _dispatch_batch as _dispatch,
 )
 from taskq.backend._dispatch import (
     set_queue_paused as _set_queue_paused,
+)
+from taskq.backend._dispatch import (
+    set_queue_retiring as _set_queue_retiring,
 )
 from taskq.backend._dlq import (
     _discard_dead_letters,
@@ -1434,6 +1438,24 @@ class PostgresBackend:
         # dispatch round re-reads the row.
         async with _bounded_checkout(self._dispatcher_pool, "set_queue_paused") as conn:
             await _set_queue_paused(conn, name, paused, schema=self._schema_name)
+
+    async def retiring_queues(self, queues: Sequence[str]) -> set[str]:
+        assert self._dispatcher_pool is not None, (
+            "dispatcher_pool must be set before retiring_queues"
+        )
+        return await _retiring_queues(
+            self._dispatcher_pool,
+            list(queues),
+            self._schema_name,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
+
+    async def set_queue_retiring(self, name: str, retiring: bool) -> None:
+        assert self._dispatcher_pool is not None, (
+            "dispatcher_pool must be set before set_queue_retiring"
+        )
+        async with _bounded_checkout(self._dispatcher_pool, "set_queue_retiring") as conn:
+            await _set_queue_retiring(conn, name, retiring, schema=self._schema_name)
 
     @staticmethod
     async def resolve_queue_modes(
