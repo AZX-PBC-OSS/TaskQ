@@ -60,6 +60,7 @@ __all__ = [
     "ProgressTooLarge",
     "ProgressTreeTooLargeError",
     "QueueRetirementBlockedError",
+    "QueueRetirementSchemaError",
     "QueueRetiringError",
     "RateLimitBucketKindConflictError",
     "RateLimitCostError",
@@ -1901,6 +1902,36 @@ class QueueRetirementBlockedError(TaskQError):
             f"queue {queue!r} still has {actor_assignments} actor assignment(s); "
             "move every actor off the queue with 'taskq actor-config move-queue ACTOR NEW_QUEUE' "
             "before retiring it"
+        )
+
+
+class QueueRetirementSchemaError(TaskQError):
+    """Raised when retiring a queue on a schema without the assignment fence.
+
+    ``retire_queue``'s proof that no actor is still assigned serializes with
+    assignment writers through the ``01.00.61_12`` assignment fence (its
+    trigger takes the queue lifecycle lock for every ``actor_config`` write).
+    On a schema that predates it (the rolling-deploy pre window) the
+    previous release's boot sync takes no lifecycle lock, so its uncommitted
+    assignment insert is invisible to any count the schema can offer and
+    neither writer waits for the other. The guard refuses instead of
+    committing a retirement whose proof the schema cannot make; the
+    low-level ``set_queue_retiring`` marker write stays available for an
+    operator who accepts fencing placements without the assignment proof.
+    """
+
+    def __init__(self, queue: str, *, schema: str) -> None:
+        self.queue = queue
+        self.schema = schema
+        super().__init__(
+            f"retiring queue {queue!r} needs the 01.00.61 assignment fence, "
+            f"which schema {schema!r} does not have yet: on this schema an "
+            "in-flight assignment writer is invisible to the no-assignment "
+            "proof. Run 'taskq migrate up --phase pre' if the 01.00.61 pre "
+            "phase has not applied, then 'taskq migrate up --phase post' "
+            "once the previous release's workers are gone, and retry; or "
+            "write the low-level marker with set_queue_retiring if fencing "
+            "placements without the assignment proof is acceptable"
         )
 
 

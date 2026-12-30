@@ -171,7 +171,10 @@ against committed state before cloning: a pinned target against its committed
 retirement, an unpinned target against the actor's committed current
 assignment (resolved through the `actor_assignment_fences` marker, so even a
 `REPEATABLE READ` operator whose snapshot predates an actor move follows the
-moved-to queue, and refuses only when that queue is actually retiring). The
+moved-to queue, and refuses only when that queue is actually retiring; the
+marker and its trigger install with the `01.00.61` post phase, so during a
+rolling-deploy window the resolution is the transaction-visible assignment,
+the proof the pre-fence schema ships). The
 preflight takes the actor-scoped shared assignment lock FIRST — the one lock
 order every writer takes — resolves once under it, and the held lock freezes
 the answer through the clone's commit, so no post-insert re-resolution is
@@ -179,8 +182,10 @@ needed for the wake. The preflight is advisory and refuses early, while the
 insert itself is the final
 authority: the database placement fence re-proves an unpinned clone's
 effective target by re-entering the same shared actor lock and taking the
-resolved queue's lifecycle lock at the write, holding both through the commit.
-An assignment created or moved after the preflight is discovered there (and
+resolved queue's lifecycle lock at the write, holding both through the commit
+(that re-proof is the post-phase fence body; during the window the insert
+checks the clone's placement label). An
+assignment created or moved after the preflight is discovered there (and
 refuses, naming the discovered queue) rather than landing the clone on an
 unproved target. The insert trigger wakes that accepted effective route; on
 an older schema whose trigger names only the placement label, redrive adds the

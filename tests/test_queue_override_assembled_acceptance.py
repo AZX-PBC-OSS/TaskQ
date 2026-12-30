@@ -260,8 +260,17 @@ async def test_upgraded_schema_enqueue_surfaces_persist_queue_and_override(
             for migration in applied_pre
         ), f"unexpected pre-phase migrations: {[m.key for m in applied_pre]}"
         applied_post = await apply_pending(conn, schema=schema, phase="post")
+        # Post-phase content is exactly the four old-index drops plus the
+        # 61_12/61_13 assignment-fence pair, which must install only after
+        # the previous release's workers are gone: their triggers take the
+        # queue lifecycle lock for every actor_config write.
         assert [migration.key for migration in applied_post] == [
-            f"01.00.61_0{sequence}:post" for sequence in (4, 5, 6, 7)
+            "01.00.61_04:post",
+            "01.00.61_05:post",
+            "01.00.61_06:post",
+            "01.00.61_07:post",
+            "01.00.61_12:post",
+            "01.00.61_13:post",
         ], f"the post phase applied unexpected migrations: {[m.key for m in applied_post]}"
 
         pre_upgraded = await conn.fetchrow(

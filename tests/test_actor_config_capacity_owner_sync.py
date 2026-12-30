@@ -1,21 +1,21 @@
 """The capacity owner's sync pins (the code-deploy opt-in).
 
-``sync_actor_config``'s UPSERT deliberately omits the capacity columns
-from the ``DO UPDATE SET`` clause: an existing row's
-``max_concurrent``/``max_pending``/``result_ttl`` survive every
-subsequent boot (the operator-owns law). Consequence: for an actor whose
-capacity terms ride the CODE — best-effort dampers riding
-``max_concurrent`` — a changed literal deploys NOTHING after first
-boot; editing code silently does nothing.
+``sync_actor_config``'s upsert never rewrites the capacity columns of an
+operator-owned row: an existing row's ``max_concurrent`` /
+``max_pending`` / ``result_ttl`` survive every subsequent boot (the
+operator-owns law). Consequence: for an actor whose capacity terms ride
+the CODE — best-effort dampers riding ``max_concurrent`` — a changed
+literal deploys NOTHING after first boot; editing code silently does
+nothing.
 
 The opt-in is per-actor: ``@actor(capacity_owner="code")`` /
 ``@app.actor(capacity_owner="code")``. For code-owned actors the
-upsert's SET clause INCLUDES the explicitly declared ``max_concurrent``
-and ``result_ttl`` (the retry contract's own law, on the capacity axes);
-``max_pending`` converges whenever it is explicitly declared, an omitted
-(``UNSET``) ``max_concurrent`` or ``max_pending`` keeps the stored value,
-and the queue stays operator-owned for both owners. With no code-owned
-rows the statement is byte-identical to the operator's alone.
+statement's conflict arm rewrites the explicitly declared
+``max_concurrent`` and ``result_ttl`` (the retry contract's own law, on
+the capacity axes); ``max_pending`` converges whenever it is explicitly
+declared, an omitted (``UNSET``) ``max_concurrent`` or ``max_pending``
+keeps the stored value, and the queue stays operator-owned for both
+owners.
 
 Pins here:
 * a code-owned actor's capacity change deploys by code after first boot
@@ -25,8 +25,8 @@ Pins here:
 * a default actor's row is untouched by a code change (real PG);
 * the seed INSERT path is unchanged (real PG);
 * the declaration surface accepts and rejects the right shapes;
-* the operator statement is byte-identical when code-owned rows ride
-  along (the statement partition).
+* the single boot statement binds the exact per-owner capacity sets
+  (the write shape).
 """
 
 from __future__ import annotations
@@ -208,7 +208,7 @@ def _make_config(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Unit-tier: the statement partition (fake connection)
+# Unit-tier: the statement's write shape (fake connection)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -257,10 +257,12 @@ async def test_omitted_max_concurrent_skips_drift_log_for_both_owners(
 
 
 @pytest.mark.asyncio
-async def test_a_mixed_code_owned_sync_runs_one_statement_per_declared_face() -> None:
-    """The partition's write shape, count-shaped: the operator row and each
-    distinct code-owned declaration face ride one statement apiece (five here:
-    operator plus all four code-owned faces), never one statement per actor."""
+async def test_a_mixed_code_owned_sync_binds_one_statement_and_exact_owner_sets() -> None:
+    """The write shape: the operator row and every code-owned declaration
+    face ride ONE statement, whose three owner sets name exactly the
+    code-owned actors that declared each tri-state cap (and every
+    code-owned actor for result_ttl) — never one statement per actor or
+    per face."""
     fake_conn = FakeAsyncpgConnection()
     fake_conn.set_select_rows(
         [
@@ -281,7 +283,29 @@ async def test_a_mixed_code_owned_sync_runs_one_statement_per_declared_face() ->
         ],
     )
 
-    assert len(fake_conn._execute_calls) == 5
+    assert len(fake_conn._execute_calls) == 1
+    _sql, params = fake_conn._execute_calls[0]
+    assert params[0] == [
+        "code_both",
+        "code_both_two",
+        "code_mc",
+        "code_mp",
+        "code_omitted",
+        "op",
+    ], "the one statement binds its actors in strict ascending codepoint order"
+    assert params[14] == ["code_both", "code_both_two", "code_mc"], (
+        "the max_concurrent set names exactly the code-owned actors that declared it"
+    )
+    assert params[15] == ["code_both", "code_both_two", "code_mp"], (
+        "the max_pending set names exactly the code-owned actors that declared it"
+    )
+    assert params[16] == [
+        "code_both",
+        "code_both_two",
+        "code_mc",
+        "code_mp",
+        "code_omitted",
+    ], "the result_ttl set names every code-owned actor"
 
 
 @pytest.mark.asyncio
@@ -1064,11 +1088,10 @@ async def test_the_seed_insert_writes_null_for_an_undeclared_cap(
 
 
 @pytest.mark.asyncio
-async def test_sync_orders_statements_globally_by_actor_across_mixed_owners_and_faces() -> None:
-    """Upsert runs execute in global ascending actor order (codepoint /
-    ``COLLATE "C"``) while batching consecutive rows that share a statement,
-    so concurrent rolling deploys lock rows in one total order and homogeneous
-    runs stay batched."""
+async def test_sync_binds_its_one_statement_in_global_actor_order() -> None:
+    """The one upsert binds its actors in global ascending actor order
+    (codepoint / ``COLLATE "C"``), so concurrent boots — mixed-owner or
+    homogeneous — lock rows in one total order."""
     fake_conn = FakeAsyncpgConnection()
     configs = [
         _make_config("d", max_concurrent=UNSET, capacity_owner="operator"),
@@ -1084,13 +1107,13 @@ async def test_sync_orders_statements_globally_by_actor_across_mixed_owners_and_
         configs,
     )
 
-    batches = [list(params[0]) for _sql, params in fake_conn._execute_calls]
-    assert batches == [["B"], ["a"], ["b"], ["c", "d"]], (
-        "actors must execute in strict codepoint order, with consecutive "
-        "operator-owned actors batched into a single statement"
+    assert len(fake_conn._execute_calls) == 1
+    sql, params = fake_conn._execute_calls[0]
+    assert params[0] == ["B", "a", "b", "c", "d"], (
+        "the statement's bind order must be strict codepoint order, the order "
+        'its unnest body\'s ORDER BY actor COLLATE "C" locks rows in'
     )
-    for sql, _params in fake_conn._execute_calls:
-        assert 'ORDER BY actor COLLATE "C"' in sql
+    assert 'ORDER BY actor COLLATE "C"' in sql
 
 
 @pytest.mark.asyncio

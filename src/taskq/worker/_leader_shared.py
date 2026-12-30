@@ -1058,6 +1058,38 @@ _ARCHIVE_CTE_PRE_BUDGET_SQL = _ARCHIVE_CTE_CORE_SQL.replace(
     ", ".join(_JOBS_PRE_BUDGET_COLUMNS),
 )
 
+#: The intermediate rolling-deploy shape: every current mirrored column except
+#: queue_override. A schema through 01.00.60 already carries the workflow and
+#: budget fields, so its fallback must drop only the column it lacks rather
+#: than falling straight through to the pre-budget mirror and erasing them.
+_JOBS_PRE_QUEUE_OVERRIDE_COLUMNS = tuple(c for c in COPY_FROM_COLUMNS if c != "queue_override")
+_ARCHIVE_CTE_PRE_QUEUE_OVERRIDE_SQL = _ARCHIVE_CTE_CORE_SQL.replace(
+    _JOBS_COLUMNS_QUALIFIED_CSV,
+    ", ".join(f"j.{c}" for c in _JOBS_PRE_QUEUE_OVERRIDE_COLUMNS),
+).replace(
+    _JOBS_COLUMNS_CSV,
+    ", ".join(_JOBS_PRE_QUEUE_OVERRIDE_COLUMNS),
+)
+
+# Workflow-enabled schemas need the same column compatibility without losing
+# the candidate/write liveness holds. Keep these variants beside the core
+# mirrors: an UndefinedColumnError from the archive write says nothing about
+# wf_edge or wf_outbox being absent, so it must not select the unguarded form.
+_ARCHIVE_CTE_PRE_BUDGET_WORKFLOW_SQL = _ARCHIVE_CTE_SQL.replace(
+    _JOBS_COLUMNS_QUALIFIED_CSV,
+    ", ".join(f"j.{c}" for c in _JOBS_PRE_BUDGET_COLUMNS),
+).replace(
+    _JOBS_COLUMNS_CSV,
+    ", ".join(_JOBS_PRE_BUDGET_COLUMNS),
+)
+_ARCHIVE_CTE_PRE_QUEUE_OVERRIDE_WORKFLOW_SQL = _ARCHIVE_CTE_SQL.replace(
+    _JOBS_COLUMNS_QUALIFIED_CSV,
+    ", ".join(f"j.{c}" for c in _JOBS_PRE_QUEUE_OVERRIDE_COLUMNS),
+).replace(
+    _JOBS_COLUMNS_CSV,
+    ", ".join(_JOBS_PRE_QUEUE_OVERRIDE_COLUMNS),
+)
+
 
 # The expire_at bound is statement_timestamp() (stable) for the same
 # index-cond reason as the archive CTEs above: jobs_archive_expire_at_idx
@@ -1271,6 +1303,40 @@ async def _run_prune_archive_batch(
     )
 
 
+async def _archive_compatibility_sql(
+    conn: ConnLike,
+    *,
+    schema: str,
+    workflows_enabled: bool,
+    guarded_candidate_sql: str,
+    unguarded_candidate_sql: str,
+) -> tuple[str, str, str]:
+    """Choose candidate and write templates without dropping live-workflow holds.
+
+    Column compatibility and relation compatibility are independent: an old
+    candidate can raise UndefinedColumnError before the archive write runs,
+    so the catalog, not the exception's origin, selects the guarded shape.
+    """
+    existing_wf = (
+        await _existing_wf_relations(conn, schema=schema, relations=("wf_edge", "wf_outbox"))
+        if workflows_enabled
+        else []
+    )
+    if len(existing_wf) == 2:
+        return (
+            guarded_candidate_sql,
+            _ARCHIVE_CTE_PRE_QUEUE_OVERRIDE_WORKFLOW_SQL,
+            _ARCHIVE_CTE_PRE_BUDGET_WORKFLOW_SQL,
+        )
+    if workflows_enabled:
+        _log_workflow_guard_fallback_once()
+    return (
+        unguarded_candidate_sql,
+        _ARCHIVE_CTE_PRE_QUEUE_OVERRIDE_SQL,
+        _ARCHIVE_CTE_PRE_BUDGET_SQL,
+    )
+
+
 async def prune_terminal_jobs(
     conn: ConnLike,
     *,
@@ -1390,26 +1456,45 @@ async def prune_terminal_jobs(
                         sizer=sizer,
                     )
                 except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                    # A schema without wf_edge cannot evaluate the workflow
-                    # liveness guard, and a pre-budget schema lacks the budget
-                    # columns on jobs/jobs_archive. Fall back per batch to the
-                    # unguarded candidate and pre-budget mirror write, logged
-                    # once per process so the next batch retries guarded if a
-                    # migration lands mid-prune.
-                    _log_workflow_guard_fallback_once()
-                    rows = await _run_prune_archive_batch(
+                    (
+                        fallback_candidate_sql,
+                        pre_queue_override_write,
+                        pre_budget_write,
+                    ) = await _archive_compatibility_sql(
                         conn,
-                        candidate_sql=_unguarded_candidate_sql(schema),
-                        write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                        status=status,
-                        retention=retention,
-                        size=size,
-                        archive_interval=archive_interval,
-                        actor=None,
-                        statement_timeout_ms=statement_timeout_ms,
-                        sweep_name="prune",
-                        sizer=sizer,
+                        schema=schema,
+                        workflows_enabled=workflows_enabled,
+                        guarded_candidate_sql=candidate_sql,
+                        unguarded_candidate_sql=_unguarded_candidate_sql(schema),
                     )
+                    try:
+                        rows = await _run_prune_archive_batch(
+                            conn,
+                            candidate_sql=fallback_candidate_sql,
+                            write_sql=pre_queue_override_write.format(schema=schema),
+                            status=status,
+                            retention=retention,
+                            size=size,
+                            archive_interval=archive_interval,
+                            actor=None,
+                            statement_timeout_ms=statement_timeout_ms,
+                            sweep_name="prune",
+                            sizer=sizer,
+                        )
+                    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                        rows = await _run_prune_archive_batch(
+                            conn,
+                            candidate_sql=fallback_candidate_sql,
+                            write_sql=pre_budget_write.format(schema=schema),
+                            status=status,
+                            retention=retention,
+                            size=size,
+                            archive_interval=archive_interval,
+                            actor=None,
+                            statement_timeout_ms=statement_timeout_ms,
+                            sweep_name="prune",
+                            sizer=sizer,
+                        )
                 if not rows:
                     break
                 batch_total = 0
@@ -1460,22 +1545,45 @@ async def prune_terminal_jobs(
                                 sizer=sizer,
                             )
                         except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                            # Same per-batch fallback for schemas missing
-                            # wf_edge or budget columns.
-                            _log_workflow_guard_fallback_once()
-                            rows = await _run_prune_archive_batch(
+                            (
+                                fallback_candidate_sql,
+                                pre_queue_override_write,
+                                pre_budget_write,
+                            ) = await _archive_compatibility_sql(
                                 conn,
-                                candidate_sql=_unguarded_candidate_actor_sql(schema),
-                                write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                                status=status,
-                                retention=actor_retention,
-                                size=size,
-                                archive_interval=archive_interval,
-                                actor=actor_name,
-                                statement_timeout_ms=statement_timeout_ms,
-                                sweep_name="prune",
-                                sizer=sizer,
+                                schema=schema,
+                                workflows_enabled=workflows_enabled,
+                                guarded_candidate_sql=candidate_sql,
+                                unguarded_candidate_sql=_unguarded_candidate_actor_sql(schema),
                             )
+                            try:
+                                rows = await _run_prune_archive_batch(
+                                    conn,
+                                    candidate_sql=fallback_candidate_sql,
+                                    write_sql=pre_queue_override_write.format(schema=schema),
+                                    status=status,
+                                    retention=actor_retention,
+                                    size=size,
+                                    archive_interval=archive_interval,
+                                    actor=actor_name,
+                                    statement_timeout_ms=statement_timeout_ms,
+                                    sweep_name="prune",
+                                    sizer=sizer,
+                                )
+                            except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                                rows = await _run_prune_archive_batch(
+                                    conn,
+                                    candidate_sql=fallback_candidate_sql,
+                                    write_sql=pre_budget_write.format(schema=schema),
+                                    status=status,
+                                    retention=actor_retention,
+                                    size=size,
+                                    archive_interval=archive_interval,
+                                    actor=actor_name,
+                                    statement_timeout_ms=statement_timeout_ms,
+                                    sweep_name="prune",
+                                    sizer=sizer,
+                                )
                         if not rows:
                             break
                         batch_total = 0

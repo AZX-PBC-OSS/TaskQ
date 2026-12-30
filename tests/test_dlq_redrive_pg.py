@@ -4,8 +4,9 @@ Covers the paged read, always-clone redrive (hot and archived sources), the
 fail-closed and hard-refusal outcomes, idempotent replay, bounded bulk
 commits, discard, the closed-episode prune (hot-``jobs`` retention, the
 two bounded candidate arms, and their plan pins), the mixed-fleet legacy
-prune during the ``--phase pre`` window, and the open page's partial-index
-plan pin. The capture side lives in ``test_dlq_trigger_pg.py``; the
+prune and the assignment-resolution fallback during the ``--phase pre``
+window, and the open page's partial-index plan pin. The capture side lives
+in ``test_dlq_trigger_pg.py``; the
 cross-backend parity lives in ``test_dlq_parity_pg.py``.
 """
 
@@ -1502,7 +1503,7 @@ async def test_indefinite_retry_with_an_elapsed_deadline_requires_a_budget(
 
 
 class _RecordingPool:
-    """Delegating pool that records every ``fetch``/``fetchval`` issued through it."""
+    """Delegating pool that records every statement issued through it."""
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
@@ -1524,6 +1525,10 @@ class _RecordingPool:
                 async def fetchval(self, sql: str, *args: object) -> Any:
                     outer.queries.append((sql, args))
                     return await self._inner.fetchval(sql, *args)
+
+                async def execute(self, sql: str, *args: object) -> Any:
+                    outer.queries.append((sql, args))
+                    return await self._inner.execute(sql, *args)
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
@@ -1555,6 +1560,78 @@ async def test_bulk_redrive_uses_bounded_keyset_windows(
     page_queries = [sql for sql, _ in recording.queries if "ORDER BY entered_at DESC" in sql]
     assert len(page_queries) == 3, "5 entries at batch_size=2 must be three bounded windows"
     assert (await open_entries(backend)).entries == []
+
+
+async def test_redrive_batch_reuses_assignment_checks_for_present_and_absent_actors(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The redrive batch's invariant probes are bounded by the BATCH, not
+    the entry count: one isolation answer and one batched shared-lock
+    statement serve a whole window of distinct unpinned actors, and no
+    per-entry resolution re-issues its own single-actor lock statement."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    actors = ["probe_actor_a", "probe_actor_b", "probe_actor_c", "probe_actor_absent"]
+    async with backend._worker_pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: the test-only registration seam the module's sibling tests use.
+        await sync_actor_config(
+            conn,
+            [
+                ActorConfig(actor=actor, max_concurrent=None, queue=DEFAULT_QUEUE)
+                for actor in actors
+            ],
+            schema=backend._schema_name,  # pyright: ignore[reportPrivateUsage]
+        )
+    for actor in actors:
+        await _failed_job(backend, worker_id, actor=actor)
+    assert len((await open_entries(backend)).entries) == 4
+    async with backend._worker_pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: the same registration seam as the setup above.
+        await deregister_actor(
+            conn,
+            "probe_actor_absent",
+            schema=backend._schema_name,  # pyright: ignore[reportPrivateUsage]
+        )
+
+    recording = _RecordingPool(backend._worker_pool)  # pyright: ignore[reportPrivateUsage]
+    result = await _redrive_dead_letters(
+        recording,  # type: ignore[arg-type]  # Why: the fake models only acquire(); the function only uses that surface.
+        backend._schema_name,  # pyright: ignore[reportPrivateUsage]
+        DeadLetterFilter(),
+        limit=4,
+        batch_size=4,
+        actor_by="ops",
+    )
+
+    assert result.redriven == 4, [o.status for o in result.outcomes]
+    assert (await open_entries(backend)).entries == []
+    isolation_probes = [sql for sql, _ in recording.queries if "transaction_isolation" in sql]
+    assert len(isolation_probes) == 1, (
+        "one isolation answer must serve the whole window, never one probe "
+        f"per entry; got {len(isolation_probes)}: {isolation_probes!r}"
+    )
+    batched_actor_locks = [
+        sql for sql, _ in recording.queries if "taskq:actor_assignment:%s:%s" in sql
+    ]
+    assert len(batched_actor_locks) == 1, "one batched shared-lock statement per window"
+    # The actor and queue singular shared locks spell identically and differ
+    # only in the bound key, so the pin reads the argument: no per-entry
+    # actor lock may remain once the window pre-acquired them all.
+    per_entry_actor_locks = [
+        sql
+        for sql, args in recording.queries
+        if "pg_advisory_xact_lock_shared(pg_catalog.hashtextextended($1, 0))" in sql
+        and args
+        and isinstance(args[0], str)
+        and args[0].startswith("taskq:actor_assignment:")
+    ]
+    assert per_entry_actor_locks == [], (
+        "an entry whose window pre-acquired the shared actor locks must not "
+        "issue its own single-actor lock statement, including when the bulk "
+        "read proved its actor assignment absent"
+    )
+    assert not [sql for sql, _ in recording.queries if "SELECT ac.queue FROM" in sql], (
+        "the bulk read's proved absence must be reused instead of re-read per entry"
+    )
 
 
 async def test_discard_by_filter_and_by_ids(
@@ -2616,6 +2693,81 @@ async def test_pre_phase_ready_prune_uses_the_ready_index_beside_the_legacy_inde
         for node in nodes
         if node.get("Relation Name") == "dead_letter_entries"
     ), plan
+
+
+async def test_pre_phase_window_redrive_resolves_the_visible_assignment(
+    pg_dsn: str,
+) -> None:
+    """The pre-phase window runs the redrive without the assignment fences.
+
+    The schema holds only the pre phase - exactly the rolling-deploy window -
+    so the ``actor_assignment_fences`` marker does not exist yet (its trigger
+    rides the post phase, whose lock order the previous release's
+    split-statement boot cannot survive). A snapshot-isolated redrive's
+    committed-marker probe must degrade to the visible current assignment -
+    the shipped proof of the pre-fence schema - never abort on the missing
+    marker, and the unpinned clone must still claim through the actor's
+    moved queue.
+    """
+    schema = f"dlq_pre_window_{new_base62()}".lower()
+    admin = await asyncpg.connect(pg_dsn)
+    try:
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(admin, schema=schema, phase="pre")
+    finally:
+        await admin.close()
+
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pre-window",),
+        actors=((DEFAULT_ACTOR, DEFAULT_QUEUE),),
+        migrate=False,
+    ) as fleet:
+        backend = fleet.pod("pre-window").backend
+        worker_id = fresh_worker_id()
+        await ensure_worker(backend, worker_id)
+        await _failed_job(backend, worker_id)
+        entry = await _open_entry(backend)
+
+        mover = await asyncpg.connect(pg_dsn)
+        try:
+            await move_actor_queue(mover, DEFAULT_ACTOR, "moved_pre_window", schema=schema)
+        finally:
+            await mover.close()
+
+        redrive_conn = await asyncpg.connect(pg_dsn)
+        try:
+            async with redrive_conn.transaction(isolation="repeatable_read"):
+                locked_entry = await _load_entry_for_update(
+                    redrive_conn, schema, entry.dead_letter_id
+                )
+                assert locked_entry is not None
+                outcome = await _redrive_locked(
+                    redrive_conn,
+                    schema,
+                    locked_entry,
+                    request_id=None,
+                    actor_by=None,
+                    max_attempts=None,
+                    time_budget=None,
+                    dry_run=False,
+                )
+        finally:
+            await redrive_conn.close()
+
+        assert outcome.status == "redriven"
+        assert outcome.redriven_job_id is not None
+        clone = await backend.get(outcome.redriven_job_id)
+        assert clone is not None
+        assert clone.status == "pending"
+        assert clone.assignment_routed is True
+        claimed = await backend.dispatch_batch(
+            worker_id, ["moved_pre_window"], limit=1, lock_lease=timedelta(seconds=60)
+        )
+        assert [job.id for job in claimed] == [outcome.redriven_job_id], (
+            "the window clone must still dispatch through the actor's live assignment"
+        )
 
 
 async def test_prune_ready_arm_rides_the_ready_index_with_no_jobs_lookup(

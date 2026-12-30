@@ -19,7 +19,10 @@ explains capacity ownership.
 (`None` while the queue accepts placements); the `jobs` placement fence refuses
 new placements into a retiring queue with `QueueRetiringError`, while existing
 rows keep draining. `retire_queue` raises `QueueRetirementBlockedError` while
-any `actor_config.queue` row still assigns the queue. `queue_retirement_status`
+any `actor_config.queue` row still assigns the queue, and
+`QueueRetirementSchemaError` before the `01.00.61_12` assignment fence exists.
+Apply the post phase after the previous release's workers are gone, then retry.
+`queue_retirement_status`
 and `queue_retirement_statuses` are the bounded per-category blocker reads shared
 by the CLI, Admin UI, and Doctor: blockers are actor assignments, hot override
 rows in any status, non-override producer pending or scheduled rows, and

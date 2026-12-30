@@ -576,7 +576,9 @@ async def move_actor_queue(
     ``statement_timeout``, a lost connection) and the flip's races alike,
     is re-raised after the ``actor-queue-move-aborted`` event logs the
     durable state: *actor*, *from_queue*, *to_queue*, *jobs_moved* (this
-    call's committed count), and *error_class*. That progress is real:
+    call's committed count), *drain_batches* (committed drain batches),
+    *queues_row_carried* (whether the target's queue row was carried
+    over), and *error_class*. That progress is real:
     rows already on the target, and, when the target had no row, the
     configuration the carry gave it (pause included), so an abandoned move
     leaves the target held rather than quietly serving. The event and the
@@ -669,6 +671,9 @@ async def move_actor_queue(
     # write, so they correctly never reach this handler.
     jobs_moved = 0
     drain_batches = 0
+    # False until Step 1's carry commits a target queue row, so an abort
+    # during the carry itself reports no row carried.
+    queues_row_carried = False
     try:
         # Step 1, the carry: the target inherits the source's dispatch
         # configuration before the drain publishes the first claimable row
@@ -838,6 +843,8 @@ async def move_actor_queue(
             from_queue=from_queue,
             to_queue=new_queue,
             jobs_moved=jobs_moved,
+            drain_batches=drain_batches,
+            queues_row_carried=queues_row_carried,
             error_class=type(exc).__name__,
         )
         raise

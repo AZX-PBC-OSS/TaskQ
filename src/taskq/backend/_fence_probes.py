@@ -247,7 +247,13 @@ async def committed_current_assignment(
 
 
 async def stable_current_assignment(
-    conn: ConnLike, actor: str, visible: str | None, *, fallback: str, schema: str
+    conn: ConnLike,
+    actor: str,
+    *,
+    fallback: str,
+    schema: str,
+    is_snapshot_isolated: bool | None = None,
+    lock_held: bool = False,
 ) -> str | None:
     """The actor's committed current queue, frozen under its assignment lock.
 
@@ -264,7 +270,16 @@ async def stable_current_assignment(
     and the resolution can never hold one queue's lock while requesting the
     next actor lock it can be denied. ``None`` means the actor has no
     committed row, so the caller uses the row's own placement label; the
-    label is also the initial candidate when no assignment is visible.
+    label is also the probe's initial candidate.
+
+    *is_snapshot_isolated* and *lock_held* are the batch-loop elisions: a
+    caller that has already answered the isolation question for its scope
+    and already holds this actor's shared lock — this helper's batch twin
+    (:data:`ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL`, pre-acquired for a whole
+    window) — passes both, so a per-entry resolution inside the loop pays
+    neither the isolation probe nor the lock statement again. The lock is
+    transaction-scoped, so a pre-acquired one covers this resolution's
+    proof exactly as a per-call acquisition would.
 
     The answer is held, not advisory: holding the actor lock through the
     caller's commit is exactly the freeze — an assignment created or moved
@@ -296,16 +311,19 @@ async def stable_current_assignment(
             )
         )
 
-    # Level 2 of the one lock order, before any queue lock: freeze the
-    # actor's whole assignment stream — including a proved absence, which
-    # no queue-keyed lock can freeze — across the caller's proof and write.
-    await conn.execute(
-        ACTOR_ASSIGNMENT_SHARED_LOCK_SQL,
-        actor_assignment_lock_key(schema, actor),
-    )
+    if not lock_held:
+        # Level 2 of the one lock order, before any queue lock: freeze the
+        # actor's whole assignment stream — including a proved absence, which
+        # no queue-keyed lock can freeze — across the caller's proof and write.
+        await conn.execute(
+            ACTOR_ASSIGNMENT_SHARED_LOCK_SQL,
+            actor_assignment_lock_key(schema, actor),
+        )
 
-    resolved = visible if visible is not None else fallback
-    if not await snapshot_isolated(conn):
+    isolated = (
+        is_snapshot_isolated if is_snapshot_isolated is not None else await snapshot_isolated(conn)
+    )
+    if not isolated:
         # READ COMMITTED: a fresh statement read is authoritative at
         # statement time, and the held actor lock makes it final.
         current = await conn.fetchval(_SELECT_ACTOR_QUEUE_SQL.format(schema=schema), actor)
@@ -314,15 +332,13 @@ async def stable_current_assignment(
         return str(current)
     try:
         committed = await committed_current_assignment(
-            conn, actor, candidate=resolved, schema=schema
+            conn, actor, candidate=fallback, schema=schema
         )
     except UndefinedTableError:
         # Pre-01.00.61_13 schema: no per-actor marker to probe. Use the
-        # assignment visible to this transaction, reading it when the caller
-        # supplied no visible value; the placement label is only the probe
-        # candidate, not a substitute for a visible actor assignment.
-        if visible is not None:
-            return visible
+        # assignment visible to this transaction; the placement label is
+        # only the probe candidate, not a substitute for a visible actor
+        # assignment.
         current = await conn.fetchval(_SELECT_ACTOR_QUEUE_SQL.format(schema=schema), actor)
         return None if current is None else str(current)
     except AssignmentCurrencyUnattributableError as exc:

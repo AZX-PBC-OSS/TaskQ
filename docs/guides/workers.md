@@ -859,7 +859,8 @@ actor. The row's fields fall into four ownership families:
     `@actor(...)` literal only seeds the value when the row is first created (an
     omitted cap seeds SQL `NULL`). On later boots the stored value wins: a differing
     explicit literal logs `actor-config-capacity-override` at info, while an omitted
-    cap logs nothing. The UPSERT omits these columns from `DO UPDATE SET`.
+    cap logs nothing. The UPSERT never rewrites these columns for an operator-owned
+    row, so a stored value survives every boot.
   - Under `capacity_owner="code"` the boot converges declared capacity and logs each
     change at WARNING (`actor-config-capacity-code-change`): `result_ttl` always
     converges, an explicit `max_concurrent=N` or `max_pending=N` writes `N`, an
@@ -970,7 +971,9 @@ overrides](jobs-clients.md#durable-queue-overrides) in the jobs clients guide.
 
 **Retiring a queue:** decommissioning a queue is an operator lifecycle over the
 same worker fleet. Existing rows keep draining while retirement only closes new
-placements.
+placements. Apply the `01.00.61` post phase after the previous release's workers
+are gone and before starting this procedure; `taskq queues retire` refuses until
+its assignment fence exists.
 
 1. Move every actor off the queue with `taskq actor-config move-queue ACTOR
    NEW_QUEUE`. `taskq queues retire QUEUE` refuses while any `actor_config.queue`

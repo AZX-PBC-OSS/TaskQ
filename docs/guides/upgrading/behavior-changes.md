@@ -86,12 +86,17 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   the database's own check violation directly. For an assignment-routed
   unpinned row the fence refuses on the actor's committed current assignment —
   the queue the row will actually dispatch through — proven under the
-  actor-scoped assignment lock and held through the write (`01.00.61_13`), so
+  actor-scoped assignment lock and held through the write (`01.00.61_13`,
+  which the post phase installs; until then, during the rolling-deploy
+  window, the fence resolves the transaction-visible assignment), so
   a stale selection cannot place work onto a queue retired behind its
   snapshot, and an assignment created after the caller's own proof is
   discovered at the write itself.
   `retire_queue` refuses with `QueueRetirementBlockedError` while actors remain
-  assigned. New CLI verbs are `taskq queues retire`, `unretire`,
+  assigned, and with `QueueRetirementSchemaError` until the `01.00.61` post
+  phase has applied the assignment fence (a pre-fence schema cannot prove the
+  queue unassigned against the previous release's still-running writers).
+  New CLI verbs are `taskq queues retire`, `unretire`,
   `retirement-status`, and `retarget-overrides`; `queues list` and `get` show
   `retiring_at`. The Admin UI shows retirement state read-only and `taskq doctor`
   reports retiring queues and blockers; no Admin retirement mutation route was

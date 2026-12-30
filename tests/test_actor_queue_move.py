@@ -39,6 +39,7 @@ dispatch paths.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,7 @@ from typing import Any, cast
 import asyncpg
 import pytest
 import structlog
+import structlog.types
 import typer
 from typer.testing import CliRunner
 
@@ -73,7 +75,10 @@ from taskq.worker.queue_ops import (
     set_queue_retiring,
 )
 from taskq.worker.startup import sync_actor_config
+from taskq.workflows import retry_workflow_node
 
+from ._pg_locks import wait_for_lock_waiter
+from ._wf_fixtures import seed_flow
 from .test_rt_cron_harness import cron_settings, make_backend
 
 runner = CliRunner()
@@ -729,6 +734,62 @@ class TestMoveActorQueue:
             "the target queue never sees it"
         )
 
+    async def test_workflow_retry_after_move_is_claimable_on_the_actors_current_queue(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """A workflow node retried after its actor moves must follow the new assignment."""
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor="wf", max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        flow_id = await seed_flow(conn, schema, status="failed")
+        node_id = new_job_id()
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, "
+            "step_key, metadata, fairness_key, finished_at, error_class, error_message) "
+            "VALUES ($1, 'wf', $2, '{}'::jsonb, 'failed', 1, 3, 'transient', "
+            "'node', $3::jsonb, $4, clock_timestamp(), 'ValueError', 'boom')",
+            node_id,
+            _OLD_QUEUE,
+            json.dumps({"flow_id": str(flow_id)}),
+            str(flow_id),
+        )
+        await move_actor_queue(conn, "wf", _NEW_QUEUE, schema=schema)
+
+        assert (
+            await retry_workflow_node(
+                module_pg_pool,
+                schema=schema,
+                flow_id=flow_id,
+                node_key="node",
+            )
+            == 1
+        )
+        worker_id = new_uuid()
+        await conn.execute(
+            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, metadata) '
+            "VALUES ($1, 'move-test', 1, $2, $3::jsonb)",
+            worker_id,
+            [_NEW_QUEUE],
+            json.dumps({"workflow_execution": True}),
+        )
+        claimed = await dispatch_batch_sql(
+            conn,
+            sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
+            queues=[_NEW_QUEUE],
+            limit_n=10,
+            worker_id=worker_id,
+            lock_lease=_LEASE,
+        )
+        assert {row["id"] for row in claimed} == {node_id}
+
     async def test_move_reports_pending_jobs_still_carrying_the_old_queue(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
     ) -> None:
@@ -1013,6 +1074,30 @@ def test_cli_move_queue_retiring_target_exit_2(monkeypatch: pytest.MonkeyPatch) 
     assert "Traceback" not in plain_cli_output(result.output)
 
 
+def test_cli_move_queue_mid_run_refusal_reports_partial_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-run refusal's committed progress is the operator's evidence:
+    exit 2 plus the not-flipped guidance naming the re-run contract."""
+    _patch_move(
+        monkeypatch,
+        exc=QueueRetiringError(
+            _NEW_QUEUE,
+            committed_rows=2,
+            committed_batches=2,
+            queues_row_carried=True,
+        ),
+    )
+
+    result = runner.invoke(app, ["actor-config", "move-queue", _ACTOR, _NEW_QUEUE])
+
+    assert result.exit_code == 2
+    stderr = plain_cli_output(result.stderr)
+    assert "The actor's assignment was NOT flipped" in stderr
+    assert "continue from the committed progress" in stderr
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
 def test_cli_move_queue_refusal_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_move(monkeypatch, exc=ValueError("already assigned"))
 
@@ -1076,7 +1161,12 @@ def test_cli_move_queue_transaction_timeout_uses_documented_exit_code(
 
     assert result.exit_code == 2
     assert isinstance(result.exception, SystemExit)
-    assert "re-run" in plain_cli_output(result.stderr)
+    stderr = plain_cli_output(result.stderr)
+    assert "re-run" in stderr
+    # The deadline branch also names the carry's durable footprint: the
+    # target queue's configuration row, if the carry committed it, is real
+    # state the re-run lands on.
+    assert "configuration row" in stderr
 
 
 def test_cli_move_queue_client_side_timeout_uses_documented_exit_code(
@@ -1366,6 +1456,114 @@ class TestMoveActorQueueOverrides:
         assert (
             await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 0
         )
+
+    async def test_mid_run_refusal_reports_committed_progress(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+        structlog_capture: list[structlog.types.EventDict],
+    ) -> None:
+        """A retirement committing mid-drain refuses the move with its
+        committed progress attached and logged.
+
+        The carry's queue row and batch 1's moved job are already durable,
+        so the typed refusal and the abort event must both name them: that
+        is the evidence a re-run continues rather than restarts. The stored
+        assignment stays on the source queue (the flip never ran).
+        """
+        schema = module_pg_schema.schema_name
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        # The source queues row the Step 1 carry copies to the target: a
+        # source with no row leaves the carry a no-op, and this pin is about
+        # the carried row's committed footprint.
+        await set_queue_mode(clean_pg_conn, _OLD_QUEUE, "round_robin", schema=schema)
+        await _enqueue(clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        job_ids = await clean_pg_conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE actor = $1 AND queue = $2 '
+            "AND status = 'pending' ORDER BY id",
+            _ACTOR,
+            _OLD_QUEUE,
+        )
+        assert len(job_ids) == 2
+        # The drain walks ids ascending with batch_size=1, so locking the
+        # second row parks batch 2 only after batch 1 committed.
+        parked_id = job_ids[1]["id"]
+
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+                parked_id,
+            )
+            async with module_pg_pool.acquire() as move_conn:
+                move_task = asyncio.create_task(
+                    move_actor_queue(move_conn, _ACTOR, _NEW_QUEUE, schema=schema, batch_size=1)
+                )
+                # Batch 2 is parked on the held row lock, which names the
+                # drain statement itself in pg_stat_activity.
+                await wait_for_lock_waiter(
+                    blocker,
+                    query_fragment=["WITH matching AS MATERIALIZED", "SET queue = $3"],
+                    schema=schema,
+                    timeout_s=10.0,
+                )
+                # The retiring marker commits with the row lock's release,
+                # so batch 2 unblocks onto a retiring target and the jobs
+                # placement fence refuses it mid-drain.
+                await set_queue_retiring(blocker, _NEW_QUEUE, True, schema=schema)
+                await blocker.execute("COMMIT")
+                with pytest.raises(QueueRetiringError) as excinfo:
+                    await asyncio.wait_for(move_task, timeout=10.0)
+        finally:
+            if move_task is not None and not move_task.done():
+                move_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await move_task
+            await blocker.close()
+
+        refusal = excinfo.value
+        assert refusal.queue == _NEW_QUEUE
+        assert refusal.committed_rows == 1
+        assert refusal.committed_batches == 1
+        assert refusal.queues_row_carried is True
+        assert refusal.has_committed_progress is True
+        aborts = [e for e in structlog_capture if e["event"] == "actor-queue-move-aborted"]
+        assert len(aborts) == 1
+        assert aborts[0]["jobs_moved"] == 1
+        assert aborts[0]["drain_batches"] == 1
+        assert aborts[0]["queues_row_carried"] is True
+        assert aborts[0]["error_class"] == "QueueRetiringError"
+        # The durable partial progress the fields name.
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending"
+            )
+            == 1
+        )
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending"
+            )
+            == 1
+        )
+        carried = await clean_pg_conn.fetchrow(
+            f'SELECT name FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+        )
+        assert carried is not None
+        assert (
+            await clean_pg_conn.fetchval(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',
+                _ACTOR,
+            )
+            == _OLD_QUEUE
+        ), "the refused flip must leave the stored assignment on the source queue"
 
     async def test_move_off_a_retiring_source_queue_is_allowed(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema

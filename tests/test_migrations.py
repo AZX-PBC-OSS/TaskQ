@@ -18,7 +18,11 @@ from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._fence_probes import committed_current_assignment, stable_current_assignment
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
-from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.exceptions import (
+    QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
+    QueueRetiringError,
+)
 from taskq.settings import TaskQSettings
 from taskq.worker.queue_ops import retarget_queue_overrides, retire_queue
 from taskq.worker.startup import sync_actor_config
@@ -1182,8 +1186,8 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
         "01.00.61_09:pre",
         "01.00.61_10:pre",
         "01.00.61_11:pre",
-        "01.00.61_12:pre",
-        "01.00.61_13:pre",
+        "01.00.61_12:post",
+        "01.00.61_13:post",
         "01.00.61_14:pre",
         "01.00.61_15:pre",
         "01.00.61_16:pre",
@@ -1447,33 +1451,33 @@ async def test_assignment_fence_seed_includes_a_writer_that_commits_during_insta
     assert {row["queue"] for row in markers} == {queue}
 
 
-async def test_retire_queue_before_the_assignment_marker_keeps_its_retirement(
+async def test_retire_queue_refuses_before_the_assignment_fence(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:
-    """The self-heal's savepoint owns the pre-61_12 degradation.
+    """Retirement refuses on a schema without the assignment fence.
 
     On a schema migrated only to 01.00.61_11 there is no
-    queue_assignment_fences table, so retire_queue's cleanup DELETE raises
-    UndefinedTableError. The savepoint around it must roll back only that
-    probe — the same subtransaction fallback _committed_marker_exists
-    established — leaving the retirement write committed and the caller
-    with a clean retiring row, never an aborted transaction.
+    queue_assignment_fences table and no actor_config fence trigger, so a
+    previous-release boot's uncommitted assignment INSERT is invisible to
+    any count: the guard refuses with the typed schema error before any
+    retiring write lands, never committing a proof the schema cannot make.
     """
     schema = settings.schema_name
     queue = "pre_061_12_retire_q"
     await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_11")
 
-    row = await retire_queue(pg_conn, queue, schema=schema)
+    with pytest.raises(QueueRetirementSchemaError) as exc_info:
+        await retire_queue(pg_conn, queue, schema=schema)
+    assert exc_info.value.queue == queue
+    assert "post" in str(exc_info.value)
 
-    assert row.retiring_at is not None
     stored = await pg_conn.fetchval(
         f'SELECT retiring_at FROM "{schema}".queues WHERE name = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; queue is $1-bound.
         queue,
     )
-    assert stored is not None
-    # The connection stayed usable: the failed probe rolled back to its
-    # savepoint only, so a follow-up write on the same transaction scope
-    # runs clean.
+    assert stored is None, "the refusal must leave no retiring write behind"
+    # The connection stayed usable: the gate is a plain read, so a follow-up
+    # write on the same connection scope runs clean.
     insert_sql = f'INSERT INTO "{schema}".queues (name) VALUES ($1)'  # noqa: S608  # Why: schema is the runner-validated settings schema; the value is $1-bound.
     await pg_conn.execute(insert_sql, queue + "_2")
 
@@ -1510,7 +1514,6 @@ async def test_retarget_clear_before_the_actor_marker_uses_the_visible_assignmen
             await stable_current_assignment(
                 pg_conn,
                 "clear_fallback_actor",
-                None,
                 fallback="placement_q",
                 schema=schema,
             )
@@ -1573,6 +1576,7 @@ async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
                 await wait_for_lock_waiter(
                     writer,
                     query_fragment="Committed current-assignment marker",
+                    schema=schema,
                     timeout_s=5.0,
                 )
             await migration
@@ -1595,9 +1599,13 @@ async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
     assert {(row["actor"], row["queue"]) for row in markers} == {("migration_actor_seed", queue)}
 
 
-async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(
+async def test_01_00_61_post_phase_drops_the_legacy_indexes_and_installs_the_fences(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:
+    """The pre window carries no actor_config fence trigger, the post phase
+    installs all of them: the triggers impose the advisory-lock order the
+    previous release's split-statement boot cannot keep, so their phasing is
+    the rolling-deploy safety contract itself."""
     schema = settings.schema_name
     await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.60_01")
 
@@ -1607,6 +1615,22 @@ async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(
             schema,
         )
         return {str(row["indexname"]) for row in rows}
+
+    async def actor_config_fence_triggers() -> set[str]:
+        rows = await pg_conn.fetch(
+            """
+            SELECT tg.tgname
+            FROM pg_catalog.pg_trigger tg
+            JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = 'actor_config'
+              AND tg.tgname LIKE 'actor_config_assignment_fence%'
+              AND NOT tg.tgisinternal
+            """,
+            schema,
+        )
+        return {str(row["tgname"]) for row in rows}
 
     legacy = {
         "jobs_unrouted_actor_dispatch_idx",
@@ -1626,14 +1650,27 @@ async def test_01_00_61_post_phase_drops_only_the_four_legacy_dispatch_indexes(
     assert legacy <= after_pre
     assert replacements <= after_pre
     assert "jobs_actor_queue_backlog_idx" in after_pre
+    # The pre window must leave actor_config trigger-free: the fence triggers
+    # take advisory locks around every actor_config write, which the previous
+    # release's multi-statement boot sync cannot survive.
+    assert await actor_config_fence_triggers() == set()
 
     applied = await migrate_mod.apply_pending(pg_conn, schema=schema, phase="post")
-    assert [m.key for m in applied] == [f"01.00.61_0{i}:post" for i in (4, 5, 6, 7)]
+    assert [m.key for m in applied] == [
+        *(f"01.00.61_0{i}:post" for i in (4, 5, 6, 7)),
+        "01.00.61_12:post",
+        "01.00.61_13:post",
+    ]
     after_post = await index_names()
     assert legacy.isdisjoint(after_post)
     assert replacements <= after_post
     assert "jobs_actor_queue_backlog_idx" in after_post
     assert after_pre - after_post == legacy
+    assert await actor_config_fence_triggers() == {
+        "actor_config_assignment_fence_sync",
+        "actor_config_assignment_fence_sync_insert",
+        "actor_config_assignment_fence_sync_delete",
+    }
 
 
 @pytest.mark.parametrize(

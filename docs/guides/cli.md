@@ -276,11 +276,13 @@ taskq queues retarget-overrides --from email --to billing
 #   -- or --
 taskq queues retarget-overrides --from email --clear
 # Optional recovery if the retirement was a mistake:
-taskq queues unretire email
+# taskq queues unretire email
 ```
 
 `queues retire` closes a queue to new placements and refuses while any actor is
-still assigned to it. `queues retirement-status` prints the bounded blocker
+still assigned to it. It also refuses until the `01.00.61` post phase has
+installed the assignment fence; apply that phase after the previous release's
+workers are gone, then retry. `queues retirement-status` prints the bounded blocker
 breakdown and exits `0` — reporting `safe_to_stop_consumers: true` in `--json`
 — only when the queue is retiring (`retiring_at` set) and no blocker remains;
 it exits `1` when the queue is not retiring (it still accepts new placements,

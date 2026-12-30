@@ -201,7 +201,11 @@ async def _retarget_queue_overrides(
                         actor_queue=cfg.queue if cfg is not None else None,
                     )
                     if ordinary_target in backend._retiring_queues:  # pyright: ignore[reportPrivateUsage]  # Why: the placement fence reads this backend's retirement store.
-                        raise QueueRetiringError(ordinary_target)
+                        raise QueueRetiringError(
+                            ordinary_target,
+                            committed_rows=retargeted,
+                            committed_batches=batches,
+                        )
                 rows_to_update.append(row)
             # Preflight the whole window before writing it, mirroring one
             # PostgreSQL batch's all-or-nothing placement-fence behaviour.

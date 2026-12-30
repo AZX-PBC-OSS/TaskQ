@@ -17,6 +17,24 @@
 -- The literal "{schema}" token is substituted at apply time by the migration
 -- runner.
 --
+-- WHY --phase post, NOT pre. This file's statement triggers make every
+-- actor_config write acquire its actor-scoped and queue-lifecycle advisory
+-- locks AFTER the statement's row locks — the strict total order below. The
+-- release being replaced here splits its boot sync across several upsert
+-- statements inside one transaction (one per capacity-owner face): its first
+-- statement's INSERT trigger holds the new actor's queue lifecycle lock
+-- (shared, held to commit) while a later statement waits on an actor_config
+-- row lock a concurrent deregistration holds, and that deregistration's own
+-- DELETE trigger waits on the same queue's EXCLUSIVE lifecycle lock — a
+-- deadlock cycle the old binary cannot shed. Installing these triggers in
+-- the pre phase would arm that cycle against every old worker restarting
+-- during the rolling window, so they install here, in the post phase, after
+-- every old worker is gone. Until then the schema offers the pre-61_13
+-- proofs: the jobs fence keeps 01.00.61_03's visible-read resolution for
+-- assignment-following writes, and the Python guards (the redrive preflight,
+-- the override clear) keep the visible/fresh assignment resolution with its
+-- missing-marker fallbacks.
+--
 -- WHY A PER-ACTOR MARKER. The queue-keyed marker of 01.00.61_12 proves
 -- "some actor is still assigned to this queue"; it cannot answer "which
 -- queue is THIS actor assigned to". A guard that resolves an effective
@@ -74,10 +92,13 @@
 --      codepoint order the statement triggers below also use). Raw
 --      multi-row INSERT/UPDATE/DELETE statements take row locks in engine
 --      visit order, outside that guarantee, exactly as the raw multi-row
---      assignment-routed jobs writes are outside it. A mixed-owner boot
---      split into multiple UPSERT statements is the other narrow boundary:
---      one statement's trigger-level L_q locks precede the next statement's
---      R_ac/L_a acquisitions.
+--      assignment-routed jobs writes are outside it. The boot UPSERT is
+--      ONE statement for the whole boot (worker/startup.py), so its row
+--      locks are all taken before this migration's statement triggers
+--      acquire any advisory lock — the property that makes this file safe
+--      to install only once every worker runs that single-statement boot
+--      (the WHY --phase post block above names the split-statement release
+--      it protects against).
 --   2. L_a(actor) — the actor-scoped assignment advisory lock (the
 --      actor_assignment key family): EXCLUSIVE for writers, SHARED for
 --      assignment-resolving readers. Multiple actor keys acquired by one

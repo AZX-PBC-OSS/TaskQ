@@ -97,7 +97,11 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     wake_channel,
 )
-from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.exceptions import (
+    QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
+    QueueRetiringError,
+)
 from taskq.obs import get_logger
 from taskq.queue_retirement import (
     ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL,
@@ -371,7 +375,9 @@ async def set_queue_retiring(
     original instant; unretiring clears it.
 
     This is the low-level marker write. Operator code should normally call
-    :func:`retire_queue`, which also refuses while actors remain assigned.
+    :func:`retire_queue`, which also refuses while actors remain assigned
+    and on schemas without the assignment fence (it refuses here too when
+    the schema predates ``retiring_at`` itself, so migrate before marking).
     """
     _check_schema(schema)
     _check_queue_name(name)
@@ -384,6 +390,16 @@ async def set_queue_retiring(
 
 async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> QueueRow:
     """Mark a queue retiring after proving no actor is still assigned there.
+
+    The proof needs the ``01.00.61_12`` assignment fence and refuses with
+    :class:`QueueRetirementSchemaError` on a schema without it: the fence's
+    trigger is what serializes every ``actor_config`` writer with the queue
+    lifecycle lock, and its marker table is what gives a snapshot-isolated
+    caller a committed-state probe. On the rolling-deploy pre-phase schema
+    the previous release's boot sync takes no lifecycle lock, so its
+    uncommitted assignment INSERT is invisible to any count the schema can
+    offer and neither writer waits for the other. A guard that cannot prove
+    must refuse rather than retire on a visible count.
 
     An early actor-assignment read refuses a ``READ COMMITTED`` caller before
     any write. A snapshot-isolated caller instead defers both the early and
@@ -407,18 +423,25 @@ async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Q
     A ``READ COMMITTED`` caller that proves ``assigned_count == 0`` under
     the exclusive lifecycle lock also self-heals a stale assignment marker
     (the row a snapshot-isolated assignment removal left behind, which its
-    own trigger run could not safely delete): the marker DELETE runs inside
-    its own savepoint that swallows only the pre-``01.00.61_12``
-    ``UndefinedTableError``, the established subtransaction fallback — the
-    outer retirement write must survive a schema that has no marker table,
-    so the probe can never abort it. Least privilege follows from the
-    DELETE: a retirement role needs ``DELETE`` on
+    own trigger run could not safely delete). Least privilege follows from
+    the DELETE: a retirement role needs ``DELETE`` on
     ``queue_assignment_fences`` in addition to ``INSERT`` (the
     snapshot-isolated probes) — PostgreSQL privilege-checks the statement
     even when no stale row exists.
     """
     _check_schema(schema)
     _check_queue_name(name)
+    # The assignment fence is the proof's enforcement, so its absence is a
+    # refusal before any write: the pre-fence schema (the rolling-deploy pre
+    # window) offers no serialization with the previous release's unlocked
+    # boot writers. to_regclass is privilege-blind (it resolves through the
+    # catalogs, not the table), so the gate demands no marker-table grant.
+    fence_present = await conn.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL",
+        f'"{schema}"."queue_assignment_fences"',
+    )
+    if not fence_present:
+        raise QueueRetirementSchemaError(name, schema=schema)
     assigned_sql = f'SELECT count(*)::int FROM "{schema}".actor_config WHERE queue = $1'  # noqa: S608  # Why: schema validated above; queue is $1-bound.
     assigned = await conn.fetchval(assigned_sql, name)
     assigned_count = int(assigned or 0)
@@ -436,33 +459,13 @@ async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Q
             # it is the whole proof — including the proof that a stale
             # assignment marker (left by a snapshot-isolated removal whose
             # trigger run skipped its own DELETE) no longer names a live
-            # assignment. Remove it inside a savepoint so a pre-61_12
-            # schema's missing table cannot abort the retirement write.
-            from asyncpg.exceptions import UndefinedTableError
-
-            try:
-                async with conn.transaction():
-                    await conn.execute(
-                        f'DELETE FROM "{schema}".queue_assignment_fences WHERE queue = $1',  # noqa: S608  # Why: schema validated above; queue is $1-bound.
-                        name,
-                    )
-            except UndefinedTableError:
-                # Pre-01.00.61_12 schema: no marker table exists, nothing
-                # to self-heal; the retirement write stands.
-                pass
+            # assignment.
+            await conn.execute(
+                f'DELETE FROM "{schema}".queue_assignment_fences WHERE queue = $1',  # noqa: S608  # Why: schema validated above; queue is $1-bound.
+                name,
+            )
             return _row_view(row)
-        # Why: imported here rather than at module level so importing
-        # taskq.worker stays asyncpg-free (the lean-import invariant); the
-        # probe's degradation is this function's only driver dependency.
-        from asyncpg.exceptions import UndefinedTableError
-
-        try:
-            assignment_committed = await committed_assignment_exists(conn, name, schema=schema)
-        except UndefinedTableError:
-            # Pre-01.00.61_12 schema: no assignment marker to probe; the
-            # visible count is the best proof that schema can offer. It may
-            # be stale in either direction, but it must not be discarded.
-            assignment_committed = assigned_count > 0
+        assignment_committed = await committed_assignment_exists(conn, name, schema=schema)
         if assignment_committed:
             # The marker is committed and this caller's count cannot see
             # past its own snapshot, so the assignment it names may be
@@ -670,9 +673,14 @@ async def retarget_queue_overrides(
                                 resolved[window_actor] = await stable_current_assignment(
                                     conn,
                                     window_actor,
-                                    None,
                                     fallback=window_labels[window_actor],
                                     schema=schema,
+                                    # The batch already holds every window
+                                    # actor's shared lock and answered the
+                                    # isolation question above, so each
+                                    # per-actor probe pays neither again.
+                                    is_snapshot_isolated=True,
+                                    lock_held=True,
                                 )
                         else:
                             # READ COMMITTED: one fresh bulk read under the

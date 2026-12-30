@@ -68,9 +68,8 @@ Historical and terminal reads never join current `actor_config`: grouped
 terminal reads stay keyed on the recorded `jobs.queue` placement label. That
 covers `fetch_wait_distribution` and the terminalisation arms of
 `fetch_overprovisioning` and `fetch_drain_estimates` (via the shared
-`_DONE_CTE`), plus the terminal inputs of `fetch_queue_status_counts`.
-`fetch_queue_imbalance` and `fetch_queue_status_counts` are live-only: their
-terminal arms do not exist. `fetch_failure_summary` and `fetch_failure_trend`
+`_DONE_CTE`). `fetch_queue_imbalance` and `fetch_queue_status_counts` are
+live-only: their terminal arms do not exist. `fetch_failure_summary` and `fetch_failure_trend`
 count terminal rows across both tiers without regrouping them by queue.
 Retargeting an override moves live pending, scheduled, and running counts to
 its new target immediately, while jobs that already finished remain in their

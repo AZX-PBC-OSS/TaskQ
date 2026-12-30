@@ -17,10 +17,12 @@
 -- runner's same-version pre-before-post rule (src/taskq/migrate.py) refuse
 -- `migrate up --phase post` until 01.00.61_04:pre has applied, so the drop
 -- always runs after its own replacement build. That rule orders this pair,
--- not the whole 01.00.61 pre phase: applying the full pre phase before the
--- post phase (the runner's default `migrate up`) is what guarantees every
--- 01.00.61 build is in place, and the operator running `--phase post`
--- selectively after a partial pre phase owns that ordering.
+-- not the whole 01.00.61 pre phase: a plain `migrate up` (no --phase)
+-- interleaves same-version pre/post pairs in one run (04:pre, then 04:post,
+-- then 05:pre), so a rolling deploy that needs the whole pre window before
+-- any post drop runs `taskq migrate up --phase pre` first and holds
+-- `--phase post` until the rollout completes; the operator running
+-- `--phase post` selectively after a partial pre phase owns that ordering.
 --
 -- ── Why CONCURRENTLY, and why the no-transaction directive ──
 -- A plain DROP INDEX takes ACCESS EXCLUSIVE on jobs, queuing behind every

@@ -975,9 +975,11 @@ async def _enqueue_on_conn(
     """Core enqueue logic running on *conn*.
 
     Includes unique_for preflight, singleton preflight, max_pending
-    count, INSERT (savepoint-isolated on the singleton arm and the
-    bounded idempotency arm, see the collision catches below), and the
-    idempotency-key SELECT on conflict; the wake is the INSERT trigger's,
+    count, INSERT (savepoint-isolated on every arm a caller-owned
+    transaction supplies, plus the bounded idempotency arm's real short
+    transaction over a bare connection, see the collision catches
+    below), and the idempotency-key SELECT on conflict; the wake is the
+    INSERT trigger's,
     not a statement of this function's. Does not acquire
     from ``worker_pool``, the caller supplies the connection. A
     transaction is opened here when the caller-supplied connection
@@ -2134,10 +2136,12 @@ async def _enqueue_batch(
             # scope before the lookup (the same discipline the
             # single-enqueue path's savepoint-isolated singleton arm and
             # the COPY path's keyed-batch wrapper follow). The happy path
-            # pays one savepoint/release pair per singleton-carrying
-            # batch; batches without singleton items cannot violate the
-            # partial index (its predicate is metadata @>
-            # '{"singleton": true}') and skip the wrapper entirely.
+            # pays one savepoint/release pair per wrapped batch; batches
+            # without singleton items cannot violate the partial index
+            # (its predicate is metadata @> '{"singleton": true}'), so a
+            # batch that also carries no idempotency keys and runs on no
+            # caller-owned transaction skips the wrapper (the keyed-batch
+            # paragraph below names the other wrapped shapes).
             #
             # A keyed batch on a transaction this call does not own joins
             # the scope for the cross-actor idempotency refusal
@@ -2508,10 +2512,14 @@ async def _enqueue_batch_fast(
             # savepoint/release pair per batch, never per row; a batch
             # with no idempotency keys cannot violate the partial
             # composite index (its predicate is idempotency_key is not
-            # NULL), one with no singleton items cannot violate
+            # NULL) and one with no singleton items cannot violate
             # jobs_singleton_uniq (its predicate is metadata @>
-            # '{"singleton": true}'), and a scope this call owns aborts
-            # outright on any refusal, so those three skip the wrapper.
+            # '{"singleton": true}'). A keyed or singleton batch wraps
+            # even on a scope this call owns, so the post-abort
+            # attribution always finds a usable scope; a batch carrying
+            # neither shape wraps only when the caller owns an open
+            # transaction, and aborting that scope is not this call's to
+            # do.
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             singleton_batch = any(args.metadata.get("singleton") is True for args in admitted_args)
             async with _optional_savepoint(

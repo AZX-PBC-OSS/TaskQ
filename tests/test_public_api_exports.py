@@ -67,6 +67,7 @@ _NEW_EXPORTS = [
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueRetirementBlockedError",
+    "QueueRetirementSchemaError",
     "QueueRetiringError",
     "QueueSummary",
     "RateLimitSynchronizationError",
@@ -155,6 +156,21 @@ def test_queue_retirement_blocked_error_is_one_public_surface() -> None:
     assert error.actor_assignments == 3
     assert "retiring_q" in str(error)
     assert "3 actor" in str(error)
+
+
+def test_queue_retirement_schema_error_is_one_public_surface() -> None:
+    """The pre-fence retirement refusal is catchable from both public homes."""
+    import taskq.exceptions as exc_mod
+
+    assert taskq.QueueRetirementSchemaError is exc_mod.QueueRetirementSchemaError
+    assert "QueueRetirementSchemaError" in exc_mod.__all__
+    assert "QueueRetirementSchemaError" in taskq.__all__
+    assert issubclass(taskq.QueueRetirementSchemaError, taskq.TaskQError)
+
+    error = taskq.QueueRetirementSchemaError("retiring_q", schema="taskq")
+    assert error.queue == "retiring_q"
+    assert error.schema == "taskq"
+    assert "post" in str(error)
 
 
 def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:

@@ -37,7 +37,11 @@ from typer.testing import CliRunner
 from taskq._ids import new_job_id
 from taskq.backend._protocol import EnqueueArgs
 from taskq.cli import app
-from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.exceptions import (
+    QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
+    QueueRetiringError,
+)
 from taskq.queue_retirement import QUEUE_RETIREMENT_BLOCKER_CAP, OverrideRetargetResult
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
@@ -114,6 +118,9 @@ class _FakeConn:
         self.executed.append(query)
         if "retiring_at FROM" in query and "queues" in query:
             return None
+        if "to_regclass" in query:
+            # The retire guard's assignment-fence gate: the marker table exists.
+            return True
         if "actor_config" in query and "count(*)" in query:
             return self._actor_assignments
         return 0
@@ -874,6 +881,32 @@ def test_retire_blocked_error_message_is_surfaced_verbatim(
     assert isinstance(result.exception, SystemExit)
 
 
+def test_retire_schema_refusal_message_is_surfaced_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-fence schema refusal exits 2 with its remedy, never a traceback."""
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        class _Conn:
+            async def close(self) -> None: ...
+
+        return _Conn()
+
+    async def fake_retire(conn: Any, name: str, *, schema: str = "taskq") -> Any:
+        raise QueueRetirementSchemaError(name, schema=schema)
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retire_queue", fake_retire)
+
+    result = runner.invoke(app, ["queues", "retire", "tenants"])
+
+    assert result.exit_code == 2
+    output = plain_cli_output(result.stderr)
+    assert "assignment fence" in output
+    assert "migrate up --phase post" in output
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
 def test_unretire_clears_the_retiring_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_conn(monkeypatch, _FakeConn(stored_row=_stored("tenants", retiring_at=None)))
 
@@ -1101,6 +1134,38 @@ def test_retarget_overrides_reports_result(monkeypatch: pytest.MonkeyPatch) -> N
     output = plain_cli_output(result.output)
     assert "old" in output and "new" in output
     assert "taken=4 retargeted=4 remaining=0 batches=2" in output
+
+
+def test_retarget_overrides_mid_run_refusal_reports_partial_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-run refusal with committed rows is incomplete, not failed:
+    exit 2 plus the guidance that a re-run continues from the committed
+    batches."""
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
+        return _Conn()
+
+    async def fake_retarget(conn: Any, from_queue: str, **kwargs: Any) -> Any:
+        del conn, from_queue, kwargs
+        raise QueueRetiringError(
+            "new",
+            committed_rows=3,
+            committed_batches=2,
+        )
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.cli.retarget_queue_overrides", fake_retarget)
+
+    result = runner.invoke(app, ["queues", "retarget-overrides", "--from", "old", "--to", "new"])
+
+    assert result.exit_code == 2
+    stderr = plain_cli_output(result.stderr)
+    assert "The retarget is incomplete" in stderr
+    assert "continues from where it stopped" in stderr
 
 
 def test_retarget_overrides_marks_capped_remaining_as_a_lower_bound(

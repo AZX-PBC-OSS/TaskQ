@@ -168,6 +168,7 @@ from taskq.exceptions import (
     EmptyFilterError,
     MissingProvider,
     QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
     QueueRetiringError,
     ScopeViolation,
     UnsupportedPostgresVersionError,
@@ -1803,8 +1804,10 @@ async def _actor_config_move_queue(
             typer.echo(
                 f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
                 "exceeded its deadline. Batches committed before the abort are "
-                "kept, so the move is incomplete and safe to re-run, re-run the same "
-                "command to continue from where it stopped.",
+                "kept, as is the target queue's configuration row if the "
+                "carry already wrote it, so the move is incomplete and safe "
+                "to re-run, re-run the same command to continue from where "
+                "it stopped.",
                 err=True,
             )
             raise typer.Exit(code=2) from None
@@ -3989,11 +3992,14 @@ def queues_retire(
     """Mark a queue retiring so it refuses new placements while rows drain.
 
     Refuses while any actor is still assigned to the queue; move those actors
-    first. A repeated retirement keeps the original instant. Prove the queue
+    first. Also refuses until the 01.00.61 post phase has applied the
+    assignment fence (see `taskq migrate up --phase post`): before that, a
+    rolling deploy's previous-release workers write assignments no proof can
+    see. A repeated retirement keeps the original instant. Prove the queue
     safe to stop consuming with `taskq queues retirement-status NAME`.
 
-    Exit codes: 0 retired (or already retiring), 2 refusal (invalid name or
-    actors still assigned).
+    Exit codes: 0 retired (or already retiring), 2 refusal (invalid name,
+    actors still assigned, or the schema predates the assignment fence).
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_retire(settings, name, pg_provider_ref=pg_credential_provider))
@@ -4013,7 +4019,7 @@ async def _queues_retire(
     ) as conn:
         try:
             row = await retire_queue(conn, name, schema=settings.schema_name)
-        except (ValueError, QueueRetirementBlockedError) as exc:
+        except (ValueError, QueueRetirementBlockedError, QueueRetirementSchemaError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
     _print_queue_row(row)
@@ -4109,7 +4115,7 @@ async def _queues_retirement_status(
             )
             raise typer.Exit(code=2) from None
     _render_retirement_status(status, json_output=json_output)
-    if status.retiring_at is None or not status.safe_to_stop_consumers:
+    if not status.safe_to_stop_consumers:
         raise typer.Exit(code=1)
 
 
@@ -4117,13 +4123,12 @@ def _retirement_status_document(status: QueueRetirementStatus) -> dict[str, obje
     document = dataclasses.asdict(status)
     document["override_rows"] = status.override_rows
     document["blocking"] = status.blocking
-    # The stop-safe verdict is retiring-only: an open queue with zero
-    # blockers is still accepting new placements, so stopping its consumers
-    # would strand them. The raw retiring_at and blocking fields above stay
-    # un-gated so a script can tell the two zero-blocker states apart.
-    document["safe_to_stop_consumers"] = (
-        status.retiring_at is not None and status.safe_to_stop_consumers
-    )
+    # The stop-safe verdict is retiring-only (the property's own gate): an
+    # open queue with zero blockers is still accepting new placements, so
+    # stopping its consumers would strand them. The raw retiring_at and
+    # blocking fields above stay un-gated so a script can tell the two
+    # zero-blocker states apart.
+    document["safe_to_stop_consumers"] = status.safe_to_stop_consumers
     return document
 
 

@@ -39,7 +39,7 @@ correct next action instead of guessing.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import lru_cache, partial
 from typing import Final, Literal
@@ -310,8 +310,18 @@ async def _redrive_locked(
     max_attempts: int | None,
     time_budget: timedelta | None,
     dry_run: bool,
+    resolved_assignments: Mapping[str, str | None] | None = None,
+    is_snapshot_isolated: bool | None = None,
 ) -> RedriveOutcome:
-    """Redrive one locked (or, in a dry run, read-only) open entry."""
+    """Redrive one locked (or, in a dry run, read-only) open entry.
+
+    *resolved_assignments* and *is_snapshot_isolated* are the batch path's
+    frozen pre-computations: the caller's batch pre-acquisition already
+    holds every batch actor's shared assignment lock and resolved each
+    actor's committed queue under it, so an unpinned clone reuses that
+    answer instead of re-proving per entry. A direct single-entry caller
+    omits both and this resolves as always.
+    """
     loaded = await _read_source(conn, schema, entry.source_job_id)
     if loaded is None:
         return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="source_unavailable")
@@ -356,15 +366,22 @@ async def _redrive_locked(
                 # through this transaction's commit, so the answer is
                 # frozen: no assignment writer for this actor can commit
                 # until the clone and its wake land, and no post-insert
-                # re-resolution is needed. Pre-01.00.61_13 schemas keep
-                # the visible read (the shipped proof).
-                actor_queue = await stable_current_assignment(
-                    conn,
-                    source["actor"],
-                    None,
-                    fallback=source["queue"],
-                    schema=schema,
-                )
+                # re-resolution is needed. The batch path passes the
+                # window's frozen per-actor answers (resolved under the
+                # batch's pre-acquired shared locks), so the per-entry
+                # resolution pays nothing here; pre-01.00.61_13 schemas
+                # keep the visible read (the shipped proof).
+                source_actor = str(source["actor"])
+                if resolved_assignments is not None and source_actor in resolved_assignments:
+                    actor_queue = resolved_assignments[source_actor]
+                else:
+                    actor_queue = await stable_current_assignment(
+                        conn,
+                        source_actor,
+                        fallback=source["queue"],
+                        schema=schema,
+                        is_snapshot_isolated=is_snapshot_isolated,
+                    )
             target = effective_routing_queue(
                 source["queue"],
                 source["queue_override"],
@@ -394,7 +411,16 @@ async def _redrive_locked(
                 # placement fence itself is absent there, so the clone keeps
                 # the rolling-deploy behavior it had before this preflight.
                 retiring_at = None
-            if await snapshot_isolated(conn):
+            # The batch path already answered the isolation question for
+            # its scope; a direct caller probes as always. The level is a
+            # property of the caller's transaction, not of the entry, so
+            # one answer serves every entry in the window.
+            entry_isolated = (
+                is_snapshot_isolated
+                if is_snapshot_isolated is not None
+                else await snapshot_isolated(conn)
+            )
+            if entry_isolated:
                 # The insert trigger checks the clone's stored labels, not the
                 # actor assignment selected above. Prove that target against
                 # committed retirement too: the fixed snapshot can hide a
@@ -560,6 +586,8 @@ async def _one_redrive_batch(
             statement_count=_BATCH_STATEMENTS,
         ):
             records = await conn.fetch(sql, *bound)
+            resolved_assignments: dict[str, str | None] = {}
+            batch_isolated: bool | None = None
             if not dry_run and records:
                 # The batch's fence pre-acquisitions, in the one global
                 # order every writer takes: the actor-scoped SHARED
@@ -579,26 +607,39 @@ async def _one_redrive_batch(
                 batch_actors = sorted({str(rec["actor"]) for rec in records})
                 await conn.execute(ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL, schema, batch_actors)
                 batch_queues = {str(rec["queue"]) for rec in records}
-                if await snapshot_isolated(conn):
+                batch_isolated = await snapshot_isolated(conn)
+                if batch_isolated:
                     batch_labels: dict[str, str] = {}
                     for rec in records:
                         batch_labels.setdefault(str(rec["actor"]), str(rec["queue"]))
                     for batch_actor in batch_actors:
+                        # The window's shared actor locks are already held
+                        # and the batch's isolation is answered, so each
+                        # per-actor probe pays neither elision again; the
+                        # answers are what the per-entry loop below reuses.
                         resolved_queue = await stable_current_assignment(
                             conn,
                             batch_actor,
-                            None,
                             fallback=batch_labels[batch_actor],
                             schema=schema,
+                            is_snapshot_isolated=True,
+                            lock_held=True,
                         )
+                        resolved_assignments[batch_actor] = resolved_queue
                         if resolved_queue is not None:
                             batch_queues.add(resolved_queue)
                 else:
+                    # READ COMMITTED: one fresh bulk read under the held
+                    # actor locks is authoritative, including its proof that
+                    # a deregistered actor has no row. Seed every absence so
+                    # the per-entry loop reuses that answer too.
+                    resolved_assignments = dict.fromkeys(batch_actors)
                     for row in await conn.fetch(
                         f'SELECT actor, queue FROM "{schema}".actor_config '  # Why: schema is the validated pool schema; actors are $1-bound.
                         "WHERE actor = ANY($1::text[])",
                         batch_actors,
                     ):
+                        resolved_assignments[str(row["actor"])] = str(row["queue"])
                         batch_queues.add(str(row["queue"]))
                 source_ids = [rec["source_job_id"] for rec in records]
                 for row in await conn.fetch(
@@ -617,6 +658,8 @@ async def _one_redrive_batch(
                     max_attempts=max_attempts,
                     time_budget=time_budget,
                     dry_run=dry_run,
+                    resolved_assignments=resolved_assignments,
+                    is_snapshot_isolated=batch_isolated,
                 )
                 outcomes.append(outcome)
                 if outcome.status == "redriven":

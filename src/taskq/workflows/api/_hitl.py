@@ -376,6 +376,7 @@ RETURNING created_at
 _HOLD_HOLD_NODE_SQL = """\
 UPDATE {schema}.jobs
 SET status = 'pending',
+    assignment_routed = true,
     locked_by_worker = NULL,
     lock_expires_at = NULL,
     -- The node is parking into a hold: the claim that carried the

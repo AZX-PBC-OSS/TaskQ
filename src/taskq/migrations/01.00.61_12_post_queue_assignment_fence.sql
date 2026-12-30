@@ -13,6 +13,27 @@
 -- The literal "{schema}" token is substituted at apply time by the migration
 -- runner.
 --
+-- WHY --phase post, NOT pre. This file's trigger makes every actor_config
+-- write acquire the queue lifecycle advisory lock AFTER its row locks. The
+-- release being replaced here splits its boot sync across several upsert
+-- statements inside one transaction (one per capacity-owner face), so during
+-- a rolling deploy its FIRST statement can hold the inserted actor's queue
+-- lock (shared, held to commit) while a LATER statement waits on an
+-- actor_config row lock a concurrent deregistration already holds — and that
+-- deregistration's own fence trigger waits on the same queue's EXCLUSIVE
+-- lifecycle lock: a deadlock cycle the old binary cannot shed, turned loose
+-- by nothing more than a worker restart racing an operator verb. The pre
+-- phase therefore ships only what both releases tolerate (the additive
+-- columns, the concurrent index builds, and 01.00.61_03's jobs fence); this
+-- trigger installs in the post phase, after every old worker is gone. The
+-- current release's boot is one statement for the whole boot
+-- (worker/startup.py), so once this trigger is active every writer takes its
+-- row locks before any advisory lock. Until the post phase applies,
+-- retire_queue refuses with QueueRetirementSchemaError rather than prove on
+-- a visible count: the previous release's boot takes no lifecycle lock, so
+-- its uncommitted assignment INSERT is invisible to any count the pre-fence
+-- schema can offer and neither writer waits for the other.
+--
 -- WHY A SECOND MARKER TABLE. retire_queue's actor-assignment proof is a
 -- SELECT count under the queue-lifecycle advisory lock: the lock serializes
 -- the writers, but a snapshot-isolated caller still reads its own

@@ -329,8 +329,10 @@ class QueueRetirementStatus:
 
     @property
     def safe_to_stop_consumers(self) -> bool:
-        """True only when the bounded proof found zero blockers."""
-        return self.blocking == 0
+        """True only for a retiring queue whose bounded proof found zero
+        blockers: an open queue with zero blockers is still accepting new
+        placements, so stopping its consumers would strand them."""
+        return self.retiring_at is not None and self.blocking == 0
 
 
 @dataclass(frozen=True, slots=True)

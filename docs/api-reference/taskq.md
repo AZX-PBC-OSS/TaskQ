@@ -41,8 +41,10 @@ recomputes `next_fire_at`. `CronOverlap`, `CRON_OVERLAPS`, and
 
 `taskq` re-exports the public queue-retirement errors `QueueRetiringError` (a
 placement, retarget, or actor move targets a queue with `queues.retiring_at`
-set) and `QueueRetirementBlockedError` (`retire_queue` refused because actors
-are still assigned to the queue). `JobRow.queue_override` is the durable routing
+set), `QueueRetirementBlockedError` (`retire_queue` refused because actors
+are still assigned to the queue), and `QueueRetirementSchemaError` (retirement
+was refused before the `01.00.61_12` assignment fence exists).
+`JobRow.queue_override` is the durable routing
 target, `EnqueueItem.queue` is the per-item durable override, and
 `enqueue(..., queue=..., durable=False)` keeps first-placement-only routing.
 `JobHandle.queue` and `JobContext.queue` remain the recorded placement label,

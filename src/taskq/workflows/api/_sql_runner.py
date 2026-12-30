@@ -228,6 +228,7 @@ WITH params AS (
 repended AS (
     UPDATE {schema}.jobs j
     SET status = 'scheduled',
+        assignment_routed = true,
         locked_by_worker = NULL,
         -- The caller-held-page mark is an episode fact of the claim this
         -- deadline is closing; it never survives into the next episode.
@@ -676,6 +677,7 @@ RETRY_NODE_CAS_SQL_TEMPLATE = (
     """
 UPDATE {schema}.jobs j
 SET status = 'pending',
+    assignment_routed = true,
     error_class = NULL,
     error_message = NULL,
     scheduled_at = now(),
@@ -947,6 +949,7 @@ WITH live AS MATERIALIZED (
 )
 UPDATE {schema}.jobs j
 SET status = 'pending',
+    assignment_routed = true,
     result = NULL,
     finished_at = NULL,
     scheduled_at = now(),

@@ -26,7 +26,11 @@ from typer.testing import CliRunner
 
 from taskq.cli import app
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
-from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
+from taskq.exceptions import (
+    QueueRetirementBlockedError,
+    QueueRetirementSchemaError,
+    QueueRetiringError,
+)
 from taskq.queue_retirement import (
     QUEUE_RETIREMENT_BLOCKER_CAP,
     OverrideRetargetResult,
@@ -524,6 +528,7 @@ class _RetireConn:
     def __init__(self, *, assigned: int = 0, stored_row: dict[str, object] | None = None) -> None:
         self.assigned = assigned
         self.stored_row = stored_row
+        self.fence_present: bool = True
         self.calls: list[tuple[str, str, tuple[object, ...]]] = []
 
     def transaction(self) -> _OpsTxn:
@@ -537,6 +542,9 @@ class _RetireConn:
         self.calls.append(("fetchval", query, args))
         if "transaction_isolation" in query:
             return "read committed"
+        if "to_regclass" in query:
+            # The assignment-fence gate: whether the marker table exists.
+            return self.fence_present
         return self.assigned
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
@@ -562,6 +570,20 @@ async def test_retire_queue_rejects_invalid_name_without_writing() -> None:
     assert conn.calls == []
 
 
+async def test_retire_queue_refuses_before_the_fence_gate_reads_assignments() -> None:
+    """On a schema without the assignment fence the gate refusal is the
+    first and only database work: the assigned-count guidance must not
+    answer on a schema where moving actors still cannot make retirement
+    provable."""
+    conn = _RetireConn(assigned=2, stored_row=_queue_row_dict("q"))
+    conn.fence_present = False
+    with pytest.raises(QueueRetirementSchemaError) as excinfo:
+        await retire_queue(conn, "q")
+    assert excinfo.value.queue == "q"
+    assert [kind for kind, _q, _a in conn.calls] == ["fetchval"]
+    assert "to_regclass" in conn.calls[0][1]
+
+
 async def test_retire_queue_refuses_while_actors_are_assigned() -> None:
     """The refusal is typed and carries the count, and no retiring write lands."""
     conn = _RetireConn(assigned=2, stored_row=_queue_row_dict("q"))
@@ -569,8 +591,14 @@ async def test_retire_queue_refuses_while_actors_are_assigned() -> None:
         await retire_queue(conn, "q")
     assert excinfo.value.queue == "q"
     assert excinfo.value.actor_assignments == 2
-    assert [kind for kind, _q, _a in conn.calls] == ["fetchval", "fetchval"]
-    assert "transaction_isolation" in conn.calls[1][1]
+    assert [kind for kind, _q, _a in conn.calls] == [
+        "fetchval",
+        "fetchval",
+        "fetchval",
+    ]
+    assert "to_regclass" in conn.calls[0][1], "the assignment-fence gate runs first"
+    assert "actor_config" in conn.calls[1][1]
+    assert "transaction_isolation" in conn.calls[2][1]
 
 
 async def test_retire_queue_marks_retiring_after_the_guard_passes() -> None:
@@ -678,11 +706,21 @@ async def test_status_caps_counts_and_keeps_zero_proof_exact() -> None:
     assert status.blocking == 6
     assert status.safe_to_stop_consumers is False
 
-    clear_conn = _StatusConn([_status_row("q")])
+    clear_conn = _StatusConn([_status_row("q", retiring_at=dt)])
     clear = await queue_retirement_statuses(clear_conn, ["q"], cap=QUEUE_RETIREMENT_BLOCKER_CAP)
     assert clear["q"].capped is False
     assert clear["q"].blocking == 0
     assert clear["q"].safe_to_stop_consumers is True
+
+
+async def test_safe_to_stop_consumers_is_false_for_open_queue_with_zero_blockers() -> None:
+    """An open queue still accepts new placements and must never report
+    safe_to_stop_consumers as True even with zero blockers."""
+    open_conn = _StatusConn([_status_row("open_q", retiring_at=None)])
+    status = await queue_retirement_status(open_conn, "open_q")
+    assert status.retiring_at is None
+    assert status.blocking == 0
+    assert status.safe_to_stop_consumers is False
 
 
 async def test_grouped_status_read_uses_a_constant_query_count() -> None:
@@ -1054,6 +1092,7 @@ async def test_in_memory_status_excludes_archived_override_rows() -> None:
         retention=timedelta(0), archive_retention=timedelta(days=30)
     )
     assert result.archived == 1
+    await backend.set_queue_retiring("Q", True)
     status = await backend.queue_retirement_status("Q")
     assert status.override_terminal_retryable == 0
     assert status.blocking == 0
@@ -1138,9 +1177,13 @@ async def test_in_memory_retarget_abort_reports_committed_batches() -> None:
 
     with (
         structlog.testing.capture_logs() as logs,
-        pytest.raises(QueueRetiringError),
+        pytest.raises(QueueRetiringError) as excinfo,
     ):
         await backend.retarget_queue_overrides("old", clear=True, batch_size=1)
+
+    error = excinfo.value
+    assert (error.committed_rows, error.committed_batches) == (1, 1)
+    assert error.has_committed_progress is True
 
     aborts = [event for event in logs if event["event"] == "queue-overrides-retarget-aborted"]
     assert len(aborts) == 1

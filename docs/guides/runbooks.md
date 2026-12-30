@@ -1819,7 +1819,10 @@ Do not retry a chain row that has not failed; `taskq flows retry` re-opens
 ## Retiring a queue
 
 Use this when decommissioning a queue: close it to new placements, drain its
-existing rows, and prove it is safe before stopping its consumers.
+existing rows, and prove it is safe before stopping its consumers. Apply the
+`01.00.61` post phase after the previous release's workers are gone and before
+starting this procedure; `queues retire` refuses until its assignment fence
+exists.
 
 1. **Move assigned actors off the queue.**
 
@@ -1834,7 +1837,9 @@ existing rows, and prove it is safe before stopping its consumers.
 2. **Retarget or clear the pinned overrides.**
 
    ```sh
+   # Choose one: move the pinned rows onto the new queue, or clear the pins.
    taskq queues retarget-overrides --from email --to email_tier
+   #   -- or --
    taskq queues retarget-overrides --from email --clear
    ```
 
@@ -1852,10 +1857,13 @@ existing rows, and prove it is safe before stopping its consumers.
 
    The database placement fence refuses new inserts and `queue` or
    `queue_override` updates that target the retiring queue, including raw SQL,
-   batch or COPY, workflow and cron inserts, and DLQ redrive clones. Enqueues
-   surface `QueueRetiringError` and HTTP enqueues answer `409 queue_retiring`.
-   Existing rows keep draining because re-pend updates do not touch those
-   columns.
+   batch or COPY, workflow and cron inserts, and DLQ redrive clones. Which
+   callers see the typed refusal depends on the boundary: TaskQ's enqueue and
+   operator paths translate it into `QueueRetiringError` (an HTTP enqueue
+   answers `409 queue_retiring`), a cron fire records a schedule strike, and
+   raw SQL or a raw workflow insert raises the database's own `23514`
+   `jobs_queue_not_retiring` check violation. Existing rows keep draining
+   because re-pend updates do not touch those columns.
 
 4. **Prove the queue drained while consumers stay up.**
 

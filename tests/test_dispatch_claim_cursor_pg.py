@@ -73,7 +73,12 @@ def _args(actor: str, queue: str = "default") -> EnqueueArgs:
     )
 
 
-def _skewed_args(actor: str, queue: str, behind_seconds: float) -> EnqueueArgs:
+def _skewed_args(
+    actor: str,
+    queue: str,
+    behind_seconds: float,
+    queue_override: str | None = None,
+) -> EnqueueArgs:
     """A row whose UUIDv7 mints BEHIND the worker's cursor: the skewed-
     producer shape. uuid7's 48-bit ms clock rewound by *behind_seconds*."""
     from uuid import UUID as _UUID
@@ -85,6 +90,7 @@ def _skewed_args(actor: str, queue: str, behind_seconds: float) -> EnqueueArgs:
         id=_UUID(bytes=minted.bytes),
         actor=actor,
         queue=queue,
+        queue_override=queue_override,
         payload={},
         max_attempts=3,
         retry_kind="transient",
@@ -419,18 +425,30 @@ async def test_retargeted_override_row_claims_below_the_live_cursor(
 
     # The skewed producer row: a real UUIDv7 whose timestamp predates every
     # id this test mints afterwards, so the row's id lands below the queue's
-    # cursor no matter which fresh rows are claimed first.
-    skewed = EnqueueArgs(
-        id=new_job_id(),
-        actor=actor,
-        queue=queue,
-        queue_override="origin_pin_q",
-        payload={},
-        max_attempts=5,
-        retry_kind="transient",
-        scheduled_at=_PAST,
+    # cursor no matter which fresh rows are claimed first. Its placement
+    # label sits off the target queue and its override still pins it to the
+    # origin queue, so no round can claim it before the retarget.
+    skewed = _skewed_args(
+        actor, "origin_label_q", behind_seconds=60.0, queue_override="origin_pin_q"
     )
     await app.backend.enqueue(skewed)
+
+    # Arm the target queue's live cursor above the skewed row's id: the
+    # later-id producer claims ALONE (the skewed row is not on this queue
+    # yet), parking the cursor at producer.id above skewed.id.
+    producer = _args(actor, queue)
+    assert skewed.id < producer.id
+    await app.backend.enqueue(producer)
+    worker = new_uuid()
+    arming = await app.backend.dispatch_batch(worker, [queue], 10, _LEASE)
+    assert [row.id for row in arming] == [producer.id], (
+        "the arming round must claim the producer alone: a skewed claim here "
+        "would mean the cursor was never armed above the skewed row's id"
+    )
+
+    # Retarget the pin onto the target queue: the row keeps its placement
+    # label, so queue_override <> queue now holds - the exact cursor-exempt
+    # override shape (an override equal to the label stays OUT of the arm).
     async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
         await retarget_queue_overrides(
             conn,
@@ -439,15 +457,10 @@ async def test_retargeted_override_row_claims_below_the_live_cursor(
             schema=app.deps.settings.schema_name,
         )
 
-    producer = _args(actor, queue)
-    assert skewed.id < producer.id
-    await app.backend.enqueue(producer)
-
-    worker = new_uuid()
     claimed = await app.backend.dispatch_batch(worker, [queue], 10, _LEASE)
-    assert {row.id for row in claimed} == {skewed.id, producer.id}, (
-        "the retargeted below-cursor row and the fresh producer row must both "
-        f"claim in one round; got {[row.id for row in claimed]!r}"
+    assert [row.id for row in claimed] == [skewed.id], (
+        "the retargeted below-cursor row must claim through the exempt arm "
+        f"immediately; got {[row.id for row in claimed]!r}"
     )
 
 

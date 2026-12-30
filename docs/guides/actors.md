@@ -158,8 +158,8 @@ with stored `actor_tags`, inherited parent tags, and per-call tags.
 `max_concurrent`, `max_pending`, and `result_ttl` are stored in the
 `actor_config` table. With the default `capacity_owner="operator"`, the
 decorator values are seeds: they are written when the row is first created, and
-the stored values win from then on. The operator-owned startup UPSERT omits those
-columns from its `DO UPDATE SET` clause.
+the stored values win from then on. The startup UPSERT never rewrites the
+capacity columns of an operator-owned row.
 
 The consequence is worth knowing before it bites you. On any deployment where
 the actor has booted once under `capacity_owner="operator"`, editing

@@ -1,6 +1,5 @@
 """Worker bootstrap utilities: config sync, startup sequencing, and pre-flight checks."""
 
-import itertools
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Final, cast
@@ -38,24 +37,81 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
  WHERE actor = ANY($1::text[])
 """.strip()
 
-# ── The upserts' shared body ────────────────────────────────────────────
-# ONE INSERT…SELECT…unnest statement (the 14-position bind list included)
-# with a ``{capacity_set}`` slot for the ``DO UPDATE SET`` clause's
-# capacity assignments: all rendered statements below share this body,
-# so their bind lists cannot drift. The slot is filled by token replacement
-# (the house convention, never ``.format``): the body keeps ``{schema}``
-# for the caller's ``.format(schema=schema)`` at the boot-time call.
+# ── The boot upsert ─────────────────────────────────────────────────────
+# ONE INSERT…SELECT…unnest statement — the shared fourteen-column bind
+# list ($1..$14, unchanged for the test seeding that shares the body) plus
+# three bound actor-name sets ($15..$17) that decide, per row, which
+# capacity columns the conflict arm rewrites. One statement for the whole
+# boot is the lock-order invariant itself: PostgreSQL takes every
+# ``actor_config`` row lock in the statement's ascending ``actor
+# COLLATE "C"`` order before the statement-level fence trigger runs once
+# at statement end for its actor and queue advisory locks, so no
+# trigger-held queue lock can precede a later statement's row locks — the
+# split-statement shape that deadlocked against a concurrent
+# `deregister_actor` or `move_actor_queue`. The statement keeps
+# ``{schema}`` for the caller's ``.format(schema=schema)`` at the
+# boot-time call.
 #
 # Its RETURNING projects PG 18's pre-update OLD row beside the NEW row it
 # wrote. ``OLD.actor IS NULL`` is the authoritative created-vs-updated answer
 # when a peer's startup races this one, and the OLD/NEW defaults are the
 # authoritative change-warning values when that peer commits after our SELECT.
-_ACTOR_CONFIG_UPSERT_BODY_SQL = (
+#
+# The three owner sets encode the capacity ownership law:
+#
+# * ``$15`` / ``$16``: the code-owned actors whose declaration set
+#   ``max_concurrent`` / ``max_pending``; ``$17``: every code-owned actor.
+#   An operator-owned actor is in none of them, so its stored capacity
+#   survives every boot no matter what the ``@actor(...)`` literal says:
+#   capacity is then written only via the ``INSERT`` list (initial
+#   seeding) or `taskq actor-config set` (operator override).
+# * A code-owned actor always converges ``result_ttl`` ($17) and converges
+#   ``max_concurrent`` / ``max_pending`` only when its declaration set
+#   them ($15 / $16): an explicit ``N`` writes ``N``, an explicit ``None``
+#   binds SQL ``NULL`` and clears the stored column, and an omitted
+#   (``UNSET``) cap keeps the stored value. The default operator-owned
+#   fleet binds three empty sets, and ``= ANY($N)`` on an empty array is
+#   an O(1) no.
+# * ``queue`` and the four seed-only retry-curve columns (``retry_base``,
+#   ``retry_cap``, ``retry_backoff``, ``retry_jitter``) stay absent from
+#   the ``DO UPDATE SET`` clause: Postgres leaves an unlisted column at
+#   its current value on conflict, so the queue assignment stays
+#   operator-owned for both owners (written only via the ``INSERT`` list
+#   or `taskq actor-config move-queue`) — a rolling deploy's stale
+#   literal cannot undo a move — and a re-boot never overwrites the
+#   seeded curve.
+# * ``metadata`` remains structural: it is always re-written from the
+#   registered value, which is safe because `sync_actor_config` has
+#   already raised (or the caller passed ``force=True``) for metadata
+#   drift before this statement runs.
+# * ``max_attempts`` and ``retry_kind`` are the opposite family:
+#   code-owned on every boot, always re-written from the ``@actor(...)``
+#   literal. They decide how many attempts a server-side fire gets and
+#   which retry family it belongs to (cron fires and the admin run-now
+#   build their EnqueueArgs from the stored row), so leaving them at the
+#   first-registration value hands every later fire a stale retry
+#   contract. No operator surface can write these columns
+#   (`taskq actor-config set` moves capacity, `move-queue` moves the
+#   queue, neither touches them), so a stored/registered disagreement
+#   can only be a changed code literal or an out-of-band hand edit; the
+#   code literal is the declaration of record and must win, and
+#   ``actor-config-retry-contract-change`` (emitted by `sync_actor_config`
+#   below) is what makes the win visible instead of silent.
+_UPSERT_ACTOR_CONFIG_SQL: Final[str] = (
     ACTOR_CONFIG_INSERT_SELECT_SQL
     + """
 ON CONFLICT (actor) DO UPDATE SET
     metadata       = EXCLUDED.metadata,
-{capacity_set}    default_priority = COALESCE(EXCLUDED.default_priority, actor_config.default_priority),
+    max_concurrent = CASE WHEN EXCLUDED.actor = ANY($15::text[])
+                          THEN EXCLUDED.max_concurrent
+                          ELSE actor_config.max_concurrent END,
+    max_pending    = CASE WHEN EXCLUDED.actor = ANY($16::text[])
+                          THEN EXCLUDED.max_pending
+                          ELSE actor_config.max_pending END,
+    result_ttl     = CASE WHEN EXCLUDED.actor = ANY($17::text[])
+                          THEN EXCLUDED.result_ttl
+                          ELSE actor_config.result_ttl END,
+    default_priority = COALESCE(EXCLUDED.default_priority, actor_config.default_priority),
     actor_tags       = COALESCE(EXCLUDED.actor_tags, actor_config.actor_tags),
     max_attempts   = EXCLUDED.max_attempts,
     retry_kind     = EXCLUDED.retry_kind,
@@ -68,112 +124,6 @@ RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor,
        NEW.actor_tags AS registered_actor_tags
 """
 )
-
-# For the default ``capacity_owner="operator"`` face
-# (``_OPERATOR_CAPACITY_SET`` / ``_UPSERT_ACTOR_CONFIG_SQL``),
-# ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue`` are
-# deliberately absent from the ``DO UPDATE SET`` clause: Postgres leaves an
-# unlisted column at its current value on conflict, so an existing row's
-# capacity fields and queue assignment survive every subsequent startup
-# untouched no matter what the ``@actor(...)`` literal says. Under
-# ``capacity_owner="operator"``, capacity columns are only populated via the
-# ``INSERT`` list (initial seeding) or ``taskq actor-config set`` (operator
-# override). Under ``capacity_owner="code"`` the code-owned faces below
-# converge every EXPLICITLY DECLARED capacity field on boot while leaving an
-# omitted (``UNSET``) one at its stored value: ``result_ttl`` always converges
-# (it is not tri-state), ``max_concurrent`` and ``max_pending`` converge when
-# declared (including an explicit ``None``, which clears the column to SQL
-# ``NULL``) and are absent from the ``DO UPDATE SET`` clause when omitted. The
-# four independent ``(max_concurrent, max_pending)`` declaration states are
-# four static statements, so each boot's SQL is a fixed string the smoke guard
-# prepares, never a clause assembled from runtime booleans. The queue
-# assignment stays operator-owned for both owners (written only via the
-# ``INSERT`` list or ``taskq actor-config move-queue``), so a move stays
-# durable across a rolling deploy: a worker still carrying the old literal
-# boots, logs ``actor-config-queue-override``, and cannot flip the row back.
-# ``metadata`` remains structural: it is always re-written from the
-# registered value, which is safe because `sync_actor_config` has already
-# raised (or the caller passed ``force=True``) for metadata drift before
-# this statement runs.
-# ``max_attempts`` and ``retry_kind`` are the opposite family: code-owned
-# on every boot, always re-written from the ``@actor(...)`` literal. They
-# decide how many attempts a server-side fire gets and which retry family
-# it belongs to (cron fires and the admin run-now build their EnqueueArgs
-# from the stored row), so leaving them at the first-registration value
-# hands every later fire a stale retry contract. No operator surface can
-# write these columns (`taskq actor-config set` moves capacity, `move-queue`
-# moves the queue, neither touches them), so a stored/registered
-# disagreement can only be a changed code literal or an out-of-band hand
-# edit; the code literal is the declaration of record and must win, and
-# ``actor-config-retry-contract-change`` (emitted by `sync_actor_config`
-# below) is what makes the win visible instead of silent.
-#: The ``{capacity_set}`` slot fills, one per declared capacity combination:
-#: the operator face assigns no capacity columns; each code-owned face assigns
-#: ``result_ttl`` plus whichever of ``max_concurrent`` / ``max_pending`` the
-#: declaration set, so an omitted (``UNSET``) column keeps its stored value (the
-#: module's own render inputs — the smoke guard's ``_render_extra`` resolves
-#: the slot from here, never a copy).
-_OPERATOR_CAPACITY_SET: Final[str] = ""
-_CODE_OWNED_RESULT_TTL_SET: Final[str] = "    result_ttl     = EXCLUDED.result_ttl,\n"
-_CODE_OWNED_CAPACITY_SET: Final[str] = (
-    "    max_concurrent = EXCLUDED.max_concurrent,\n    result_ttl     = EXCLUDED.result_ttl,\n"
-)
-_CODE_OWNED_MAX_PENDING_SET: Final[str] = (
-    "    max_pending    = EXCLUDED.max_pending,\n    result_ttl     = EXCLUDED.result_ttl,\n"
-)
-_CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SET: Final[str] = (
-    "    max_concurrent = EXCLUDED.max_concurrent,\n"
-    "    max_pending    = EXCLUDED.max_pending,\n"
-    "    result_ttl     = EXCLUDED.result_ttl,\n"
-)
-
-_UPSERT_ACTOR_CONFIG_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
-    "{capacity_set}", _OPERATOR_CAPACITY_SET
-).strip()
-
-_UPSERT_CODE_OWNED_RESULT_TTL_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
-    "{capacity_set}", _CODE_OWNED_RESULT_TTL_SET
-).strip()
-
-_UPSERT_CODE_OWNED_CAPACITY_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
-    "{capacity_set}", _CODE_OWNED_CAPACITY_SET
-).strip()
-
-_UPSERT_CODE_OWNED_MAX_PENDING_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
-    "{capacity_set}", _CODE_OWNED_MAX_PENDING_SET
-).strip()
-
-_UPSERT_CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
-    "{capacity_set}", _CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SET
-).strip()
-
-#: The code-owned upsert that matches a declaration's tri-states, keyed by
-#: ``(max_concurrent declared, max_pending declared)``. Declared means the
-#: literal was an ``int`` or an explicit ``None``; an omitted (``UNSET``)
-#: column is absent from the statement's ``DO UPDATE SET`` and keeps its
-#: stored value.
-_CODE_OWNED_UPSERTS: Final[dict[tuple[bool, bool], str]] = {
-    (False, False): _UPSERT_CODE_OWNED_RESULT_TTL_SQL,
-    (True, False): _UPSERT_CODE_OWNED_CAPACITY_SQL,
-    (False, True): _UPSERT_CODE_OWNED_MAX_PENDING_SQL,
-    (True, True): _UPSERT_CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SQL,
-}
-
-
-def _declared_capacity_face(cfg: ActorConfig) -> tuple[bool, bool]:
-    """Which of *cfg*'s two tri-state capacity columns are declared."""
-    return (
-        not isinstance(cfg.max_concurrent, Unset),
-        not isinstance(cfg.max_pending, Unset),
-    )
-
-
-def _upsert_sql_for(cfg: ActorConfig) -> str:
-    """Select the static upsert statement for *cfg*'s owner and declared face."""
-    if cfg.capacity_owner == CAPACITY_OWNER_CODE:
-        return _CODE_OWNED_UPSERTS[_declared_capacity_face(cfg)]
-    return _UPSERT_ACTOR_CONFIG_SQL
-
 
 _STRUCTURAL_FIELDS = ("metadata",)
 
@@ -243,7 +193,7 @@ async def sync_actor_config(
            level, this is an expected operator override, not a bug) and never
            raises; an omitted ``max_concurrent`` or ``max_pending`` (``UNSET``)
            never diverges and emits no override log. The stored values are left untouched by the
-           operator UPSERT below.
+           upsert below.
          - **The queue assignment** is likewise operator-owned once a row
            exists (moved by `taskq actor-config move-queue`): a differing
            literal is logged at ``actor-config-queue-override`` (warning
@@ -251,17 +201,17 @@ async def sync_actor_config(
            enqueue by their own literal, so the disagreement is real drift
            to surface) and never raises. This is the rolling-deploy window
            of a queue move: old-literal and new-literal workers both boot,
-           and the UPSERT below preserves the stored assignment so a stale
+           and the upsert below preserves the stored assignment so a stale
            literal cannot undo the move.
          - **Metadata** still raises: one ``ActorConfigDriftError`` per
            differing field, collected into ``ActorConfigDriftList`` and
            raised unless ``force=True``. With ``force=True`` the mismatch
            is logged at ``actor-config-drift-overwrite`` (error level) and
-           the UPSERT overwrites the stored value.
+           the upsert overwrites the stored value.
          - **The retry contract** (``max_attempts``, ``retry_kind``) is
            code-owned: a differing registered literal is logged at
            ``actor-config-retry-contract-change`` (warning level) and the
-           UPSERT below overwrites the stored pair with the registered
+           upsert below overwrites the stored pair with the registered
            value. These columns decide the retry behaviour of every
            server-side fire (cron fires and the admin run-now build their
            ``EnqueueArgs`` from the stored row), so the declaration of
@@ -269,7 +219,7 @@ async def sync_actor_config(
            write them.
          - **The declared enqueue defaults** (``default_priority``,
            ``actor_tags``) are code-owned the same way, independently of
-           ``capacity_owner``: the UPSERT writes them from the registered
+           ``capacity_owner``: the upsert writes them from the registered
            value whenever it declares one (``0`` and ``()`` included), so a
            code change converges the stored row on the next boot. A carrier
            that declares neither (``None``, the synthetic workflow sub-job
@@ -288,30 +238,23 @@ async def sync_actor_config(
            ``actor-config-capacity-code-change`` (warning level). The queue
            assignment stays operator-owned for both owners.
       3. Sort registered rows globally by ``actor`` (codepoint /
-         ``COLLATE "C"`` order) and group consecutive runs that share an
-         upsert statement inside the same transaction, so concurrent
-         single-statement boots acquire ``actor_config`` row locks in one
-         total order without deadlocking while homogeneous fleets still run
-         a single statement. A mixed-owner boot split into multiple
-         statements is the documented lock-order boundary: an earlier
-         statement's trigger-level queue locks precede the next statement's
-         actor row and assignment locks.
+         ``COLLATE "C"`` order) and run ONE upsert statement for the whole
+         boot inside the same transaction, so every boot — mixed-owner or
+         homogeneous — acquires all ``actor_config`` row locks in one
+         total order before the statement-level fence trigger takes its
+         advisory locks, and no boot's write amplification exceeds one
+         statement.
 
-         - **Operator-owned actors** run ``_UPSERT_ACTOR_CONFIG_SQL`` (omits
-           ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue``
-           from ``DO UPDATE SET`` so existing capacity and queue values
-           survive untouched; ``UNSET`` binds SQL ``NULL`` on initial
-           insert).
-         - **Code-owned actors** run the one statement matching their
-           declaration's tri-states (``_CODE_OWNED_UPSERTS``): every face
-           assigns ``result_ttl``, and ``max_concurrent`` /
-           ``max_pending`` are added to ``DO UPDATE SET`` only when explicitly
-           declared. So an omitted cap leaves the stored column
+         - **Operator-owned actors** are bound to none of the statement's
+           three capacity owner sets, so their stored ``max_concurrent``,
+           ``max_pending``, ``result_ttl``, and ``queue`` survive untouched
+           (``UNSET`` binds SQL ``NULL`` on initial insert only).
+         - **Code-owned actors** are bound to the ``result_ttl`` set always,
+           and to the ``max_concurrent`` / ``max_pending`` sets when their
+           declaration set them: an omitted cap leaves the stored column
            untouched while an explicit ``N`` or ``None`` rewrites it.
 
-         With no code-owned actors, only the operator statement runs.
-
-    The upserts report their own outcome: ``RETURNING (OLD.actor IS
+    The upsert reports its own outcome: ``RETURNING (OLD.actor IS
     NULL) AS created`` projects PG 18's pre-update row beside the row it
     wrote, so the ``actor-config-synced`` line carries the exact
     created-vs-updated split (``created_count``, ``updated_count``,
@@ -328,7 +271,7 @@ async def sync_actor_config(
 
     Both phases run inside a single ``async with conn.transaction():``
     block so the drift checks and their writes commit or roll back
-    together. A peer can still commit between the SELECT and UPSERT;
+    together. A peer can still commit between the SELECT and upsert;
     ``RETURNING OLD.actor`` is what classifies that outcome correctly.
     The empty-actor-list case is a no-op.
     """
@@ -497,132 +440,131 @@ async def sync_actor_config(
         updated_actors: list[str] = []
         created_queues: set[str] = set()
 
-        async def _upsert(statements: list[tuple[str, list[ActorConfig]]]) -> None:
-            """Execute consecutive same-statement runs in global ascending
-            ``actor`` (``COLLATE "C"``) order so concurrent boots acquire
-            ``actor_config`` row locks in one consistent order and cannot
-            deadlock across mixed-version rolling deploys.
-
-            Each statement reports every row it wrote, and ``created`` is
-            the statement's own verdict on that row (see the shared body's
-            ``RETURNING``), so the created/updated split stays exact when
-            another worker's startup races this one. ``NEW.queue`` rides
-            the same projection so the created rows name the queue whose
-            lifecycle the post-upsert check below must fence.
-            """
-            for sql, configs in statements:
-                if not configs:
-                    continue
-                # UNSET never reaches asyncpg: it becomes SQL NULL on initial
-                # INSERT, and on conflict a statement whose SET clause omits
-                # the column leaves the stored value untouched.
-                mc_array: list[int | None] = [
-                    None if isinstance(cfg.max_concurrent, Unset) else cfg.max_concurrent
-                    for cfg in configs
-                ]
-                mp_array: list[int | None] = [
-                    None if isinstance(cfg.max_pending, Unset) else cfg.max_pending
-                    for cfg in configs
-                ]
-                queue_array: list[str] = [cfg.queue for cfg in configs]
-                result_ttl_array: list[float | None] = [cfg.result_ttl for cfg in configs]
-                metadata_array: list[str] = [dumps_jsonb_str(cfg.metadata) for cfg in configs]
-                # The declared retry curve: seeded on first create, so
-                # cron fires and the admin run-now re-pend on the curve
-                # the actor declared instead of the EnqueueArgs defaults.
-                base_array: list[timedelta | None] = [cfg.retry_base for cfg in configs]
-                cap_array: list[timedelta | None] = [cfg.retry_cap for cfg in configs]
-                backoff_array: list[str | None] = [cfg.retry_backoff for cfg in configs]
-                jitter_array: list[float | None] = [cfg.retry_jitter for cfg in configs]
-                # The declared retry contract: code-owned, rewritten on
-                # every boot (see the upsert SQL comment for why this
-                # family differs from capacity under the default owner).
-                attempts_array: list[int] = [cfg.max_attempts for cfg in configs]
-                kind_array: list[str] = [cfg.retry_kind for cfg in configs]
-                # The declared enqueue defaults: rewritten on every boot
-                # (COALESCE keeps a stored value when the carrier declares
-                # none), tags through the shared JSON transit encoder.
-                priority_array: list[int | None] = [cfg.default_priority for cfg in configs]
-                tags_array: list[str | None] = [
-                    encode_actor_tags_json(cfg.actor_tags) for cfg in configs
-                ]
-                names_array: list[str] = [cfg.actor for cfg in configs]
-                run_arrays: tuple[object, ...] = (
-                    names_array,
-                    mc_array,
-                    mp_array,
-                    queue_array,
-                    result_ttl_array,
-                    metadata_array,
-                    base_array,
-                    cap_array,
-                    backoff_array,
-                    jitter_array,
-                    attempts_array,
-                    kind_array,
-                    priority_array,
-                    tags_array,
-                )
-                rows = await conn.fetch(sql.format(schema=schema), *run_arrays)
-                declared_default_actors = {
-                    cfg.actor
-                    for cfg in configs
-                    if cfg.default_priority is not None or cfg.actor_tags is not None
-                }
-                for row in rows:
-                    if row["created"]:
-                        created_actors.append(row["actor"])
-                        created_queues.add(cast("str", row["queue"]))
-                    else:
-                        updated_actors.append(row["actor"])
-                    if row["actor"] not in declared_default_actors:
-                        continue
-                    # The SELECT above can be stale when another boot commits
-                    # between it and this UPSERT. OLD/NEW describe the row this
-                    # statement actually replaced and wrote, so a concurrent
-                    # backfill warns only for the later non-NULL change and a
-                    # boot that converges behind its peer does not warn twice.
-                    registered_tags = (
-                        None
-                        if row["registered_actor_tags"] is None
-                        else tuple(row["registered_actor_tags"])
-                    )
-                    stored_tags = (
-                        None
-                        if row["stored_actor_tags"] is None
-                        else tuple(row["stored_actor_tags"])
-                    )
-                    actual_defaults: tuple[tuple[str, object, object], ...] = (
-                        (
-                            "default_priority",
-                            row["registered_default_priority"],
-                            row["stored_default_priority"],
-                        ),
-                        ("actor_tags", registered_tags, stored_tags),
-                    )
-                    for field, registered_value, stored_value in actual_defaults:
-                        if (
-                            registered_value is not None
-                            and stored_value is not None
-                            and registered_value != stored_value
-                        ):
-                            logger.warning(
-                                "actor-config-defaults-change",
-                                actor=row["actor"],
-                                field=field,
-                                registered=registered_value,
-                                stored=stored_value,
-                            )
-
-        # Sort globally by actor name (UTF-8 codepoint order = PG COLLATE "C")
-        # and batch only consecutive runs with the same upsert statement so
-        # concurrent rolling deploys lock actor_config rows in one total order.
+        # Sort globally by actor name (UTF-8 codepoint order = PG
+        # COLLATE "C") and run ONE statement for the whole boot, so
+        # concurrent boots — and the assignment writers they race —
+        # lock actor_config rows in one total order.
         ordered_configs = sorted(actor_configs, key=lambda cfg: cfg.actor)
-        statements: list[tuple[str, list[ActorConfig]]] = [
-            (sql, list(group))
-            for sql, group in itertools.groupby(ordered_configs, key=_upsert_sql_for)
+        # UNSET never reaches the conflict arm: it becomes SQL NULL on
+        # initial INSERT, and the owner-set CASE guards leave the stored
+        # value untouched for an omitted cap.
+        mc_array: list[int | None] = [
+            None if isinstance(cfg.max_concurrent, Unset) else cfg.max_concurrent
+            for cfg in ordered_configs
         ]
-        await _upsert(statements)
+        mp_array: list[int | None] = [
+            None if isinstance(cfg.max_pending, Unset) else cfg.max_pending
+            for cfg in ordered_configs
+        ]
+        queue_array: list[str] = [cfg.queue for cfg in ordered_configs]
+        result_ttl_array: list[float | None] = [cfg.result_ttl for cfg in ordered_configs]
+        metadata_array: list[str] = [dumps_jsonb_str(cfg.metadata) for cfg in ordered_configs]
+        # The declared retry curve: seeded on first create, so
+        # cron fires and the admin run-now re-pend on the curve
+        # the actor declared instead of the EnqueueArgs defaults.
+        base_array: list[timedelta | None] = [cfg.retry_base for cfg in ordered_configs]
+        cap_array: list[timedelta | None] = [cfg.retry_cap for cfg in ordered_configs]
+        backoff_array: list[str | None] = [cfg.retry_backoff for cfg in ordered_configs]
+        jitter_array: list[float | None] = [cfg.retry_jitter for cfg in ordered_configs]
+        # The declared retry contract: code-owned, rewritten on
+        # every boot (see the upsert SQL comment for why this
+        # family differs from capacity under the default owner).
+        attempts_array: list[int] = [cfg.max_attempts for cfg in ordered_configs]
+        kind_array: list[str] = [cfg.retry_kind for cfg in ordered_configs]
+        # The declared enqueue defaults: rewritten on every boot
+        # (COALESCE keeps a stored value when the carrier declares
+        # none), tags through the shared JSON transit encoder.
+        priority_array: list[int | None] = [cfg.default_priority for cfg in ordered_configs]
+        tags_array: list[str | None] = [
+            encode_actor_tags_json(cfg.actor_tags) for cfg in ordered_configs
+        ]
+        names_array: list[str] = [cfg.actor for cfg in ordered_configs]
+        # The three capacity owner sets ($15..$17) the conflict arm's CASE
+        # guards read: the code-owned actors that declare each tri-state
+        # cap, and every code-owned actor for result_ttl. An
+        # operator-owned actor is in none of them, so the default fleet's
+        # sets stay empty.
+        mc_declared_actors: list[str] = [
+            cfg.actor
+            for cfg in ordered_configs
+            if cfg.capacity_owner == CAPACITY_OWNER_CODE
+            and not isinstance(cfg.max_concurrent, Unset)
+        ]
+        mp_declared_actors: list[str] = [
+            cfg.actor
+            for cfg in ordered_configs
+            if cfg.capacity_owner == CAPACITY_OWNER_CODE and not isinstance(cfg.max_pending, Unset)
+        ]
+        code_owned_actors: list[str] = [
+            cfg.actor for cfg in ordered_configs if cfg.capacity_owner == CAPACITY_OWNER_CODE
+        ]
+        run_arrays: tuple[object, ...] = (
+            names_array,
+            mc_array,
+            mp_array,
+            queue_array,
+            result_ttl_array,
+            metadata_array,
+            base_array,
+            cap_array,
+            backoff_array,
+            jitter_array,
+            attempts_array,
+            kind_array,
+            priority_array,
+            tags_array,
+            mc_declared_actors,
+            mp_declared_actors,
+            code_owned_actors,
+        )
+        upsert_rows = await conn.fetch(_UPSERT_ACTOR_CONFIG_SQL.format(schema=schema), *run_arrays)
+        declared_default_actors = {
+            cfg.actor
+            for cfg in ordered_configs
+            if cfg.default_priority is not None or cfg.actor_tags is not None
+        }
+        for row in upsert_rows:
+            if row["created"]:
+                created_actors.append(row["actor"])
+                created_queues.add(cast("str", row["queue"]))
+            else:
+                updated_actors.append(row["actor"])
+            if row["actor"] not in declared_default_actors:
+                continue
+            # The SELECT above can be stale when another boot commits
+            # between it and this UPSERT. OLD/NEW describe the row this
+            # statement actually replaced and wrote, so a concurrent
+            # backfill warns only for the later non-NULL change and a
+            # boot that converges behind its peer does not warn twice.
+            registered_tags = (
+                None
+                if row["registered_actor_tags"] is None
+                else tuple(row["registered_actor_tags"])
+            )
+            stored_tags = (
+                None if row["stored_actor_tags"] is None else tuple(row["stored_actor_tags"])
+            )
+            actual_defaults: tuple[tuple[str, object, object], ...] = (
+                (
+                    "default_priority",
+                    row["registered_default_priority"],
+                    row["stored_default_priority"],
+                ),
+                ("actor_tags", registered_tags, stored_tags),
+            )
+            for field, registered_value, stored_value in actual_defaults:
+                if (
+                    registered_value is not None
+                    and stored_value is not None
+                    and registered_value != stored_value
+                ):
+                    logger.warning(
+                        "actor-config-defaults-change",
+                        actor=row["actor"],
+                        field=field,
+                        registered=registered_value,
+                        stored=stored_value,
+                    )
 
         if created_queues:
             # The created assignments' queues, fenced at the placement level:

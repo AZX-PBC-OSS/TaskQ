@@ -245,7 +245,7 @@ taskq queues retire email
 taskq queues retirement-status email
 taskq queues retirement-status email --json
 # Optional recovery: reopen the queue if the retirement was a mistake.
-taskq queues unretire email
+# taskq queues unretire email
 ```
 
 The placement fence refuses every new insert or `queue`/`queue_override` update
@@ -257,7 +257,9 @@ database check violation into `QueueRetiringError` (an HTTP enqueue answers
 raw workflow insert raises the database's own `23514` `jobs_queue_not_retiring`
 check violation. Re-pend updates do not touch those columns, so rows already
 placed keep draining. `taskq queues retire` refuses while any actor is still
-assigned to the queue.
+assigned to the queue. It also refuses until the `01.00.61` post phase has
+installed the assignment fence; apply that phase after the previous release's
+workers are gone, then retry.
 
 Prove the queue safe to stop consuming with `taskq queues retirement-status`,
 which exits `0` — and reports `safe_to_stop_consumers: true` in `--json` — only

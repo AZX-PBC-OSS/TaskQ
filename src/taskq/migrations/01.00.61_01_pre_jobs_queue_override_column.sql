@@ -41,4 +41,6 @@ COMMENT ON COLUMN "{schema}".jobs.queue_override IS
     '(producer queue label when assignment_routed is false, actor assignment '
     'when true). Retargeting rewrites only this column.';
 COMMENT ON COLUMN "{schema}".jobs_archive.queue_override IS
-    'Archived mirror of jobs.queue_override. Inert history once archived.';
+    'Archived mirror of jobs.queue_override. Preserved so archived reads and '
+    'DLQ redrive still resolve and lock the durable routing target; live '
+    'dispatch never reads it.';
