@@ -26,7 +26,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.resources import files
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import asyncpg
@@ -37,7 +37,7 @@ import structlog
 pytest.importorskip("fastapi")
 
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
@@ -325,6 +325,10 @@ class _ChunkStream(httpx.AsyncByteStream):
         self._chunks = list(chunks)
         self._index = 0
 
+    @property
+    def chunks_read(self) -> int:
+        return self._index
+
     def __aiter__(self) -> _ChunkStream:
         return self
 
@@ -530,6 +534,153 @@ async def test_enqueue_token_authenticates_and_documents_bearer_security() -> No
     assert {"HTTPBearer": []} in schema["paths"]["/v1/jobs"]["post"]["security"]
 
 
+_UNAUTH_HEADERS = [
+    pytest.param([], id="missing-token"),
+    pytest.param([("authorization", "Bearer wrong-token")], id="wrong-token"),
+]
+
+
+@pytest.mark.parametrize("auth_headers", _UNAUTH_HEADERS)
+async def test_unauthenticated_malformed_json_returns_401_without_reading_body(
+    auth_headers: list[tuple[str, str]],
+) -> None:
+    settings = _production_settings(TASKQ_ENQUEUE_TOKEN="enqueue-secret-token")
+    app, backend, _client = _make_jobs_app(
+        [_process_order],
+        settings=settings,
+        auth_dependency=None,
+    )
+    stream = _ChunkStream([b"{not-valid-json"])
+    async with _asgi_client(app) as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/v1/jobs",
+            headers=[("content-type", "application/json"), *auth_headers],
+            stream=stream,
+        )
+        response = await client.send(request)
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"error": "unauthorized", "detail": "invalid or missing bearer token"}
+    assert stream.chunks_read == 0
+    assert await _job_count(backend) == 0
+
+
+@pytest.mark.parametrize("auth_headers", _UNAUTH_HEADERS)
+async def test_unauthenticated_wrong_media_type_returns_401_without_reading_body(
+    auth_headers: list[tuple[str, str]],
+) -> None:
+    settings = _production_settings(TASKQ_ENQUEUE_TOKEN="enqueue-secret-token")
+    app, backend, _client = _make_jobs_app(
+        [_process_order],
+        settings=settings,
+        auth_dependency=None,
+    )
+    stream = _ChunkStream([b"not json"])
+    async with _asgi_client(app) as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/v1/jobs",
+            headers=[("content-type", "text/plain"), *auth_headers],
+            stream=stream,
+        )
+        response = await client.send(request)
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"error": "unauthorized", "detail": "invalid or missing bearer token"}
+    assert stream.chunks_read == 0
+    assert await _job_count(backend) == 0
+
+
+@pytest.mark.parametrize("auth_headers", _UNAUTH_HEADERS)
+async def test_unauthenticated_oversized_declared_body_returns_401_without_reading_body(
+    auth_headers: list[tuple[str, str]],
+) -> None:
+    settings = _production_settings(TASKQ_ENQUEUE_TOKEN="enqueue-secret-token")
+    app, backend, _client = _make_jobs_app(
+        [_process_order],
+        settings=settings,
+        auth_dependency=None,
+        max_body_bytes=128,
+    )
+    stream = _ChunkStream([b"x" * 200])
+    async with _asgi_client(app) as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/v1/jobs",
+            headers=[
+                ("content-type", "application/json"),
+                ("content-length", "200"),
+                *auth_headers,
+            ],
+            stream=stream,
+        )
+        response = await client.send(request)
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"error": "unauthorized", "detail": "invalid or missing bearer token"}
+    assert stream.chunks_read == 0
+    assert await _job_count(backend) == 0
+
+
+@pytest.mark.parametrize("auth_headers", _UNAUTH_HEADERS)
+async def test_unauthenticated_oversized_chunked_body_returns_401_without_reading_body(
+    auth_headers: list[tuple[str, str]],
+) -> None:
+    settings = _production_settings(TASKQ_ENQUEUE_TOKEN="enqueue-secret-token")
+    app, backend, _client = _make_jobs_app(
+        [_process_order],
+        settings=settings,
+        auth_dependency=None,
+        max_body_bytes=128,
+    )
+    stream = _ChunkStream([b"x" * 80, b"x" * 80, b"x" * 80])
+    async with _asgi_client(app) as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/v1/jobs",
+            headers=[("content-type", "application/json"), *auth_headers],
+            stream=stream,
+        )
+        response = await client.send(request)
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"error": "unauthorized", "detail": "invalid or missing bearer token"}
+    assert stream.chunks_read == 0
+    assert await _job_count(backend) == 0
+
+
+@pytest.mark.parametrize("auth_headers", _UNAUTH_HEADERS)
+async def test_unauthenticated_valid_json_returns_401_without_reading_body(
+    auth_headers: list[tuple[str, str]],
+) -> None:
+    settings = _production_settings(TASKQ_ENQUEUE_TOKEN="enqueue-secret-token")
+    app, backend, _client = _make_jobs_app(
+        [_process_order],
+        settings=settings,
+        auth_dependency=None,
+    )
+    stream = _ChunkStream([json.dumps(_job_body()).encode()])
+    async with _asgi_client(app) as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/v1/jobs",
+            headers=[("content-type", "application/json"), *auth_headers],
+            stream=stream,
+        )
+        response = await client.send(request)
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"error": "unauthorized", "detail": "invalid or missing bearer token"}
+    assert stream.chunks_read == 0
+    assert await _job_count(backend) == 0
+
+
 # ── Actor registry validation and schema endpoint ────────────────────────
 
 
@@ -611,9 +762,14 @@ async def test_host_openapi_schema_is_valid_and_contains_only_the_enqueue_surfac
     assert len(idem_params) == 1
     assert idem_params[0]["in"] == "header"
     assert idem_params[0]["required"] is False
-    assert job_post["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith(
-        "/EnqueueRequest"
-    )
+    # The body is parsed manually inside the handler (after auth), so its
+    # schema is declared inline rather than through a components $ref.
+    request_body = job_post["requestBody"]
+    assert request_body["required"] is True
+    body_schema = request_body["content"]["application/json"]["schema"]
+    assert body_schema["title"] == "EnqueueRequest"
+    assert body_schema["additionalProperties"] is False
+    assert set(body_schema["required"]) == {"actor", "payload"}
     assert job_post["responses"]["201"]["content"]["application/json"]["schema"]["$ref"].endswith(
         "/EnqueueResponse"
     )
@@ -633,7 +789,6 @@ async def test_host_openapi_schema_is_valid_and_contains_only_the_enqueue_surfac
     assert "HTTPValidationError" not in schema["components"]["schemas"]
     assert {
         "ActorSchemaResponse",
-        "EnqueueRequest",
         "EnqueueResponse",
         "EnqueueErrorResponse",
         "EnqueueValidationError",
@@ -1308,6 +1463,39 @@ async def test_host_auth_dependency_non_401_http_exception_maps_to_http_error() 
         "detail": "tenant role required",
     }
     assert schema_response.headers["x-auth-reason"] == "missing-role"
+    assert client.calls == 0
+
+
+async def test_host_auth_dependency_validation_failure_is_sanitized() -> None:
+    """A host auth dependency whose own parameters fail FastAPI validation is
+    refused through the sanitized 422 envelope, with no echo of the raw input.
+
+    The body's parse errors are raised as typed HTTPExceptions inside the
+    handler; this path is the framework's RequestValidationError, which the
+    route boundary must keep folding into the same sanitized envelope."""
+
+    async def _require_tenant_header(
+        tenant_id: Annotated[int, Header(alias="X-Tenant-ID", ge=1)],
+    ) -> int:
+        return tenant_id
+
+    client = _RaisingClient(RuntimeError("must not be called when auth rejects"))
+    app = _app_for_client(client, [_process_order], auth_dependency=_require_tenant_header)
+    async with _asgi_client(app) as http_client:
+        response = await http_client.post(
+            "/v1/jobs",
+            json=_job_body(),
+            headers={"X-Tenant-ID": "not-a-number"},
+        )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "validation_error"
+    assert isinstance(body["detail"], list) and body["detail"]
+    for item in body["detail"]:
+        assert set(item) == {"loc", "msg", "type"}
+        assert item["loc"][0] == "header"
+    assert "not-a-number" not in response.text
     assert client.calls == 0
 
 

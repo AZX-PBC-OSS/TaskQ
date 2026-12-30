@@ -152,9 +152,19 @@ Routes:
 - `/login` builds an `AuthnRequest` and redirects to the identity provider.
 - `/callback` is the ACS endpoint. It validates the signed response and the
   correlation cookie, extracts NameID and attributes into `IdentityClaims`,
-  sets the session cookie, and redirects to the admin root.
+  sets the session cookie, and redirects to the admin root. A POST carrying
+  no valid correlation cookie is refused before its body is read when
+  `allow_cookieless_fallback` is off. For requests admitted by that check,
+  including cookie-less fallback requests, the body is capped at 1 MiB: an
+  oversized urlencoded, chunked, or multipart body answers `413` before it is
+  fully parsed.
 - `/metadata` returns SP metadata XML for provider configuration.
-- `/logout` is a POST with the session-bound CSRF token.
+- `/logout` is a POST with the session-bound CSRF token. The signed session
+  cookie is verified before any form data is read, and the body is capped at
+  16 KiB on both SSO backends.
+
+A host application that configures a tighter `FastAPI(max_body_size=...)`
+limit continues to apply it alongside these caps.
 
 Only identity-provider-initiated login is unsupported in this release; the
 user starts at `/login`.
@@ -422,6 +432,12 @@ a link, image, or forced navigation cannot end a session. The POST carries a
 CSRF token derived from the live session cookie (an HMAC under
 `session_secret`). The admin UI's sign-out control renders that token in a
 hidden field.
+
+The signed session cookie is verified before any form data is read, so a
+missing, forged, or expired cookie answers `403` without reading the body.
+For a verified session, logout bodies are capped at 16 KiB; anything larger
+answers `413` before the form is fully parsed. A tighter host-level
+`FastAPI(max_body_size=...)` limit continues to apply alongside the cap.
 
 Integrations that used `GET /admin/logout` must switch to an authenticated
 `POST /admin/logout` with the token. No endpoint ends a session without one.

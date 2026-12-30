@@ -1,7 +1,9 @@
 """Session-cookie scoping and the empty-allowlist warning on the SSO backends."""
 
+from collections.abc import Sequence
 from typing import Any
 
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -9,6 +11,7 @@ pytest.importorskip("jinja2")
 
 import structlog.types
 from fastapi.responses import Response
+from starlette.datastructures import UploadFile
 
 from taskq.web.admin.auth._session import (  # pyright: ignore[reportPrivateUsage]  # Why: SessionManager's cookie flags are the behaviour under test and are not re-exported.
     IdentityClaims,
@@ -260,3 +263,273 @@ def test_saml_logout_is_post_with_a_session_bound_csrf_token() -> None:
     app = FastAPI()
     app.include_router(bundle.router, prefix="/admin")
     _logout_pins_for(app)
+
+
+# ── logout body bounds and deterministic form closure, on both backends ──
+
+
+class _TrackingChunkStream(httpx.AsyncByteStream):
+    """Chunked request body that records how many chunks the server pulled."""
+
+    def __init__(self, chunks: Sequence[bytes]) -> None:
+        self._chunks = list(chunks)
+        self._index = 0
+
+    @property
+    def chunks_read(self) -> int:
+        return self._index
+
+    def __aiter__(self) -> "_TrackingChunkStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._index >= len(self._chunks):
+            raise StopAsyncIteration
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _oversized_urlencoded_body() -> bytes:
+    """Four 512 KiB fields (~2 MiB total) so Starlette's per-part default does not trigger."""
+    field = "a" * (512 * 1024)
+    return "&".join(f"f{i}={field}" for i in range(4)).encode("ascii")
+
+
+def _oversized_chunked_urlencoded() -> list[bytes]:
+    """Thirty-two 64 KiB chunks (~2 MiB total) without Content-Length."""
+    chunk = b"a" * (64 * 1024)
+    return [b"f0=" + chunk, *(f"&f{i}=".encode("ascii") + chunk for i in range(1, 32))]
+
+
+def _oversized_multipart_body() -> tuple[str, bytes]:
+    """Multipart upload carrying a 2 MiB file part."""
+    boundary = "----taskqlogoutboundary"
+    body = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="oversized.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("ascii")
+        + (b"x" * (2 * 1024 * 1024))
+        + f"\r\n--{boundary}--\r\n".encode("ascii")
+    )
+    return f"multipart/form-data; boundary={boundary}", body
+
+
+def _make_oidc_app() -> Any:
+    pytest.importorskip("authlib")
+    from fastapi import FastAPI
+
+    from taskq.web.admin.auth import create_oidc_auth
+
+    bundle = create_oidc_auth(_oidc_config(), base_path="/admin")
+    app = FastAPI()
+    app.include_router(bundle.router, prefix="/admin")
+    return app
+
+
+def _make_saml_app() -> Any:
+    pytest.importorskip("onelogin.saml2")
+    from fastapi import FastAPI
+
+    from taskq.web.admin.auth import create_saml_auth
+
+    bundle = create_saml_auth(_saml_config(), base_path="/admin")
+    app = FastAPI()
+    app.include_router(bundle.router, prefix="/admin")
+    return app
+
+
+async def _assert_logout_rejects_oversized_urlencoded(app: Any) -> None:
+    session_cookie = _crafted_session_cookie()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/admin/logout",
+            content=_oversized_urlencoded_body(),
+            headers={
+                "content-type": "application/x-www-form-urlencoded",
+                "cookie": f"taskq_session={session_cookie}",
+            },
+            follow_redirects=False,
+        )
+    assert resp.status_code == 413
+
+
+async def _assert_logout_rejects_oversized_chunked(app: Any) -> None:
+    session_cookie = _crafted_session_cookie()
+    chunks = _oversized_chunked_urlencoded()
+    stream = _TrackingChunkStream(chunks)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        request = httpx.Request(
+            "POST",
+            "http://test/admin/logout",
+            headers=[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", f"taskq_session={session_cookie}"),
+            ],
+            stream=stream,
+        )
+        resp = await client.send(request, follow_redirects=False)
+    assert resp.status_code == 413
+    assert stream.chunks_read < len(chunks)
+
+
+async def _assert_logout_rejects_oversized_multipart(app: Any) -> None:
+    session_cookie = _crafted_session_cookie()
+    content_type, body = _oversized_multipart_body()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/admin/logout",
+            content=body,
+            headers={
+                "content-type": content_type,
+                "cookie": f"taskq_session={session_cookie}",
+            },
+            follow_redirects=False,
+        )
+    assert resp.status_code == 413
+
+
+async def _assert_logout_closes_parsed_multipart_form(
+    app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from taskq.web.admin.auth._session import (  # pyright: ignore[reportPrivateUsage]  # Why: the token derivation is the behaviour under test and is not re-exported.
+        logout_csrf_token,
+    )
+
+    session_cookie = _crafted_session_cookie()
+    valid_token = logout_csrf_token("s" * 32, session_cookie)
+    created: list[UploadFile] = []
+    original_init = UploadFile.__init__
+
+    def _track_upload(self: UploadFile, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(UploadFile, "__init__", _track_upload)
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Failure exit path (mismatched CSRF token).
+            failure_resp = await client.post(
+                "/admin/logout",
+                data={"csrf_token": "0" * 64},
+                files={"attachment": ("note.txt", b"small-content", "text/plain")},
+                headers={"cookie": f"taskq_session={session_cookie}"},
+                follow_redirects=False,
+            )
+            assert failure_resp.status_code == 403, failure_resp.status_code
+            assert created, "no multipart upload was parsed, so the closure check passed vacuously"
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on logout error exit"
+            )
+
+            # Success exit path (valid CSRF token).
+            uploads_before_success = len(created)
+            success_resp = await client.post(
+                "/admin/logout",
+                data={"csrf_token": valid_token},
+                files={"attachment": ("note.txt", b"small-content", "text/plain")},
+                headers={"cookie": f"taskq_session={session_cookie}"},
+                follow_redirects=False,
+            )
+            assert success_resp.status_code == 302, success_resp.status_code
+            assert len(created) > uploads_before_success, (
+                "the success request parsed no multipart upload, so its closure check was vacuous"
+            )
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on logout success exit"
+            )
+    finally:
+        for upload in created:
+            if not upload.file.closed:
+                await upload.close()
+
+
+@pytest.mark.saml
+async def test_saml_logout_rejects_oversized_urlencoded_body_with_413() -> None:
+    await _assert_logout_rejects_oversized_urlencoded(_make_saml_app())
+
+
+@pytest.mark.saml
+async def test_saml_logout_rejects_oversized_chunked_body_with_413_before_full_parse() -> None:
+    await _assert_logout_rejects_oversized_chunked(_make_saml_app())
+
+
+@pytest.mark.saml
+async def test_saml_logout_rejects_oversized_multipart_body_with_413() -> None:
+    await _assert_logout_rejects_oversized_multipart(_make_saml_app())
+
+
+@pytest.mark.saml
+async def test_saml_logout_closes_parsed_multipart_form_on_every_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _assert_logout_closes_parsed_multipart_form(_make_saml_app(), monkeypatch)
+
+
+@pytest.mark.oidc
+async def test_oidc_logout_rejects_oversized_urlencoded_body_with_413() -> None:
+    await _assert_logout_rejects_oversized_urlencoded(_make_oidc_app())
+
+
+@pytest.mark.oidc
+async def test_oidc_logout_rejects_oversized_chunked_body_with_413_before_full_parse() -> None:
+    await _assert_logout_rejects_oversized_chunked(_make_oidc_app())
+
+
+@pytest.mark.oidc
+async def test_oidc_logout_rejects_oversized_multipart_body_with_413() -> None:
+    await _assert_logout_rejects_oversized_multipart(_make_oidc_app())
+
+
+@pytest.mark.oidc
+async def test_oidc_logout_closes_parsed_multipart_form_on_every_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _assert_logout_closes_parsed_multipart_form(_make_oidc_app(), monkeypatch)
+
+
+async def _assert_forged_session_cookie_logout_reads_no_body(app: Any) -> None:
+    """A forged session cookie is refused with 403 before any body byte is
+    read, whether the body declares an oversized length or streams chunked."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        shapes: list[tuple[list[tuple[str, str]], _TrackingChunkStream]] = [
+            # Oversized declared Content-Length with a one-chunk stream.
+            ([("content-length", str(2 * 1024 * 1024))], _TrackingChunkStream([b"csrf_token=x"])),
+            # No declaration; the bytes only arrive if the server pulls them.
+            ([], _TrackingChunkStream([b"csrf_token=", b"a" * 64])),
+        ]
+        for extra_headers, stream in shapes:
+            request = httpx.Request(
+                "POST",
+                "http://test/admin/logout",
+                headers=[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("cookie", "taskq_session=forged-not-signed-value"),
+                    *extra_headers,
+                ],
+                stream=stream,
+            )
+            resp = await client.send(request, follow_redirects=False)
+            assert resp.status_code == 403, (extra_headers, resp.status_code)
+            assert stream.chunks_read == 0, extra_headers
+
+
+@pytest.mark.saml
+async def test_saml_logout_with_forged_session_cookie_reads_no_body_bytes() -> None:
+    await _assert_forged_session_cookie_logout_reads_no_body(_make_saml_app())
+
+
+@pytest.mark.oidc
+async def test_oidc_logout_with_forged_session_cookie_reads_no_body_bytes() -> None:
+    await _assert_forged_session_cookie_logout_reads_no_body(_make_oidc_app())

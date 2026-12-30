@@ -1,13 +1,16 @@
-"""The shared JSON request-body boundary for the enqueue and fork POST routes.
+"""The shared request-body boundary for TaskQ's public POST routes.
 
-Both surfaces enforce the same contract before a body byte is parsed: one
-JSON ``Content-Type``, one decimal ``Content-Length`` within the configured
-byte limit, and a bounded streaming read that refuses overflow the moment it
-happens. The fork routes additionally share the idempotency-key rule (the
-visible-ASCII, 1-128 character nonce that scopes a retry-safe fork request).
-The helpers here raise typed :class:`HTTPException`\\s whose dict details
-carry an ``error`` code, so each surface's own exception handler re-emits
-them in its established error envelope.
+The JSON surfaces (enqueue and fork) enforce the same contract before a body
+byte is parsed: one JSON ``Content-Type``, one decimal ``Content-Length``
+within the configured byte limit, and a bounded streaming read that refuses
+overflow the moment it happens. The SSO form surfaces (the SAML callback and
+the shared logout route) reuse the ``Content-Length`` and bounded-read rules
+around Starlette's form parser. The fork routes additionally share the
+idempotency-key rule (the visible-ASCII, 1-128 character nonce that scopes a
+retry-safe fork request). The helpers here raise typed
+:class:`HTTPException`\\s whose dict details carry an ``error`` code, so each
+surface's own exception handler re-emits them in its established error
+envelope.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ __all__ = [
     "body_too_large_error",
     "bounded_body_request",
     "single_idempotency_key_header",
+    "validate_content_length",
     "validate_idempotency_key",
     "validate_json_post_headers",
 ]
@@ -86,20 +90,14 @@ def single_idempotency_key_header(
     return fallback
 
 
-def validate_json_post_headers(request: Request, max_body_bytes: int) -> None:
-    """Refuse a non-JSON or oversized-declaration POST before reading the body.
+def validate_content_length(request: Request, max_body_bytes: int) -> None:
+    """Refuse a malformed or oversized-declaration ``Content-Length``.
 
-    Raises 415 for a missing or non-JSON ``Content-Type``, 400 for a
-    malformed or duplicated ``Content-Length``, and 413 for a declared
-    length over *max_body_bytes*.
+    Raises 400 for a duplicated or non-decimal ``Content-Length`` and 413
+    for a declared length over *max_body_bytes*, both before a single body
+    byte is read. A missing header is accepted: the bounded streaming read
+    enforces the same limit chunk by chunk.
     """
-    content_types = request.headers.getlist("content-type")
-    if len(content_types) != 1 or not _is_json_media_type(content_types[0]):
-        raise HTTPException(
-            status_code=415,
-            detail=_error_detail("unsupported_media_type", "Content-Type must be application/json"),
-        )
-
     content_lengths = request.headers.getlist("content-length")
     if content_lengths:
         if len(content_lengths) != 1:
@@ -123,6 +121,23 @@ def validate_json_post_headers(request: Request, max_body_bytes: int) -> None:
             len(normalized_length) == len(max_length) and normalized_length > max_length
         ):
             raise body_too_large_error(max_body_bytes)
+
+
+def validate_json_post_headers(request: Request, max_body_bytes: int) -> None:
+    """Refuse a non-JSON or oversized-declaration POST before reading the body.
+
+    Raises 415 for a missing or non-JSON ``Content-Type``, 400 for a
+    malformed or duplicated ``Content-Length``, and 413 for a declared
+    length over *max_body_bytes*.
+    """
+    content_types = request.headers.getlist("content-type")
+    if len(content_types) != 1 or not _is_json_media_type(content_types[0]):
+        raise HTTPException(
+            status_code=415,
+            detail=_error_detail("unsupported_media_type", "Content-Type must be application/json"),
+        )
+
+    validate_content_length(request, max_body_bytes)
 
 
 def validate_idempotency_key(raw: str | None, *, what: str) -> str:

@@ -18,11 +18,14 @@ Design notes
   invalid. An explicit ``auth_dependency`` wins over the configured
   ``enqueue_token``; the configured token is wrapped in the neutral
   :mod:`taskq.web._token_auth` leaf only when no explicit dependency is given.
-- ``_EnqueueRoute`` enforces the JSON media type and Content-Length contract
-  before FastAPI parses the body, then hands FastAPI a public ``Request`` whose
-  ``receive`` counts cumulative body bytes across every chunk. Chunked,
-  absent, and understated lengths are therefore all bounded without middleware
-  or private Starlette mutation.
+- Authentication runs before any body work. With no FastAPI body parameter
+  on ``POST /jobs``, the router's ``auth_dependency`` is solved first, so an
+  unauthenticated caller answers ``401`` without a single body byte being
+  read. The handler then enforces the JSON media type and Content-Length
+  contract, reads the body through a ``receive`` wrapper that counts
+  cumulative bytes across every chunk, and decodes the JSON itself, so
+  chunked, absent, and understated lengths are all bounded without
+  middleware or private Starlette mutation.
 - Request validation errors are sanitized to only ``loc``, ``msg``, and
   ``type`` so a caller's raw payload values never come back in an error body.
   Handled request and client errors use the unified
@@ -394,11 +397,6 @@ def _request_validation_response(exc: RequestValidationError) -> Response:
 
 def _http_exception_response(exc: StarletteHTTPException) -> Response:
     detail: object = exc.detail
-    if exc.status_code == 400 and detail == "There was an error parsing the body":
-        # FastAPI uses this HTTPException for body-parser failures that are not
-        # JSONDecodeError, such as Python's integer-string digit limit. They
-        # belong to the same public invalid-JSON contract as decode failures.
-        return _error_response(400, "invalid_json", "request body is not valid JSON")
     if isinstance(detail, dict) and "error" in detail:
         content: dict[str, object] = {
             str(key): value for key, value in cast("Mapping[object, object]", detail).items()
@@ -599,7 +597,7 @@ def create_router(
         schema (default ``True``).
     route_class:
         Base :class:`~taskq.web._routing.HeadForGetRoute` subclass composed
-        under the router's body-limit and error-envelope route wrapper.
+        under the router's error-envelope route wrapper.
     """
     resolved_settings = resolve_router_settings(settings)
 
@@ -675,7 +673,7 @@ def create_router(
     acquire_timeout = resolved_settings.admin_acquire_timeout
 
     class _EnqueueRoute(route_class):
-        """Route boundary for JSON media type, body bounds, and error envelopes."""
+        """Route boundary that folds validation and HTTP errors into the error envelope."""
 
         def __init__(self, path: str, endpoint: Any, **kwargs: Any) -> None:
             super().__init__(path, endpoint, **kwargs)
@@ -691,16 +689,11 @@ def create_router(
             original_handler = super().get_route_handler()
 
             async def handle_enqueue_request(request: Request) -> Response:
+                # Body bounds and parsing live inside the handlers (after the
+                # router's auth dependency); this boundary only re-emits
+                # framework errors in the router's {"error", "detail"} envelope.
                 try:
-                    if request.method == "POST":
-                        # The shared boundary helpers raise typed HTTPExceptions
-                        # with dict details; the handlers below re-emit them in
-                        # this router's error envelope.
-                        validate_json_post_headers(request, effective_max_body_bytes)
-                        bounded_request = bounded_body_request(request, effective_max_body_bytes)
-                    else:
-                        bounded_request = request
-                    return await original_handler(bounded_request)
+                    return await original_handler(request)
                 except RequestValidationError as exc:
                     return _request_validation_response(exc)
                 except StarletteHTTPException as exc:
@@ -736,10 +729,20 @@ def create_router(
             429: {"model": EnqueueErrorResponse},
             503: {"model": EnqueueErrorResponse},
         },
+        # The body is read manually inside the handler (after the router's
+        # auth dependency) so an unauthenticated caller never buffers body
+        # bytes; the OpenAPI contract still declares the request body, with
+        # the schema inlined because FastAPI only collects component schemas
+        # from declared body parameters.
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": EnqueueRequest.model_json_schema()}},
+            }
+        },
     )
     async def enqueue_job(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         request: Request,
-        body: EnqueueRequest,
         response: Response,
         idempotency_key_header: Annotated[
             str | None,
@@ -750,6 +753,31 @@ def create_router(
         ] = None,
     ) -> EnqueueResponse:
         """Enqueue one job; 201 for a new job, 200 for a deduplicated return."""
+        # Bounded body read, strictly after the router's auth dependency: an
+        # unauthenticated caller is refused before a single body byte is
+        # read, buffered, or parsed.
+        validate_json_post_headers(request, effective_max_body_bytes)
+        bounded_request = bounded_body_request(request, effective_max_body_bytes)
+        raw_body = await bounded_request.body()
+        try:
+            decoded_body: object = _json.loads(raw_body)
+        except ValueError as exc:
+            raise _http_error(400, "invalid_json", "request body is not valid JSON") from exc
+        try:
+            body = EnqueueRequest.model_validate(decoded_body)
+        except ValidationError as exc:
+            errors = exc.errors()
+            if any(str(error.get("type", "")) == "json_invalid" for error in errors):
+                # The model's own non-standard-constant refusal (NaN and
+                # friends) belongs to the same public invalid-JSON contract
+                # as a decode failure.
+                raise _http_error(400, "invalid_json", "request body is not valid JSON") from exc
+            raise _http_error(
+                422,
+                "validation_error",
+                _sanitized_validation_errors(errors, prefix=("body",)),
+            ) from exc
+
         actor_schema = schemas.get(body.actor)
         if actor_schema is None:
             raise _http_error(404, "unknown_actor", "unknown actor")

@@ -79,6 +79,14 @@ control characters are rejected. Outside dev, an unset token still fails
 router startup unless an `auth_dependency` is configured or authentication is
 explicitly disabled.
 
+Authentication precedes all request-body work. The `Content-Type`,
+`Content-Length`, body-size, and JSON validation described below run only
+after the credential check succeeds, so a missing or wrong token answers
+`401` without the request body being read or parsed. A host application can
+also configure its own, tighter request-body limit (for example
+`FastAPI(max_body_size=...)`); such a limit applies alongside the router's
+and can refuse an oversized body before the credential check runs.
+
 ## Request body
 
 `POST /jobs` takes a JSON object. Field names are snake_case; unknown fields

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import base64
 import re
+from collections.abc import Sequence
 from typing import Any
 
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -18,6 +20,7 @@ pytest.importorskip("onelogin.saml2.auth")
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from starlette.datastructures import UploadFile
 
 from taskq.web.admin.auth.saml import SAMLAuthConfig, create_saml_auth
 from tests._sso_saml_crypto import (
@@ -862,3 +865,232 @@ def test_cookieless_callback_is_refused_when_the_fallback_is_not_opted_in() -> N
         "a cookie-less callback on a default (fallback-off) deployment must "
         "not mint a session: this is the login-CSRF shape"
     )
+
+
+# ── Callback request body bounds and deterministic form closure ──────────
+
+
+class _TrackingChunkStream(httpx.AsyncByteStream):
+    """Chunked request body that records how many chunks the server pulled."""
+
+    def __init__(self, chunks: Sequence[bytes]) -> None:
+        self._chunks = list(chunks)
+        self._index = 0
+
+    @property
+    def chunks_read(self) -> int:
+        return self._index
+
+    def __aiter__(self) -> _TrackingChunkStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._index >= len(self._chunks):
+            raise StopAsyncIteration
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _oversized_urlencoded_body() -> bytes:
+    """Four 512 KiB fields (~2 MiB total): each field stays under Starlette's
+    1 MiB per-part default so only a total body limit can stop it."""
+    field = "a" * (512 * 1024)
+    return "&".join(f"f{i}={field}" for i in range(4)).encode("ascii")
+
+
+def _oversized_chunked_urlencoded() -> list[bytes]:
+    """Thirty-two 64 KiB chunks (~2 MiB total) without Content-Length."""
+    chunk = b"a" * (64 * 1024)
+    return [b"f0=" + chunk, *(f"&f{i}=".encode("ascii") + chunk for i in range(1, 32))]
+
+
+def _oversized_multipart_body() -> tuple[str, bytes]:
+    """Multipart upload carrying a 2 MiB file part."""
+    boundary = "----taskqsamlboundary"
+    body = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="oversized.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("ascii")
+        + (b"x" * (2 * 1024 * 1024))
+        + f"\r\n--{boundary}--\r\n".encode("ascii")
+    )
+    return f"multipart/form-data; boundary={boundary}", body
+
+
+def test_callback_rejects_oversized_urlencoded_body_with_413() -> None:
+    app = _make_app(_config())
+    client = _client(app)
+    _do_login(client)
+
+    resp = client.post(
+        "/admin/callback",
+        content=_oversized_urlencoded_body(),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 413
+
+
+async def test_callback_rejects_oversized_chunked_body_with_413_before_full_parse() -> None:
+    app = _make_app(_config())
+    sync_client = _client(app)
+    _do_login(sync_client)
+    cookie = _correlation_cookie(sync_client)
+
+    chunks = _oversized_chunked_urlencoded()
+    stream = _TrackingChunkStream(chunks)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver.invalid:80"
+    ) as client:
+        request = httpx.Request(
+            "POST",
+            "http://testserver.invalid/admin/callback",
+            headers=[
+                ("host", "testserver.invalid"),
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", f"taskq_saml_request={cookie}"),
+            ],
+            stream=stream,
+        )
+        resp = await client.send(request, follow_redirects=False)
+
+    assert resp.status_code == 413
+    assert stream.chunks_read < len(chunks)
+
+
+def test_callback_rejects_oversized_multipart_body_with_413() -> None:
+    app = _make_app(_config())
+    client = _client(app)
+    _do_login(client)
+    content_type, body = _oversized_multipart_body()
+
+    resp = client.post(
+        "/admin/callback",
+        content=body,
+        headers={"content-type": content_type},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 413
+
+
+async def test_callback_closes_parsed_multipart_form_on_every_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _make_app(_config())
+    sync_client = _client(app)
+    request_id = _do_login(sync_client)
+    cookie = _correlation_cookie(sync_client)
+    valid_saml = build_saml_response(nameid="user-saml-1", in_response_to=request_id)
+
+    created: list[UploadFile] = []
+    original_init = UploadFile.__init__
+
+    def _track_upload(self: UploadFile, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(UploadFile, "__init__", _track_upload)
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver.invalid:80"
+        ) as client:
+            # Error exit path (invalid SAMLResponse).
+            error_resp = await client.post(
+                "/admin/callback",
+                data={"SAMLResponse": "not-valid-base64"},
+                files={"attachment": ("note.txt", b"small-content", "text/plain")},
+                headers={"cookie": f"taskq_saml_request={cookie}"},
+                follow_redirects=False,
+            )
+            assert error_resp.status_code == 302, error_resp.status_code
+            assert created, "no multipart upload was parsed, so the closure check passed vacuously"
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on callback error exit"
+            )
+
+            # Success exit path (valid SAMLResponse with matching correlation cookie).
+            uploads_before_success = len(created)
+            success_resp = await client.post(
+                "/admin/callback",
+                data={"SAMLResponse": valid_saml},
+                files={"attachment": ("note.txt", b"small-content", "text/plain")},
+                headers={"cookie": f"taskq_saml_request={cookie}"},
+                follow_redirects=False,
+            )
+            assert success_resp.status_code == 302, success_resp.status_code
+            assert success_resp.headers["location"] == "/admin"
+            assert any(
+                line.startswith("taskq_session=")
+                for line in success_resp.headers.get_list("set-cookie")
+            )
+            assert len(created) > uploads_before_success, (
+                "the success request parsed no multipart upload, so its closure check was vacuous"
+            )
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on callback success exit"
+            )
+    finally:
+        for upload in created:
+            if not upload.file.closed:
+                await upload.close()
+
+
+async def test_callback_without_a_correlation_cookie_refuses_before_reading_the_body() -> None:
+    """Default deployment (fallback off): a cookie-less callback POST can
+    never mint a session, so it is refused without reading a single body byte."""
+    app = _make_app(_config())
+    chunks = [b"SAMLResponse=not-valid-base64", b"&padding=", b"a" * 64]
+    stream = _TrackingChunkStream(chunks)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver.invalid:80"
+    ) as client:
+        request = httpx.Request(
+            "POST",
+            "http://testserver.invalid/admin/callback",
+            headers=[
+                ("host", "testserver.invalid"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            stream=stream,
+        )
+        resp = await client.send(request, follow_redirects=False)
+
+    assert resp.status_code == 302
+    assert stream.chunks_read == 0
+
+
+async def test_cookieless_fallback_still_bounds_the_callback_body() -> None:
+    """With the fallback opted in, the callback still enforces the total body
+    cap: an oversized chunked body is refused with 413 mid-stream."""
+    app = _make_app(_config(allow_cookieless_fallback=True))
+    chunks = _oversized_chunked_urlencoded()
+    stream = _TrackingChunkStream(chunks)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver.invalid:80"
+    ) as client:
+        request = httpx.Request(
+            "POST",
+            "http://testserver.invalid/admin/callback",
+            headers=[
+                ("host", "testserver.invalid"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            stream=stream,
+        )
+        resp = await client.send(request, follow_redirects=False)
+
+    assert resp.status_code == 413
+    assert stream.chunks_read < len(chunks)
