@@ -226,6 +226,42 @@ Every `running -> failed` `state-change` event now unconditionally emits
 internal start-to-close sentinel exceptions to the public timeout error class
 in `cause` instead of leaking private sentinel names.
 
+### Failure text is scrubbed in durable error columns, `/ready` bodies, and admin detail pages
+
+Breaking for readers who consumed raw durable failure text; silent otherwise.
+
+The durable `error_message` column now stores the same scrubbed, bounded text
+the log channel carries: credentials masked, Postgres `DETAIL:` lines dropped,
+NUL-escaped after the scrub, and truncated at `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS`
+(2000 by default) with the dropped-remainder marker, where the row previously
+kept the full raw text. The durable `error_traceback` masks credentials and,
+for ordinary in-process failures, keeps `DETAIL:` row values inside the
+database trust boundary. Both columns come from the single rendering every
+channel already shared. The message is scrubbed once; durable and telemetry
+tracebacks each get their required credential pass because the combined
+telemetry `DETAIL:` scrub cannot be derived from already-masked durable text.
+Rows written by older versions (or by external writers) can still carry raw
+credentials, so the admin job detail and dead-letter detail pages mask
+credentials on read, before any display truncation. A `/ready` body keeps a
+check's own returned reason verbatim but scrubs a raising check's exception
+text. Exception-bearing structured log fields are scrubbed recursively inside
+nested `dict`/`list`/`tuple` values, and the `fail_error`,
+`cause`, and `reason` field names join the scrubbed set.
+
+Failure-path log fields (`error`, `detail`, and the other exception-bearing
+names above) no longer apply per-site display cuts of 200-500 characters
+before the scrubber. They now pass the full guarded text and are masked and
+then bounded once at the log boundary, so a credential cannot be split from
+its framing (a URI password cut from its `@host`) and shipped raw. Operators
+matching or storing these lines should expect up to
+`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` (2000 by default) of exception text where
+the old lines carried at most a few hundred characters, with the
+dropped-remainder marker when the bound bites. The worker boot refusal the
+CLI prints when no runnable workflow projects (`nothing to dispatch ... The
+defects:`) follows the same contract: each defect line now carries the
+guarded, masked, bounded text of its build failure where it previously
+carried at most 200 raw characters.
+
 ### Admin `/jobs/count` caps at 1,000 and reports `"capped"`
 
 Silent for parsers that read `"count"` as an integer; breaking for thresholds or
@@ -997,9 +1033,13 @@ graphed the old always-rising counter go flat.
 ### Scrub messages and cookie values
 
 Scrubbed exception messages on the `job_exception` and `job_timeout` log lines are
-bounded at 2000 characters. The durable `ErrorInfo` row keeps the full text, which
-the admin UI reads; only the log line truncates, and it reports the dropped
-remainder count. The bound follows `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` when raised.
+bounded at 2000 characters. The durable `ErrorInfo` row now carries the same
+scrubbed, bounded message text as the log line (credentials masked, `DETAIL:`
+dropped, NUL-escaped), while the durable `error_traceback` is not subject to
+that message bound. Ordinary in-process failures keep Postgres `DETAIL:` row
+values for operators; isolated-actor tracebacks cross the process boundary
+with those lines already dropped. The bound follows
+`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` when raised.
 
 `Cookie:` and `Set-Cookie:` header values are also masked in scrubbed exception
 messages and logs. Exception messages, tracebacks, spans, and structured log

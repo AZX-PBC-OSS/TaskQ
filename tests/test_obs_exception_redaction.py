@@ -836,6 +836,38 @@ def test_scrub_text_outputs_byte_identical(label: str, raw: str, expected: str) 
     assert _scrub_text(raw) == expected, label
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "password=sec\\nDETAIL: junk\\nret",
+        "pg://u:sec\\nDETAIL: junk\\nret@h",
+        "Authorization: Bearer abc\\nDETAIL: junk\\ndef",
+        "X-API-Key: abc\\nDETAIL: junk\\ndef",
+        "password=sec\nDETAIL: junk\nret",
+        "pg://u:sec\nDETAIL: junk\nret@h",
+    ],
+)
+def test_rendered_traceback_surfaces_match_their_owning_rule_pipelines(raw: str) -> None:
+    """The durable and telemetry tracebacks need different DETAIL retention,
+    but telemetry must still get the combined fixed-point scrub: deriving it
+    from already-masked text can destroy an escaped DETAIL marker and leave
+    the line's payload behind."""
+    from tors import scrub_log_text, scrub_secrets
+
+    import taskq.obs._redact_exc as redact_mod
+
+    exc = RuntimeError(raw)
+    traceback_text = redact_mod.safe_traceback_text(exc)
+    text = scrub_secrets(traceback_text, rules=redact_mod._TORS_SECRET_RULES)  # pyright: ignore[reportPrivateUsage]  # Why: compare the former owning pipeline with its split replacement at the same boundary.
+    text = redact_mod._AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+    combined = scrub_log_text(text, rules=redact_mod._TORS_LOG_RULES_WITH_DETAIL)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    rendered = redact_mod.render_exception(exc)
+
+    assert rendered.stacktrace == combined
+    assert rendered.raw_stacktrace == redact_mod.mask_credentials_only(traceback_text)
+
+
 def test_scrub_text_keeps_detail_but_still_masks_credentials_when_redaction_is_disabled() -> None:
     """The toggle lifts the DETAIL drop only -- every credential rule still
     runs, so an operator debugging a constraint violation cannot thereby ship

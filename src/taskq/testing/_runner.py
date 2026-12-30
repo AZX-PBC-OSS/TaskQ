@@ -29,7 +29,7 @@ from taskq._decisions import (
     DecisionSink,
 )
 from taskq._decisions import record_decision as _record_decision
-from taskq._json import normalize_jsonb_value
+from taskq._json import normalize_jsonb_value, sanitize_nul_str
 from taskq._reaper import reap_cancelled_child
 from taskq._tags import validate_and_dedup_tags
 from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
@@ -51,7 +51,7 @@ from taskq.context import (
     _for_each,  # Why: one for_each loop serves production and this stub, so the runner cannot drift from the documented contract.
 )
 from taskq.exceptions import PayloadValidationError, Snooze
-from taskq.obs import bind_job_context, render_exception, safe_str
+from taskq.obs import bind_job_context, render_exception
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._reads import _event_read_copy, _read_copy
 from taskq.types import ArchiveExpiryResult, PruneResult
@@ -1376,12 +1376,15 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
                 # Match production's worker/_handlers._handle_generic_exception:
                 # render through the one sanitized formatter rather than a raw
                 # traceback chain, which would persist pydantic's rejected input
-                # into the stored ErrorInfo.
+                # into the stored ErrorInfo. The durable columns get the same
+                # scrubbed text production stores -- message DETAIL-dropped and
+                # credential-masked, traceback credential-masked with DETAIL
+                # kept inside the trust boundary, NUL escape after the scrub.
                 text = render_exception(exc)
                 error_info = ErrorInfo(
                     error_class="PayloadValidationError",
-                    error_message=safe_str(exc),
-                    error_traceback=text.raw_stacktrace,
+                    error_message=text.message.nul_escaped(),
+                    error_traceback=sanitize_nul_str(text.raw_stacktrace),
                 )
                 await backend.mark_failed_or_retry(
                     job_id=job.id,

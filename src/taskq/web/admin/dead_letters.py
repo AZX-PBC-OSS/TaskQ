@@ -43,6 +43,7 @@ from taskq.dlq import (
     parse_dead_letter_reason,
     workflow_retry_command,
 )
+from taskq.obs import safe_str
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._audit import (
@@ -393,7 +394,7 @@ async def _read_list_post_commit(
         logger.warning(
             "admin-dlq-post-mutation-list-unavailable",
             action=action,
-            detail=str(exc.detail)[:200],
+            detail=str(exc.detail),
         )
         return _ListView(
             entries=[],
@@ -952,7 +953,7 @@ async def _record_bulk_failure(
         target_id=_target_id(_filter_criteria(filters), all_open=all_open),
         limit=limit,
         error_type=type(error).__name__,
-        error=str(error)[:200],
+        error=safe_str(error),
     )
     await _record_bulk_audit(
         pool,

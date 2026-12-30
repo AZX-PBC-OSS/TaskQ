@@ -74,6 +74,7 @@ from taskq.obs import (
     record_consumed_message,
     record_ratelimit_denial,
     record_reservation_denial,
+    safe_str,
 )
 from taskq.queue_capacity import (
     BudgetedDispatchState,
@@ -1878,7 +1879,7 @@ async def _terminalize_flow_operator_claim(
             error_type=type(exc).__name__,
             stage=settlement_stage_of(exc) or "terminalize_workflow_operator_cancel",
             acquire_timeout_s=deps.settings.dispatcher_command_timeout,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         return None
 

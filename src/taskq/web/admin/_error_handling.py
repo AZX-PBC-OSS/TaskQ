@@ -27,6 +27,7 @@ from jinja2 import Environment
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq.obs import safe_str
 from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
@@ -740,7 +741,7 @@ def _admin_error_handlers(
         logger.warning(
             "admin-postgres-unavailable",
             error_type=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         if not _error_wants_html(request, base_path, index_route_name, mount_prefix_cache):
             return JSONResponse(
@@ -764,7 +765,7 @@ def _admin_error_handlers(
         log_fields = read_ctx.log_fields() if read_ctx is not None else {}
         log_fields["path"] = request_route_path(request)
         log_fields["error_type"] = type(exc).__name__
-        log_fields["error"] = str(exc)[:200]
+        log_fields["error"] = safe_str(exc)
         logger.warning("admin-postgres-timeout", **log_fields)
         if not _error_wants_html(request, base_path, index_route_name, mount_prefix_cache):
             return JSONResponse(

@@ -1927,6 +1927,26 @@ def test_the_workflow_placement_joins_the_one_queue_law() -> None:
     assert all(c.actor != "wf-split" for c in rows), rows
 
 
+def test_projection_skip_reasons_mask_credentials_in_the_boot_refusal_list() -> None:
+    """The boot-refusal defects list the CLI prints is composed where no
+    log-boundary scrubber can intervene (the consumer is ``typer.echo`` on
+    stderr), so a build fn whose error embeds a DSN must arrive in the
+    failures list already masked."""
+    from taskq.workflows._worker_execution import project_with_failures
+
+    app = WorkflowApp()
+    secret = "wf-build-dsn-secret-8814"
+
+    @app.workflow("wf-build-boom")
+    def _boom() -> Promise[object]:
+        raise RuntimeError(f"connect failed postgresql://svc:{secret}@db.internal/taskq")
+
+    _, failures = project_with_failures()
+    entry = next(f for f in failures if "wf-build-boom" in f)
+    assert secret not in entry
+    assert "postgresql://svc:***@db.internal/taskq" in entry
+
+
 def test_the_workflow_placement_refuses_non_string_values() -> None:
     """the declaration-site guard: a non-str (or empty) actor=/queue= is
     the refused declaration — the placement names a real actor and

@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment
 
 from taskq._json_response import orjson_response_class
+from taskq.obs import safe_str
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import fetch_actor_stats, resolve_stats_window
 from taskq.web.admin._bounded_read import (
@@ -435,7 +436,7 @@ async def _load_error_class_facet(
             "admin-history-facet-degraded",
             schema=schema,
             error_type=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         return ()
     memo.store(pool, schema, classes)

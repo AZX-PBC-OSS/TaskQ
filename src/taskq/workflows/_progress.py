@@ -484,7 +484,7 @@ class ProgressEmitter:
                     kind="progress-flush-lost",
                     flow_id=str(self._flow_id),
                     node_id=str(self._node_id),
-                    error=str(exc)[:200],
+                    error=safe_str(exc),
                     note="the emission is best-effort: the node's correctness "
                     "is unaffected; freshness degrades until the next flush",
                 )
@@ -537,7 +537,7 @@ class ProgressEmitter:
                     node_id=str(self._node_id),
                     phase="aclose_inflight",
                     write_errors=self.write_errors,
-                    error=str(exc)[:200],
+                    error=safe_str(exc),
                 )
         try:
             await asyncio.wait_for(self._flush_once(), timeout=1.0)
@@ -556,7 +556,7 @@ class ProgressEmitter:
                 node_id=str(self._node_id),
                 phase="aclose",
                 write_errors=self.write_errors,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
 

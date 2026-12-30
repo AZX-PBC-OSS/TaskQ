@@ -352,11 +352,11 @@
             {% if job.error_class or job.error_message %}
             <div class="mt-3 pt-3 border-t border-slate-200 dark:border-slate-700">
                 <dt class="text-xs text-slate-500 dark:text-slate-400 font-medium mb-1">Error</dt>
-                <dd class="text-sm text-red-600 dark:text-red-400">{{ job.error_class }}: {{ job.error_message }}</dd>
+                <dd class="text-sm text-red-600 dark:text-red-400">{{ job.error_class }}: {{ job.error_message | mask_credentials }}</dd>
                 {% if job.error_traceback %}
                 <details class="mt-2">
                     <summary class="text-xs text-slate-500 cursor-pointer hover:text-slate-700">Traceback</summary>
-                    <pre class="mt-1 p-2 bg-slate-100 dark:bg-slate-800 rounded text-xs overflow-x-auto max-h-64">{{ job.error_traceback or '—' }}</pre>
+                    <pre class="mt-1 p-2 bg-slate-100 dark:bg-slate-800 rounded text-xs overflow-x-auto max-h-64">{{ job.error_traceback | mask_traceback_credentials or '—' }}</pre>
                 </details>
                 {% endif %}
             </div>
@@ -495,12 +495,12 @@
                             <td class="px-3 py-2">{{ status_badge(a.outcome) }}</td>
                             <td class="px-3 py-2 text-xs font-mono text-slate-500 dark:text-slate-400">{% if a.duration_ms is not none %}{{ duration_fmt(a.duration_ms) }}{% else %}—{% endif %}</td>
                             <td class="px-3 py-2 text-xs font-mono text-slate-500 dark:text-slate-400">{% if a.worker_id %}<a href="{{ base_path }}/workers/{{ a.worker_id }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ a.worker_id }}</a>{% else %}—{% endif %}</td>
-                            <td class="px-3 py-2 text-xs max-w-[200px] truncate" title="{{ a.error_message or '' }}">
-                                {% if a.error_message %}{{ a.error_class }}: {{ a.error_message }}{% else %}—{% endif %}
+                            <td class="px-3 py-2 text-xs max-w-[200px] truncate" title="{{ (a.error_message | mask_credentials) or '' }}">
+                                {% if a.error_message %}{{ a.error_class }}: {{ a.error_message | mask_credentials }}{% else %}—{% endif %}
                                 {% if a.error_traceback %}
                                 <details class="mt-1">
                                     <summary class="text-slate-400 cursor-pointer">traceback</summary>
-                                    <pre class="mt-1 p-1 bg-slate-100 dark:bg-slate-800 rounded text-xs overflow-x-auto max-h-32">{{ a.error_traceback }}</pre>
+                                    <pre class="mt-1 p-1 bg-slate-100 dark:bg-slate-800 rounded text-xs overflow-x-auto max-h-32">{{ a.error_traceback | mask_traceback_credentials }}</pre>
                                 </details>
                                 {% endif %}
                             </td>

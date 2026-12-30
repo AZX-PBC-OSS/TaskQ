@@ -1035,7 +1035,7 @@ class LoopOps(_LoopHost):
                 run_id=str(flow_id),
                 node=row["step_key"],
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
     async def _fence_cancelled_iteration(
@@ -1070,7 +1070,7 @@ class LoopOps(_LoopHost):
                 node=row["step_key"],
                 iteration=iteration,
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
     async def _record_iteration_terminal(

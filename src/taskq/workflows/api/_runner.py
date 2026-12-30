@@ -65,7 +65,7 @@ from taskq.actor_config import UNSET
 from taskq.backend._protocol import ConnLike, JobId, JobStatus
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
-from taskq.obs import get_logger, safe_start_span
+from taskq.obs import get_logger, safe_start_span, safe_str
 from taskq.workflows._admission import (
     DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     admit_active_run,
@@ -454,7 +454,7 @@ def _read_code_version(target: object) -> _BodyCodeVersion:
     except (
         Exception
     ) as exc:  # Why: the record's asymmetry — a hash loss is logged, never a node failure.
-        return _BodyCodeVersion(version=None, unstamped=str(exc)[:200])
+        return _BodyCodeVersion(version=None, unstamped=safe_str(exc))
 
 
 class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
@@ -1948,7 +1948,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             run_id=str(flow_id),
             node=row["step_key"],
             error_class=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         await self._ladder_or_fail(
             flow_id,
@@ -3719,7 +3719,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "step-cache-store-lost",
                 run_id=str(flow_id),
                 node=node_key,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
             return
         if not winner:
@@ -3759,7 +3759,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "step-cache-receipt-lost",
                 run_id=str(flow_id),
                 node=node_key,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
     async def _write_collect_receipt(
@@ -3792,7 +3792,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 run_id=str(flow_id),
                 node=node_key,
                 truncated=truncated,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
     async def _project_auto(
@@ -3820,7 +3820,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 run_id=str(flow_id),
                 node=str(node_id),
                 projection=kind,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
 
     def _map_fork(

@@ -74,7 +74,7 @@ from opentelemetry.util.types import Attributes
 
 from taskq._json import sanitize_surrogates
 from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, QUEUE_PARTITION_CONCURRENCY_PREFIX
-from taskq.obs._redact_exc import add_exception_event, render_exception
+from taskq.obs._redact_exc import add_exception_event, render_exception, safe_str
 
 INSTRUMENTATION_NAME: str = "taskq"
 
@@ -1952,7 +1952,7 @@ def _observe_worker_queue_reserved_slots(options: CallbackOptions) -> Iterable[O
             "otel-gauge-observe-failed",
             instrument_name="taskq.worker.queue_reserved_slots",
             error_type=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         return
     used_by_label: dict[str, int] = {}
@@ -1983,7 +1983,7 @@ def _observe_worker_queue_elastic_occupancy(options: CallbackOptions) -> Iterabl
             "otel-gauge-observe-failed",
             instrument_name="taskq.worker.queue_elastic_occupancy",
             error_type=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         return
     elastic_by_label: dict[str, int] = {}

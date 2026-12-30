@@ -253,6 +253,106 @@ def test_dlq_audit_vocabulary_is_canonical_and_reexported() -> None:
     assert audit_shim.TARGET_TYPE_DEAD_LETTER == audit_core.TARGET_TYPE_DEAD_LETTER
 
 
+# ── detail template: legacy source-row masking ──────────────────────────
+
+
+def _render_dead_letter_detail(stub_pool: object, source: dict[str, Any] | None) -> str:
+    """Render the detail template over one open episode and its source row.
+
+    The route hands the template the source row un-truncated, so the
+    template's own 1000-character slice is the seam these tests pin. Context
+    keys mirror the route's render call.
+    """
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("dead_letter_detail.html")
+    return template.render(
+        entry=DeadLetterEntry(
+            dead_letter_id=UUID("018f2f70-0000-7000-8000-000000000001"),
+            source_job_id=new_uuid(),
+            source_attempt=3,
+            source_finished_at=datetime(2026, 12, 1, tzinfo=UTC),
+            actor="sync_data",
+            queue="default",
+            error_class="RuntimeError",
+            original_status="failed",
+            dlq_reason="retries_exhausted",
+            owner_kind="vanilla",
+            flow_id=None,
+            step_key=None,
+            has_batch_id=False,
+            entered_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+            state="open",
+        ),
+        source=source,
+        source_unavailable=False,
+        workflow_retry_command=None,
+        dlq_installed=True,
+        dlq_not_installed_text="The dead-letter queue is not installed.",
+        csrf_token="token",
+        new_request_id=lambda: "01900000-0000-7000-8000-0000000000ff",
+        admin_actions_enabled=False,
+        dlq_redrive_enabled=False,
+        backend_configured=True,
+        realtime_mode="none",
+        mode_label="None",
+        suppress_refresh=True,
+    )
+
+
+def _detail_source(**overrides: Any) -> dict[str, Any]:
+    """The source-job mapping the detail template's Source card reads."""
+    row: dict[str, Any] = {
+        "id": "01900000-0000-7000-8000-0000000000aa",
+        "actor": "sync_data",
+        "queue": "default",
+        "status": "failed",
+        "archived": False,
+        "attempt": 3,
+        "max_attempts": 3,
+        "retry_kind": "transient",
+        "error_class": "RuntimeError",
+        "finished_at": "2026-12-01T00:00:10+00:00",
+        "error_message": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_dead_letter_detail_masks_legacy_source_error_message_around_the_slice(
+    stub_pool: object,
+) -> None:
+    """A legacy source ``error_message`` credential is masked BEFORE the
+    template's 1000-character slice: the raw cut would split the password
+    from its '@' delimiter and ship it, with no anchor left to mask on."""
+    secret = "dlq-straddle-secret-99"
+    dsn = f"postgresql://svc:{secret}@db.internal/app"
+    # Position the DSN so the slice cut falls exactly between the password
+    # and its '@', while the masked DSN fits inside the kept 1000 characters.
+    head = "M" * (1000 - len("postgresql://svc:") - len(secret))
+    message = f"{head}{dsn}" + "M" * 200
+    assert message[:1000].endswith(secret)
+    assert len(head) + len("postgresql://svc:***@db.internal/app") <= 1000
+
+    html = _render_dead_letter_detail(stub_pool, _detail_source(error_message=message))
+
+    assert secret not in html
+    assert "postgresql://svc:***@db.internal/app" in html
+
+
+def test_dead_letter_detail_renders_a_dash_for_a_missing_source_error_message(
+    stub_pool: object,
+) -> None:
+    """A source row with no error message renders the em-dash placeholder,
+    not an empty cell or the string "None"."""
+    html = _render_dead_letter_detail(stub_pool, _detail_source(error_message=None))
+
+    dd = re.search(
+        r'<dd class="font-mono text-xs whitespace-pre-wrap break-all">(.*?)</dd>', html, re.DOTALL
+    )
+    assert dd is not None
+    assert dd.group(1) == "—"
+
+
 # ── list page ───────────────────────────────────────────────────────────
 
 

@@ -84,7 +84,7 @@ from taskq._json import loads as _json_loads
 from taskq.backend._protocol import JobId
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the client enqueue surfaces so cross-surface overlap is refused too.
 from taskq.constants import wake_channel, wf_emit_capacity_channel
-from taskq.obs import get_logger, get_meter
+from taskq.obs import get_logger, get_meter, safe_str
 from taskq.workflows._fork import FORK_CHUNK
 from taskq.workflows._machinery import MachineryTimeoutError, machinery_region, machinery_statement
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
@@ -1894,7 +1894,7 @@ async def drain_pending_emit_intents(
                     flow_id=str(flow),
                     offered_anyway=True,
                     error_class=type(exc).__name__,
-                    error=str(exc)[:300],
+                    error=safe_str(exc),
                 )
             offered += 1
         if len(rows) < WF_EMIT_ROTATION_BATCH:
@@ -1992,7 +1992,7 @@ async def sweep_emit_markers(
                 flow_id=str(flow),
                 offered_anyway=True,
                 error_class=type(exc).__name__,
-                error=str(exc)[:300],
+                error=safe_str(exc),
             )
     if len(rows) >= _SWEEP_BATCH:
         # A full selection persists its last flow id as the rotation

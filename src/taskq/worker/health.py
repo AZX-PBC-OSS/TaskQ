@@ -39,7 +39,12 @@ from taskq.obs import (
     _otel,  # pyright: ignore[reportPrivateUsage]  # Why: the sweep-health caches are module-level singletons owned by the obs layer; maintenance_health reads them directly (see its docstring for why that is the right seam).
     get_logger,
 )
-from taskq.obs._redact_exc import mask_credentials
+from taskq.obs._redact_exc import (
+    ScrubbedText,
+    mask_credentials,
+    safe_exception_message,
+    safe_type_name,
+)
 from taskq.settings import WorkerSettings
 from taskq.worker._watchdog import dump_task_stacks
 from taskq.worker.deps import POOL_INFRA_EXCEPTIONS, WorkerDeps
@@ -179,8 +184,18 @@ async def _run_readiness_checks(per_check_timeout: float) -> list[str]:
         except TimeoutError:
             failures.append(f"{name}: timed out after {per_check_timeout}s")
         except Exception as exc:  # Why: a consumer check must never take the probe down with it.
-            logger.warning("health-readiness-check-error", check=name, error=str(exc))
-            failures.append(f"{name}: {exc}")
+            # The check's exception text flows to every /ready consumer --
+            # the unauthenticated worker TCP endpoint, the Unix socket the
+            # CLI prints, the embedded FastAPI router, and the workgroup
+            # aggregate probe -- so it is scrubbed once here, at the boundary
+            # where the raw exception becomes probe output. safe_exception_message
+            # also guards a hostile __str__ (which would raise out of this
+            # except block and take the probe down) and bounds the text.
+            # ScrubbedText so the log processor passes the pre-scrubbed field
+            # through instead of paying a second scrub pass on the same line.
+            scrubbed = safe_exception_message(exc)
+            logger.warning("health-readiness-check-error", check=name, error=ScrubbedText(scrubbed))
+            failures.append(f"{name}: {scrubbed or safe_type_name(exc)}")
         else:
             if reason is not None:
                 failures.append(f"{name}: {reason}")

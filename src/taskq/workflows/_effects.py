@@ -33,7 +33,7 @@ from taskq._json import loads as _json_loads
 from taskq._sql_render import render
 from taskq.backend._protocol import ConnLike, ErrorInfo, JobId
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT, WF_ON_TERMINAL_PENDING_KEY
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_str
 from taskq.workflows._policy import (
     ExhaustionEvent,
     ResolvedExecutionPolicy,
@@ -698,5 +698,5 @@ async def deliver_settled_terminal_intents(
             "wf-terminal-hook-delivery-failed",
             schema=wsql.schema,
             error_class=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )

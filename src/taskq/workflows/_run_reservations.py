@@ -39,7 +39,7 @@ import structlog
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 from taskq.exceptions import ReservationUnavailable
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_str
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.retry import apply_jitter
 from taskq.workflows._sql import WorkflowSql
@@ -360,7 +360,7 @@ async def release_run_slots_if_drained(
             "run-drain-eager-finish-failed",
             flow_id=str(flow_id),
             error_class=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
 
 

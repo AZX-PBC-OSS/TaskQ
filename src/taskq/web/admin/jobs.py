@@ -38,7 +38,8 @@ from taskq.backend._sql_fragments import (
 )
 from taskq.constants import ADMIN_SNOOZE_MAX_SECONDS, MIN_DEFERRAL_INTERVAL
 from taskq.exceptions import WorkflowCancellationRequiredError
-from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
+from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded, safe_str
+from taskq.obs._redact_exc import mask_credentials_only
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web._sse_limit import (
@@ -780,6 +781,21 @@ def _truncate_traceback(tb: str | None) -> str | None:
     return truncate_with_dropped_count(tb, _TRACEBACK_DISPLAY_LIMIT, marker_prefix="\n")
 
 
+def _masked_traceback_for_display(tb: Any) -> str | None:
+    """Credential-mask a stored traceback before its display bound applies.
+
+    The mask must run before :func:`_truncate_traceback` cuts at
+    ``_TRACEBACK_DISPLAY_LIMIT``: a URI credential straddling the cut loses
+    the delimiter the mask anchors on, and the raw secret reaches the page
+    through the shortened text. Legacy rows (written before the durable
+    columns were scrubbed) are the payload this guards. Postgres ``DETAIL:``
+    lines are kept -- the authenticated detail page is inside the trust
+    boundary and the durable traceback's retention policy keeps them -- and
+    ``None`` stays ``None`` so the template still renders its empty marker.
+    """
+    return None if tb is None else mask_credentials_only(tb)
+
+
 def _blob_display_text(value: Any) -> str | None:
     """Render a decoded jsonb blob as the bounded text the Data section shows.
 
@@ -941,7 +957,7 @@ async def _read_cancel_residual_post_commit(
             cancel_requested=result.cancel_requested,
             cap_reached=result.cap_reached,
             error_type=type(exc).__name__,
-            detail=str(exc.detail)[:200],
+            detail=str(exc.detail),
         )
         return None, True
     except (*PG_UNAVAILABLE_FAMILY, asyncpg.PostgresError, AdminPoolUnavailableError) as exc:
@@ -955,7 +971,7 @@ async def _read_cancel_residual_post_commit(
             cancel_requested=result.cancel_requested,
             cap_reached=result.cap_reached,
             error_type=type(exc).__name__,
-            error=str(exc)[:200],
+            error=safe_str(exc),
         )
         return None, True
     return residual, False
@@ -1522,7 +1538,7 @@ def register(router: AdminRouter) -> None:
                 reviewed_digest=reviewed_digest,
                 duration_ms=duration_ms,
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
             if isinstance(exc, HTTPException):
                 raise
@@ -1636,7 +1652,9 @@ def register(router: AdminRouter) -> None:
                 audit_entries = []
 
         job_dict = _normalize_row(dict(job))
-        job_dict["error_traceback"] = _truncate_traceback(job_dict.get("error_traceback"))
+        job_dict["error_traceback"] = _truncate_traceback(
+            _masked_traceback_for_display(job_dict.get("error_traceback"))
+        )
         for _jsonb_key in ("progress_state", "payload", "metadata", "result"):
             job_dict[_jsonb_key] = decode_jsonb(job_dict.get(_jsonb_key))
         # Every blob this page renders as text is display-bounded; the
@@ -1680,7 +1698,9 @@ def register(router: AdminRouter) -> None:
             )
         attempts_list = [_normalize_row(dict(a)) for a in attempts]
         for a in attempts_list:
-            a["error_traceback"] = _truncate_traceback(a.get("error_traceback"))
+            a["error_traceback"] = _truncate_traceback(
+                _masked_traceback_for_display(a.get("error_traceback"))
+            )
         events_list = [_normalize_row(dict(e)) for e in events]
         for e in events_list:
             e["detail"] = _blob_display_text(decode_jsonb(e.get("detail")))

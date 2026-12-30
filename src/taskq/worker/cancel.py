@@ -66,7 +66,13 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.context import CancelOrigin, JobContext
-from taskq.obs import get_logger, get_meter, log_cancel_phase_change, record_cancel_actored
+from taskq.obs import (
+    get_logger,
+    get_meter,
+    log_cancel_phase_change,
+    record_cancel_actored,
+    safe_str,
+)
 from taskq.worker._cancel_delivery import deliver_first_cancel
 from taskq.worker._wf_seam import (
     WorkflowCancelVerdict,
@@ -1162,7 +1168,7 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
                 job_id=str(active.job_id),
                 worker_id=str(worker_id),
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
             return
         except Exception as exc:  # Why: the shutdown delivers the cancel it has already proven durable; a lost record read must never turn into a lost or failed cancellation.
@@ -1171,7 +1177,7 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
                 job_id=str(active.job_id),
                 worker_id=str(worker_id),
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=safe_str(exc),
             )
             return
         break

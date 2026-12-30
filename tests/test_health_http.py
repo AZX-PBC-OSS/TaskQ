@@ -814,6 +814,63 @@ async def test_raising_readiness_check_fails_closed() -> None:
     assert b"boom" in resp
 
 
+async def test_raising_readiness_check_scrubs_credentials_in_ready_body() -> None:
+    """A raising readiness check must not leak raw exception credentials into
+    the /ready HTTP response body."""
+    secret = "readiness-http-secret-5544"
+
+    async def _leaking_check() -> str | None:
+        raise RuntimeError(f"connect failed: postgresql://svc:{secret}@db.internal/taskq")
+
+    register_readiness_check("leaking_dep", _leaking_check)
+    try:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), "/ready")
+    finally:
+        unregister_readiness_check("leaking_dep")
+
+    assert resp.startswith(b"HTTP/1.0 503 Service Unavailable\r\n"), resp
+    body = json.loads(resp.split(b"\r\n\r\n", 1)[1])
+    assert body["ready"] is False
+    reasons_text = " ".join(body["reasons"])
+    assert secret not in reasons_text
+    assert "leaking_dep:" in reasons_text
+    assert "postgresql://svc:***@db.internal/taskq" in reasons_text
+
+
+async def test_readiness_reasons_keep_explicit_check_text_next_to_scrubbed_exceptions() -> None:
+    """Scrubbing the raising branch must not bleed into the explicit-reason
+    branch: a check that RETURNS its reason keeps it verbatim on the same
+    probe a raising check's exception text was scrubbed on."""
+    secret = "readiness-mixed-secret-8811"
+
+    async def _leaking_check() -> str | None:
+        raise RuntimeError(f"connect failed postgresql://svc:{secret}@db.internal/taskq")
+
+    async def _declining_check() -> str | None:
+        return "search index unreachable"
+
+    register_readiness_check("leaking_dep", _leaking_check)
+    register_readiness_check("search_index", _declining_check)
+    try:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), "/ready")
+    finally:
+        unregister_readiness_check("leaking_dep")
+        unregister_readiness_check("search_index")
+
+    assert resp.startswith(b"HTTP/1.0 503 Service Unavailable\r\n"), resp
+    body = json.loads(resp.split(b"\r\n\r\n", 1)[1])
+    assert body["ready"] is False
+    reasons_text = " ".join(body["reasons"])
+    assert secret not in reasons_text
+    assert "search_index: search index unreachable" in reasons_text
+    assert any(
+        "leaking_dep:" in r and "postgresql://svc:***@db.internal/taskq" in r
+        for r in body["reasons"]
+    )
+
+
 async def test_hanging_readiness_check_fails_closed() -> None:
     """A wedged check must time out into 503 rather than hang the probe."""
 

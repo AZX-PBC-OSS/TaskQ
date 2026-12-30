@@ -149,6 +149,7 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     record_lock_contention,
     record_sweep_success,
     record_sweep_timeout,
+    safe_str,
     update_cancel_pending_cache,
     update_dead_letter_cache,
     update_dead_letter_prune_backlog_cache,
@@ -3540,7 +3541,7 @@ class MaintenanceLeader:
                 "wf-emit-capacity-drain-failed",
                 kind="wf_emit_capacity_drain_failed",
                 error_class=type(exc).__name__,
-                error=str(exc)[:500],
+                error=safe_str(exc),
             )
 
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:

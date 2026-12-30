@@ -211,7 +211,10 @@ register_readiness_check("search_index", search_index_reachable)
 Registered checks run on both transports and on `taskq health ready`. They fail
 closed: a check that returns a reason string, raises, or outruns
 `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` marks the worker unready and includes
-its reason in the `/ready` response. Call
+its reason in the `/ready` response. A returned reason string passes through
+verbatim; a raising check's exception text is scrubbed first (credentials
+masked, Postgres `DETAIL:` dropped), because `/ready` bodies leave the trust
+boundary. Call
 `unregister_readiness_check("search_index")` if you need to remove a check at
 runtime or in tests.
 
