@@ -220,7 +220,7 @@ async def test_surrogate_progress_state_lands_escaped(
         claim_epoch=1,
     )
 
-    assert landed is True
+    assert landed is not None and landed.status == "succeeded"
     async with deps.worker_pool.acquire() as conn:
         row = await conn.fetchrow(
             f'SELECT status, progress_state FROM "{schema}".jobs WHERE id = $1', job_id

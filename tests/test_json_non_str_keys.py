@@ -264,7 +264,7 @@ async def test_in_memory_terminal_progress_merge_stores_pg_jsonb_round_trip_valu
     claimed = await backend.dispatch_batch(worker_id, ["default"], 10, _LEASE)
     assert len(claimed) == 1
 
-    ok = await backend.mark_succeeded(
+    landed = await backend.mark_succeeded(
         claimed[0].id,
         worker_id,
         result={"done": True},
@@ -275,7 +275,8 @@ async def test_in_memory_terminal_progress_merge_stores_pg_jsonb_round_trip_valu
         attempt=1,
         claim_epoch=1,
     )
-    assert ok is True
+    assert landed is not None
+    assert landed.status == "succeeded"
 
     row = await backend.get(claimed[0].id)
     assert row is not None

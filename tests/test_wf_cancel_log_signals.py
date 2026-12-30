@@ -199,9 +199,7 @@ async def test_generic_cancel_recovers_a_committed_write_whose_acknowledgement_w
         error_class=CANCEL_ORIGIN_UNREQUESTED,
     )
     backend = MagicMock(spec=Backend)
-    backend.mark_cancelled = AsyncMock(
-        side_effect=[OSError("connection reset after COMMIT"), False]
-    )
+    backend.mark_cancelled = AsyncMock(side_effect=[OSError("connection reset after COMMIT"), None])
     backend.get = AsyncMock(return_value=committed)
     deps = Mock(disowned_jobs=set())
 

@@ -200,9 +200,11 @@ def succeeded_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[JobRow 
     landed. A newer claim (a higher ``claim_epoch``) or an operator
     ``retry_job`` re-pend (status ``pending``) does not match.
 
-    The recovered answer is the row itself, the same value the write
-    would have returned had its acknowledgement arrived, so the
-    ``on_success`` hook receives this attempt's terminal row on the
+    The recovered answer is the recovered terminal row for the attempt,
+    read back through :meth:`Backend.get`; because it is a later read, it
+    can reflect subsequent permitted edits and result-expiry shaping
+    rather than guaranteeing the exact fields the write itself produced.
+    The ``on_success`` hook receives this attempt's terminal row on the
     lost-ack path too.
     """
 
@@ -302,9 +304,11 @@ def cancelled_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[JobRow 
     operator cancel request can arrive while the actor runs, so the row's own
     evidence decides between the three cancel origins.
 
-    The recovered answer is the row itself, the value the write would
-    have returned had its acknowledgement arrived, so the ``on_cancel``
-    hook receives this attempt's terminal row on the lost-ack path too.
+    The recovered answer is the recovered terminal row for the attempt,
+    read back through :meth:`Backend.get`; because it is a later read, it
+    can reflect subsequent permitted edits rather than guaranteeing the
+    exact fields the write itself produced. The ``on_cancel`` hook
+    receives this attempt's terminal row on the lost-ack path too.
     """
 
     def classify(row: JobRow) -> JobRow | None:

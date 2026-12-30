@@ -149,16 +149,16 @@ async def test_diff_mark_succeeded_fencing_no_ops(pg_dsn: str) -> None:
     mem, pg = await run_differential(_succeeded_fencing, pg_dsn=pg_dsn)
     assert_mirror(
         "mark_succeeded's fencing UPDATE matches only a running row owned by "
-        "the caller: wrong-worker and post-terminal writes return False and "
+        "the caller: wrong-worker and post-terminal writes return None and "
         "write nothing; a NULL result stores NULL result fields",
         mem,
         pg,
     )
     assert pg["records"] == {
-        "wrong_worker": False,
-        "owner": True,
-        "already_terminal": False,
-        "null_result": True,
+        "wrong_worker": None,
+        "owner": "j1",
+        "already_terminal": None,
+        "null_result": "j2",
     }
 
 
@@ -305,9 +305,9 @@ async def test_diff_mark_cancelled_fencing(pg_dsn: str) -> None:
         pg,
     )
     assert pg["records"] == {
-        "wrong_worker": False,
-        "owner": True,
-        "already_terminal": False,
+        "wrong_worker": None,
+        "owner": "j1",
+        "already_terminal": None,
     }
     assert pg["jobs"]["j1"]["attempts"][-1]["outcome"] == "cancelled"
 

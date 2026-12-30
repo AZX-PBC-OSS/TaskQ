@@ -40,7 +40,11 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
 )
 from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE
-from taskq.constants import CANCEL_ORIGIN_COOPERATIVE, CANCEL_ORIGIN_FORCED
+from taskq.constants import (
+    CANCEL_ORIGIN_COOPERATIVE,
+    CANCEL_ORIGIN_FORCED,
+    CANCEL_ORIGIN_UNREQUESTED,
+)
 from taskq.exceptions import ReservationUnavailable, RetryAfter, Snooze
 from taskq.retry import RetryPolicy, safe_mark_failed_or_retry
 from taskq.settings import WorkerSettings
@@ -692,9 +696,11 @@ async def test_committed_success_write_with_a_lost_ack_runs_the_success_path_onc
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_succeeded")
     job, worker_id = await _running_job(backend)
     succeeded_hooks: list[object] = []
+    succeeded_hook_rows: list[JobRow] = []
     redis_client = RecordingStateChangeRedis()
 
     async def _on_success(job_row: JobRow, result: object) -> None:
+        succeeded_hook_rows.append(job_row)
         succeeded_hooks.append(result)
 
     with structlog.testing.capture_logs() as captured:
@@ -722,6 +728,13 @@ async def test_committed_success_write_with_a_lost_ack_runs_the_success_path_onc
         "never ran on_success, so a hook with external side effects skipped a job "
         "that genuinely succeeded"
     )
+    assert len(succeeded_hook_rows) == 1
+    hook_row = succeeded_hook_rows[0]
+    assert hook_row.status == "succeeded"
+    assert hook_row.finished_at is not None
+    assert hook_row.locked_by_worker is None
+    assert hook_row.lock_expires_at is None
+    assert hook_row.result == {"ok": True}
     terminal_publishes = [
         (channel, payload)
         for channel, payload in redis_client.published
@@ -794,10 +807,10 @@ async def test_a_lost_ack_on_cancellation_runs_the_cancel_path_once() -> None:
     deps = _ConsumerDeps()
     deps.redis_client = redis_client
     deps.settings = _settings()
-    cancelled_hooks: list[UUID] = []
+    cancelled_hooks: list[JobRow] = []
 
     async def on_cancel(job_row: JobRow) -> None:
-        cancelled_hooks.append(job_row.id)
+        cancelled_hooks.append(job_row)
 
     captured = await _cancelled_consume(
         backend,
@@ -809,7 +822,14 @@ async def test_a_lost_ack_on_cancellation_runs_the_cancel_path_once() -> None:
 
     row = await backend.get(job.id)
     assert row is not None and row.status == "cancelled"
-    assert cancelled_hooks == [job.id]
+    assert len(cancelled_hooks) == 1
+    hook_row = cancelled_hooks[0]
+    assert hook_row.id == job.id
+    assert hook_row.status == "cancelled"
+    assert hook_row.finished_at is not None
+    assert hook_row.locked_by_worker is None
+    assert hook_row.lock_expires_at is None
+    assert hook_row.error_class == CANCEL_ORIGIN_UNREQUESTED
     assert backend.write_calls == 2
     assert len(_ack_lost_events(captured)) == 1
     terminal_publishes = [
@@ -949,8 +969,10 @@ async def test_a_lost_ack_on_the_final_attempt_runs_the_success_hook() -> None:
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_succeeded", blips=3)
     job, worker_id = await _running_job(backend)
     succeeded_hooks: list[object] = []
+    succeeded_hook_rows: list[JobRow] = []
 
-    async def on_success(_job_row: JobRow, result: object) -> None:
+    async def on_success(job_row: JobRow, result: object) -> None:
+        succeeded_hook_rows.append(job_row)
         succeeded_hooks.append(result)
 
     with structlog.testing.capture_logs() as captured:
@@ -966,6 +988,13 @@ async def test_a_lost_ack_on_the_final_attempt_runs_the_success_hook() -> None:
 
     assert outcome == "succeeded"
     assert succeeded_hooks == [{"ok": True}]
+    assert len(succeeded_hook_rows) == 1
+    hook_row = succeeded_hook_rows[0]
+    assert hook_row.status == "succeeded"
+    assert hook_row.finished_at is not None
+    assert hook_row.locked_by_worker is None
+    assert hook_row.lock_expires_at is None
+    assert hook_row.result == {"ok": True}
     assert backend.write_calls == 4
     assert [event["attempt"] for event in _ack_lost_events(captured)] == [4]
     assert len(await backend.get_attempts(job.id)) == 1
