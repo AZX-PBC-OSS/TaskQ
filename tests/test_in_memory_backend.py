@@ -2151,6 +2151,16 @@ class TestQueueOverrideAndRetirement:
         stored = await backend.get(row.id)
         assert stored is not None and stored.queue_override == "pinned"
 
+    async def test_enqueue_wakes_the_override_target_not_the_placement_label(self) -> None:
+        backend = _make_backend()
+        async with (
+            backend.subscribe_wake(queues=["pinned"]) as target_wake,
+            backend.subscribe_wake(queues=["label"]) as label_wake,
+        ):
+            await backend.enqueue(_enqueue_args(queue="label", queue_override="pinned"))
+            assert target_wake.is_set()
+            assert not label_wake.is_set()
+
     async def test_retiring_queues_seam_and_unretire(self) -> None:
         backend = _make_backend()
         retiring = "retiring_q"

@@ -16,7 +16,11 @@
 -- Pairing the drop at the same version as the pre-phase index build makes the
 -- runner's same-version pre-before-post rule (src/taskq/migrate.py) refuse
 -- `migrate up --phase post` until 01.00.61_04:pre has applied, so the drop
--- can only run after the whole pre phase is in place.
+-- always runs after its own replacement build. That rule orders this pair,
+-- not the whole 01.00.61 pre phase: applying the full pre phase before the
+-- post phase (the runner's default `migrate up`) is what guarantees every
+-- 01.00.61 build is in place, and the operator running `--phase post`
+-- selectively after a partial pre phase owns that ordering.
 --
 -- ── Why CONCURRENTLY, and why the no-transaction directive ──
 -- A plain DROP INDEX takes ACCESS EXCLUSIVE on jobs, queuing behind every

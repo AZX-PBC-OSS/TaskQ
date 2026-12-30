@@ -197,6 +197,7 @@ from taskq.queue_retirement import (
     QUEUE_RETIREMENT_BLOCKER_CAP,
     OverrideRetargetResult,
     QueueRetirementStatus,
+    queue_retirement_status,
 )
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
@@ -217,7 +218,6 @@ from taskq.worker.queue_ops import (
     QueueRow,
     get_queue,
     list_queues,
-    queue_retirement_status,
     retarget_queue_overrides,
     retire_queue,
     set_queue_max_concurrent,
@@ -1759,7 +1759,33 @@ async def _actor_config_move_queue(
         except ActorNotFoundError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=3) from None
-        except (ValueError, QueueRetiringError) as exc:
+        except QueueRetiringError as exc:
+            # The refusal is safe to echo: the typed message carries only
+            # queue names and committed counts, never the server's DETAIL
+            # (which can quote row values). A mid-run refusal's message
+            # already names the committed rows, batches, and carried queue
+            # row; the move-specific guidance below names what the shared
+            # error cannot: the assignment was not flipped, and the same
+            # command re-runs from the committed progress.
+            if exc.has_committed_progress:
+                typer.echo(str(exc), err=True)
+                typer.echo(
+                    "The actor's assignment was NOT flipped. Unretire the "
+                    "target queue or choose another one, then re-run the "
+                    "same command to continue from the committed progress.",
+                    err=True,
+                )
+            elif exc.committed_batches == 0:
+                typer.echo(
+                    f"move-queue of actor {actor!r} onto {new_queue!r} refused "
+                    "before any write: the target queue is retiring. Unretire "
+                    "it or choose another queue.",
+                    err=True,
+                )
+            else:
+                typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from None
+        except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from None
         except _BATCH_DEADLINE_ERRORS:
@@ -4040,8 +4066,11 @@ def queues_retirement_status(
 
     Prints the bounded blocker breakdown (actor assignments, hot override rows
     by status, non-override producer strays, assignment-routed rows, and the
-    live effective-routed total). Exits 0 when no blocker remains and 1 while
-    any blocker remains; `--json` prints the same verdict as one JSON document.
+    live effective-routed total). Exits 0 — and reports `safe_to_stop_consumers:
+    true` in `--json` — only when the queue is retiring (`retiring_at` set) and
+    no blocker remains; exits 1 when the queue is not retiring (it is still
+    accepting new placements, so stopping consumers would strand them) or while
+    any blocker remains.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
@@ -4080,7 +4109,7 @@ async def _queues_retirement_status(
             )
             raise typer.Exit(code=2) from None
     _render_retirement_status(status, json_output=json_output)
-    if not status.safe_to_stop_consumers:
+    if status.retiring_at is None or not status.safe_to_stop_consumers:
         raise typer.Exit(code=1)
 
 
@@ -4088,7 +4117,13 @@ def _retirement_status_document(status: QueueRetirementStatus) -> dict[str, obje
     document = dataclasses.asdict(status)
     document["override_rows"] = status.override_rows
     document["blocking"] = status.blocking
-    document["safe_to_stop_consumers"] = status.safe_to_stop_consumers
+    # The stop-safe verdict is retiring-only: an open queue with zero
+    # blockers is still accepting new placements, so stopping its consumers
+    # would strand them. The raw retiring_at and blocking fields above stay
+    # un-gated so a script can tell the two zero-blocker states apart.
+    document["safe_to_stop_consumers"] = (
+        status.retiring_at is not None and status.safe_to_stop_consumers
+    )
     return document
 
 
@@ -4108,6 +4143,13 @@ def _render_retirement_status(status: QueueRetirementStatus, *, json_output: boo
         f"assignment_running={status.assignment_running}  "
         f"active_routed_rows={status.active_routed_rows}"
     )
+    if status.retiring_at is None:
+        typer.echo(
+            f"OPEN: {status.queue!r} is not retiring and still accepts new placements; "
+            f"run 'taskq queues retire {status.queue}' before stopping its consumers.",
+            err=True,
+        )
+        return
     if status.safe_to_stop_consumers:
         typer.echo("SAFE TO STOP CONSUMING")
         return
@@ -4197,7 +4239,22 @@ async def _queues_retarget_overrides(
                 batch_size=batch_size,
             )
         except (ValueError, QueueRetiringError) as exc:
-            typer.echo(str(exc), err=True)
+            if isinstance(exc, QueueRetiringError) and exc.committed_rows > 0:
+                # A mid-run refusal: earlier batches are durable partial
+                # progress. The typed message already names the committed
+                # rows and batches; this adds the retarget-specific
+                # recovery: re-run the same command once the target is
+                # unretired or changed, and it continues from there.
+                typer.echo(str(exc), err=True)
+                typer.echo(
+                    "The retarget is incomplete. Re-run the same command "
+                    "after unretiring the target or choosing another one; "
+                    "committed batches keep their progress and the re-run "
+                    "continues from where it stopped.",
+                    err=True,
+                )
+            else:
+                typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
         except _BATCH_DEADLINE_ERRORS:
             typer.echo(

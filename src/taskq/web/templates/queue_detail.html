@@ -124,7 +124,7 @@
         <span class="text-xs text-slate-600 dark:text-slate-400">Not retiring</span>
         {% endif %}
     </div>
-    {% if rs %}
+    {% if rs and rs.retiring_at %}
     <p class="mt-2 text-xs text-slate-600 dark:text-slate-400">
         {% if rs.safe_to_stop_consumers %}
         No blockers remain; safe to stop consumers for this queue.
@@ -175,6 +175,15 @@
         <code class="font-mono">taskq queues retirement-status {{ queue_name }}</code>.
     </p>
     {% endif %}
+    {% else %}
+    {# The handler skips the status read for an open queue, so this copy
+       covers both no status object and a defensive directly supplied one:
+       the stop-safe verdict is retiring-only. #}
+    <p class="mt-2 text-xs text-slate-600 dark:text-slate-400">
+        This queue is open and still accepts new placements. To stop its
+        consumers, retire it first with
+        <code class="font-mono">taskq queues retire {{ queue_name }}</code>.
+    </p>
     {% endif %}
 </section>
 

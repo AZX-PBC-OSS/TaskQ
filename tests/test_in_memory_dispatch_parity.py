@@ -2422,3 +2422,85 @@ async def test_override_claim_advances_only_the_target_queue_cursor(
         [row.id for row in pg_home],
         [row.id for row in mem_home],
     ) == ([lower_home_id], [lower_home_id])
+
+
+async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_backends(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The cursor-exempt override shapes owe the registry the same answer on
+    both backends: a pinned re-pend (a retry whose override survives) and a
+    retargeted row (an override off the placement label) both re-enter
+    pending with ids below the queue's live cursor, and both must claim
+    immediately — never strand for a jitter reset window.
+    """
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_exempt_cursor"
+    schema = clean_jobs_app.deps.settings.schema_name
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _ensure_pg_actor(conn, schema, actor)
+
+    pinned = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="default",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
+    retargeted = EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="origin_label_q",
+        queue_override="default",
+        payload={},
+        max_attempts=5,
+        retry_kind="transient",
+        scheduled_at=_SCHEDULED_AT,
+    )
+    producer = _args(job_id=new_job_id(), actor=actor, queue="default")
+    assert pinned.id < producer.id and retargeted.id < producer.id
+    args_list = [pinned, retargeted, producer]
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    mem_backend = await _make_in_memory(args_list)
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0
+
+    # Round 1 claims every row and arms the cursor at the newest id.
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+    pg_rows = await pg_backend.dispatch_batch(pg_worker, ["default"], 10, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(mem_worker, ["default"], 10, _LEASE)
+    assert len(pg_rows) == 3 and len(mem_rows) == 3
+
+    # Both override rows re-pend through the production retry seam; the
+    # producer row stays claimed so the cursor stays armed above them.
+    pg_by_id = {row.id: row for row in pg_rows}
+    mem_by_id = {row.id: row for row in mem_rows}
+    for backend, by_id, worker in (
+        (pg_backend, pg_by_id, pg_worker),
+        (mem_backend, mem_by_id, mem_worker),
+    ):
+        for row_id in (pinned.id, retargeted.id):
+            outcome = await backend.mark_retry_after(
+                row_id,
+                worker,
+                timedelta(0),
+                attempt=by_id[row_id].attempt,
+                claim_epoch=by_id[row_id].claim_epoch,
+            )
+            assert outcome in {"pending", "scheduled"}, outcome
+
+    # Round 2, cursors live: the exempt override rows must claim on both
+    # backends without waiting out a reset window.
+    pg_round2 = await pg_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    mem_round2 = await mem_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    assert {row.id for row in pg_round2} == {pinned.id, retargeted.id}, (
+        f"PG must claim both cursor-exempt override rows; got {[r.id for r in pg_round2]!r}"
+    )
+    assert {row.id for row in mem_round2} == {pinned.id, retargeted.id}, (
+        "the InMemory twin diverged from PG on the cursor-exempt override "
+        f"rows: claimed {[r.id for r in mem_round2]!r}"
+    )

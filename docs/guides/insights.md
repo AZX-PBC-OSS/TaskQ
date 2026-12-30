@@ -66,17 +66,17 @@ serve it.
 
 Historical and terminal reads never join current `actor_config`: grouped
 terminal reads stay keyed on the recorded `jobs.queue` placement label. That
-covers `fetch_wait_distribution`, the terminalisation arms of
-`fetch_queue_imbalance`, `fetch_overprovisioning`, and
-`fetch_drain_estimates`, and `fetch_queue_status_counts` terminal inputs.
-`fetch_failure_summary` and `fetch_failure_trend` count terminal rows across
-both tiers without regrouping them by queue. Retargeting an override moves live
-pending, scheduled, and running counts to its new target immediately, while
-jobs that
-already finished remain in their placement label's history.
-`fetch_overprovisioning` and `fetch_drain_estimates` mix the two definitions on
-purpose: their due depth is effective-routed while their terminalisation rate
-is placement-labeled.
+covers `fetch_wait_distribution` and the terminalisation arms of
+`fetch_overprovisioning` and `fetch_drain_estimates` (via the shared
+`_DONE_CTE`), plus the terminal inputs of `fetch_queue_status_counts`.
+`fetch_queue_imbalance` and `fetch_queue_status_counts` are live-only: their
+terminal arms do not exist. `fetch_failure_summary` and `fetch_failure_trend`
+count terminal rows across both tiers without regrouping them by queue.
+Retargeting an override moves live pending, scheduled, and running counts to
+its new target immediately, while jobs that already finished remain in their
+placement label's history. `fetch_overprovisioning` and `fetch_drain_estimates`
+mix the two definitions on purpose: their due depth is effective-routed while
+their terminalisation rate is placement-labeled.
 
 Two reads keep actor-assignment grouping rather than per-row effective routing.
 `fetch_actor_backlog` groups every row of an actor under the actor's stored

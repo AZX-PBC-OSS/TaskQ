@@ -411,6 +411,19 @@ _DYNAMIC_SQL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
         "guc.batch_bound",
     ),
     (
+        ("pg_advisory_xact_lock_shared", "hashtextextended"),
+        "fence.shared_lock",
+    ),
+    (("SELECT current_setting('transaction_isolation')",), "fence.isolation"),
+    (
+        ("actor_config AS ac WHERE ac.actor = $1",),
+        "fence.actor_queue_read",
+    ),
+    (
+        ("SELECT retiring_at FROM", "queues WHERE name = $1"),
+        "fence.retiring_at_read",
+    ),
+    (
         (
             'FROM "taskq".dead_letter_entries',
             "WHERE state = 'open'",
@@ -1224,6 +1237,11 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
             "deadline_elapsed": False,
             "source_has_batch_id": False,
             "source_flow_id": None,
+            # The unpinned shape: no override, so the clone follows the
+            # actor's assignment and the resolver's statements run.
+            "actor": "test_actor",
+            "queue": _QUEUE,
+            "queue_override": None,
         }
     )
     bounds = _Record(
@@ -1241,6 +1259,12 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
             "WITH p AS MATERIALIZED": [bounds],
             _DLQ_SOURCE_JOBS_SQL: [source],
             _DLQ_CLONE_JOBS_SQL: [_Record({"id": clone_id})],
+            # The resolver's isolation reads answer READ COMMITTED (the
+            # fresh-read arm); the actor has no stored row (the label
+            # fallback) and the queue is not retiring.
+            "current_setting('transaction_isolation')": [
+                _Record({"current_setting": "read committed"})
+            ],
         },
         execute_results={_DLQ_CLOSE_REDRIVEN_SQL: "UPDATE 1"},
     )
@@ -1253,12 +1277,27 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
     )
 
     assert (outcome.status, outcome.redriven_job_id) == ("redriven", clone_id)
+    # The resolver's statements sit between the entry/source reads and the
+    # clone: the actor-scoped shared lock (fence.shared_lock), the isolation
+    # check (READ COMMITTED), the actor's stored-queue read (absent: the
+    # label fallback), the target's shared lifecycle lock (the second
+    # fence.shared_lock — the single-key lock statements are textually
+    # identical, position distinguishes them), and the retiring_at read
+    # inside its own nested savepoint.
     assert _shape(conn.wire) == [
         "BEGIN",
         "guc.batch_bound",
         "dlq.entry_lock",
         "dlq.read_source_jobs",
         "SAVEPOINT",
+        "fence.shared_lock",
+        "fence.isolation",
+        "fence.actor_queue_read",
+        "fence.shared_lock",
+        "SAVEPOINT",
+        "fence.retiring_at_read",
+        "RELEASE",
+        "fence.isolation",
         "dlq.clone_insert_jobs",
         "dlq.close_redriven",
         "dlq.wake_moved_clone",

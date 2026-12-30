@@ -3,7 +3,7 @@
 import itertools
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Final
+from typing import Final, cast
 
 import asyncpg
 import structlog
@@ -27,7 +27,7 @@ from taskq.constants import (
 )
 from taskq.exceptions import ActorConfigDriftError, ActorConfigDriftList, QueueRetiringError
 from taskq.obs import get_logger
-from taskq.queue_retirement import QUEUE_RETIREMENT_LOCK_SQL, queue_retirement_lock_key
+from taskq.queue_retirement import QUEUE_RETIREMENT_LOCKS_SQL
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -61,6 +61,7 @@ ON CONFLICT (actor) DO UPDATE SET
     retry_kind     = EXCLUDED.retry_kind,
     updated_at     = clock_timestamp()
 RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor,
+       NEW.queue AS queue,
        OLD.default_priority AS stored_default_priority,
        NEW.default_priority AS registered_default_priority,
        OLD.actor_tags AS stored_actor_tags,
@@ -288,10 +289,13 @@ async def sync_actor_config(
            assignment stays operator-owned for both owners.
       3. Sort registered rows globally by ``actor`` (codepoint /
          ``COLLATE "C"`` order) and group consecutive runs that share an
-         upsert statement inside the same transaction, so concurrent boots
-         across mixed-version rolling deploys acquire ``actor_config`` row
-         locks in one total order without deadlocking while homogeneous
-         fleets still run a single statement:
+         upsert statement inside the same transaction, so concurrent
+         single-statement boots acquire ``actor_config`` row locks in one
+         total order without deadlocking while homogeneous fleets still run
+         a single statement. A mixed-owner boot split into multiple
+         statements is the documented lock-order boundary: an earlier
+         statement's trigger-level queue locks precede the next statement's
+         actor row and assignment locks.
 
          - **Operator-owned actors** run ``_UPSERT_ACTOR_CONFIG_SQL`` (omits
            ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue``
@@ -313,7 +317,14 @@ async def sync_actor_config(
     created-vs-updated split (``created_count``, ``updated_count``,
     ``created_actors``) of the boot that produced it — including when
     another worker's startup races this one and the SELECT above saw no
-    row that the upsert then updated.
+    row that the upsert then updated. The same projection carries
+    ``NEW.queue``, so the boot knows exactly which queues its CREATED
+    assignments landed on and fences them against retirement after the
+    upsert (see the post-upsert check): the sorted upsert acquires the
+    ``actor_config`` row locks in one total order — with no subset
+    pre-lock, which would invert against a peer boot's sorted upsert —
+    and the created queues' shared lifecycle locks follow it, the same
+    row-then-advisory order every writer takes.
 
     Both phases run inside a single ``async with conn.transaction():``
     block so the drift checks and their writes commit or roll back
@@ -345,53 +356,23 @@ async def sync_actor_config(
         for row in rows:
             stored[row["actor"]] = row
 
-        effective_queues = {
-            stored[cfg.actor]["queue"] if cfg.actor in stored else cfg.queue
-            for cfg in actor_configs
-        }
-        # Serialize assignment with retirement. A boot that wins the lock
-        # first makes retirement's guard see the new assignment and refuse;
-        # a queue already retired is refused here instead of being assigned
-        # after the guard completed. Check only the queue that will actually
-        # be stored, so a stale literal cannot veto a healthy stored queue.
-        for queue in sorted(effective_queues):
-            await conn.execute(
-                QUEUE_RETIREMENT_LOCK_SQL,
-                queue_retirement_lock_key(schema, queue),
-            )
-        try:
-            async with conn.transaction():
-                retiring_rows = await conn.fetch(
-                    f'SELECT name, retiring_at FROM "{schema}".queues WHERE name = ANY($1)',  # noqa: S608  # Why: schema is require_schema-validated and double-quoted; the queue names are $1-bound.
-                    sorted(effective_queues),
-                )
-        except asyncpg.UndefinedColumnError:
-            # A pre-01.00.61_02 schema has no retirement concept, so every
-            # assignment is admissible and the upsert below keeps its old shape.
-            retiring_rows = []
-        if await snapshot_isolated(conn):
-            # The boot transaction's fixed snapshot can hide a retirement
-            # that committed after it began (the read above cannot see it)
-            # and can equally show one a committed unretire already
-            # cleared, so the committed-marker probe decides instead, the
-            # database fence trigger's own split: a unique-index conflict
-            # is checked against committed rows, not the caller's snapshot.
-            try:
-                retiring = await committed_retiring_queue(
-                    conn, sorted(effective_queues), schema=schema
-                )
-            except asyncpg.UndefinedTableError:
-                # Pre-01.00.61_03 schema: no marker to probe; the read
-                # above is the best fence that schema can offer.
-                retiring = None
-            if retiring is not None:
-                raise QueueRetiringError(retiring)
-        else:
-            # READ COMMITTED: the read above is a fresh statement read
-            # taken while holding each queue's exclusive lifecycle lock.
-            for row in retiring_rows:
-                if row["retiring_at"] is not None:
-                    raise QueueRetiringError(row["name"])
+        # Serialize assignment with retirement for the assignments this
+        # boot CREATES (see the post-upsert check below): a queue already
+        # retired refuses the new assignment instead of accepting one after
+        # retirement's guard completed. An already-existing actor keeps its
+        # stored assignment (the upsert's conflict arm never writes queue),
+        # so it is not re-checked: refusing an existing worker's boot would
+        # only hinder draining the retiring queue it is still assigned to.
+        # The upsert itself establishes the actor_config row-lock order:
+        # every boot processes its actors in one global ascending order
+        # (COLLATE "C"), so concurrent boots — including one whose actor set
+        # mixes new and existing rows — lock the rows in the same order and
+        # cannot deadlock. There is deliberately NO pre-upsert
+        # SELECT ... FOR UPDATE on the existing subset: a subset pre-lock
+        # would hold the EXISTING actors' row locks while the upsert goes
+        # on to request the NEW actors' rows, inverting against a peer
+        # boot's sorted upsert whenever a peer commits a lower-sorting new
+        # actor between the read and the upsert.
 
         drifts: list[ActorConfigDriftError] = []
 
@@ -514,6 +495,7 @@ async def sync_actor_config(
 
         created_actors: list[str] = []
         updated_actors: list[str] = []
+        created_queues: set[str] = set()
 
         async def _upsert(statements: list[tuple[str, list[ActorConfig]]]) -> None:
             """Execute consecutive same-statement runs in global ascending
@@ -524,7 +506,9 @@ async def sync_actor_config(
             Each statement reports every row it wrote, and ``created`` is
             the statement's own verdict on that row (see the shared body's
             ``RETURNING``), so the created/updated split stays exact when
-            another worker's startup races this one.
+            another worker's startup races this one. ``NEW.queue`` rides
+            the same projection so the created rows name the queue whose
+            lifecycle the post-upsert check below must fence.
             """
             for sql, configs in statements:
                 if not configs:
@@ -588,6 +572,7 @@ async def sync_actor_config(
                 for row in rows:
                     if row["created"]:
                         created_actors.append(row["actor"])
+                        created_queues.add(cast("str", row["queue"]))
                     else:
                         updated_actors.append(row["actor"])
                     if row["actor"] not in declared_default_actors:
@@ -638,6 +623,52 @@ async def sync_actor_config(
             for sql, group in itertools.groupby(ordered_configs, key=_upsert_sql_for)
         ]
         await _upsert(statements)
+
+        if created_queues:
+            # The created assignments' queues, fenced at the placement level:
+            # the SHARED lifecycle locks (one batched statement, the global
+            # hashtextextended order) are a zero-wait re-entrant no-op on a
+            # 61_13+ schema — the upsert's INSERT statement trigger already
+            # holds exactly these keys in exactly this order — and the real
+            # pre-acquisition on a pre-61_13 schema, where no trigger fences
+            # the placement. A retiring queue refuses the new assignment and
+            # rolls the whole sync back; a retirement that started earlier
+            # waits on the held shared locks and is read here committed.
+            await conn.execute(QUEUE_RETIREMENT_LOCKS_SQL, schema, [], sorted(created_queues))
+            created_list = sorted(created_queues)
+            try:
+                async with conn.transaction():
+                    retiring_rows = await conn.fetch(
+                        f'SELECT name, retiring_at FROM "{schema}".queues WHERE name = ANY($1)',  # noqa: S608  # Why: schema is require_schema-validated and double-quoted; the queue names are $1-bound.
+                        created_list,
+                    )
+            except asyncpg.UndefinedColumnError:
+                # A pre-01.00.61_02 schema has no retirement concept, so
+                # every assignment is admissible.
+                retiring_rows = []
+            if await snapshot_isolated(conn):
+                # The boot transaction's fixed snapshot can hide a retirement
+                # that committed after it began and can equally show one a
+                # committed unretire already cleared, so the committed-marker
+                # probe decides instead, the fence trigger's own split.
+                try:
+                    retiring = await committed_retiring_queue(conn, created_list, schema=schema)
+                except asyncpg.UndefinedTableError:
+                    # Pre-01.00.61_03 schema: no marker to probe; the read
+                    # above is the best fence that schema can offer.
+                    retiring = next(
+                        (row["name"] for row in retiring_rows if row["retiring_at"] is not None),
+                        None,
+                    )
+                if retiring is not None:
+                    raise QueueRetiringError(retiring)
+            else:
+                # READ COMMITTED: the read above is a fresh statement read
+                # taken while holding each created queue's shared lifecycle
+                # lock, so a retirement visible here is already committed.
+                for row in retiring_rows:
+                    if row["retiring_at"] is not None:
+                        raise QueueRetiringError(row["name"])
 
     logger.info(
         "actor-config-synced",

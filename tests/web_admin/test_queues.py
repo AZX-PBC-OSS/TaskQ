@@ -790,7 +790,9 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     """Every statement the overview runs gets its own READ ONLY transaction,
     each preceded by a transaction-local 2 s statement_timeout: the reads are
     never grouped into one long transaction, and no bound outlives its
-    statement on the pooled connection."""
+    statement on the pooled connection. A page with no retiring queue runs
+    seven statements — the retirement-status read is scoped to retiring
+    queues only, so a healthy fleet skips it entirely."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
         StubRecord(
@@ -808,18 +810,80 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     # One connection minted per checkout; the request's own is the last.
     assert stub_pool.connections, "the overview must check out a connection"
     connection = stub_pool.connections[-1]
-    # A rendered queue makes all eight reads run: overview, configured census,
-    # stored state, cap-slot occupancy, retirement status, orphans, live
-    # workers, and stranded. The retirement read nests one savepoint inside
-    # its own read-only transaction.
-    statements = 8
+    # A rendered, non-retiring queue makes seven reads run: overview,
+    # configured census, stored state, cap-slot occupancy, orphans, live
+    # workers, and stranded. No queue is retiring, so the grouped
+    # retirement-status read never runs.
+    statements = 7
     readonly_transactions = [t for t in connection.transactions if t.readonly]
     assert len(readonly_transactions) == statements, (
         "one READ ONLY transaction per statement, never one grouped "
         "transaction over the whole read sequence"
     )
-    assert len(connection.transactions) == statements + 1
+    assert len(connection.transactions) == statements
     assert [transaction.exits for transaction in readonly_transactions] == [1] * statements
+    timeouts = [
+        args
+        for query, args in connection.executed_calls
+        if "set_config('statement_timeout'" in query
+    ]
+    assert timeouts.count(("2000ms",)) == statements
+    # No retirement-status read ran, so no per-batch GUC restore follows:
+    # the whole sequence is the seven read-only statements above.
+
+
+def test_queue_overview_with_a_retiring_queue_reads_its_blocker_breakdown(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any], stub_pool: _StubPool
+) -> None:
+    """A retiring queue among the rendered rows adds exactly one more
+    read-only statement — the grouped retirement-status read — whose own
+    savepoint nests inside it: eight statements, nine transaction exits.
+    The page shows the blocker breakdown for retiring queues and reads
+    nothing extra for a healthy fleet."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
+        StubRecord(
+            queue="default",
+            pending_count=1,
+            scheduled_count=0,
+            running_count=0,
+            failed_count=0,
+        )
+    ]
+    retiring_at = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    stub_pool.scripts["SELECT name, paused_at"] = [
+        StubRecord(
+            name="default",
+            paused_at=None,
+            max_concurrent=None,
+            max_concurrent_per_key=None,
+            retiring_at=retiring_at,
+        )
+    ]
+    stub_pool.scripts["AS actor_assignments"] = [
+        StubRecord(
+            queue="default",
+            retiring_at=retiring_at,
+            actor_assignments=0,
+            override_pending_scheduled=0,
+            override_running=0,
+            override_terminal_retryable=0,
+            producer_pending_scheduled=0,
+            assignment_pending_scheduled=0,
+            assignment_running=0,
+            active_routed_rows=0,
+        )
+    ]
+    client = make_app()
+    response = client.get("/queues")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    assert "Retiring since" in response.text  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    connection = stub_pool.connections[-1]
+    statements = 8
+    readonly_transactions = [t for t in connection.transactions if t.readonly]
+    assert len(readonly_transactions) == statements
+    assert len(connection.transactions) == statements + 1
     timeouts = [
         args
         for query, args in connection.executed_calls

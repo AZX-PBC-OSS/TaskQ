@@ -1,6 +1,6 @@
 """In-memory parity helpers for queue retirement status and override retargeting.
 
-The SQL implementation lives in :mod:`taskq.worker.queue_ops`; these helpers
+The SQL implementation lives in :mod:`taskq.queue_retirement`; these helpers
 mirror its cap semantics, validation, and state transitions over the test
 backend's job and actor-config stores without importing the driver-bound
 operator module.

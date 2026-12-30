@@ -271,16 +271,22 @@ can keep growing by design. A repeated pause keeps the original pause instant.
 taskq queues retire email
 taskq queues retirement-status email
 taskq queues retirement-status email --json
+# Choose one: move the pinned rows onto a new queue, or clear the pins.
 taskq queues retarget-overrides --from email --to billing
+#   -- or --
 taskq queues retarget-overrides --from email --clear
+# Optional recovery if the retirement was a mistake:
 taskq queues unretire email
 ```
 
 `queues retire` closes a queue to new placements and refuses while any actor is
 still assigned to it. `queues retirement-status` prints the bounded blocker
-breakdown and exits `1` while any blocker remains, `0` when it is safe to stop
-the queue's consumers; `--json` prints the same document, including per-category
-counts, `blocking`, `capped`, and `safe_to_stop_consumers`. Blockers are actor
+breakdown and exits `0` — reporting `safe_to_stop_consumers: true` in `--json`
+— only when the queue is retiring (`retiring_at` set) and no blocker remains;
+it exits `1` when the queue is not retiring (it still accepts new placements,
+so stopping its consumers would strand them) or while any blocker remains.
+`--json` prints the same document, including per-category counts, `blocking`,
+`capped`, `retiring_at`, and `safe_to_stop_consumers`. Blockers are actor
 assignments, hot override rows in any status (pending or scheduled, running,
 and terminal retryable), non-override producer pending or scheduled rows, and
 assignment-routed pending or scheduled rows. Each category is counted under a
@@ -544,7 +550,7 @@ See [Workgroups](workgroups.md).
 |---|---|
 | `0` | success |
 | `1` | general failure or a negative status or health verdict; see the command's help |
-| `2` | command-specific refusal or argument error; also watchdog force-exit, emitted by the worker process |
+| `2` | a usage error, or a refusal declared by a specific command (for example `retarget-overrides`'s retiring-target refusal or an aborted batch); also watchdog force-exit, emitted by the worker process |
 | `3` | command-specific outcome, including an unknown actor or `taskq worker --until-idle` job failures |
 | `4` | `taskq worker --until-idle`: idle max runtime exceeded |
 

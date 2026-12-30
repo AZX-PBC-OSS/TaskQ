@@ -14,11 +14,14 @@ import pytest
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
-from taskq.backend._fence_probes import committed_current_assignment
+from taskq.actor_config import ActorConfig
+from taskq.actor_config_ops import move_actor_queue
+from taskq.backend._fence_probes import committed_current_assignment, stable_current_assignment
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
-from taskq.exceptions import QueueRetirementBlockedError
+from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
 from taskq.settings import TaskQSettings
-from taskq.worker.queue_ops import retire_queue
+from taskq.worker.queue_ops import retarget_queue_overrides, retire_queue
+from taskq.worker.startup import sync_actor_config
 from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
@@ -1182,6 +1185,9 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
         "01.00.61_12:pre",
         "01.00.61_13:pre",
         "01.00.61_14:pre",
+        "01.00.61_15:pre",
+        "01.00.61_16:pre",
+        "01.00.61_17:pre",
     ]
 
     columns = await pg_conn.fetch(
@@ -1238,6 +1244,96 @@ async def test_queue_override_and_retiring_columns_added_without_backfill(
     await pg_conn.execute(
         f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
         job_id,
+    )
+
+
+async def test_actor_move_before_the_retirement_column_still_completes(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A pre-61_02 schema has no retirement concept to preflight."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_01")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: schema is a fixture-provided identifier; values are $N-bound.
+        "pre_061_02_move_actor",
+        "pre_061_02_old_queue",
+    )
+
+    async with pg_conn.transaction(isolation="repeatable_read"):
+        result = await move_actor_queue(
+            pg_conn,
+            "pre_061_02_move_actor",
+            "pre_061_02_new_queue",
+            schema=schema,
+        )
+
+    assert result.from_queue == "pre_061_02_old_queue"
+    assert result.to_queue == "pre_061_02_new_queue"
+    assert (
+        await pg_conn.fetchval(
+            f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; actor is $1-bound.
+            "pre_061_02_move_actor",
+        )
+        == "pre_061_02_new_queue"
+    )
+
+
+async def test_boot_sync_before_the_retirement_column_still_completes(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A missing retirement column must not abort the boot transaction."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_01")
+
+    async with pg_conn.transaction(isolation="repeatable_read"):
+        await sync_actor_config(
+            pg_conn,
+            [
+                ActorConfig(
+                    actor="pre_061_02_boot_actor",
+                    max_concurrent=None,
+                    queue="pre_061_02_boot_queue",
+                )
+            ],
+            schema=schema,
+        )
+
+    assert (
+        await pg_conn.fetchval(
+            f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; actor is $1-bound.
+            "pre_061_02_boot_actor",
+        )
+        == "pre_061_02_boot_queue"
+    )
+
+
+async def test_boot_sync_before_the_retirement_marker_refuses_a_visible_retirement(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The pre-61_03 fallback must not discard the visible retirement row."""
+    schema = settings.schema_name
+    queue = "pre_061_03_boot_retiring"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_02")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, retiring_at) VALUES ($1, now())',  # noqa: S608  # Why: schema is a fixture-provided identifier; queue is $1-bound.
+        queue,
+    )
+
+    async with pg_conn.transaction(isolation="repeatable_read"):
+        with pytest.raises(QueueRetiringError) as exc_info:
+            await sync_actor_config(
+                pg_conn,
+                [ActorConfig(actor="pre_061_03_boot_actor", max_concurrent=None, queue=queue)],
+                schema=schema,
+            )
+        assert exc_info.value.queue == queue
+
+    assert (
+        await pg_conn.fetchval(
+            f'SELECT actor FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; actor is $1-bound.
+            "pre_061_03_boot_actor",
+        )
+        is None
     )
 
 
@@ -1351,6 +1447,87 @@ async def test_assignment_fence_seed_includes_a_writer_that_commits_during_insta
     assert {row["queue"] for row in markers} == {queue}
 
 
+async def test_retire_queue_before_the_assignment_marker_keeps_its_retirement(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The self-heal's savepoint owns the pre-61_12 degradation.
+
+    On a schema migrated only to 01.00.61_11 there is no
+    queue_assignment_fences table, so retire_queue's cleanup DELETE raises
+    UndefinedTableError. The savepoint around it must roll back only that
+    probe — the same subtransaction fallback _committed_marker_exists
+    established — leaving the retirement write committed and the caller
+    with a clean retiring row, never an aborted transaction.
+    """
+    schema = settings.schema_name
+    queue = "pre_061_12_retire_q"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_11")
+
+    row = await retire_queue(pg_conn, queue, schema=schema)
+
+    assert row.retiring_at is not None
+    stored = await pg_conn.fetchval(
+        f'SELECT retiring_at FROM "{schema}".queues WHERE name = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; queue is $1-bound.
+        queue,
+    )
+    assert stored is not None
+    # The connection stayed usable: the failed probe rolled back to its
+    # savepoint only, so a follow-up write on the same transaction scope
+    # runs clean.
+    insert_sql = f'INSERT INTO "{schema}".queues (name) VALUES ($1)'  # noqa: S608  # Why: schema is the runner-validated settings schema; the value is $1-bound.
+    await pg_conn.execute(insert_sql, queue + "_2")
+
+
+async def test_retarget_clear_before_the_actor_marker_uses_the_visible_assignment(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The staged clear degrades to the visible assignment before 01.00.61_13.
+
+    There is no actor_assignment_fences table on a 01.00.61_12 schema. The
+    snapshot-isolated batch resolver must use the visible actor_config row
+    rather than failing on the missing marker before it can clear the pin.
+    """
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_12")
+    job_id = new_uuid()
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: schema is a fixture-provided identifier; values are bound.
+        "clear_fallback_actor",
+        "assignment_q",
+    )
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-provided identifier; values are bound.
+        "(id, actor, queue, queue_override, assignment_routed, payload, max_attempts, retry_kind) "
+        "VALUES ($1, $2, $3, $4, true, '{}'::jsonb, 3, 'transient')",
+        job_id,
+        "clear_fallback_actor",
+        "placement_q",
+        "override_q",
+    )
+
+    async with pg_conn.transaction(isolation="repeatable_read"):
+        assert (
+            await stable_current_assignment(
+                pg_conn,
+                "clear_fallback_actor",
+                None,
+                fallback="placement_q",
+                schema=schema,
+            )
+            == "assignment_q"
+        )
+        result = await retarget_queue_overrides(pg_conn, "override_q", clear=True, schema=schema)
+
+    assert result.retargeted == 1
+    assert (
+        await pg_conn.fetchval(
+            f'SELECT queue_override FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier; id is bound.
+            job_id,
+        )
+        is None
+    )
+
+
 async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:
@@ -1387,10 +1564,15 @@ async def test_actor_fence_seed_includes_a_writer_that_commits_during_install(
                 migration = asyncio.create_task(
                     migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_13")
                 )
+                # The barrier matches the 61_13 file's header phrase: the
+                # runner sends a transactional migration as one simple-
+                # protocol query, and pg_stat_activity truncates a query to
+                # its first kilobyte — which is this file's leading comment,
+                # so the barrier fragment must live there (the trigger names
+                # first appear deeper in the file than the truncation).
                 await wait_for_lock_waiter(
                     writer,
-                    query_fragment="actor_config_assignment_fence_sync",
-                    schema=schema,
+                    query_fragment="Committed current-assignment marker",
                     timeout_s=5.0,
                 )
             await migration

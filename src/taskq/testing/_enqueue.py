@@ -399,13 +399,22 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
     # fixup: only newly pending rows wake subscribers (future-dated rows
     # stay silent until scheduled_to_pending promotes them), and a
     # subscriber registered with a queue set wakes only for queues it serves
-    # (None = wake on everything).
+    # (None = wake on everything). The durable override wins over the
+    # placement label; an assignment-routed row follows its actor's current
+    # assignment, exactly as dispatch does.
     if row.status == "pending":
+        actor_config = self._actor_configs_meta.get(row.actor)
+        wake_queue = effective_routing_queue(
+            row.queue,
+            row.queue_override,
+            assignment_routed=row.assignment_routed,
+            actor_queue=actor_config.queue if actor_config is not None else None,
+        )
         for event, queues in self._wake_queues.items():
-            if queues is None or args.queue in queues:
+            if queues is None or wake_queue in queues:
                 notify_queue = getattr(event, "notify_queue", None)
                 if callable(notify_queue):
-                    notify_queue(args.queue)
+                    notify_queue(wake_queue)
                 else:
                     event.set()
 

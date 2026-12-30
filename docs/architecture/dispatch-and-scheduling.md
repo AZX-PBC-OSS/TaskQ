@@ -158,11 +158,20 @@ The two arms ride the `01.00.61` partial indexes:
 `jobs_row_routed_round_robin_probe_idx`, and
 `jobs_row_routed_queue_actor_dispatch_idx` for the row-routed population, and
 `jobs_assignment_routed_unpinned_probe_idx` for unpinned re-pended rows.
-`jobs_queue_override_retarget_idx` serves override retargeting and retirement
-counts, and `jobs_unpinned_actor_queue_backlog_idx` serves the actor-move drain.
+`jobs_queue_override_retarget_idx` serves override retargeting,
+`jobs_queue_override_status_idx` serves the bounded retirement-status counts,
+`jobs_unpinned_queue_backlog_idx` and `jobs_unpinned_queue_running_idx` serve
+the non-override retirement probes, and
+`jobs_unpinned_actor_queue_backlog_idx` serves the actor-move drain.
 `jobs_queue_running_idx` gives the admin queue pages' running listings the same
 queue-keyed seek `jobs_queue_active_idx` gives their pending and scheduled
-listings.
+listings. On strict-FIFO queues the claim cursor bounds the row-routed probes
+at the worker's last claimed id; the cursor-rendered statements union a
+disjoint below-cursor probe over `jobs_cursor_exempt_override_dispatch_idx`,
+whose predicate covers exactly the two override shapes that re-enter pending
+below a live cursor — pinned re-pends and retargeted rows — so they claim
+immediately instead of stranding for a reset window, while the fresh
+explicit-queue producer path keeps the cursor's MVCC dead-tuple protection.
 The same version's post phase drops the four superseded pre-`01.00.61` dispatch
 indexes. See the [migration notes](../guides/upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061)
 for rollout and revert DDL.
@@ -318,9 +327,12 @@ targeted delivery without a fleet-wide fan-out.
 
 The wake comes from the `tr_notify_job_insert` row trigger:
 `AFTER INSERT ON jobs ... WHEN (NEW.status = 'pending')`. It issues
-`pg_notify(wake_channel(schema), NEW.queue)` for every row a worker can claim on
-arrival: `status = 'pending'`, `deps_pending = 0`, and not the workflow run's
-`__flow__` root. The payload names the row's queue, which the listener filters on.
+`pg_notify(wake_channel(schema), effective_queue)` for every row a worker can
+claim on arrival: `status = 'pending'`, `deps_pending = 0`, and not the workflow
+run's `__flow__` root. The effective queue is the durable `queue_override` when
+set, otherwise the current actor assignment for an assignment-routed unpinned
+row, otherwise the placement label. The listener filters on that routing queue,
+not merely `NEW.queue`.
 An insert that lands unclaimable, such as a dependency-blocked row or a root,
 issues no wake. A dependency-blocked row later becomes claimable through an
 `UPDATE`, which this insert trigger never saw, and a root stays a state container.

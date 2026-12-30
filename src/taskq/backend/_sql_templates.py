@@ -46,6 +46,7 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_NODE_ROW_SQL,
     WORKFLOW_RETRY_EXCLUDED_ROW_SQL,
     effective_routing_queue_sql,
+    row_routed_queue_sql,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
@@ -2206,11 +2207,15 @@ WHERE actor = ANY($1::text[])
             # above), which is what makes a NULL ("immediate") scheduled_at
             # safe on this path too.  An UPDATE never fires the INSERT trigger,
             # so the wake for the rows this statement makes runnable is its
-            # own: one pg_notify per distinct queue that received a 'pending'
-            # row, on $6 (the wake channel), matching WAKE_NOTIFY_QUEUES_SQL's
-            # queue-named payload contract in taskq.backend._sql. A batch
-            # spanning queues wakes each of them once and no worker outside
-            # them; a batch with no pending row notifies nothing.
+            # own: one pg_notify per distinct EFFECTIVE route
+            # (COALESCE(queue_override, queue)) that received a 'pending'
+            # row, on $6 (the wake channel), matching
+            # WAKE_NOTIFY_QUEUES_SQL's queue-named payload contract in
+            # taskq.backend._sql — a backend caller may place a row on one
+            # queue while its durable override routes it to another, and
+            # the workers that must claim it listen on the override. A
+            # batch spanning routes wakes each of them once and no worker
+            # outside them; a batch with no pending row notifies nothing.
             enqueue_batch_fast_fixup=f"""\
 WITH params AS (
     SELECT * FROM unnest(
@@ -2228,7 +2233,7 @@ fixed AS (
                                  ELSE clock_timestamp() + p.result_ttl END
     FROM params p
     WHERE j.id = p.id
-    RETURNING j.status, j.queue
+    RETURNING j.status, {row_routed_queue_sql("j")} AS queue
 )
 SELECT pg_notify($6, q) FROM (SELECT DISTINCT queue AS q FROM fixed WHERE status = 'pending') AS queues""",
             # ── Read SQL templates ─────────────────────────────────────

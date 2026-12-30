@@ -1,10 +1,12 @@
-"""Driver-free value types and lock identity for queue retirement.
+"""Driver-free value types, lock identity, and the bounded status reads for queue retirement.
 
 The operator surface in :mod:`taskq.worker.queue_ops` and the in-memory
 parity helpers under :mod:`taskq.testing` both return and consume the value
 types below. They live in this small driver-free module so the testing
 package can import them without pulling ``asyncpg`` through the operator
-surface's backend imports.
+surface's backend imports. The grouped retirement-status read lives here
+for the mirror-image boundary: the admin web package and doctor must not
+import the worker package just to read retirement state.
 """
 
 from __future__ import annotations
@@ -13,22 +15,39 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from taskq.backend._protocol import (
+    ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy would drift from the reservation-namespace ban it encodes.
 )
-from taskq.constants import validate_positive
+from taskq.backend._txn_gucs import bounded_batch_gucs
+from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.constants import (
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    require_schema,
+    validate_positive,
+)
 from taskq.exceptions import QueueRetiringError
 
+if TYPE_CHECKING:
+    import asyncpg
+
 __all__ = [
+    "ACTOR_ASSIGNMENT_LOCK_SQL",
+    "ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL",
+    "ACTOR_ASSIGNMENT_SHARED_LOCK_SQL",
     "QUEUE_RETIREMENT_BLOCKER_CAP",
+    "QUEUE_RETIREMENT_LOCKS_SQL",
     "QUEUE_RETIREMENT_LOCK_SQL",
     "QUEUE_RETIREMENT_SHARED_LOCK_SQL",
     "OverrideRetargetResult",
     "QueueRetirementStatus",
+    "actor_assignment_lock_key",
     "normalize_status_queue_filter",
     "queue_retirement_lock_key",
+    "queue_retirement_status",
+    "queue_retirement_statuses",
     "queue_retiring_error_from",
     "retiring_queue_from_detail",
     "validate_retarget_arguments",
@@ -69,10 +88,78 @@ reading retirement state and hold it through the insert, so retirement cannot
 move the target between the check and the write.
 """
 
+QUEUE_RETIREMENT_LOCKS_SQL: Final[str] = """\
+SELECT CASE WHEN k.exclusive
+            THEN pg_catalog.pg_advisory_xact_lock(
+                     pg_catalog.hashtextextended(k.key, 0))
+            ELSE pg_catalog.pg_advisory_xact_lock_shared(
+                     pg_catalog.hashtextextended(k.key, 0))
+       END
+  FROM (
+      SELECT pg_catalog.format('taskq:queue_retirement:%s:%s', $1::text, q) AS key,
+             true AS exclusive
+        FROM unnest($2::text[]) AS q
+      UNION ALL
+      SELECT pg_catalog.format('taskq:queue_retirement:%s:%s', $1::text, q), false
+        FROM unnest($3::text[]) AS q
+  ) AS k
+ ORDER BY pg_catalog.hashtextextended(k.key, 0), k.key, k.exclusive
+""".strip()
+"""Batch queue-lifecycle advisory locks in the one global order.
+
+$2 names the queues to lock EXCLUSIVELY, $3 the queues to lock SHAREDLY
+(either may be empty). Both ride one statement whose rows are sorted by
+``hashtextextended(key, 0)`` — the total order every queue-lifecycle
+acquirer uses, for BOTH modes, because PostgreSQL's lock-manager FIFO
+fairness queues a later SHARED request behind an already-waiting EXCLUSIVE
+one and out-of-order shared acquisitions could otherwise close a cycle
+with ``retire_queue`` and ``move_actor_queue``. The sort sits below the
+projection, so the lock calls execute in sorted order. Python callers
+pre-acquire through this statement so the re-entrant requests the
+``actor_config`` fence triggers make inside their writes are zero-wait.
+"""
+
+ACTOR_ASSIGNMENT_LOCK_SQL: Final[str] = (
+    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))"
+)
+"""Transaction-scoped actor-scoped assignment advisory lock, EXCLUSIVE.
+
+Every writer that creates, moves, or removes an actor's assignment holds
+this through commit (the ``actor_config`` fence triggers take it
+themselves), so a reader holding the SHARED twin freezes the actor's whole
+assignment stream — including a proved absence — across its proof and
+write.
+"""
+
+ACTOR_ASSIGNMENT_SHARED_LOCK_SQL: Final[str] = (
+    "SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended($1, 0))"
+)
+"""The SHARED twin of :data:`ACTOR_ASSIGNMENT_LOCK_SQL`, for resolving readers."""
+
+ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL: Final[str] = """\
+SELECT pg_catalog.pg_advisory_xact_lock_shared(
+           pg_catalog.hashtextextended(
+               pg_catalog.format('taskq:actor_assignment:%s:%s', $1::text, a), 0))
+  FROM unnest($2::text[]) AS a
+""".strip()
+"""Batch actor-scoped SHARED assignment locks, one statement.
+
+$2 must already be sorted in ascending ``COLLATE "C"`` order (Python's
+``sorted`` over the actor names — UTF-8 codepoint order): ``unnest``
+emits the array in order, so the locks are acquired in the one global
+actor order the EXCLUSIVE writers (the ``actor_config`` fence triggers,
+``move_actor_queue``, ``deregister_actor``) use.
+"""
+
 
 def queue_retirement_lock_key(schema: str, queue: str) -> str:
     """The advisory-lock key for one schema's queue lifecycle."""
     return f"taskq:queue_retirement:{schema}:{queue}"
+
+
+def actor_assignment_lock_key(schema: str, actor: str) -> str:
+    """The advisory-lock key for one schema's actor assignment stream."""
+    return f"taskq:actor_assignment:{schema}:{actor}"
 
 
 _RETIRING_QUEUE_DETAIL_RE: Final[re.Pattern[str]] = re.compile(
@@ -119,7 +206,12 @@ def retiring_queue_from_detail(exc: BaseException) -> str | None:
 
 
 def queue_retiring_error_from(
-    exc: BaseException, *, queue: str | None = None
+    exc: BaseException,
+    *,
+    queue: str | None = None,
+    committed_rows: int = 0,
+    committed_batches: int = 0,
+    queues_row_carried: bool = False,
 ) -> QueueRetiringError | None:
     """Translate a placement-fence check violation into QueueRetiringError.
 
@@ -130,12 +222,29 @@ def queue_retiring_error_from(
     discovered — target attribute it with :func:`retiring_queue_from_detail`
     before falling back here; a multi-row operator verb (an override clear)
     deliberately leaves the attribution unset, so this helper never reads
-    the detail channel.
+    the detail channel. The optional committed-progress fields forward the
+    mid-run counts a bounded operator verb already committed when its batch
+    triggered the refusal, so the typed error a caller catches distinguishes
+    a resumable partial run from a zero-write preflight refusal.
     """
     if getattr(exc, "constraint_name", None) != QueueRetiringError.constraint_name:
         return None
     if queue is not None:
+        if committed_rows or committed_batches or queues_row_carried:
+            return QueueRetiringError(
+                queue,
+                committed_rows=committed_rows,
+                committed_batches=committed_batches,
+                queues_row_carried=queues_row_carried,
+            )
         return QueueRetiringError(queue)
+    if committed_rows or committed_batches or queues_row_carried:
+        return QueueRetiringError(
+            message=str(getattr(exc, "message", exc)),
+            committed_rows=committed_rows,
+            committed_batches=committed_batches,
+            queues_row_carried=queues_row_carried,
+        )
     return QueueRetiringError(message=str(getattr(exc, "message", exc)))
 
 
@@ -242,3 +351,257 @@ class OverrideRetargetResult:
     retargeted: int
     remaining: int
     batches: int
+
+
+# The shared status SQL core: one bounded read shape backs both the grouped
+# read and the single-queue wrapper. Each category is a `LIMIT cap + 1`
+# probe under the caller's statement timeout, so a deep backlog costs at most
+# cap + 1 index entries per category while `blocking == 0` stays exact.
+_RETIREMENT_STATUS_COUNT_FIELDS: tuple[str, ...] = (
+    "actor_assignments",
+    "override_pending_scheduled",
+    "override_running",
+    "override_terminal_retryable",
+    "producer_pending_scheduled",
+    "assignment_pending_scheduled",
+    "assignment_running",
+    "active_routed_rows",
+)
+
+
+def _render_retirement_status_sql(*, schema: str) -> str:
+    """Render the grouped status read over the bound target-name array."""
+    targets = (
+        "SELECT r.name AS name, q.retiring_at AS retiring_at "
+        "FROM unnest($1::text[]) AS r(name) "
+        'LEFT JOIN "{schema}".queues AS q ON q.name = r.name'
+    ).replace("{schema}", schema)
+    # The bound target array gives every queue-keyed jobs arm an index-level
+    # access condition; s.name then attributes the row to this target. Each
+    # union arm is independently capped so the outer cap never requires an
+    # unbounded scan of another arm. Every queue-keyed arm also ORDER BYs its
+    # serving index's own keys, so the ordered index path wins at the cap: a
+    # seq scan's LIMIT early-stop model looks cheapest to the planner exactly
+    # when the queue's rows are concentrated in other shapes (the
+    # retiring-queue shape: terminal history here, a deep producer or routed
+    # backlog elsewhere), and then it walks the whole heap rejecting rows. The
+    # override arms order by (queue_override, status, id) — every key of
+    # jobs_queue_override_status_idx (01.00.61_16). The bound keys fold to
+    # constants per probe, so the residual id order is what makes the ORDER
+    # BY non-vacuous: without it a single-status probe's order folds away
+    # entirely and the planner may pick a cheap scan of the wider population
+    # (the global running rows, say) that filters past the cap. For the same
+    # reason override_running binds its single status as a one-element array
+    # (a ScalarArrayOp the planner cannot fold into an equality). The
+    # unpinned arms — pending over jobs_unpinned_queue_backlog_idx
+    # (01.00.61_14), running over jobs_unpinned_queue_running_idx
+    # (01.00.61_17) — order by (assignment_routed, id), the residual keys
+    # after the queue equality. An id-ordered override probe over jobs_pkey
+    # would walk it rejecting rows of every other status, the original
+    # defect, so no order rides the primary key.
+    body = (
+        "WITH targets AS (__TARGETS__) "
+        "SELECT s.name AS queue, s.retiring_at AS retiring_at, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".actor_config AS ac WHERE ac.queue = s.name '
+        "LIMIT __CAP_LIMIT__) AS bounded) AS actor_assignments, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.queue_override IS NOT NULL "
+        "AND j.status IN ('pending', 'scheduled') "
+        "ORDER BY j.queue_override, j.status, j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_pending_scheduled, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.queue_override IS NOT NULL "
+        "AND j.status = ANY(ARRAY['running']::\"{schema}\".job_status[]) "
+        "ORDER BY j.queue_override, j.status, j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_running, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.queue_override IS NOT NULL "
+        'AND j.status = ANY(__TERMINAL_BIND__::"{schema}".job_status[]) '
+        "ORDER BY j.queue_override, j.status, j.id LIMIT __CAP_LIMIT__) AS bounded) AS override_terminal_retryable, "
+        "(SELECT count(*)::int FROM (SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+        "AND j.status IN ('pending', 'scheduled') "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) AS bounded) AS producer_pending_scheduled, "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL AND j.status IN ('pending', 'scheduled') "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status IN ('pending', 'scheduled') "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS assignment_pending_scheduled, "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL AND j.status = 'running' "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status = 'running' "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS assignment_running, "
+        "(SELECT count(*)::int FROM ("
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue_override = s.name '
+        "AND j.queue_override IS NOT NULL "
+        "AND j.status IN ('pending', 'scheduled', 'running') "
+        "ORDER BY j.queue_override, j.status, j.id LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+        "AND j.status IN ('pending', 'scheduled') "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j WHERE j.queue = ANY(ARRAY[s.name]::text[]) '
+        "AND j.queue_override IS NULL AND NOT j.assignment_routed "
+        "AND j.status = 'running' "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL "
+        "AND j.status IN ('pending', 'scheduled') "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".actor_config AS ac '
+        'CROSS JOIN LATERAL (SELECT 1 FROM "{schema}".jobs AS j '
+        "WHERE j.actor = ac.actor AND j.assignment_routed "
+        "AND j.queue_override IS NULL "
+        "AND j.status = 'running' "
+        "LIMIT __CAP_LIMIT__) AS j WHERE ac.queue = s.name) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status IN ('pending', 'scheduled') "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "UNION ALL "
+        "(SELECT 1 FROM "
+        '"{schema}".jobs AS j LEFT JOIN "{schema}".actor_config AS ac '
+        "ON ac.actor = j.actor WHERE j.queue = ANY(ARRAY[s.name]::text[]) "
+        "AND j.assignment_routed AND j.queue_override IS NULL AND ac.actor IS NULL "
+        "AND j.status = 'running' "
+        "ORDER BY j.assignment_routed, j.id LIMIT __CAP_LIMIT__) "
+        "LIMIT __CAP_LIMIT__) AS bounded) AS active_routed_rows "
+        "FROM targets AS s ORDER BY s.name"
+    )
+    return (
+        body.replace("__TARGETS__", targets)
+        .replace("{schema}", schema)
+        .replace("__CAP_LIMIT__", "$2")
+        .replace("__TERMINAL_BIND__", "$3")
+        .replace(
+            "j.queue = ANY(ARRAY[s.name]::text[])",
+            "(j.queue = ANY($1::text[]) AND j.queue = s.name)",
+        )
+    )
+
+
+def _bounded_count(record: asyncpg.Record, field: str, cap: int) -> tuple[int, bool]:
+    raw = int(cast("int", record[field]) or 0)
+    return (cap, True) if raw > cap else (raw, False)
+
+
+def _status_from_record(record: asyncpg.Record, *, cap: int) -> QueueRetirementStatus:
+    counts: dict[str, int] = {}
+    capped = False
+    for field in _RETIREMENT_STATUS_COUNT_FIELDS:
+        value, field_capped = _bounded_count(record, field, cap)
+        counts[field] = value
+        capped = capped or field_capped
+    return QueueRetirementStatus(
+        queue=cast("str", record["queue"]),
+        retiring_at=cast("datetime | None", record["retiring_at"]),
+        actor_assignments=counts["actor_assignments"],
+        override_pending_scheduled=counts["override_pending_scheduled"],
+        override_running=counts["override_running"],
+        override_terminal_retryable=counts["override_terminal_retryable"],
+        producer_pending_scheduled=counts["producer_pending_scheduled"],
+        assignment_pending_scheduled=counts["assignment_pending_scheduled"],
+        assignment_running=counts["assignment_running"],
+        active_routed_rows=counts["active_routed_rows"],
+        capped=capped,
+    )
+
+
+async def queue_retirement_statuses(
+    conn: ConnLike,
+    queues: Sequence[str] | None = None,
+    *,
+    schema: str = "taskq",
+    cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> dict[str, QueueRetirementStatus]:
+    """Bounded retirement-status reads for a queue set or every retiring queue.
+
+    ``queues=None`` reports every stored queue with ``retiring_at`` set;
+    an explicit sequence reports exactly those queues (including absent ones,
+    which read as never-retiring with their current live counts). All counts
+    arrive in one grouped SQL statement after at most one constant target-list
+    read, so the query count does not grow with the number of queues. Archived
+    rows are excluded: only ``jobs`` is read.
+    """
+    require_schema(schema)
+    validate_positive("cap", cap)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    names = normalize_status_queue_filter(queues)
+    if names is not None and not names:
+        return {}
+    fetch_limit = cap + 1
+    sql = _render_retirement_status_sql(schema=schema)
+    async with bounded_batch_gucs(
+        conn,
+        statement_timeout_ms=statement_timeout_ms,
+        statement_count=2 if names is None else 1,
+    ):
+        if names is None:
+            target_rows = await conn.fetch(
+                f'SELECT name FROM "{schema}".queues WHERE retiring_at IS NOT NULL ORDER BY name'  # noqa: S608  # Why: schema is validated above; no values are interpolated.
+            )
+            names = [cast("str", row["name"]) for row in target_rows]
+            if not names:
+                return {}
+        rows = await conn.fetch(sql, names, fetch_limit, list(TERMINAL_STATUSES))
+    return {cast("str", row["queue"]): _status_from_record(row, cap=cap) for row in rows}
+
+
+async def queue_retirement_status(
+    conn: ConnLike,
+    queue: str,
+    *,
+    schema: str = "taskq",
+    cap: int = QUEUE_RETIREMENT_BLOCKER_CAP,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> QueueRetirementStatus:
+    """Bounded retirement-status read for one queue (the grouped read's wrapper)."""
+    require_schema(schema)
+    _validate_queue_name(queue)
+    statuses = await queue_retirement_statuses(
+        conn,
+        [queue],
+        schema=schema,
+        cap=cap,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    return statuses[queue]

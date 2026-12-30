@@ -26,6 +26,7 @@ __all__ = [
     "ASSIGNMENT_ROUTED_UNPINNED_PREDICATE_SQL",
     "ATTEMPT_REFUND_SQL",
     "CALLER_EMIT_HOLD_ROW_SQL",
+    "CURSOR_EXEMPT_OVERRIDE_PREDICATE_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
     "DEADLINE_RETRY_EXCEEDED_MESSAGE",
     "EFFECTIVE_ROUTING_QUEUE_SQL",
@@ -41,6 +42,9 @@ __all__ = [
     "WORKFLOW_NODE_ROW_SQL",
     "WORKFLOW_RETRY_EXCLUDED_ROW_SQL",
     "assignment_routed_unpinned_predicate_sql",
+    "claim_cursor_exempt_row",
+    "cursor_exempt_override_predicate_sql",
+    "cursor_exempt_override_row",
     "double_braces",
     "effective_routing_queue",
     "effective_routing_queue_sql",
@@ -549,6 +553,74 @@ def assignment_routed_unpinned_predicate_sql(job_alias: str = "j") -> str:
     """
     j = f"{job_alias}." if job_alias else ""
     return f"({j}assignment_routed AND {j}queue_override IS NULL)"
+
+
+def cursor_exempt_override_predicate_sql(job_alias: str = "j") -> str:
+    """The claim-cursor-exempt override population predicate.
+
+    Pending override rows the strict-FIFO claim cursor must never hide:
+    pinned re-pends (``assignment_routed`` set by a retry) and rows whose
+    override retargets them off their placement label (a
+    ``retarget_queue_overrides`` move, or a low-level enqueue carrying a
+    mismatched override). Both shapes re-enter the pending population with
+    ids that predate the target queue's live cursor, so the cursor bound
+    would strand them for a whole reset window. Must stay
+    verbatim-identical to the partial-index predicate of
+    ``jobs_cursor_exempt_override_dispatch_idx`` (``01.00.61_15``); the
+    fresh explicit-queue client shape (``queue_override = queue AND NOT
+    assignment_routed``) deliberately stays OUT so the cursor's dead-tuple
+    protection keeps covering the hot producer path.
+    """
+    j = f"{job_alias}." if job_alias else ""
+    return (
+        f"({j}status = 'pending' AND {j}queue_override IS NOT NULL "
+        f"AND ({j}assignment_routed OR {j}queue_override <> {j}queue))"
+    )
+
+
+#: Default-alias spelling of :func:`cursor_exempt_override_predicate_sql`;
+#: matches the ``jobs_cursor_exempt_override_dispatch_idx`` partial-index
+#: predicate verbatim (``01.00.61_15``).
+CURSOR_EXEMPT_OVERRIDE_PREDICATE_SQL: Final[str] = cursor_exempt_override_predicate_sql()
+
+
+def cursor_exempt_override_row(
+    *,
+    queue: str,
+    queue_override: str | None,
+    assignment_routed: bool,
+    status: str,
+) -> bool:
+    """Pure-Python projection of :func:`cursor_exempt_override_predicate_sql`.
+
+    The in-memory dispatch twin uses this one spelling so the SQL predicate
+    and the Python exemption cannot drift apart. Post-claim cursor
+    advancement uses :func:`claim_cursor_exempt_row` instead, whose
+    provenance rule also covers unpinned assignment-routed re-pends.
+    """
+    return (
+        status == "pending"
+        and queue_override is not None
+        and (assignment_routed or queue_override != queue)
+    )
+
+
+def claim_cursor_exempt_row(
+    *,
+    queue: str,
+    queue_override: str | None,
+    assignment_routed: bool,
+) -> bool:
+    """Whether a claimed row must not advance the strict-FIFO claim cursor.
+
+    Unpinned re-pends are exempt because the assignment-routed claim arm has
+    no cursor bound. Pinned re-pends and retargeted or mismatched overrides
+    are exempt because their ids can predate the target queue's live cursor.
+    This is the status-free post-claim counterpart of
+    :func:`cursor_exempt_override_row`, whose pending predicate selects the
+    below-cursor SQL probe population.
+    """
+    return assignment_routed or (queue_override is not None and queue_override != queue)
 
 
 #: Default-alias spelling of :func:`assignment_routed_unpinned_predicate_sql`.

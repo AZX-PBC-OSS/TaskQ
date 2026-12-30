@@ -4,10 +4,10 @@
 -- itself against committed rows, even when the caller's transaction runs
 -- under REPEATABLE READ or SERIALIZABLE and its snapshot predates a move.
 -- Forward-only; there is no down migration. To revert, drop the marker
--- table and restore the 61_12 body of the actor_config trigger
--- actor_config_assignment_fence_sync (its queue-keyed maintenance only)
--- along with the 61_03 body of the jobs fence; both functions then
--- degrade to the visible-read proof, the pre-01.00.61_13 behavior:
+-- table and restore the 61_12 body of the actor_config fence triggers
+-- (their queue-keyed maintenance only) along with the 61_03 body of the
+-- jobs fence; both functions then degrade to the visible-read proof, the
+-- pre-61_13 behavior:
 --
 --   DROP TABLE IF EXISTS "{schema}".actor_assignment_fences;
 --
@@ -63,77 +63,78 @@
 -- left to PostgreSQL's namespace-agnostic default lookup so the constraint
 -- resolves regardless of which schema the extension was installed into.
 --
--- MAINTENANCE. sync_queue_assignment_fence() gains the per-actor mirror in
--- the same transaction as every actor_config write that creates, moves, or
--- removes an assignment, including raw SQL writes, inside the very lock
--- scopes the queue-keyed arms already take: the add arm under the queue's
--- SHARED lifecycle lock, the removal arm under its EXCLUSIVE lock, the move
--- arm under both in advisory-key order. A guard that holds the resolved
--- queue's SHARED lifecycle lock across its proof and write therefore also
--- freezes this actor's marker row: every move or removal naming that queue
--- needs the EXCLUSIVE lock and cannot commit in between.
+-- ONE LOCK ORDER. Every writer, reader, and trigger touching an actor's
+-- assignment or a queue's lifecycle acquires its locks in ONE strict total
+-- order, so no pair of them can interleave into a deadlock cycle:
 --
--- THE ACTOR-SCOPED ASSIGNMENT LOCK. Freezing the resolved queue's
--- retirement is not enough to freeze the selection itself: an assignment
--- created or moved AFTER a guard's proof names a queue the guard never
--- examined, and no queue-keyed lock can freeze an absence. Every arm of
--- this trigger therefore also takes the actor-scoped EXCLUSIVE advisory
--- lock keyed 'taskq:actor_assignment:<schema>:<actor>' — after its queue
--- lifecycle locks, in the one order the jobs fence's readers take their
--- queue-then-actor shared pair, so no reader/writer pair can interleave
--- its two locks into a cycle — and the jobs fence's assignment-resolving
--- arms take the SHARED twin at their re-proof and hold it through the
--- write. A writer cannot commit while a reader's proof stands, so an
--- assignment cannot appear or change under a proved absence or a proved
--- current queue: the write's own commit instant is the fence. Riding the
--- trigger covers every writer path, raw SQL included.
+--   1. R_ac(actor) — the actor_config row lock. PostgreSQL takes it
+--      natively on INSERT/UPDATE/DELETE before any AFTER trigger runs, and
+--      explicitly via SELECT ... FOR UPDATE. TaskQ's sorted boot UPSERT
+--      takes it in ascending actor order (COLLATE "C", the UTF-8
+--      codepoint order the statement triggers below also use). Raw
+--      multi-row INSERT/UPDATE/DELETE statements take row locks in engine
+--      visit order, outside that guarantee, exactly as the raw multi-row
+--      assignment-routed jobs writes are outside it. A mixed-owner boot
+--      split into multiple UPSERT statements is the other narrow boundary:
+--      one statement's trigger-level L_q locks precede the next statement's
+--      R_ac/L_a acquisitions.
+--   2. L_a(actor) — the actor-scoped assignment advisory lock (the
+--      actor_assignment key family): EXCLUSIVE for writers, SHARED for
+--      assignment-resolving readers. Multiple actor keys acquired by one
+--      batch are ordered by actor COLLATE "C".
+--   3. R_q(queue) — the queues row lock (retire_queue's upsert, the
+--      deregister purge's pre-lock); at most one queue per transaction.
+--   4. L_q(queue) — the queue lifecycle advisory lock (the queue_retirement
+--      key family), EXCLUSIVE or SHARED, multiple keys ordered by
+--      pg_catalog.hashtextextended(key, 0) — for BOTH modes, because
+--      PostgreSQL's lock-manager FIFO fairness queues a later SHARED
+--      request behind an already-waiting EXCLUSIVE one, so out-of-order
+--      SHARED acquisitions could otherwise form a three-party cycle with
+--      retire_queue and move_actor_queue.
 --
--- GUARDS. The jobs fence (this file also replaces
--- guard_jobs_queue_not_retiring) resolves the committed current assignment
--- for every placement whose effective target follows the actor's
--- assignment: the cleared-override UPDATE branch, and — new here — every
--- assignment-routed unpinned INSERT. The DLQ redrive's clone is the one
--- shipped INSERT that stamps assignment_routed; producer-placed enqueues
--- (workflow child emits included) leave it false and route by their label,
--- and the other assignment-following writers are re-pend UPDATEs, which
--- do not re-place the row (their live routing is owned by the retire
--- path's assignment refusal). The arm still guards any future or
--- raw-SQL insert of the assignment-routed shape. The redrive's preflight
--- can prove a target inside a long-lived transaction and then have an
--- assignment CREATED after the proof, so the write itself must be the
--- final authority. Each resolving arm resolves lock-free first, then
--- takes the resolved queue's shared lifecycle lock, then the
--- actor-scoped shared assignment lock, and re-proves under both (a
--- bounded re-resolution loop: a move can commit between one resolution
--- and its locks). Under the actor lock the re-proof is final and held
--- through the row write and the caller's commit — no actor_config write
--- for that actor can commit in between, which is the only way to freeze
--- a proved ABSENCE: no queue-keyed lock can, because the created
--- assignment may name any queue. Producer-placed rows (fresh enqueues,
--- which carry assignment_routed false and route by their label) and
--- pinned rows (an override) keep the plain label check: the label IS
--- their effective target, so there is no selection to prove. The DLQ
--- redrive's unpinned preflight keeps its advisory resolution; the insert
--- re-proves under the locks, then redrive resolves once more under the held
--- actor lock to wake the accepted target. The operator verbs (retire, move,
--- retarget-to, boot sync) resolve no
--- assignment — their targets are caller-named queues — so they are
--- unchanged.
+-- The actor_config maintenance below rides that order: the INSERT and
+-- DELETE arms are STATEMENT triggers that order their L_a and L_q
+-- acquisitions explicitly (a row-level arm would acquire them in whatever
+-- order the rows happen to be visited), and the UPDATE arm — necessarily
+-- row-level, because PostgreSQL forbids transition tables on an UPDATE OF
+-- <column> trigger and dropping the column filter would fire on every
+-- dispatch round's capacity UPDATE — takes L_a(NEW.actor) first and then
+-- both endpoint L_q locks in hashtextextended order, matching every Python
+-- writer (worker/startup.py's boot sync, actor_config_ops.py's move and
+-- deregister, backend/_dlq.py's redrive batches, worker/queue_ops.py's
+-- override clear) which pre-acquires the same locks in the same order.
 --
--- LOCK SCOPE. CREATE EXTENSION, CREATE TABLE, both CREATE OR REPLACE
--- FUNCTION, and the seed are catalog and small-table writes in the
--- runner's single transaction. Replacing guard_jobs_queue_not_retiring
--- needs no jobs lock: it is a catalog swap, and a jobs writer that began
--- before the swap simply finishes on the prior body. The actor_config
--- trigger is dropped and re-created (its definition is unchanged) purely
--- to re-take the trigger's table locks — DROP TRIGGER takes a brief
--- ACCESS EXCLUSIVE lock on actor_config, CREATE TRIGGER a brief SHARE ROW
+-- SNAPSHOT-SAFE MARKER REMOVAL. The queue-keyed marker's DELETE (a
+-- vacated queue's last assignment leaving) is guarded by the caller's
+-- isolation: under REPEATABLE READ or SERIALIZABLE the NOT EXISTS probe
+-- reads the caller's fixed snapshot, so an assignment committed onto the
+-- queue after that snapshot began is invisible and the DELETE would erase
+-- a still-valid marker (a later snapshot-isolated retire_queue then
+-- retires a queue an actor is still assigned to). Under those isolation
+-- levels the trigger therefore SKIPS the queue-keyed DELETE unconditionally
+-- — failing closed: the stale marker only refuses retirement, and a READ
+-- COMMITTED retire_queue self-heals it (worker/queue_ops.py) once its
+-- exclusive lifecycle lock proves the queue truly has no assignments.
+-- Under READ COMMITTED the trigger holds OLD.queue's exclusive lifecycle
+-- lock, so the NOT EXISTS read sees fresh committed state and the DELETE
+-- is accurate. The per-actor mirror rows (keyed per (actor, queue)) are
+-- removed unconditionally at both levels: a stale mirror row only makes a
+-- later probe answer "the committed assignment is elsewhere", which the
+-- actor's actor_config primary key contradicts at the next write.
+--
+-- LOCK SCOPE. CREATE EXTENSION, CREATE TABLE, the CREATE OR REPLACE
+-- FUNCTIONs, the trigger drops and creations, and the seed are catalog and
+-- small-table writes in the runner's single transaction. Replacing
+-- guard_jobs_queue_not_retiring needs no jobs lock: it is a catalog swap,
+-- and a jobs writer that began before the swap simply finishes on the prior
+-- body. The actor_config triggers are dropped and re-created purely to
+-- re-take the triggers' table locks — DROP TRIGGER takes a brief ACCESS
+-- EXCLUSIVE lock on actor_config, CREATE TRIGGER a brief SHARE ROW
 -- EXCLUSIVE one — held through the seed so no actor_config writer can
--- commit between the seed and the extended body becoming active. No
+-- commit between the seed and the extended bodies becoming active. No
 -- actor_config backfill, scan, or rewrite beyond the one seed read. The
--- advisory locks the two function bodies take are runtime locks inside
--- those bodies, not install-time locks; the install's own lock set is
--- unchanged.
+-- advisory locks the function bodies take are runtime locks inside those
+-- bodies, not install-time locks; the install's own lock set is unchanged.
 --
 -- SEARCH_PATH SAFETY. Every function runs with invoker rights, so every
 -- operator is OPERATOR(pg_catalog.<op>), every built-in is
@@ -154,8 +155,172 @@ COMMENT ON TABLE "{schema}".actor_assignment_fences IS
     'assignment, for the snapshot-isolation-safe current-assignment proof. '
     'The unique twin answers "is the committed assignment exactly this '
     'queue"; the exclusion twin reports the existing committed pair when it '
-    'is not. Maintained by the actor_config trigger '
-    'actor_config_assignment_fence_sync.';
+    'is not. Maintained by the actor_config fence triggers '
+    '(actor_config_assignment_fence_sync_insert, _delete, and the '
+    'UPDATE OF queue arm).';
+
+-- ── the INSERT arm: statement-level, ordered L_a then L_q ──────────────
+
+CREATE OR REPLACE FUNCTION "{schema}".sync_queue_assignment_fence_insert()
+RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+AS $qafencei$
+DECLARE
+    r pg_catalog.record;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM new_rows) THEN
+        -- An INSERT ... ON CONFLICT DO UPDATE whose every row took the
+        -- conflict arm inserts nothing: the trigger still fires (statement
+        -- triggers fire for the event the statement names), and there is
+        -- no assignment to mirror and no lock to take. Returning before
+        -- any marker-table statement also keeps a privilege-restricted
+        -- role from paying a probe it has no rows for.
+        RETURN NULL;
+    END IF;
+
+    -- Level 2 of the total order: the actor-scoped EXCLUSIVE fence for
+    -- every distinct actor the statement inserted, in ascending actor
+    -- order (COLLATE "C" — the order the sorted boot upsert and every
+    -- other multi-actor writer acquires its actor keys in). A jobs-fence
+    -- reader holding an actor's SHARED lock proves that actor's committed
+    -- assignment — including a proved absence — and holds it through its
+    -- write, so this writer must not commit while that proof stands.
+    FOR r IN
+        SELECT actor
+          FROM new_rows
+         GROUP BY actor
+         ORDER BY actor COLLATE "C"
+    LOOP
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+            pg_catalog.hashtextextended(
+                pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', r.actor),
+                0
+            )
+        );
+    END LOOP;
+
+    -- Level 4: the queues' SHARED lifecycle locks (the placement level,
+    -- concurrent assignments do not serialize with each other), in
+    -- hashtextextended order so every multi-queue acquirer — this trigger,
+    -- the delete arm, retire_queue, move_actor_queue — walks one global
+    -- order regardless of mode.
+    FOR r IN
+        SELECT queue
+          FROM new_rows
+         GROUP BY queue
+         ORDER BY pg_catalog.hashtextextended(
+                      pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', queue),
+                      0),
+                  queue
+    LOOP
+        PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+            pg_catalog.hashtextextended(
+                pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', r.queue),
+                0
+            )
+        );
+    END LOOP;
+
+    INSERT INTO "{schema}".queue_assignment_fences (queue)
+    SELECT DISTINCT queue FROM new_rows
+    ON CONFLICT (queue) DO NOTHING;
+
+    -- The per-actor mirror rides the same lock scope. The pair conflict
+    -- arm is the idempotent re-run; an exclusion violation here means a
+    -- stale (actor, other queue) marker row contradicts the actor_config
+    -- primary key this insert just satisfied, so failing the write is the
+    -- honest integrity signal.
+    INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
+    SELECT actor, queue FROM new_rows
+    ON CONFLICT (actor, queue) DO NOTHING;
+
+    RETURN NULL;
+END;
+$qafencei$;
+
+-- ── the DELETE arm: statement-level, ordered L_a then L_q ──────────────
+
+CREATE OR REPLACE FUNCTION "{schema}".sync_queue_assignment_fence_delete()
+RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+AS $qafenced$
+DECLARE
+    r pg_catalog.record;
+    v_isolation pg_catalog.text := pg_catalog.current_setting('transaction_isolation');
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
+    END IF;
+
+    -- Level 2: the actor-scoped EXCLUSIVE fence for every distinct actor
+    -- the statement removed, in actor order.
+    FOR r IN
+        SELECT actor
+          FROM old_rows
+         GROUP BY actor
+         ORDER BY actor COLLATE "C"
+    LOOP
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+            pg_catalog.hashtextextended(
+                pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', r.actor),
+                0
+            )
+        );
+    END LOOP;
+
+    -- Level 4: the vacated queues' EXCLUSIVE lifecycle locks (a removal is
+    -- a lifecycle decision), in hashtextextended order.
+    FOR r IN
+        SELECT queue
+          FROM old_rows
+         GROUP BY queue
+         ORDER BY pg_catalog.hashtextextended(
+                      pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', queue),
+                      0),
+                  queue
+    LOOP
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+            pg_catalog.hashtextextended(
+                pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', r.queue),
+                0
+            )
+        );
+        IF v_isolation OPERATOR(pg_catalog.<>) 'repeatable read'
+           AND v_isolation OPERATOR(pg_catalog.<>) 'serializable' THEN
+            -- READ COMMITTED: this trigger holds the queue's exclusive
+            -- lifecycle lock, so the NOT EXISTS probe below reads fresh
+            -- committed state and the vacated-marker DELETE is accurate.
+            IF NOT EXISTS (
+                SELECT 1
+                  FROM "{schema}".actor_config AS ac
+                 WHERE ac.queue OPERATOR(pg_catalog.=) r.queue
+            ) THEN
+                DELETE FROM "{schema}".queue_assignment_fences AS f
+                 WHERE f.queue OPERATOR(pg_catalog.=) r.queue;
+            END IF;
+        END IF;
+        -- Under REPEATABLE READ / SERIALIZABLE the queue-keyed DELETE is
+        -- SKIPPED unconditionally: the probe would read the caller's fixed
+        -- snapshot, miss an assignment committed onto the queue after that
+        -- snapshot began, and erase a still-valid marker. Failing closed
+        -- here leaves a stale marker that only refuses retirement; a READ
+        -- COMMITTED retire_queue self-heals it under the same exclusive
+        -- lock this arm holds.
+    END LOOP;
+
+    -- The per-actor mirror rows are removed unconditionally at every
+    -- isolation level: a stale mirror row contradicts the actor's
+    -- actor_config primary key at the next write, never a live assignment.
+    DELETE FROM "{schema}".actor_assignment_fences AS af
+     USING old_rows AS o
+    WHERE af.actor OPERATOR(pg_catalog.=) o.actor
+      AND af.queue OPERATOR(pg_catalog.=) o.queue;
+
+    RETURN NULL;
+END;
+$qafenced$;
+
+-- ── the UPDATE arm: row-level (column-filtered), L_a then the L_q pair ──
 
 CREATE OR REPLACE FUNCTION "{schema}".sync_queue_assignment_fence()
 RETURNS pg_catalog.trigger
@@ -164,51 +329,34 @@ AS $qafence$
 DECLARE
     v_old_key pg_catalog.int8;
     v_new_key pg_catalog.int8;
+    v_isolation pg_catalog.text := pg_catalog.current_setting('transaction_isolation');
 BEGIN
-    IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
-        PERFORM pg_catalog.pg_advisory_xact_lock_shared(
-            pg_catalog.hashtextextended(
-                pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', NEW.queue),
-                0
-            )
-        );
-        -- The actor-scoped EXCLUSIVE fence, taken after the queue lock (the
-        -- one order every reader and writer of both lock families takes):
-        -- a jobs-fence reader holding the actor's SHARED lock proves this
-        -- actor's committed assignment — including a proved absence — and
-        -- holds it through its write, so this writer must not commit while
-        -- that proof stands. Riding the trigger covers every writer path,
-        -- raw SQL included.
+    IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' THEN
+        IF OLD.queue OPERATOR(pg_catalog.=) NEW.queue THEN
+            RETURN NULL;
+        END IF;
+        -- Level 2 first: the moving actor's EXCLUSIVE assignment fence,
+        -- taken before ANY queue lock (the one total order). A jobs-fence
+        -- reader holding this actor's SHARED lock has a frozen selection —
+        -- including a proved absence — so this move cannot commit while
+        -- that proof stands; and taking the actor lock first means this
+        -- trigger can never hold a queue lock while waiting for an actor
+        -- lock a concurrent writer holds.
         PERFORM pg_catalog.pg_advisory_xact_lock(
             pg_catalog.hashtextextended(
                 pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', NEW.actor),
                 0
             )
         );
-        INSERT INTO "{schema}".queue_assignment_fences (queue)
-        VALUES (NEW.queue)
-        ON CONFLICT (queue) DO NOTHING;
-        -- The per-actor mirror rides the same shared lock scope. The pair
-        -- conflict arm is the idempotent re-run; an exclusion violation
-        -- here means a stale (actor, other queue) marker row contradicts
-        -- the actor_config primary key this insert just satisfied, so
-        -- failing the write is the honest integrity signal.
-        INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
-        VALUES (NEW.actor, NEW.queue)
-        ON CONFLICT (actor, queue) DO NOTHING;
-        RETURN NULL;
-    END IF;
-
-    IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' THEN
-        IF OLD.queue OPERATOR(pg_catalog.=) NEW.queue THEN
-            RETURN NULL;
-        END IF;
+        -- Level 4: the vacated queue EXCLUSIVE (a removal decision) and
+        -- the destination queue SHARED (a placement), in hashtextextended
+        -- order — the same order every Python writer pre-acquires its
+        -- endpoint pair in, making the re-entrant requests inside this
+        -- body zero-wait.
         v_old_key := pg_catalog.hashtextextended(
             pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', OLD.queue), 0);
         v_new_key := pg_catalog.hashtextextended(
             pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', NEW.queue), 0);
-        -- Key order (any total order serves) keeps opposite raw-SQL moves
-        -- from locking the two marker queues in inverse order.
         IF v_old_key OPERATOR(pg_catalog.<) v_new_key THEN
             PERFORM pg_catalog.pg_advisory_xact_lock(v_old_key);
             PERFORM pg_catalog.pg_advisory_xact_lock_shared(v_new_key);
@@ -216,22 +364,20 @@ BEGIN
             PERFORM pg_catalog.pg_advisory_xact_lock_shared(v_new_key);
             PERFORM pg_catalog.pg_advisory_xact_lock(v_old_key);
         END IF;
-        -- The actor-scoped exclusive fence after the queue locks, in the
-        -- same queue-then-actor order the INSERT arm documents.
-        PERFORM pg_catalog.pg_advisory_xact_lock(
-            pg_catalog.hashtextextended(
-                pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', NEW.actor),
-                0
-            )
-        );
         INSERT INTO "{schema}".queue_assignment_fences (queue)
         VALUES (NEW.queue)
         ON CONFLICT (queue) DO NOTHING;
-        IF NOT EXISTS (
+        IF v_isolation OPERATOR(pg_catalog.<>) 'repeatable read'
+           AND v_isolation OPERATOR(pg_catalog.<>) 'serializable'
+           AND NOT EXISTS (
             SELECT 1
               FROM "{schema}".actor_config AS ac
              WHERE ac.queue OPERATOR(pg_catalog.=) OLD.queue
         ) THEN
+            -- READ COMMITTED only, for the same snapshot-safety reason the
+            -- delete arm documents; under a fixed snapshot the DELETE is
+            -- skipped and retire_queue's READ COMMITTED self-heal owns the
+            -- cleanup.
             DELETE FROM "{schema}".queue_assignment_fences AS f
              WHERE f.queue OPERATOR(pg_catalog.=) OLD.queue;
         END IF;
@@ -245,49 +391,48 @@ BEGIN
         ON CONFLICT (actor, queue) DO NOTHING;
         RETURN NULL;
     END IF;
-
-    -- DELETE: the removal arm.
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended(
-            pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', OLD.queue),
-            0
-        )
-    );
-    -- The actor-scoped exclusive fence after the queue lock, in the
-    -- same queue-then-actor order the other arms document.
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended(
-            pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', OLD.actor),
-            0
-        )
-    );
-    IF NOT EXISTS (
-        SELECT 1
-          FROM "{schema}".actor_config AS ac
-         WHERE ac.queue OPERATOR(pg_catalog.=) OLD.queue
-    ) THEN
-        DELETE FROM "{schema}".queue_assignment_fences AS f
-         WHERE f.queue OPERATOR(pg_catalog.=) OLD.queue;
-    END IF;
-    DELETE FROM "{schema}".actor_assignment_fences AS af
-     WHERE af.actor OPERATOR(pg_catalog.=) OLD.actor
-       AND af.queue OPERATOR(pg_catalog.=) OLD.queue;
-
-    RETURN NULL;
+    RAISE EXCEPTION USING
+        ERRCODE = 'P0001',
+        MESSAGE = 'sync_queue_assignment_fence is the UPDATE OF queue arm; INSERT and DELETE are served by the statement-level twins';
 END;
 $qafence$;
 
--- The definition is unchanged; the drop and re-create re-take the CREATE
--- TRIGGER table lock so the seed below cannot interleave with a writer.
+-- The drops and re-creations re-take the CREATE TRIGGER table locks so the
+-- seed below cannot interleave with a writer. The old combined row-level
+-- trigger goes first (its name is the one 01.00.61_12 installed), then the
+-- statement-level names, so a re-run of this file is idempotent.
 DROP TRIGGER IF EXISTS actor_config_assignment_fence_sync ON "{schema}".actor_config;
+DROP TRIGGER IF EXISTS actor_config_assignment_fence_sync_insert ON "{schema}".actor_config;
+DROP TRIGGER IF EXISTS actor_config_assignment_fence_sync_delete ON "{schema}".actor_config;
+
+-- Multi-row INSERTs and DELETEs must never acquire L_q before finishing
+-- all L_a locks (a row-level arm would), so the add and removal arms are
+-- STATEMENT triggers over the transition tables. UPDATE OF queue stays
+-- ROW-level and column-filtered: PostgreSQL forbids transition tables on
+-- an UPDATE OF <column> trigger, and dropping the column filter would fire
+-- on every dispatch round's capacity UPDATE. A multi-row raw-SQL UPDATE OF
+-- queue is the documented raw boundary (it acquires L_a -> L_q row by row,
+-- in visit order); TaskQ's own writers either pre-acquire both levels in
+-- the total order or write single rows.
+CREATE TRIGGER actor_config_assignment_fence_sync_insert
+AFTER INSERT ON "{schema}".actor_config
+REFERENCING NEW TABLE AS new_rows
+FOR EACH STATEMENT
+EXECUTE FUNCTION "{schema}".sync_queue_assignment_fence_insert();
+
+CREATE TRIGGER actor_config_assignment_fence_sync_delete
+AFTER DELETE ON "{schema}".actor_config
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT
+EXECUTE FUNCTION "{schema}".sync_queue_assignment_fence_delete();
 
 CREATE TRIGGER actor_config_assignment_fence_sync
-AFTER INSERT OR UPDATE OF queue OR DELETE ON "{schema}".actor_config
+AFTER UPDATE OF queue ON "{schema}".actor_config
 FOR EACH ROW
 EXECUTE FUNCTION "{schema}".sync_queue_assignment_fence();
 
--- The CREATE TRIGGER lock is held through this transaction, so no
--- actor_config writer can commit between this seed and the extended body
+-- The CREATE TRIGGER locks are held through this transaction, so no
+-- actor_config writer can commit between this seed and the extended bodies
 -- becoming active. actor_config's primary key is (actor), so the seed
 -- writes at most one row per actor and cannot trip the exclusion twin.
 INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
@@ -295,221 +440,127 @@ SELECT ac.actor, ac.queue
   FROM "{schema}".actor_config AS ac
 ON CONFLICT (actor, queue) DO NOTHING;
 
+-- ── the jobs placement fence: actor lock first, resolve once ───────────
+
 CREATE OR REPLACE FUNCTION "{schema}".guard_jobs_queue_not_retiring()
 RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 AS $fence$
 DECLARE
     v_target pg_catalog.text;
-    v_visible pg_catalog.text;
-    v_current pg_catalog.text;
     v_resolved pg_catalog.text;
+    v_current pg_catalog.text;
     v_detail pg_catalog.text;
     v_queue pg_catalog.text;
     v_retiring_at pg_catalog.timestamptz;
-    v_isolation pg_catalog.text;
-    v_attempts pg_catalog.int4 := 0;
+    v_isolation pg_catalog.text := pg_catalog.current_setting('transaction_isolation');
 BEGIN
     IF NEW.queue_override IS NOT NULL THEN
         v_target := NEW.queue_override;
     ELSE
+        v_resolved := NULL;
         IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE'
            AND OLD.queue_override IS NOT NULL
            AND NEW.assignment_routed THEN
             -- Clearing the pin returns the row to assignment routing, so
             -- the fence must prove the queue the assignment will route it
-            -- through. The visible read selects a candidate; the
-            -- current-assignment loop below proves which queue that
-            -- selection must name, against committed rows, at either
-            -- isolation.
-            SELECT ac.queue
-              INTO v_visible
-              FROM "{schema}".actor_config AS ac
-             WHERE ac.actor OPERATOR(pg_catalog.=) NEW.actor;
-            -- With no visible assignment, the stored label is still a
-            -- candidate for the committed probe: an actor created after the
-            -- snapshot changes the effective target just as a move does.
-            v_resolved := COALESCE(v_visible, NEW.queue);
+            -- through. The row's stored label is only a candidate: the
+            -- committed current assignment decides.
+            v_resolved := NEW.queue;
         ELSIF TG_OP OPERATOR(pg_catalog.=) 'INSERT'
               AND NEW.assignment_routed
               AND NEW.actor IS NOT NULL THEN
             -- A fresh assignment-routed unpinned placement follows the
-            -- actor's live assignment at dispatch, so the caller's label is
-            -- only a candidate: the same loop proves, at the write itself,
-            -- the committed queue the assignment actually names — or holds
-            -- a proved absence — against the same committed rows the clear
-            -- branch proves. A long-lived redrive transaction can select a
-            -- target in its preflight and have an assignment created after
-            -- that proof, so the write must be its own final authority.
-            -- Pinned rows keep the plain label check below: an override, or
-            -- a row that is not assignment-routed, has the label AS its
-            -- effective target, so there is no selection to prove.
+            -- actor's live assignment at dispatch, so the caller's label
+            -- is only a candidate: the same proof names, at the write
+            -- itself, the committed queue the assignment actually names —
+            -- or holds a proved absence. A long-lived redrive transaction
+            -- can select a target in its preflight and have an assignment
+            -- created after that proof, so the write must be its own final
+            -- authority. Pinned rows keep the plain label check below: an
+            -- override, or a row that is not assignment-routed, has the
+            -- label AS its effective target, so there is no selection to
+            -- prove. The DLQ redrive's unpinned clone is the one shipped
+            -- INSERT that stamps assignment_routed; producer-placed
+            -- enqueues (workflow child emits included) leave it false and
+            -- route by their label.
             v_resolved := NEW.queue;
-        ELSE
-            v_resolved := NULL;
         END IF;
 
         IF v_resolved IS NOT NULL THEN
-            v_isolation := pg_catalog.current_setting('transaction_isolation');
-            LOOP
-                    v_attempts := v_attempts + 1;
-                    IF v_attempts OPERATOR(pg_catalog.>) 3 THEN
-                        RAISE EXCEPTION USING
-                            ERRCODE = '23514',
-                            CONSTRAINT = 'jobs_queue_not_retiring',
-                            MESSAGE = pg_catalog.format(
-                                'actor %s kept changing assignment while the placement was proving its target; retry under READ COMMITTED',
-                                pg_catalog.left(NEW.actor, 128));
-                    END IF;
-                    -- Phase 1: resolve the committed current assignment
-                    -- WITHOUT holding any advisory lock. Resolving before
-                    -- locking is the deadlock discipline: the loop never
-                    -- holds one queue's shared lock while requesting the
-                    -- next one it can be denied, the unsorted two-lock
-                    -- accumulation a ping-pong pair of opposite moves could
-                    -- otherwise close into a cycle.
-                    IF v_isolation OPERATOR(pg_catalog.=) 'repeatable read'
-                       OR v_isolation OPERATOR(pg_catalog.=) 'serializable' THEN
-                        BEGIN
-                            INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
-                            VALUES (NEW.actor, v_resolved);
-                            -- Clean insert: no committed marker row for this
-                            -- actor at all, so the visible assignment is a
-                            -- ghost and the row's own label is the fallback.
-                            v_resolved := NEW.queue;
+            -- Level 2 FIRST: the actor-scoped SHARED assignment lock,
+            -- taken before ANY queue lock (the one total order). Holding
+            -- it freezes the actor's whole assignment stream — including a
+            -- proved absence, which no queue-keyed lock can freeze —
+            -- through this transaction's commit: no actor_config write for
+            -- this actor can commit in between, so the resolution below is
+            -- final and needs no re-proof loop; a move in flight either
+            -- committed before the lock (the probe below sees it) or waits
+            -- for this transaction to finish.
+            PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+                pg_catalog.hashtextextended(
+                    pg_catalog.format('taskq:actor_assignment:%s:%s', '{schema}', NEW.actor),
+                    0
+                )
+            );
+            IF v_isolation OPERATOR(pg_catalog.=) 'repeatable read'
+               OR v_isolation OPERATOR(pg_catalog.=) 'serializable' THEN
+                BEGIN
+                    INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
+                    VALUES (NEW.actor, v_resolved);
+                    -- Clean insert: no committed marker row for this actor
+                    -- at all, so the absence is PROVED under the held actor
+                    -- lock and the row's own label is the frozen answer.
+                    v_resolved := NEW.queue;
+                    RAISE EXCEPTION USING
+                        ERRCODE = 'P0001',
+                        MESSAGE = 'taskq:actor_assignment_fence_probe';
+                EXCEPTION
+                    WHEN unique_violation THEN
+                        -- Exact pair: the committed assignment IS the
+                        -- candidate; the failed statement is already rolled
+                        -- back, no sentinel is needed.
+                        NULL;
+                    WHEN exclusion_violation THEN
+                        -- The committed assignment is a different queue,
+                        -- and the violation's detail names it. The actor
+                        -- lock is already held, so this answer is final:
+                        -- it was committed before the lock was granted.
+                        GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
+                        v_queue := (pg_catalog.regexp_match(
+                            v_detail,
+                            'conflicts with existing key \(actor, queue\)=\(.*,\s*([A-Za-z0-9_][A-Za-z0-9_.-]*)\)\.$'
+                        ))[1];
+                        IF v_queue IS NULL THEN
                             RAISE EXCEPTION USING
-                                ERRCODE = 'P0001',
-                                MESSAGE = 'taskq:actor_assignment_fence_probe';
-                        EXCEPTION
-                            WHEN unique_violation THEN
-                                -- Exact pair: the committed assignment IS
-                                -- v_resolved. The failed statement is already
-                                -- rolled back; no sentinel is needed.
-                                NULL;
-                            WHEN exclusion_violation THEN
-                                -- The committed assignment is a different
-                                -- queue, and the violation's detail names it.
-                                GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
-                                v_queue := (pg_catalog.regexp_match(
-                                    v_detail,
-                                    'conflicts with existing key \(actor, queue\)=\(.*,\s*([A-Za-z0-9_][A-Za-z0-9_.-]*)\)\.$'
-                                ))[1];
-                                IF v_queue IS NULL THEN
-                                    RAISE EXCEPTION USING
-                                        ERRCODE = '23514',
-                                        CONSTRAINT = 'jobs_queue_not_retiring',
-                                        MESSAGE = pg_catalog.format(
-                                            'actor %s changed assignment after this transaction''s snapshot and its committed queue could not be attributed; retry under READ COMMITTED',
-                                            pg_catalog.left(NEW.actor, 128));
-                                END IF;
-                                v_resolved := v_queue;
-                                CONTINUE;
-                            WHEN undefined_table THEN
-                                -- Pre-01.00.61_13 schema: no per-actor marker
-                                -- to probe; the visible read (or the row's
-                                -- own label, when no assignment is visible)
-                                -- is the best proof that schema offers.
-                                v_resolved := COALESCE(v_visible, NEW.queue);
-                            WHEN raise_exception THEN
-                                -- The sentinel rolled the clean probe back;
-                                -- the fallback assignment stands.
-                                NULL;
-                        END;
-                    ELSE
-                        -- READ COMMITTED: a fresh statement read is
-                        -- authoritative at statement time.
-                        SELECT ac.queue
-                          INTO v_current
-                          FROM "{schema}".actor_config AS ac
-                         WHERE ac.actor OPERATOR(pg_catalog.=) NEW.actor;
-                        IF v_current IS NULL THEN
-                            v_resolved := NEW.queue;
-                        ELSIF v_current OPERATOR(pg_catalog.<>) v_resolved THEN
-                            v_resolved := v_current;
-                            CONTINUE;
+                                ERRCODE = '23514',
+                                CONSTRAINT = 'jobs_queue_not_retiring',
+                                MESSAGE = pg_catalog.format(
+                                    'actor %s changed assignment after this transaction''s snapshot and its committed queue could not be attributed; retry under READ COMMITTED',
+                                    pg_catalog.left(NEW.actor, 128));
                         END IF;
-                    END IF;
-                    -- Phase 2: freeze the resolved queue's lifecycle, then
-                    -- the actor's whole assignment stream, and re-prove
-                    -- under both. The queue lock first is the one order
-                    -- every writer of both lock families takes — the
-                    -- actor_config trigger below takes its queue lifecycle
-                    -- locks before its actor lock — so a move in flight
-                    -- cannot interleave its two locks between a reader's
-                    -- two. Under the actor-scoped shared lock the re-proof
-                    -- is final: no actor_config write for this actor can
-                    -- commit until this transaction does, so the answer —
-                    -- including a proved ABSENCE, which no queue-keyed lock
-                    -- can freeze — is held through the row write and the
-                    -- caller's commit. A move that committed in the
-                    -- phase-1-to-lock gap is caught here and re-resolved.
-                    PERFORM pg_catalog.pg_advisory_xact_lock_shared(
-                        pg_catalog.hashtextextended(
-                            pg_catalog.format(
-                                'taskq:queue_retirement:%s:%s', '{schema}', v_resolved),
-                            0
-                        )
-                    );
-                    PERFORM pg_catalog.pg_advisory_xact_lock_shared(
-                        pg_catalog.hashtextextended(
-                            pg_catalog.format(
-                                'taskq:actor_assignment:%s:%s', '{schema}', NEW.actor),
-                            0
-                        )
-                    );
-                    IF v_isolation OPERATOR(pg_catalog.=) 'repeatable read'
-                       OR v_isolation OPERATOR(pg_catalog.=) 'serializable' THEN
-                        BEGIN
-                            INSERT INTO "{schema}".actor_assignment_fences (actor, queue)
-                            VALUES (NEW.actor, v_resolved);
-                            RAISE EXCEPTION USING
-                                ERRCODE = 'P0001',
-                                MESSAGE = 'taskq:actor_assignment_fence_probe';
-                        EXCEPTION
-                            WHEN unique_violation THEN
-                                -- Stable under both locks: the proof stands.
-                                NULL;
-                            WHEN exclusion_violation THEN
-                                GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
-                                v_queue := (pg_catalog.regexp_match(
-                                    v_detail,
-                                    'conflicts with existing key \(actor, queue\)=\(.*,\s*([A-Za-z0-9_][A-Za-z0-9_.-]*)\)\.$'
-                                ))[1];
-                                IF v_queue IS NULL THEN
-                                    RAISE EXCEPTION USING
-                                        ERRCODE = '23514',
-                                        CONSTRAINT = 'jobs_queue_not_retiring',
-                                        MESSAGE = pg_catalog.format(
-                                            'actor %s changed assignment after this transaction''s snapshot and its committed queue could not be attributed; retry under READ COMMITTED',
-                                            pg_catalog.left(NEW.actor, 128));
-                                END IF;
-                                v_resolved := v_queue;
-                                CONTINUE;
-                            WHEN undefined_table THEN
-                                v_resolved := COALESCE(v_visible, NEW.queue);
-                            WHEN raise_exception THEN
-                                -- The committed row vanished before the actor
-                                -- lock (a deregistration won the gap): the
-                                -- absence is now PROVED under the held actor
-                                -- lock, so the row's own label is the frozen
-                                -- answer, held through the write.
-                                v_resolved := NEW.queue;
-                        END;
-                    ELSE
-                        SELECT ac.queue
-                          INTO v_current
-                          FROM "{schema}".actor_config AS ac
-                         WHERE ac.actor OPERATOR(pg_catalog.=) NEW.actor;
-                        IF v_current IS NULL THEN
-                            v_resolved := NEW.queue;
-                        ELSIF v_current OPERATOR(pg_catalog.<>) v_resolved THEN
-                            v_resolved := v_current;
-                            CONTINUE;
-                        END IF;
-                    END IF;
-                    EXIT;
-            END LOOP;
-            v_target := COALESCE(v_resolved, NEW.queue);
+                        v_resolved := v_queue;
+                    WHEN raise_exception THEN
+                        -- The sentinel rolled the clean probe back; the
+                        -- label fallback stands.
+                        NULL;
+                END;
+            ELSE
+                -- READ COMMITTED: a fresh statement read is authoritative
+                -- at statement time, and the held actor lock makes it
+                -- final (no assignment writer for this actor can commit
+                -- until this transaction does).
+                SELECT ac.queue
+                  INTO v_current
+                  FROM "{schema}".actor_config AS ac
+                 WHERE ac.actor OPERATOR(pg_catalog.=) NEW.actor;
+                IF v_current IS NULL THEN
+                    v_resolved := NEW.queue;
+                ELSE
+                    v_resolved := v_current;
+                END IF;
+            END IF;
+            v_target := v_resolved;
         ELSE
             v_target := NEW.queue;
         END IF;
@@ -519,6 +570,11 @@ BEGIN
         RETURN NEW;
     END IF;
 
+    -- Level 4: the (possibly just-resolved) target's SHARED lifecycle
+    -- lock, then the retirement proof — a fresh read under READ COMMITTED
+    -- (authoritative under the lock), the committed fence-marker probe
+    -- under a fixed snapshot (a unique-index conflict is checked against
+    -- committed rows, not the caller's snapshot).
     PERFORM pg_catalog.pg_advisory_xact_lock_shared(
         pg_catalog.hashtextextended(
             pg_catalog.format('taskq:queue_retirement:%s:%s', '{schema}', v_target),
@@ -531,9 +587,6 @@ BEGIN
       FROM "{schema}".queues AS q
      WHERE q.name OPERATOR(pg_catalog.=) v_target;
 
-    IF v_isolation IS NULL THEN
-        v_isolation := pg_catalog.current_setting('transaction_isolation');
-    END IF;
     IF v_isolation OPERATOR(pg_catalog.=) 'repeatable read'
        OR v_isolation OPERATOR(pg_catalog.=) 'serializable' THEN
         BEGIN

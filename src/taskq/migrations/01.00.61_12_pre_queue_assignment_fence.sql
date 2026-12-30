@@ -44,15 +44,19 @@
 -- operators deregistering the last two actors of a queue cannot both keep
 -- the marker (each decision re-reads with a fresh READ COMMITTED
 -- statement after waiting). A snapshot-isolated removal can still see a
--- stale row set and keep a marker whose assignments are gone; that fails
--- closed for snapshot-isolated retirement. A READ COMMITTED retirement
--- ignores the stale marker and proceeds on its authoritative fresh count.
+-- stale row set: under REPEATABLE READ or SERIALIZABLE it SKIPS the
+-- queue-keyed marker DELETE unconditionally (the NOT EXISTS probe would
+-- read its fixed snapshot, miss an assignment committed onto the queue
+-- after that snapshot began, and erase a still-valid marker), which fails
+-- closed for snapshot-isolated retirement — a READ COMMITTED retire_queue
+-- self-heals the stale marker under the same exclusive lock once its
+-- count proves the queue truly unassigned.
 --
 -- LOCK ORDER. The move arm takes both queues' locks in advisory-key order
 -- so opposite moves through raw SQL cannot lock the two marker queues in
 -- inverse order. The operator verbs (move_actor_queue's flip and
--- sync_actor_config) pre-acquire the same exclusive locks in sorted queue
--- order, making every trigger request inside their statements re-entrant.
+-- sync_actor_config) pre-acquire the same locks in the same key order,
+-- making every trigger request inside their statements re-entrant.
 --
 -- LOCK SCOPE. CREATE TABLE, CREATE OR REPLACE FUNCTION, and CREATE TRIGGER
 -- are catalog and small-table writes in the runner's single transaction.
@@ -85,6 +89,7 @@ AS $qafence$
 DECLARE
     v_old_key pg_catalog.int8;
     v_new_key pg_catalog.int8;
+    v_isolation pg_catalog.text := pg_catalog.current_setting('transaction_isolation');
 BEGIN
     IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
         PERFORM pg_catalog.pg_advisory_xact_lock_shared(
@@ -119,11 +124,17 @@ BEGIN
         INSERT INTO "{schema}".queue_assignment_fences (queue)
         VALUES (NEW.queue)
         ON CONFLICT (queue) DO NOTHING;
-        IF NOT EXISTS (
+        IF v_isolation OPERATOR(pg_catalog.<>) 'repeatable read'
+           AND v_isolation OPERATOR(pg_catalog.<>) 'serializable'
+           AND NOT EXISTS (
             SELECT 1
               FROM "{schema}".actor_config AS ac
              WHERE ac.queue OPERATOR(pg_catalog.=) OLD.queue
         ) THEN
+            -- READ COMMITTED only: under a fixed snapshot the NOT EXISTS
+            -- probe cannot see an assignment committed after the snapshot
+            -- began, so the DELETE is skipped (fail closed) and a READ
+            -- COMMITTED retire_queue self-heals the stale marker.
             DELETE FROM "{schema}".queue_assignment_fences AS f
              WHERE f.queue OPERATOR(pg_catalog.=) OLD.queue;
         END IF;
@@ -137,11 +148,17 @@ BEGIN
             0
         )
     );
-    IF NOT EXISTS (
+    IF v_isolation OPERATOR(pg_catalog.<>) 'repeatable read'
+       AND v_isolation OPERATOR(pg_catalog.<>) 'serializable'
+       AND NOT EXISTS (
         SELECT 1
           FROM "{schema}".actor_config AS ac
          WHERE ac.queue OPERATOR(pg_catalog.=) OLD.queue
     ) THEN
+        -- READ COMMITTED only, for the same snapshot-safety reason the
+        -- UPDATE arm documents: a snapshot-isolated removal keeps the
+        -- marker (fail closed for retirement) instead of erasing one an
+        -- invisible newer assignment still justifies.
         DELETE FROM "{schema}".queue_assignment_fences AS f
          WHERE f.queue OPERATOR(pg_catalog.=) OLD.queue;
     END IF;

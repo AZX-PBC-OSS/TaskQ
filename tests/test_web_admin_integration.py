@@ -529,6 +529,9 @@ async def test_queue_pages_use_effective_routing_and_show_retirement(
     assert str(override_job) not in home_detail.text
     assert str(override_job) not in placement_detail.text
     assert str(assignment_job) not in placement_detail.text
+    assert "still accepts new placements" in override_detail.text
+    assert "taskq queues retire override_q" in override_detail.text
+    assert "safe to stop consumers" not in override_detail.text.lower()
 
     # The running tab agrees with the overview's running count: the override
     # row runs under its target, the assignment-routed row under the actor's

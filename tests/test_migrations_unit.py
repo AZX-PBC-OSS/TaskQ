@@ -776,6 +776,15 @@ def test_discover_exact_directive_logs_no_unrecognized_warning(
     assert not any(e.get("event") == "migration-directive-unrecognized" for e in captured)
 
 
+def test_shipped_migrations_emit_no_unrecognized_directive_warnings() -> None:
+    """Bundled migration comments must not trigger unrecognized-directive warnings."""
+    with structlog.testing.capture_logs() as captured:
+        migrations = migrate.discover()
+    assert migrations
+    warnings = [e for e in captured if e.get("event") == "migration-directive-unrecognized"]
+    assert warnings == [], f"unexpected directive warnings in shipped migrations: {warnings!r}"
+
+
 def test_directive_changes_checksum(monkeypatch: pytest.MonkeyPatch) -> None:
     """The directive lives inside the SQL template, so toggling it changes
     the checksum, drift detection catches an edited-in-place directive."""

@@ -223,6 +223,10 @@ class TestMaxPendingLockBoundedWaitUnit:
         assert recorded == [(_CAPPED_ACTOR, "max_pending_lock_timeout")]
         # Two-tier shape: the fast path tried once, then the savepoint tier.
         assert conn.try_lock_calls == 1
+        # One open: the bounded lock tier's own savepoint. The timeout
+        # raises in the admission (before the INSERT's caller-owned
+        # scope), so that scope never opens here; the refusal's typed
+        # translation happens above it.
         assert conn.savepoint_opens == 1
         assert conn.blocking_lock_calls == 1
         # Only the set ran: the timeout raised before the restore, and the
@@ -274,10 +278,12 @@ class TestMaxPendingLockBoundedWaitUnit:
             max_pending_lock_timeout_ms=1000.0,
         )
         assert row.actor == _CAPPED_ACTOR
-        # Fast path failed once; the savepoint tier acquired once.
+        # Fast path failed once; the savepoint tier acquired once. Two
+        # opens: the caller-owned-transaction scope every enqueue takes,
+        # with the bounded lock tier nested inside it.
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 1
-        assert conn.savepoint_opens == 1
+        assert conn.savepoint_opens == 2
         assert conn.set_config_values == ["1000ms", "0"]
         assert recorded == []
 
@@ -301,7 +307,11 @@ class TestMaxPendingLockBoundedWaitUnit:
         assert row.actor == _CAPPED_ACTOR
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 0
-        assert conn.savepoint_opens == 0
+        # The one open is the caller-owned-transaction scope every enqueue
+        # now takes (the retiring-refusal translation must leave the
+        # caller's transaction usable); the admission's own lock tiers open
+        # none on the fast path.
+        assert conn.savepoint_opens == 1
         assert conn.set_config_values == []
         assert recorded == []
 
@@ -310,8 +320,10 @@ class TestMaxPendingLockBoundedWaitUnit:
     ) -> None:
         """``timeout_ms <= 0`` disables the bound (the unguarded behavior),
         matching the ``lock_timeout`` GUC convention used by migrate.py: a
-        plain blocking acquire with no savepoint and no GUC statements -
-        only an unbounded server-side wait reaches the admission."""
+        plain blocking acquire with no lock-tier savepoint and no GUC
+        statements - only an unbounded server-side wait reaches the
+        admission. The one savepoint open is the caller-owned-transaction
+        scope every enqueue takes, not the lock tier's."""
         recorded = _spy_backpressure(monkeypatch)
         conn = _ContendedFakeConn(try_lock_result=False, blocking_times_out=False)
         args = _capped_args()
@@ -330,7 +342,10 @@ class TestMaxPendingLockBoundedWaitUnit:
         assert row.actor == _CAPPED_ACTOR
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 1
-        assert conn.savepoint_opens == 0, "indefinite mode must not open a savepoint"
+        assert conn.savepoint_opens == 1, (
+            "the lock tier itself must not open a savepoint in indefinite mode; "
+            "the one open is the caller-owned-transaction scope"
+        )
         assert conn.set_config_values == [], "indefinite mode must not touch the GUC"
         assert recorded == []
 

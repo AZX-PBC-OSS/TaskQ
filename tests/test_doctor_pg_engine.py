@@ -502,6 +502,11 @@ async def test_an_unreadable_apache_policy_catalog_is_not_a_healthy_empty_probe(
     ):
         monkeypatch.setattr(f"taskq.doctor.fetchers.{name}", empty)
 
+    async def empty_statuses(*args: Any, **kwargs: Any) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr("taskq.doctor.fetchers.queue_retirement_statuses", empty_statuses)
+
     async def apache(conn: Any) -> StorageMode:
         return StorageMode.TIMESCALE_APACHE
 
@@ -912,9 +917,15 @@ async def test_collect_reads_forwards_workflows_enabled_to_fetch_stranded_jobs(
     async def _fake_pg_engine(*_args: object, **_kwargs: object) -> PgEngineSnapshot:
         return cast("PgEngineSnapshot", object())
 
+    async def _fake_retirement_statuses(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {}
+
     monkeypatch.setattr("taskq.doctor.fetchers.probe_pg_capabilities", _fake_probe)
     monkeypatch.setattr("taskq.doctor.fetchers.list_actor_configs", _fake_empty)
     monkeypatch.setattr("taskq.doctor.fetchers.list_queues", _fake_empty)
+    monkeypatch.setattr(
+        "taskq.doctor.fetchers.queue_retirement_statuses", _fake_retirement_statuses
+    )
     monkeypatch.setattr("taskq.doctor.fetchers.fetch_stranded_jobs", _fake_stranded)
     monkeypatch.setattr("taskq.doctor.fetchers.list_worker_stall_tallies", _fake_empty)
     monkeypatch.setattr("taskq.doctor.fetchers.fetch_queue_imbalance", _fake_empty)
@@ -1213,6 +1224,11 @@ async def test_the_floor_probe_asks_the_server_only_when_the_role_reaches_a_pool
         "fetch_cron_ledger",
     ):
         monkeypatch.setattr(f"taskq.doctor.fetchers.{name}", empty)
+
+    async def empty_statuses(*args: Any, **kwargs: Any) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr("taskq.doctor.fetchers.queue_retirement_statuses", empty_statuses)
     monkeypatch.setattr("taskq.doctor.fetchers.probe_pg_capabilities", recording_probe)
     monkeypatch.setattr("taskq.doctor.fetchers.detect_storage_mode", vanilla)
     monkeypatch.setattr("taskq.doctor.fetchers._read_pg_engine", engine)

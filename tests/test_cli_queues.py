@@ -138,7 +138,14 @@ class _FakeConn:
             if self._status_rows is not None:
                 return list(self._status_rows)
             names = args[0] if args and isinstance(args[0], list) else ["tenants"]
-            return [_status_row(str(name)) for name in names]
+            # The synthesized default is a RETIRING queue with zero
+            # blockers: retirement-status exits 0 only for that state now
+            # (an open queue refuses), and the pooled-DSN dialing test
+            # below wants the verb to complete cleanly.
+            return [
+                _status_row(str(name), retiring_at=datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC))
+                for name in names
+            ]
         return list(self._rows)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
@@ -877,7 +884,8 @@ def test_unretire_clears_the_retiring_marker(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_retirement_status_safe_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = _FakeConn(status_rows=[_status_row("tenants")])
+    retiring_at = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=retiring_at)])
     _patch_conn(monkeypatch, conn)
 
     result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
@@ -887,6 +895,40 @@ def test_retirement_status_safe_exits_zero(monkeypatch: pytest.MonkeyPatch) -> N
     assert "blocking=0" in output
     assert "SAFE TO STOP CONSUMING" in output
     assert any("actor_assignments" in q for q in conn.executed)
+
+
+def test_retirement_status_open_queue_does_not_claim_safe_to_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open (non-retiring) queue with zero blockers is still accepting
+    placements and must not be reported as safe to stop consuming."""
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=None)])
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants"])
+
+    output = plain_cli_output(result.output)
+    assert "retiring_at=not retiring" in output
+    assert result.exit_code == 1
+    assert "SAFE TO STOP CONSUMING" not in output
+
+
+def test_retirement_status_open_queue_json_reports_not_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The --json verdict for an open queue never claims safe-to-stop, while
+    the raw retiring_at and blocking fields stay un-gated so a script can
+    tell the two zero-blocker states apart."""
+    conn = _FakeConn(status_rows=[_status_row("tenants", retiring_at=None)])
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "retirement-status", "tenants", "--json"])
+
+    assert result.exit_code == 1
+    document = json.loads(plain_cli_output(result.output))
+    assert document["retiring_at"] is None
+    assert document["blocking"] == 0
+    assert document["safe_to_stop_consumers"] is False
 
 
 def test_retirement_status_blockers_exit_nonzero_with_breakdown(

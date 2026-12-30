@@ -831,15 +831,18 @@ async def test_queue_depth_loop_isolates_paused_read_failure_from_depth_gauges(
             if "AS paused_age_seconds" in sql:  # the paused-queue sampler's own projection
                 seen_paused = True
                 raise RuntimeError("queues read failed")
-            if "GROUP BY queue, status" in sql:
+            if "j.status, count(*)" in sql:  # the depth read's by-status split
                 return [{"queue": "default", "status": "pending", "count": 4}]
             if "FROM" in sql and ".workers" in sql:
                 return [{"queue": "default", "count": 1}]
-            if ".actor_config" in sql:
+            if "actor_capacity" in sql:  # the routed-actor capacity read
                 return [{"queue": "default", "actor_capacity": 4}]
-            if "scheduled_at <=" in sql:
+            if "scheduled_at <=" in sql:  # due-now depth
                 return [{"queue": "default", "count": 4}]
-            if ".jobs" in sql and "GROUP BY queue" in sql:
+            # The depth read itself: jobs grouped by the effective routing
+            # queue through the routed-actor lateral join (which also names
+            # actor_config, so this must stay the last .jobs-shaped match).
+            if ".jobs" in sql and "GROUP BY" in sql:
                 return [{"queue": "default", "count": 4}]
             return []
 

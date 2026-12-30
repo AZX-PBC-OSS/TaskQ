@@ -40,6 +40,7 @@ from taskq.backend._protocol import (
 from taskq.backend._records import (
     _job_row_from_record,
 )
+from taskq.backend._sql_fragments import claim_cursor_exempt_row
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded acquire/release helper; the all-paused resolve rides it so a paused-queue check cannot park on a dead pool connection.
@@ -361,10 +362,20 @@ async def _claim_on_conn(
         )
     if claim_cursor is not None and records:
         for rec in records:
-            # Unpinned re-pends are cursor-exempt and never arm a cursor.
-            # Override rows belong to the bounded row-routed arm even when
-            # assignment_routed is set, so they advance their effective target.
-            if rec["assignment_routed"] and rec["queue_override"] is None:
+            # Cursor-exempt rows never arm a cursor: unpinned re-pends
+            # (assignment_routed, no override) keep their old ids, and
+            # so do the pinned re-pends and retargeted/mismatched
+            # overrides the cursor-exempt arm claims below the bound —
+            # advancing on their ids would misattribute the queue's
+            # high-water mark to the retry/retarget stream instead of
+            # the fresh producer stream the bound exists to bound. The
+            # claimed row is running by now, so this is the status-free
+            # claim_cursor_exempt_row provenance rule.
+            if claim_cursor_exempt_row(
+                queue=rec["queue"],
+                queue_override=rec["queue_override"],
+                assignment_routed=rec["assignment_routed"],
+            ):
                 continue
             rec_queue = rec["claimed_routing_queue"] or rec["queue"]
             if rec_queue in round_queues:

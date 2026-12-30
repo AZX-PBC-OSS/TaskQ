@@ -402,12 +402,28 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     "taskq.backend._dispatch_sql:_STRICT_FIFO_CANDIDATES_LATERAL_PLAIN": (
         ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",),
         None,
-        "the candidates lateral with the claim-cursor hole resolved as the "
-        "plain render resolves it (empty); a fragment, never a standalone "
+        "the candidates lateral with the claim-cursor holes resolved as the "
+        "plain render resolves them (empty); a fragment, never a standalone "
         "statement - the live-planner EXPLAIN pins consume exactly this text, "
         "so the containment demand below keeps the resolution honest: if the "
         "plain render stops carrying the resolved fragment verbatim, this "
         "registration reds",
+    ),
+    "taskq.backend._dispatch_sql:_CURSOR_EXEMPT_UNION_J2": (
+        ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",),
+        "UNION ALL",
+        "the cursor render's second, disjoint candidates arm over the "
+        "cursor-exempt override population; a fragment spliced into the "
+        "strict-FIFO candidates lateral's exempt-union hole, validated by "
+        "the cursor render that carries it",
+    ),
+    "taskq.backend._dispatch_sql:_CURSOR_EXEMPT_UNION_J": (
+        ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",),
+        "UNION ALL",
+        "the cursor render's second, disjoint has_pending arm over the "
+        "cursor-exempt override population; a fragment spliced into the "
+        "shared dispatch template's exempt-union hole, validated by the "
+        "cursor render that carries it",
     ),
     "taskq.backend._dispatch_sql:_ROUND_ROBIN_CANDIDATES_LATERAL": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),

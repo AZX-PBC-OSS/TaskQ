@@ -50,13 +50,14 @@ from taskq.insights import (
     fetch_wait_distribution,
 )
 from taskq.obs import get_logger
+from taskq.queue_retirement import queue_retirement_statuses
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.timescale import (
     StorageMode,
     _read_registered_policy_jobs,  # pyright: ignore[reportPrivateUsage]  # Why: doctor must preserve the policy catalog's error for its visibility caveat; the public wrapper intentionally erases it.
     detect_storage_mode,
 )
-from taskq.worker.queue_ops import list_queues, queue_retirement_statuses
+from taskq.worker.queue_ops import list_queues
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 

@@ -1915,12 +1915,33 @@ class QueueRetiringError(TaskQError):
     retiring. ``queue`` is the effective target queue when the caller
     can attribute it; a mixed-queue batch leaves it ``None`` and carries the
     trigger's bounded message instead.
+
+    Bounded operator verbs commit per batch, so a refusal that arrives
+    mid-run can land after earlier batches already committed. Such a
+    refusal carries its committed progress: ``committed_rows``,
+    ``committed_batches``, and ``queues_row_carried`` (the move's target
+    queue configuration row its first step wrote). ``has_committed_progress``
+    derives the verdict, and the message then says the writes that remain
+    committed, so a caller that only prints ``str(exc)`` still tells the
+    operator the run is resumable rather than a zero-write refusal. The
+    server's DETAIL text is never echoed: it can quote row values.
     """
 
     constraint_name = "jobs_queue_not_retiring"
 
-    def __init__(self, queue: str | None = None, *, message: str | None = None) -> None:
+    def __init__(
+        self,
+        queue: str | None = None,
+        *,
+        message: str | None = None,
+        committed_rows: int = 0,
+        committed_batches: int = 0,
+        queues_row_carried: bool = False,
+    ) -> None:
         self.queue = queue
+        self.committed_rows = committed_rows
+        self.committed_batches = committed_batches
+        self.queues_row_carried = queues_row_carried
         if message is None:
             if queue is not None:
                 message = (
@@ -1932,7 +1953,26 @@ class QueueRetiringError(TaskQError):
                     "queue is retiring and refuses new job placements; "
                     "unretire the queue or choose another queue"
                 )
+        if self.has_committed_progress:
+            carried = (
+                " and the target queue's configuration row was carried"
+                if queues_row_carried
+                else ""
+            )
+            batches_note = (
+                f" across {committed_batches} committed batch(es)" if committed_batches else ""
+            )
+            message += (
+                f"; {committed_rows} row(s){batches_note}{carried} already "
+                "committed and remain in place — the run is incomplete and "
+                "safe to re-run once the target is unretired or changed"
+            )
         super().__init__(message)
+
+    @property
+    def has_committed_progress(self) -> bool:
+        """Whether any durable write preceded this refusal."""
+        return self.committed_rows > 0 or self.queues_row_carried
 
 
 class UnknownQueueError(TaskQError):

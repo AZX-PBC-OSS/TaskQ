@@ -26,7 +26,11 @@ from taskq.backend._sql_fragments import (
 )
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_PARTITION_DIGEST_LOG_CHARS
 from taskq.insights import fetch_queue_partitions
-from taskq.queue_retirement import QueueRetirementStatus
+from taskq.queue_retirement import (
+    QueueRetirementStatus,
+    queue_retirement_status,
+    queue_retirement_statuses,
+)
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -56,7 +60,6 @@ from taskq.web.admin._factory import (
     require_actions_enabled,
     validate_csrf,
 )
-from taskq.worker.queue_ops import queue_retirement_status, queue_retirement_statuses
 
 logger = structlog.get_logger("taskq.web.admin.queues")
 
@@ -102,8 +105,11 @@ _QUEUE_CONFIG_SQL = (
 # that ranks it); this read is what the page actually shows, keyed by the
 # displayed names, so a queue that fell outside the census still renders its
 # real pause state and caps instead of a default that disagrees with the table.
+# retiring_at rides the projection so both the overview and the detail page
+# can scope their retirement-status reads to the queues that are actually
+# retiring (an open queue has no blocker verdict to fetch).
 _QUEUE_STATE_SQL = (
-    "SELECT name, paused_at, max_concurrent, max_concurrent_per_key "
+    "SELECT name, paused_at, max_concurrent, max_concurrent_per_key, retiring_at "
     'FROM "{schema}".queues WHERE name = ANY($1::text[])'
 )
 
@@ -479,11 +485,14 @@ def register(router: APIRouter) -> None:
         state_rows: list[asyncpg.Record] = []
         cap_slot_rows: list[asyncpg.Record] = []
         retirement_by_queue: dict[str, QueueRetirementStatus] = {}
-        # All eight reads run through the shared bounded-read contract: each
+        # All reads run through the shared bounded-read contract: each
         # statement in its own READ ONLY transaction under a transaction-local
         # 2 s statement_timeout, the whole sequence under one aggregate 6 s
         # deadline, so a slow or wedged read answers 503 instead of pinning a
-        # pooled connection.
+        # pooled connection. Seven statements always run; the grouped
+        # retirement-status read joins them only when at least one rendered
+        # queue is retiring (its own nested savepoint inside the bounded-read
+        # wrapper).
         async with bounded_reads(
             pool,
             operation="queues-overview",
@@ -504,9 +513,19 @@ def register(router: APIRouter) -> None:
                     cap_slots_sql,
                     [queue_concurrency_reservation_name(name) for name in names],
                 )
-                retirement_by_queue = await reads.read(
-                    queue_retirement_statuses, names, schema=schema
-                )
+                # The grouped retirement-status read runs only when at least
+                # one rendered queue is actually retiring: an open queue has
+                # no blocker verdict to fetch, and the grouped read's cost is
+                # the one read this page can skip entirely on a healthy
+                # fleet. Non-retiring queues take retiring_at straight from
+                # the state rows and read as zero-blocker/not-capped.
+                retiring_names = [
+                    str(r["name"]) for r in state_rows if r["retiring_at"] is not None
+                ]
+                if retiring_names:
+                    retirement_by_queue = await reads.read(
+                        queue_retirement_statuses, retiring_names, schema=schema
+                    )
             orphan_rows = await reads.fetch(orphan_sql)
             worker_rows = await reads.fetch(
                 live_workers_sql, settings.admin_worker_liveness_seconds
@@ -530,7 +549,11 @@ def register(router: APIRouter) -> None:
             q["held_count"] = int(slots["held_count"]) if slots is not None else 0
             q["draining_count"] = int(slots["draining_count"]) if slots is not None else 0
             retirement = retirement_by_queue.get(name)
-            q["retiring_at"] = retirement.retiring_at if retirement is not None else None
+            q["retiring_at"] = (
+                retirement.retiring_at
+                if retirement is not None
+                else (state["retiring_at"] if state is not None else None)
+            )
             q["retirement_blocking"] = retirement.blocking if retirement is not None else 0
             q["retirement_capped"] = retirement.capped if retirement is not None else False
         # The orphan banner names at most the read's display cap: row cap + 1
@@ -878,13 +901,18 @@ def register(router: APIRouter) -> None:
         has_alive_worker: bool = False
         state: asyncpg.Record | None = None
         cap_slots: asyncpg.Record | None = None
+        retirement_status: QueueRetirementStatus | None = None
         async with pool.acquire() as conn:
             has_alive_worker = await conn.fetchval(has_worker_sql, queue) or False
             state = await conn.fetchrow(state_sql, [queue])
             cap_slots = await conn.fetchrow(
                 cap_slots_sql, [queue_concurrency_reservation_name(queue)]
             )
-            retirement_status = await queue_retirement_status(conn, queue, schema=schema)
+            if state is not None and state["retiring_at"] is not None:
+                # The blocker breakdown is a retiring queue's question: an
+                # open queue has no verdict to fetch, so the read is skipped
+                # entirely and the template renders its non-retiring copy.
+                retirement_status = await queue_retirement_status(conn, queue, schema=schema)
             if parsed_at is not None and parsed_id is not None:
                 rows = await conn.fetch(
                     detail_cursor_sql,

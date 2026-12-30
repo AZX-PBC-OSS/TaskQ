@@ -36,17 +36,20 @@ for committed-invisible *values*: probing ``(actor, candidate)`` against
 existing committed pair, so a guard can *discover* the moved-to queue's
 name under a fixed snapshot, where no read and no unique-index conflict
 can report which different key holds. The jobs fence repeats that proof at
-the write itself: it resolves lock-free, then holds the resolved queue's
-shared lifecycle lock *and* the actor-scoped shared assignment lock across
-its re-proof and the row write, so neither the selected queue's retirement
-nor the selection itself — an assignment created or moved after the proof,
-including a proved *absence*, which no queue-keyed lock can freeze — can
-change between the proof and the commit. ``stable_current_assignment`` is
-that proof's advisory preflight twin. Redrive also repeats it after the
-insert, under the trigger's held actor lock, to select the wake for the
-accepted assignment; the helper itself takes no actor-scoped lock precisely
-so its preflight cannot hold every assignment writer off across the redrive's
-whole window.
+the write itself: it takes the actor-scoped SHARED assignment lock FIRST
+(the one lock order every writer takes — actor_config rows, then the
+actor-scoped lock, then queue rows, then queue lifecycle locks), resolves
+the committed current assignment once under it, and then holds the
+resolved queue's SHARED lifecycle lock across the retirement proof and the
+row write, so neither the selected queue's retirement nor the selection
+itself — an assignment created or moved after the proof, including a
+proved *absence*, which no queue-keyed lock can freeze — can change
+between the proof and the commit. ``stable_current_assignment`` is that
+proof's Python twin: it takes the same actor-scoped SHARED lock first,
+resolves once under it, and returns the frozen answer (the redrive's
+preflight, the override clear's batch resolution); callers that batch
+pre-acquire the same shared actor locks for their whole window so every
+per-row fence request inside their writes is a zero-wait re-entry.
 """
 
 from __future__ import annotations
@@ -55,10 +58,6 @@ import re
 from collections.abc import Sequence
 
 from taskq.backend._protocol import ConnLike
-from taskq.queue_retirement import (
-    QUEUE_RETIREMENT_SHARED_LOCK_SQL,
-    queue_retirement_lock_key,
-)
 
 __all__ = [
     "committed_assignment_exists",
@@ -100,9 +99,6 @@ the queue token accepts exactly the charset every enqueue path validates, so
 an exotic raw-SQL queue name fails the match instead of attributing the
 wrong queue; the caller then refuses fail-closed.
 """
-
-_CURRENCY_ATTEMPTS: int = 3
-"""Bounded re-resolution: a move can commit between one resolution and its lock."""
 
 
 class _ProbeRollbackError(Exception):
@@ -253,53 +249,43 @@ async def committed_current_assignment(
 async def stable_current_assignment(
     conn: ConnLike, actor: str, visible: str | None, *, fallback: str, schema: str
 ) -> str | None:
-    """The actor's committed current queue, frozen under its lifecycle lock.
+    """The actor's committed current queue, frozen under its assignment lock.
 
     A guard whose effective target follows an actor's assignment must prove
     the *selection itself*, not only the selected queue's retirement: a move
     committed after the caller's snapshot began leaves a snapshot-visible
-    selection naming the wrong queue. Each iteration resolves first
-    *without* any advisory lock — a fresh read for ``READ COMMITTED``
-    callers, the committed three-way probe (which also *discovers* the
-    moved-to queue's name) for snapshot-isolated ones — and only then takes
-    the resolved queue's shared lifecycle advisory lock (the placement
-    level) and re-proves under it, so every move or removal naming that
-    queue, which needs the exclusive lock, cannot commit between the proof
-    and the caller's placement write.
+    selection naming the wrong queue. The actor-scoped SHARED assignment
+    lock is taken FIRST — before any queue lock, the one total order every
+    writer takes — and the resolution runs once under it: a fresh read for
+    ``READ COMMITTED`` callers, the committed three-way probe (which also
+    *discovers* the moved-to queue's name) for snapshot-isolated ones. No
+    writer for this actor can commit while the lock is held (it would need
+    the EXCLUSIVE twin), so the answer is final: no re-proof loop is needed
+    and the resolution can never hold one queue's lock while requesting the
+    next actor lock it can be denied. ``None`` means the actor has no
+    committed row, so the caller uses the row's own placement label; the
+    label is also the initial candidate when no assignment is visible.
 
-    Resolving before locking is also the deadlock discipline: the resolver
-    never holds a lock while requesting the next one it can be denied, the
-    unsorted two-lock accumulation a ping-pong pair of opposite moves could
-    otherwise close into a cycle. A move that commits between the
-    lock-free resolution and its lock is caught by the re-proof and
-    re-resolved on the next iteration (the one bounded accumulation path),
-    capped by ``_CURRENCY_ATTEMPTS``; beyond the bound the resolution
-    refuses fail-closed with the typed placement error, because an
-    unprovable target must not be written to. ``None`` means the actor has
-    no committed row, so the caller uses the row's own placement label. That
-    label is also the initial candidate when no assignment is visible: an
-    actor created after the snapshot changes the effective target just as a
-    move does. A clean probe falls back to that candidate and is re-proved
-    under its lock rather than returning before the lock protocol runs.
-
-    The answer is advisory, not held: this resolver takes no actor-scoped
-    lock — holding one would keep every assignment writer off across the
-    redrive's whole window — so an assignment created after it returns is
-    invisible to it by design. The jobs fence's insert-side arm repeats
-    the proof under the queue and actor-scoped shared locks at the write
-    itself and holds them through the commit; that re-proof, not this
-    resolution, is the placement's final authority. Redrive repeats this
-    helper after that insert to choose the wake for the assignment the fence
-    accepted; the trigger's held actor lock makes that post-insert answer
-    stable even though this helper never takes the actor lock itself.
+    The answer is held, not advisory: holding the actor lock through the
+    caller's commit is exactly the freeze — an assignment created or moved
+    after this function returns cannot commit until the caller's
+    transaction does, so the write the caller performs under this answer
+    cannot land on a queue the assignment moved off of. The jobs fence's
+    insert-side arm re-enters this same shared actor lock at the write
+    itself (re-entrant, zero-wait) and holds it through the row write and
+    the caller's commit; that arm, not this resolution, is the placement's
+    final authority, which is why callers that batch (the redrive batch,
+    the override clear) pre-acquire the same shared actor locks for their
+    whole window through this helper's batch twin.
 
     Raises :class:`taskq.exceptions.QueueRetiringError` when the assignment
-    cannot be attributed or keeps moving; pre-``01.00.61_13`` schemas keep
-    the visible/fresh resolution (the shipped proof that schema offers).
+    cannot be attributed; pre-``01.00.61_13`` schemas keep the visible/fresh
+    resolution (the shipped proof that schema offers).
     """
     from asyncpg.exceptions import UndefinedTableError
 
     from taskq.exceptions import QueueRetiringError
+    from taskq.queue_retirement import ACTOR_ASSIGNMENT_SHARED_LOCK_SQL, actor_assignment_lock_key
 
     def _refuse_unattributable() -> QueueRetiringError:
         return QueueRetiringError(
@@ -310,38 +296,38 @@ async def stable_current_assignment(
             )
         )
 
-    async def _resolve(candidate: str) -> str | None:
-        """One lock-free resolution: the committed current queue, or None."""
-        if not snapshot:
-            return await conn.fetchval(_SELECT_ACTOR_QUEUE_SQL.format(schema=schema), actor)
-        try:
-            return await committed_current_assignment(
-                conn, actor, candidate=candidate, schema=schema
-            )
-        except UndefinedTableError:
-            # Pre-01.00.61_13 schema: no per-actor marker to probe; the
-            # visible assignment is the best proof that schema offers.
-            return candidate
-        except AssignmentCurrencyUnattributableError as exc:
-            raise _refuse_unattributable() from exc
+    # Level 2 of the one lock order, before any queue lock: freeze the
+    # actor's whole assignment stream — including a proved absence, which
+    # no queue-keyed lock can freeze — across the caller's proof and write.
+    await conn.execute(
+        ACTOR_ASSIGNMENT_SHARED_LOCK_SQL,
+        actor_assignment_lock_key(schema, actor),
+    )
 
     resolved = visible if visible is not None else fallback
-    snapshot = await snapshot_isolated(conn)
-    for _ in range(_CURRENCY_ATTEMPTS):
-        resolved = await _resolve(resolved) or fallback
-        await conn.execute(
-            QUEUE_RETIREMENT_SHARED_LOCK_SQL,
-            queue_retirement_lock_key(schema, resolved),
-        )
-        current = await _resolve(resolved)
+    if not await snapshot_isolated(conn):
+        # READ COMMITTED: a fresh statement read is authoritative at
+        # statement time, and the held actor lock makes it final.
+        current = await conn.fetchval(_SELECT_ACTOR_QUEUE_SQL.format(schema=schema), actor)
         if current is None:
             return None
-        if current == resolved:
-            return resolved
-        resolved = current
-    raise QueueRetiringError(
-        message=(
-            f"actor {actor!r} kept changing assignment while its effective "
-            "target was being proved; retry under READ COMMITTED"
+        return str(current)
+    try:
+        committed = await committed_current_assignment(
+            conn, actor, candidate=resolved, schema=schema
         )
-    )
+    except UndefinedTableError:
+        # Pre-01.00.61_13 schema: no per-actor marker to probe. Use the
+        # assignment visible to this transaction, reading it when the caller
+        # supplied no visible value; the placement label is only the probe
+        # candidate, not a substitute for a visible actor assignment.
+        if visible is not None:
+            return visible
+        current = await conn.fetchval(_SELECT_ACTOR_QUEUE_SQL.format(schema=schema), actor)
+        return None if current is None else str(current)
+    except AssignmentCurrencyUnattributableError as exc:
+        raise _refuse_unattributable() from exc
+    if committed is None:
+        # A proved absence under the held actor lock.
+        return None
+    return committed

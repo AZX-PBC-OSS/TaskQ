@@ -78,14 +78,18 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   NEW` or `--from OLD --clear`.
 - **Queue retirement:** `queues.retiring_at` closes a queue to new placements.
   The database placement fence refuses every insert and `queue`/`queue_override`
-  update into a retiring queue with `QueueRetiringError` (constraint
-  `jobs_queue_not_retiring`), while re-pend updates keep draining existing rows.
-  For an assignment-routed unpinned row the fence refuses on the actor's
-  committed current assignment — the queue the row will actually dispatch
-  through — proven under the actor-scoped assignment lock and held through
-  the write (`01.00.61_13`), so a stale selection cannot place work onto a
-  queue retired behind its snapshot, and an assignment created after the
-  caller's own proof is discovered at the write itself.
+  update into a retiring queue with the `23514` `jobs_queue_not_retiring`
+  check violation, while re-pend updates keep draining existing rows. TaskQ's
+  enqueue and operator paths translate that violation into
+  `QueueRetiringError` (an HTTP enqueue answers `409 queue_retiring`), a cron
+  fire records a schedule strike, and raw SQL or a raw workflow insert raises
+  the database's own check violation directly. For an assignment-routed
+  unpinned row the fence refuses on the actor's committed current assignment —
+  the queue the row will actually dispatch through — proven under the
+  actor-scoped assignment lock and held through the write (`01.00.61_13`), so
+  a stale selection cannot place work onto a queue retired behind its
+  snapshot, and an assignment created after the caller's own proof is
+  discovered at the write itself.
   `retire_queue` refuses with `QueueRetirementBlockedError` while actors remain
   assigned. New CLI verbs are `taskq queues retire`, `unretire`,
   `retirement-status`, and `retarget-overrides`; `queues list` and `get` show

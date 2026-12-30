@@ -1864,8 +1864,11 @@ existing rows, and prove it is safe before stopping its consumers.
    taskq queues retirement-status email --json
    ```
 
-   Exit `0` means no blocker remains and consumers can stop. Exit `1` names the
-   blocking categories: actor assignments, hot override rows in any status
+   Exit `0` — and `safe_to_stop_consumers: true` in `--json` — means the queue
+   is retiring and no blocker remains, and consumers can stop. Exit `1` means
+   the queue is not retiring (it still accepts new placements, so stopping
+   consumers would strand them) or names the blocking categories: actor
+   assignments, hot override rows in any status
    (pending or scheduled, running, and terminal retryable), non-override producer
    pending or scheduled rows, and assignment-routed pending or scheduled rows. Counts
    are bounded per category (1000 by default) and `capped` marks a saturated

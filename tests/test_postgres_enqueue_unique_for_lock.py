@@ -274,7 +274,9 @@ class TestUniqueForLockBoundedWaitUnit:
         assert row.actor == _UNIQUE_FOR_ACTOR
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 1
-        assert conn.savepoint_opens == 1
+        # Two opens: the caller-owned-transaction scope every enqueue takes,
+        # with the bounded lock tier nested inside it.
+        assert conn.savepoint_opens == 2
         assert conn.set_config_values == ["1000ms", "0"]
         assert recorded == []
 
@@ -326,7 +328,10 @@ class TestUniqueForLockBoundedWaitUnit:
         assert row.actor == _UNIQUE_FOR_ACTOR
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 1
-        assert conn.savepoint_opens == 0, "indefinite mode must not open a savepoint"
+        assert conn.savepoint_opens == 1, (
+            "the lock tier itself must not open a savepoint in indefinite mode; "
+            "the one open is the caller-owned-transaction scope"
+        )
         assert conn.set_config_values == [], "indefinite mode must not touch the GUC"
         assert recorded == []
 
@@ -349,7 +354,10 @@ class TestUniqueForLockBoundedWaitUnit:
         assert row.actor == _UNIQUE_FOR_ACTOR
         assert conn.try_lock_calls == 1
         assert conn.blocking_lock_calls == 0
-        assert conn.savepoint_opens == 0
+        # The one open is the caller-owned-transaction scope every enqueue
+        # now takes; the admission's own lock tiers open none on the fast
+        # path.
+        assert conn.savepoint_opens == 1
         assert conn.set_config_values == []
         assert recorded == []
 

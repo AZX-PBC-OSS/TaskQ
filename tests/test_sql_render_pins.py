@@ -163,31 +163,53 @@ def test_bundle_render_is_the_direct_substitution() -> None:
         assert WorkflowSql.build(schema).ledger_terminal_by_id == expected
 
 
-#: The dispatch claim renders' SEAT INVENTORY (issue #748's review, W2): five
-#: admission seats carry the fence — four candidate/lock laterals aliased
+#: The dispatch claim renders' SEAT INVENTORY (issue #748's review, W2): the
+#: admission seats carrying the fence — candidate/lock laterals aliased
 #: ``j2`` and the terminal UPDATE's race guard aliased ``j``. A seat added
 #: with the fence raises the count; a seat (and its capability InitPlan and
 #: hold leg) silently dropped lowers it. The per-alias split is what makes a
 #: dropped PAIR visible even if another seat is added in the same change: a
 #: net-zero swap still moves the split.
-_CLAIM_FENCE_SEATS = {"j2": 4, "j": 1}
-#: The claimable probe renders' seat inventory: two seats, both aliased ``j``
-#: (the producer-placed and assignment-routed arms).
-_PROBE_FENCE_SEATS = {"j": 2}
+#:
+#: The plain and round-robin renders carry five seats; the strict-FIFO
+#: CURSOR render carries six — its row-routed candidates arm is a disjoint
+#: union whose second arm (the cursor-exempt override probe over
+#: ``jobs_cursor_exempt_override_dispatch_idx``) is itself an admission seat
+#: and carries its own hold leg.
+_CLAIM_FENCE_SEATS: dict[str, dict[str, int]] = {
+    "strict_fifo": {"j2": 4, "j": 1},
+    "strict_fifo_cursor": {"j2": 5, "j": 1},
+    "round_robin": {"j2": 4, "j": 1},
+}
+#: The claimable probe renders' seat inventory: two seats, both aliased
+#: ``j`` (the producer-placed and assignment-routed arms). The CURSOR
+#: render's row-routed arm becomes a disjoint union with a third seat (the
+#: cursor-exempt override probe).
+_PROBE_FENCE_SEATS: dict[str, dict[str, int]] = {
+    "probe": {"j": 2},
+    "probe_cursor": {"j": 3},
+}
 
 
 @pytest.mark.parametrize(
-    "sql",
-    [DISPATCH_STRICT_FIFO_SQL, DISPATCH_STRICT_FIFO_CURSOR_SQL, DISPATCH_ROUND_ROBIN_SQL],
+    "sql,variant",
+    [
+        (DISPATCH_STRICT_FIFO_SQL, "strict_fifo"),
+        (DISPATCH_STRICT_FIFO_CURSOR_SQL, "strict_fifo_cursor"),
+        (DISPATCH_ROUND_ROBIN_SQL, "round_robin"),
+    ],
     ids=["strict_fifo", "strict_fifo_cursor", "round_robin"],
 )
-def test_every_dispatch_fence_render_refuses_a_stamped_row(sql: str) -> None:
+def test_every_dispatch_fence_render_refuses_a_stamped_row(sql: str, variant: str) -> None:
     """Issue #748: every rendered dispatch fence (the candidates and
     re-pended laterals, the lock steps, the terminal UPDATE's race guard)
     carries the hold-stamp leg, the in-process claim CAS's twin. The
     capability InitPlan line is rendered once per fence, so it counts them.
 
-    The SEAT INVENTORY is exact: five seats, split four ``j2`` + one ``j``. A new
+    The SEAT INVENTORY is exact, per render variant: five seats (four
+    ``j2`` + one ``j``) on the plain and round-robin renders, six (five
+    ``j2`` + one ``j``) on the strict-FIFO cursor render, whose
+    cursor-exempt override union arm is itself an admission seat. A new
     seat must state its own count here (and its hold leg), and a seat that
     loses its leg — or is dropped whole with its leg and capability probe —
     fails this check instead of passing a self-referential
@@ -196,37 +218,50 @@ def test_every_dispatch_fence_render_refuses_a_stamped_row(sql: str) -> None:
     ``tests/test_dispatch_fence_hold_backlog_depth.py::
     test_claim_fence_and_probe_fence_agree_on_a_row_shape`` (the held
     escalation-on-terminal-flow shape)."""
+    expected_seats = _CLAIM_FENCE_SEATS[variant]
     fences = sql.count("(SELECT wf_exec.capable FROM wf_exec_capable wf_exec)")
     legs = re.findall(r"AND NOT (\w+)\.metadata \? 'hold'", sql)
     seats = sql.count(".step_key IS NULL")
     by_alias = dict(Counter(legs))
-    assert by_alias == _CLAIM_FENCE_SEATS, (
-        f"the claim render's hold-stamp seats moved: {by_alias} (expected "
-        f"{_CLAIM_FENCE_SEATS}). Every admission seat must carry the leg; a "
+    assert by_alias == expected_seats, (
+        f"the {variant} claim render's hold-stamp seats moved: {by_alias} (expected "
+        f"{expected_seats}). Every admission seat must carry the leg; a "
         "new seat is a deliberate inventory update, never a silent append"
     )
-    assert (fences, seats, len(legs)) == (5, 5, 5), (fences, seats, legs)
+    expected_total = sum(expected_seats.values())
+    assert (fences, seats, len(legs)) == (
+        expected_total,
+        expected_total,
+        expected_total,
+    ), (fences, seats, legs)
     assert set(legs) == {"j", "j2"}  # the race guard (j) and the lateral/lock sites (j2)
 
 
 @pytest.mark.parametrize(
-    "sql",
-    [DISPATCH_CLAIMABLE_PROBE_SQL, DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL],
+    "sql,variant",
+    [
+        (DISPATCH_CLAIMABLE_PROBE_SQL, "probe"),
+        (DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL, "probe_cursor"),
+    ],
     ids=["probe", "probe_cursor"],
 )
-def test_every_claimable_probe_render_refuses_a_stamped_row(sql: str) -> None:
+def test_every_claimable_probe_render_refuses_a_stamped_row(sql: str, variant: str) -> None:
     """The probe fence agrees with the claim fence on held rows: a stamped
-    row is never counted as routable work. Two seats, both aliased ``j`` —
-    an exact inventory, not a self-referential count."""
+    row is never counted as routable work. An exact inventory, not a
+    self-referential count — two seats on the plain probe, three on the
+    cursor probe (whose row-routed arm unions the cursor-exempt override
+    probe as a third seat)."""
     # Count the fence's own executable leg, not its rationale comment:
     # comments are stripped at render time (they never reach the wire).
     fences = sql.count(".step_key <> '__flow__'")
     legs = re.findall(r"AND NOT (\w+)\.metadata \? 'hold'", sql)
     by_alias = dict(Counter(legs))
-    assert by_alias == _PROBE_FENCE_SEATS, (
-        f"the probe render's hold-stamp seats moved: {by_alias} (expected {_PROBE_FENCE_SEATS})"
+    expected_seats = _PROBE_FENCE_SEATS[variant]
+    assert by_alias == expected_seats, (
+        f"the {variant} render's hold-stamp seats moved: {by_alias} (expected {expected_seats})"
     )
-    assert (fences, len(legs)) == (2, 2), (fences, legs)
+    expected_total = sum(expected_seats.values())
+    assert (fences, len(legs)) == (expected_total, expected_total), (fences, legs)
 
 
 def test_same_inputs_render_the_same_sql() -> None:

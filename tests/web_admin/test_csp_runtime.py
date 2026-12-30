@@ -850,7 +850,9 @@ def test_a_queues_poll_tick_that_times_out_degrades_visibly() -> None:
                 "html": initial.text,
                 "refreshed": refreshed.text,
                 "timeoutPage": failure.text,
-                "watchedCellSelector": "#queue-table-wrap tbody tr td:nth-child(4)",
+                # The Pending column: Queue, State, Retirement (the
+                # queue-override lifecycle's column), Capacity, then Pending.
+                "watchedCellSelector": "#queue-table-wrap tbody tr td:nth-child(5)",
             }
         ),
     )["result"]

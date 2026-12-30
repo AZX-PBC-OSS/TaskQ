@@ -263,9 +263,10 @@ async def test_mid_transition_boot_succeeds_and_preserves_assignment() -> None:
     ]
     assert len(upsert_calls) == 1
     # The assignment is preserved: the conflict clause never rewrites the
-    # stored queue, so a stale-literal worker cannot undo the move.
+    # stored queue, so a stale-literal worker cannot undo the move. (The
+    # RETURNING projection's NEW.queue read-back is not a write.)
     sql, _params = upsert_calls[0]
-    on_conflict = sql.split("DO UPDATE SET", 1)[1]
+    on_conflict = sql.split("DO UPDATE SET", 1)[1].split("RETURNING", 1)[0]
     assert "queue" not in on_conflict
     # Relocated detection: the mismatch is a named, warn-level event.
     override = [e for e in logs if e["event"] == "actor-config-queue-override"]

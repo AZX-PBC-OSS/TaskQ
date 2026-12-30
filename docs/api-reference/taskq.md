@@ -49,8 +49,10 @@ target, `EnqueueItem.queue` is the per-item durable override, and
 not the effective route. The HTTP enqueue surface maps `QueueRetiringError` to
 `409 queue_retiring`.
 
-Operator writes, the bounded retirement-status reads, and override retargeting
-live in `taskq.worker.queue_ops` with value types in `taskq.queue_retirement`.
+Operator writes and override retargeting live in `taskq.worker.queue_ops`; the
+bounded retirement-status reads and their value types live in
+`taskq.queue_retirement` (importable by the admin web package and doctor without
+the worker package).
 See the [Clients guide](../guides/jobs-clients.md#durable-queue-overrides), the
 [Capacity and queue controls reference](capacity.md), the
 [Exceptions reference](exceptions.md), and the [Migration notes for

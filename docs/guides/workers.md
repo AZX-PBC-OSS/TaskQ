@@ -983,14 +983,20 @@ placements.
    target queue is refused.
 3. Announce retirement with `taskq queues retire QUEUE`. The `jobs` placement
    fence now refuses new placements into the queue, including batch, COPY, raw
-   SQL, workflow and cron inserts, and DLQ redrive clones, with
-   `QueueRetiringError`. Re-pend updates do not touch `queue` or `queue_override`,
-   so rows already placed drain freely.
+   SQL, workflow and cron inserts, and DLQ redrive clones. Which callers see
+   the typed refusal depends on the boundary: TaskQ's enqueue and operator
+   paths raise `QueueRetiringError`, a cron fire records a schedule strike,
+   and raw SQL or a raw workflow insert raises the database's own `23514`
+   `jobs_queue_not_retiring` check violation. Re-pend updates do not touch
+   `queue` or `queue_override`, so rows already placed drain freely.
 4. Keep consumers running and prove the queue drained with `taskq queues
-   retirement-status QUEUE`. It exits `0` when no blocker remains and `1` while
-   blockers remain. Blockers include actor assignments, hot override rows in any
-   status, non-override producer pending or scheduled rows, and
-   assignment-routed pending or scheduled rows. Per-category counts are bounded (`1000` by default) and
+   retirement-status QUEUE`. It exits `0` — and reports
+   `safe_to_stop_consumers: true` in `--json` — only when the queue is
+   retiring and no blocker remains, and `1` when the queue is not retiring
+   (it still accepts new placements) or while blockers remain. Blockers
+   include actor assignments, hot override rows in any status, non-override
+   producer pending or scheduled rows, and assignment-routed pending or
+   scheduled rows. Per-category counts are bounded (`1000` by default) and
    flag `capped`; a reported `blocking` of `0` is exact.
 5. Stop the queue's consumers once the status command exits `0`. To reopen the
    queue instead, run `taskq queues unretire QUEUE`.

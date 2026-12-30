@@ -4760,6 +4760,9 @@ async def test_archive_indexes_apply_to_a_converted_hypertable_and_answer_like_v
             "01.00.61_12:pre",
             "01.00.61_13:pre",
             "01.00.61_14:pre",
+            "01.00.61_15:pre",
+            "01.00.61_16:pre",
+            "01.00.61_17:pre",
         ]
         for index_name in (
             "jobs_archive_status_finished_at_idx",

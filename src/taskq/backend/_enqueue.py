@@ -1235,21 +1235,22 @@ async def _enqueue_on_conn(
     scheduled_at_param: datetime | None = args.scheduled_at
 
     try:
-        # Why the singleton INSERT runs inside a savepoint, and why the
-        # bounded idempotency arm joins it: a savepoint-isolated arm is
-        # for INSERTs whose documented failure mode is a typed
-        # catch-and-continue refusal, the singleton's
+        # Why the savepoint runs for every caller-owned transaction, and
+        # why the singleton INSERT and the bounded idempotency arm join it:
+        # a savepoint-isolated arm is for INSERTs whose documented failure
+        # mode is a typed catch-and-continue refusal. The placement fence's
+        # QueueRetiringError (a caller falls back to another queue inside
+        # the same transaction, the documented recovery), the singleton's
         # SingletonCollisionError on jobs_singleton_uniq, and (below) the
         # idempotency token's IdempotencyKeyLockTimeoutError on a bounded
-        # speculative-lock wait. The raw error is a statement error either
-        # way (UniqueViolationError aborts the surrounding transaction;
-        # 55P03 LockNotAvailableError does the same), and the typed
-        # conversion does not undo that, so the refusal would leave the
-        # caller's transaction dead on this detection path but alive on
-        # the preflight paths. The savepoint rollback restores the scope
-        # before the conversion raises. Every other enqueue keeps the bare
-        # INSERT: their violation outcomes are raw or migration-window
-        # errors, not refusals a caller catches and continues from.
+        # speculative-lock wait are all that shape: the raw error is a
+        # statement error either way (a violation aborts the surrounding
+        # transaction) and the typed conversion does not undo that, so the
+        # refusal would leave the caller's transaction dead on this
+        # detection path but alive on the preflight paths. The savepoint
+        # rollback restores the scope before the conversion raises. A
+        # scope this call owns needs none: a refusal there aborts the
+        # scope outright, which is the same observable outcome.
         idempotency_bounded_wait = (
             args.idempotency_key is not None and idempotency_lock_timeout_ms > 0
         )
@@ -1264,7 +1265,12 @@ async def _enqueue_on_conn(
         if owns_transaction:
             scope_needed = idempotency_bounded_wait and not conn.is_in_transaction()
         else:
-            scope_needed = singleton_enqueue or idempotency_bounded_wait
+            # A caller-owned transaction: always savepoint-scoped, so the
+            # retiring-refusal translation (and every other typed
+            # catch-and-continue refusal this INSERT can raise, the
+            # singleton collision included) leaves the caller's outer
+            # transaction usable for its fallback path.
+            scope_needed = True
         async with _optional_savepoint(conn, enabled=scope_needed):
             # Bound upfront (not only in the branch) so the restore below
             # is provably bound on every path it runs.
@@ -2146,7 +2152,8 @@ async def _enqueue_batch(
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             async with _optional_savepoint(
                 conn,
-                enabled=singleton_batch or (keyed_batch and not owns_transaction),
+                enabled=singleton_batch
+                or (not owns_transaction and (keyed_batch or conn.is_in_transaction())),
             ):
                 returning_recs = await conn.fetch(batch_sql, *insert_cols)
                 result = await _assemble(returning_recs)
@@ -2428,7 +2435,15 @@ async def _enqueue_batch_fast(
 
     async def _copy_on_conn(
         conn: ConnLike,
+        *,
+        owns_transaction: bool,
     ) -> tuple[int, list[MaxPendingExceededError], dict[str, list[int]]]:
+        # owns_transaction: the transaction on *conn* (if any) is this
+        # call's own and ends with it, a refusal may abort it outright.
+        # False on a caller-supplied connection, whose transaction (or
+        # autocommit state) outlives the call — the same contract
+        # _insert_on_conn carries, so the savepoint below can scope the
+        # retiring refusal for exactly the caller-owned transactions.
         # Never raises the partition refusal itself: the caller raises at
         # the transaction boundary so the admitted rows commit first
         # (see _enqueue_batch's _insert_on_conn for the full rationale).
@@ -2478,23 +2493,33 @@ async def _enqueue_batch_fast(
 
         try:
             # Why a savepoint around the COPY when the batch carries
-            # idempotency keys or singleton items: a unique violation is
-            # a statement error that poisons the surrounding transaction,
-            # and the exact attribution below resolves the conflicting
-            # row with a targeted SELECT that must run inside the
-            # caller's scope, the savepoint's rollback restores that
-            # scope before the lookup (the same discipline the
-            # single-enqueue path's savepoint-isolated arms follow). The
-            # happy path pays one savepoint/release pair per batch, never
-            # per row; batches without idempotency keys cannot violate
-            # the partial composite index (its predicate is
-            # idempotency_key is not NULL), batches without singleton
-            # items cannot violate jobs_singleton_uniq (its predicate is
-            # metadata @> '{"singleton": true}'), and a batch with
-            # neither skips the wrapper entirely.
+            # idempotency keys, singleton items, or a caller-owned open
+            # transaction: a unique violation is a statement error that
+            # poisons the surrounding transaction, and the exact
+            # attribution below resolves the conflicting row with a
+            # targeted SELECT that must run inside the caller's scope, the
+            # savepoint's rollback restores that scope before the lookup
+            # (the same discipline the single-enqueue path's
+            # savepoint-isolated arms follow). The placement fence's
+            # QueueRetiringError is the same shape: a caller that catches
+            # it inside its own transaction must find that transaction
+            # usable for its fallback queue, so a caller-owned transaction
+            # always opens the scope. The happy path pays one
+            # savepoint/release pair per batch, never per row; a batch
+            # with no idempotency keys cannot violate the partial
+            # composite index (its predicate is idempotency_key is not
+            # NULL), one with no singleton items cannot violate
+            # jobs_singleton_uniq (its predicate is metadata @>
+            # '{"singleton": true}'), and a scope this call owns aborts
+            # outright on any refusal, so those three skip the wrapper.
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             singleton_batch = any(args.metadata.get("singleton") is True for args in admitted_args)
-            async with _optional_savepoint(conn, enabled=keyed_batch or singleton_batch):
+            async with _optional_savepoint(
+                conn,
+                enabled=keyed_batch
+                or singleton_batch
+                or (not owns_transaction and conn.is_in_transaction()),
+            ):
                 try:
                     result = await conn.copy_records_to_table(
                         "jobs",
@@ -2638,7 +2663,7 @@ async def _enqueue_batch_fast(
         # One attempt's transaction, owned by this call: a failed COPY rolls
         # it back before the stale-schema recovery can retry.
         async with conn.transaction():
-            return await _copy_on_conn(conn)
+            return await _copy_on_conn(conn, owns_transaction=True)
 
     if (
         connection is not None
@@ -2665,7 +2690,7 @@ async def _enqueue_batch_fast(
 
     if connection is not None:
         count, refusals, refused_indices = await _recovering_from_stale_copy_schema(
-            connection, lambda: _copy_on_conn(connection)
+            connection, lambda: _copy_on_conn(connection, owns_transaction=False)
         )
         if refusals:
             # Caller owns this open transaction; its commit/rollback

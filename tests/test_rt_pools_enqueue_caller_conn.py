@@ -56,11 +56,14 @@ from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.exceptions import (
     MaxPendingExceededError,
+    QueueRetiringError,
     SingletonCollisionError,
     UniqueForLockTimeoutError,
 )
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import JobsApp
+from taskq.testing.jobs import make_enqueue_args
 
 pytestmark = pytest.mark.integration
 
@@ -313,3 +316,38 @@ async def test_unique_for_lock_budget_exhaustion_returns_bare_caller_conn_clean(
     finally:
         await racer.close()
         await caller.close()
+
+
+@pytest.mark.parametrize("path", ["scalar", "batch", "copy"])
+async def test_retiring_refusal_keeps_caller_transaction_usable(
+    clean_jobs_app: JobsApp,
+    path: str,
+) -> None:
+    """Catching QueueRetiringError from scalar, batch, or COPY enqueue inside a
+    caller-owned transaction must leave the outer transaction usable."""
+    backend = clean_jobs_app.backend
+    await backend.set_queue_retiring("retiring_q", True)
+    pool = clean_jobs_app.deps.worker_pool
+    assert pool is not None
+    async with pool.acquire() as conn, conn.transaction():
+        with pytest.raises(QueueRetiringError):
+            if path == "scalar":
+                await _bounded(
+                    backend.enqueue_with_conn(conn, make_enqueue_args(queue="retiring_q"))
+                )
+            elif path == "batch":
+                await _bounded(
+                    backend.enqueue_batch([make_enqueue_args(queue="retiring_q")], connection=conn)
+                )
+            else:
+                await _bounded(
+                    backend.enqueue_batch_fast(
+                        [make_enqueue_args(queue="retiring_q")], connection=conn
+                    )
+                )
+        await _assert_caller_tx_usable(
+            conn, f"retiring refusal on {path} path inside the caller's transaction"
+        )
+        fallback = make_enqueue_args(queue="default")
+        await _bounded(backend.enqueue_with_conn(conn, fallback))
+    assert await _bounded(backend.get(fallback.id)) is not None

@@ -81,7 +81,13 @@ def test_cli_help_markers_survive_ci_colorization(
     def invoke_help_with(env_key: str, monkeypatch: pytest.MonkeyPatch) -> str:
         # The env mutation rides monkeypatch, never a bare os.environ write:
         # an unteardown env write leaks into later tests' settings loads.
+        # The colorization inputs are pinned too: rich refuses to emit any
+        # escape under NO_COLOR or a dumb/absent TERM even with a forced
+        # terminal, and this test's premise is that the CI variable DOES
+        # colorize, so an ambient host must not mute the path under test.
         monkeypatch.setenv(env_key, "1")
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setenv("TERM", "xterm")
         try:
             importlib.reload(typer.rich_utils)
             result = runner.invoke(cli.app, ["doctor", "--help"])

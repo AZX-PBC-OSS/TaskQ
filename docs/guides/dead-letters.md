@@ -171,16 +171,21 @@ against committed state before cloning: a pinned target against its committed
 retirement, an unpinned target against the actor's committed current
 assignment (resolved through the `actor_assignment_fences` marker, so even a
 `REPEATABLE READ` operator whose snapshot predates an actor move follows the
-moved-to queue, and refuses only when that queue is actually retiring). That
-preflight is advisory and refuses early, while the insert itself is the final
+moved-to queue, and refuses only when that queue is actually retiring). The
+preflight takes the actor-scoped shared assignment lock FIRST — the one lock
+order every writer takes — resolves once under it, and the held lock freezes
+the answer through the clone's commit, so no post-insert re-resolution is
+needed for the wake. The preflight is advisory and refuses early, while the
+insert itself is the final
 authority: the database placement fence re-proves an unpinned clone's
-effective target under the resolved queue's lifecycle lock and the
-actor-scoped assignment lock at the write, and holds both through the commit.
+effective target by re-entering the same shared actor lock and taking the
+resolved queue's lifecycle lock at the write, holding both through the commit.
 An assignment created or moved after the preflight is discovered there (and
 refuses, naming the discovered queue) rather than landing the clone on an
-unproved target. After the insert, redrive re-resolves the assignment under
-that held actor lock and wakes the queue the fence actually accepted. When
-the target is
+unproved target. The insert trigger wakes that accepted effective route; on
+an older schema whose trigger names only the placement label, redrive adds the
+effective-route wake, with identical notifications coalesced on the current
+schema. No second assignment resolution is needed. When the target is
 retiring the redrive raises `QueueRetiringError` naming it, and
 the clone insert would be refused by the database placement fence regardless;
 the episode stays open and the clone is rolled back. A

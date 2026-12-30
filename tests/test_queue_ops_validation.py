@@ -739,6 +739,29 @@ class _RetargetConn:
                     "applied_statement_timeout_ms": 1750,
                 }
             ]
+        if "ORDER BY id" in query and "actor, queue" in query and "LIMIT $2" in query:
+            # The staged --clear batch's keyset window: one row per matched
+            # count of the next queued batch, keyed by the synthetic ids the
+            # cursor progression below reuses.
+            if not self.batches:
+                return []
+            self.batch_attempts += 1
+            batch = self.batches[0]
+            matched = int(batch.get("matched_count", 0))
+            window: list[dict[str, object]] = [
+                {
+                    "id": UUID(int=self.batch_attempts * 100 + n),
+                    "actor": f"actor_{n}",
+                    "queue": "old",
+                }
+                for n in range(matched)
+            ]
+            return window
+        if "actor = ANY($1::text[])" in query and "actor_config" in query:
+            # The staged --clear batch's bulk actor-queue resolution: no
+            # actor_config rows in this double, so every window actor
+            # resolves to its label fallback (the READ COMMITTED arm).
+            return []
         return []
 
     async def fetchval(self, query: str, *args: object) -> object:
@@ -765,7 +788,15 @@ class _RetargetConn:
 
     async def execute(self, query: str, *args: object) -> str:
         self.statements.append((query, args))
-        self.wakes.append((query, args))
+        if "SET queue_override = NULL" in query:
+            # The staged --clear batch write: the affected-row count comes
+            # from the queued batch (an EPQ drop leaves rows unmatched).
+            if self.batch_error is not None and self.batch_attempts >= self.batch_error_after:
+                raise self.batch_error
+            batch = self.batches.pop(0) if self.batches else {"updated_count": 0}
+            return f"UPDATE {int(batch.get('updated_count', 0))}"
+        if "pg_notify" in query:
+            self.wakes.append((query, args))
         return "OK"
 
 
@@ -855,6 +886,26 @@ async def test_retarget_translates_a_midrun_fence_violation_and_logs_abort() -> 
     assert aborts and aborts[0]["error_class"] == "QueueRetiringError"
 
 
+async def test_retarget_clear_midrun_refusal_reports_committed_progress() -> None:
+    conn = _RetargetConn(
+        batches=[
+            {"matched_count": 1, "updated_count": 1},
+            {"matched_count": 1, "updated_count": 1},
+        ],
+        batch_error=_FenceViolationError(),
+        batch_error_after=2,
+    )
+
+    with pytest.raises(QueueRetiringError) as excinfo:
+        await retarget_queue_overrides(conn, "old", clear=True, batch_size=1)
+
+    error = excinfo.value
+    assert error.queue is None
+    assert (error.committed_rows, error.committed_batches) == (1, 1)
+    assert "1 row(s) across 1 committed batch(es)" in str(error)
+    assert "safe to re-run" in str(error)
+
+
 async def test_retarget_cancellation_logs_committed_progress_and_reraises() -> None:
     conn = _RetargetConn(
         batches=[{"matched_count": 1, "updated_count": 1}],
@@ -875,11 +926,28 @@ async def test_retarget_cancellation_logs_committed_progress_and_reraises() -> N
 
 
 async def test_retarget_clear_sets_null_and_broadcasts_wake() -> None:
-    conn = _RetargetConn(batches=[{"matched_count": 1, "updated_count": 1}])
+    conn = _RetargetConn(batches=[{"matched_count": 2, "updated_count": 2}])
     result = await retarget_queue_overrides(conn, "old", clear=True, batch_size=10)
     assert result.cleared is True and result.to_queue is None
-    batch_args = [a for q, a in conn.statements if "WITH matching AS MATERIALIZED" in q]
-    assert batch_args[0][1] is None, "clear must bind NULL into queue_override"
+    assert (result.taken, result.retargeted, result.batches) == (2, 2, 1)
+    # The staged clear: keyset window, actor-scoped shared locks (sorted,
+    # COLLATE "C" order over the window's distinct actors), the bulk
+    # actor-queue resolution, the hash-ordered queue-lifecycle shared
+    # locks, and only then the NULL-clearing UPDATE over the window ids.
+    window_calls = [a for q, a in conn.statements if "ORDER BY id" in q and "LIMIT $2" in q]
+    assert window_calls and window_calls[0] == ("old", 10, None)
+    actor_lock_calls = [a for q, a in conn.statements if "actor_assignment" in q]
+    assert actor_lock_calls and actor_lock_calls[0][1] == ["actor_0", "actor_1"]
+    queue_lock_calls = [
+        a for q, a in conn.statements if "queue_retirement" in q and "ORDER BY" in q
+    ]
+    assert queue_lock_calls and queue_lock_calls[0][2] == ["old"]
+    update_calls = [(q, a) for q, a in conn.statements if "SET queue_override = NULL" in q]
+    assert len(update_calls) == 1
+    update_sql, update_args = update_calls[0]
+    assert "queue_override = $2" in update_sql, "the epq-safe re-check keeps the source pin"
+    assert update_args[1] == "old"
+    assert len(update_args[0]) == 2, "the update addresses exactly the window's ids"
     assert len(conn.wakes) == 1
     wake_sql, wake_args = conn.wakes[0]
     assert "pg_notify" in wake_sql and "pg_notify($1, '')" in wake_sql

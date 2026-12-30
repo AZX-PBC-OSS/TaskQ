@@ -144,7 +144,10 @@ is zero.
 paginated 100 rows) and carries the capacity editor, the read-only retirement
 section, and the active partition table. The capacity section is on the detail
 page because that page suppresses auto-refresh, so typing in the editor is not
-wiped. The retirement section shows `retiring_at`, the blocker total, and each
+wiped. An open queue's detail page shows its own non-retiring copy (the queue
+still accepts new placements; retire it before stopping its consumers) and
+skips the retirement-status read entirely. A retiring queue's retirement
+section shows `retiring_at`, the blocker total, and each
 category: actor assignments, override pending or scheduled, override running,
 override terminal retryable, non-override producer pending or scheduled,
 assignment-routed pending or scheduled, assignment running, and active routed
@@ -163,13 +166,15 @@ to detect overflow). Orphan detection uses the effective routing queue. Above
 200, it lists the first 200 and appends an explicit notice that more orphaned
 queues exist, so a partial list never reads as complete.
 
-All eight overview reads (queue roll-up, configured queues, stored queue state,
+All overview reads (queue roll-up, configured queues, stored queue state,
 cap-slot occupancy, retirement statuses, orphaned queues, live workers, and
 stranded work) run on one connection checkout, each inside its own `READ ONLY`
 transaction with a transaction-local `statement_timeout = '2000ms'` under a 6 s
-aggregate deadline. The retirement read is one grouped bounded call for the
-rendered queue set, so the query count does not grow with the number of retiring
-queues.
+aggregate deadline. Seven statements always run; the grouped retirement-status
+read joins them only when at least one rendered queue is retiring, so a
+healthy fleet skips it entirely. When it runs it is one grouped bounded call
+for the retiring rendered queue set, so the query count does not grow with the
+number of retiring queues.
 A statement or aggregate overrun answers `503` with `Retry-After: 5` (the
 branded non-retrying timeout page on browser navigation, or the `role="alert"`
 stale-data notice on an htmx poll tick); ordinary SQL errors stay `500`.

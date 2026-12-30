@@ -13,7 +13,11 @@ from uuid import UUID
 
 from taskq.actor_config import ActorConfig, Unset
 from taskq.backend._protocol import JobId, JobRow, QueueMode
-from taskq.backend._sql_fragments import effective_routing_queue
+from taskq.backend._sql_fragments import (
+    claim_cursor_exempt_row,
+    cursor_exempt_override_row,
+    effective_routing_queue,
+)
 from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
     SMALLINT_MAX,
@@ -381,9 +385,23 @@ async def _dispatch_batch(
                     if _effective_queue in queues and _effective_queue not in _paused:
                         # The claim cursor's bound (strict rounds only):
                         # PG's candidates lateral probes carry
-                        # ``and j2.id >= $6::uuid`` - a below-bound row is
-                        # invisible to the round until the jitter reset.
-                        if _round_bound is not None and row.id < _round_bound:
+                        # ``and j2.id >= $6::uuid`` — a below-bound row
+                        # is invisible to the round until the jitter
+                        # reset — EXCEPT the cursor-exempt override
+                        # population (pinned re-pends and retargeted or
+                        # mismatched overrides), whose disjoint
+                        # ``j2.id < $6`` union arm PG's cursor render
+                        # probes over jobs_cursor_exempt_override_dispatch_idx.
+                        if (
+                            _round_bound is not None
+                            and row.id < _round_bound
+                            and not cursor_exempt_override_row(
+                                queue=row.queue,
+                                queue_override=row.queue_override,
+                                assignment_routed=row.assignment_routed,
+                                status=row.status,
+                            )
+                        ):
                             continue
                         _by_queue[_effective_queue].append(row)
                 elif _effective_queue in queues and _effective_queue not in _paused:
@@ -660,9 +678,16 @@ async def _dispatch_batch(
                 # the next round's bound reads.
                 if _cursor_active:
                     for _row in dispatched:
-                        # Unpinned re-pends are cursor-exempt and never arm a
-                        # cursor. Override rows advance their effective target.
-                        if _row.assignment_routed and _row.queue_override is None:
+                        # Cursor-exempt rows never arm a cursor: unpinned
+                        # re-pends, pinned re-pends, and retargeted or
+                        # mismatched overrides (the status-free
+                        # claim_cursor_exempt_row provenance rule; the
+                        # claimed row is running by now).
+                        if claim_cursor_exempt_row(
+                            queue=_row.queue,
+                            queue_override=_row.queue_override,
+                            assignment_routed=_row.assignment_routed,
+                        ):
                             continue
                         _routing_queue = _row.claimed_routing_queue or _row.queue
                         if _routing_queue in _queues_set:

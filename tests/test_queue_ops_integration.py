@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import asyncpg
 import pytest
@@ -33,13 +34,16 @@ from taskq.backend._sql_templates import render
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, wake_channel
 from taskq.exceptions import QueueRetirementBlockedError, QueueRetiringError
-from taskq.queue_retirement import OverrideRetargetResult, QueueRetirementStatus
+from taskq.queue_retirement import (
+    OverrideRetargetResult,
+    QueueRetirementStatus,
+    _render_retirement_status_sql,  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must inspect the production read, not a copied query.
+)
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import prune_terminal_jobs
 from taskq.worker.queue_ops import (
     _RETARGET_BATCH_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the shipped batch statement is the subject of this real-engine plan check.
     DEFAULT_QUEUE_MODE,
-    _render_retirement_status_sql,  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must inspect the production read, not a copied query.
     get_queue,
     list_queues,
     queue_retirement_status,
@@ -1378,6 +1382,199 @@ async def test_retirement_status_uses_selective_effective_routing_access(
     assert not filtered, f"one target's read filters another target's backlog: {filtered}"
 
 
+def _jobs_filters_past_cap(plan: Any, cap: int) -> list[tuple[object, object, object]]:
+    """EXPLAIN jobs nodes whose scan filter discarded more than ``cap`` rows."""
+    offending: list[tuple[object, object, object]] = []
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if node.get("Relation Name") == "jobs" and int(node.get("Rows Removed by Filter", 0)) > cap:
+            offending.append(
+                (
+                    node.get("Node Type"),
+                    node.get("Index Name"),
+                    node.get("Rows Removed by Filter"),
+                )
+            )
+        stack.extend(node.get("Plans") or [])
+    return offending
+
+
+async def test_retirement_status_override_history_stays_within_cap(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A retiring queue with deep terminal override history must not filter
+    past cap+1 rows when probing pending/running/active override counts."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+        "retry_kind, status, scheduled_at, finished_at) "
+        "SELECT uuidv7(), 'a', 'Q', 'Q', false, '{}'::jsonb, 3, 'transient', "
+        f"'succeeded'::\"{schema}\".job_status, "
+        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at) "
+        "SELECT uuidv7(), 'other_actor', 'other', '{}'::jsonb, 3, 'transient', "
+        f"'pending'::\"{schema}\".job_status, clock_timestamp() - interval '1 hour' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    await set_queue_retiring(conn, "other", True, schema=schema)
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+    raw = await conn.fetchval(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _render_retirement_status_sql(schema=schema),
+        ["Q", "other"],
+        1001,
+        list(TERMINAL_STATUSES),
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    offending = _jobs_filters_past_cap(parsed[0]["Plan"], 1001)
+    assert not offending, f"capped status read scanned past the cap: {offending}"
+
+
+async def test_retirement_status_override_terminal_scan_stays_bounded_on_pending_backlog(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A retiring queue with a deep pending override backlog and terminal
+    history on another queue must not scan past cap+1 rows to prove zero
+    terminal override rows."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+        "retry_kind, status, scheduled_at) "
+        "SELECT uuidv7(), 'a', 'Q', 'Q', false, '{}'::jsonb, 3, 'transient', "
+        f"'pending'::\"{schema}\".job_status, clock_timestamp() "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+        "retry_kind, status, scheduled_at, finished_at) "
+        "SELECT uuidv7(), 'a', 'other', 'other', false, '{}'::jsonb, 3, 'transient', "
+        f"'succeeded'::\"{schema}\".job_status, clock_timestamp(), clock_timestamp() "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+    raw = await conn.fetchval(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _render_retirement_status_sql(schema=schema),
+        ["Q"],
+        1001,
+        list(TERMINAL_STATUSES),
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    offending = _jobs_filters_past_cap(parsed[0]["Plan"], 1001)
+    assert not offending, f"capped status read scanned past the cap: {offending}"
+
+
+async def test_retirement_status_routed_pending_backlog_stays_within_cap(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A retiring queue with terminal override history must not filter past
+    cap+1 rows while another queue holds a deep routed pending backlog with a
+    live actor (the normal worker-system shape)."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+        "retry_kind, status, scheduled_at, finished_at) "
+        "SELECT uuidv7(), 'a', 'Q', 'Q', false, '{}'::jsonb, 3, 'transient', "
+        f"'succeeded'::\"{schema}\".job_status, "
+        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, assignment_routed, payload, max_attempts, retry_kind, "
+        "status, scheduled_at) "
+        "SELECT uuidv7(), 'worker-1', 'other', true, '{}'::jsonb, 3, 'transient', "
+        f"'pending'::\"{schema}\".job_status, clock_timestamp() - interval '1 hour' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES '  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "('worker-1', 'other')"
+    )
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    await set_queue_retiring(conn, "other", True, schema=schema)
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+    raw = await conn.fetchval(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _render_retirement_status_sql(schema=schema),
+        ["Q", "other"],
+        1001,
+        list(TERMINAL_STATUSES),
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    offending = _jobs_filters_past_cap(parsed[0]["Plan"], 1001)
+    assert not offending, f"capped status read scanned past the cap: {offending}"
+
+
+async def test_retirement_status_running_backlog_stays_within_cap_at_fleet_cardinality(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A retiring queue with terminal override history must not filter past
+    cap+1 rows while other queues hold deep routed running backlogs at a
+    realistic queue cardinality (the parameter-averaged selectivity the
+    planner sees shrinks with the queue count)."""
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, queue_override, assignment_routed, payload, max_attempts, "
+        "retry_kind, status, scheduled_at, finished_at) "
+        "SELECT uuidv7(), 'a', 'Q', 'Q', false, '{}'::jsonb, 3, 'transient', "
+        f"'succeeded'::\"{schema}\".job_status, "
+        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "id, actor, queue, assignment_routed, payload, max_attempts, retry_kind, "
+        "status, scheduled_at) "
+        "SELECT uuidv7(), 'worker-1', 'other', true, '{}'::jsonb, 3, 'transient', "
+        f"'running'::\"{schema}\".job_status, clock_timestamp() - interval '1 hour' "
+        "FROM generate_series(1, 20000) AS g"
+    )
+    for i in range(18):
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: schema is a module fixture identifier; the queue name is a parameter.
+            "id, actor, queue, assignment_routed, payload, max_attempts, retry_kind, "
+            "status, scheduled_at) "
+            "SELECT uuidv7(), 'worker-1', $1, true, '{}'::jsonb, 3, 'transient', "
+            f"'running'::\"{schema}\".job_status, clock_timestamp() - interval '1 hour' "
+            "FROM generate_series(1, 500) AS g",
+            f"fleet-{i:02d}",
+        )
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES '  # noqa: S608  # Why: schema is a module fixture identifier; values are literals.
+        "('worker-1', 'other')"
+    )
+    await set_queue_retiring(conn, "Q", True, schema=schema)
+    await set_queue_retiring(conn, "other", True, schema=schema)
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+    raw = await conn.fetchval(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _render_retirement_status_sql(schema=schema),
+        ["Q", "other"],
+        1001,
+        list(TERMINAL_STATUSES),
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    offending = _jobs_filters_past_cap(parsed[0]["Plan"], 1001)
+    assert not offending, f"capped status read scanned past the cap: {offending}"
+
+
 async def test_retirement_status_caps_and_excludes_archived_rows_pg(
     clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
 ) -> None:
@@ -1701,6 +1898,7 @@ async def test_retarget_clear_holds_the_assignment_fence_through_its_write(
     async with (
         module_pg_pool.acquire() as retarget_conn,
         module_pg_pool.acquire() as assigning_conn,
+        module_pg_pool.acquire() as monitor_conn,
     ):
         registering: asyncio.Task[object] | None = None
         try:
@@ -1717,8 +1915,18 @@ async def test_retarget_clear_holds_the_assignment_fence_through_its_write(
                         schema=schema,
                     )
                 )
-                with pytest.raises(TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(registering), timeout=1.0)
+                # Deterministic proof the registration is blocked on the
+                # actor-scoped assignment fence the clear holds (the UPSERT's
+                # statement trigger needs the EXCLUSIVE twin), never a
+                # wall-clock guess at it: the barrier resolves when the
+                # blocked statement is observed waiting, and the clear's
+                # commit below releases it.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment=["INSERT INTO", "actor_config"],
+                    schema=schema,
+                    timeout_s=5.0,
+                )
             await registering
         finally:
             if registering is not None and not registering.done():
@@ -1962,3 +2170,599 @@ async def test_deregister_purge_queue_refuses_pinned_and_effectively_routed_hot_
     )
     assert clean.queue_purged is True
     assert await get_queue(conn, "clean_queue", schema=schema) is None
+
+
+async def test_snapshot_isolated_assignment_move_keeps_queue_marker_when_another_actor_remains(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A REPEATABLE READ UPDATE moving one actor off a queue must not delete
+    the queue assignment marker when another actor committed onto that queue
+    after the mover's snapshot started."""
+    schema = module_pg_schema.schema_name
+    actor_a = f"actor_a_{new_uuid().hex[:8]}"
+    actor_b = f"actor_b_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor_a, max_concurrent=None, queue="retiring_q")],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as moving_conn,
+        moving_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await moving_conn.fetchval("SELECT 1") == 1
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=actor_b, max_concurrent=None, queue="retiring_q")],
+            schema=schema,
+        )
+        await moving_conn.execute(
+            f'UPDATE "{schema}".actor_config SET queue = $1 WHERE actor = $2',  # noqa: S608  # Why: schema is a module fixture; values are bound.
+            "other_q",
+            actor_a,
+        )
+
+    stored_b = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+        actor_b,
+    )
+    assert stored_b == "retiring_q"
+
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        with pytest.raises(QueueRetirementBlockedError):
+            await retire_queue(retiring_conn, "retiring_q", schema=schema)
+
+
+async def test_snapshot_isolated_assignment_delete_keeps_queue_marker_when_another_actor_remains(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A REPEATABLE READ DELETE removing one actor from a queue must not delete
+    the queue assignment marker when another actor committed onto that queue
+    after the deleter's snapshot started."""
+    schema = module_pg_schema.schema_name
+    actor_a = f"actor_a_{new_uuid().hex[:8]}"
+    actor_b = f"actor_b_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor_a, max_concurrent=None, queue="retiring_del_q")],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as deleting_conn,
+        deleting_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await deleting_conn.fetchval("SELECT 1") == 1
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=actor_b, max_concurrent=None, queue="retiring_del_q")],
+            schema=schema,
+        )
+        await deleting_conn.execute(
+            f'DELETE FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+            actor_a,
+        )
+
+    stored_b = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+        actor_b,
+    )
+    assert stored_b == "retiring_del_q"
+
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        with pytest.raises(QueueRetirementBlockedError):
+            await retire_queue(retiring_conn, "retiring_del_q", schema=schema)
+
+
+async def test_boot_sync_and_deregister_actor_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Concurrent boot sync and deregister_actor on the same actor must follow
+    one lock order across actor_config rows and queue advisory locks rather
+    than deadlocking."""
+    schema = module_pg_schema.schema_name
+    actor = f"deadlock_actor_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor, max_concurrent=None, queue="lock_q1")],
+        schema=schema,
+    )
+    async with (
+        module_pg_pool.acquire() as dereg_conn,
+        module_pg_pool.acquire() as boot_conn,
+        module_pg_pool.acquire() as monitor_conn,
+    ):
+        boot_pid = int(await boot_conn.fetchval("SELECT pg_backend_pid()"))
+        dereg_task: asyncio.Task[object] | None = None
+        boot_task: asyncio.Task[object] | None = None
+        try:
+            async with clean_pg_conn.transaction():
+                await clean_pg_conn.fetchval(
+                    f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+                    actor,
+                )
+                dereg_task = asyncio.create_task(deregister_actor(dereg_conn, actor, schema=schema))
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment="DELETE FROM",
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+                boot_task = asyncio.create_task(
+                    sync_actor_config(
+                        boot_conn,
+                        [ActorConfig(actor=actor, max_concurrent=None, queue="lock_q1")],
+                        schema=schema,
+                    )
+                )
+                # Wait for boot_conn's session to block on a lock regardless of
+                # which statement (SELECT FOR UPDATE, advisory lock, or INSERT)
+                # acquires the first contended lock under the unified protocol.
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while asyncio.get_running_loop().time() < deadline:
+                    await monitor_conn.execute("SELECT pg_stat_clear_snapshot()")
+                    blocked = await monitor_conn.fetchval(
+                        "SELECT EXISTS ("
+                        "  SELECT 1 FROM pg_stat_activity "
+                        "  WHERE pid = $1 AND wait_event_type = 'Lock' AND state = 'active'"
+                        ")",
+                        boot_pid,
+                    )
+                    if blocked:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    raise TimeoutError(
+                        f"timed out waiting for boot_conn (pid={boot_pid}) to wait on a lock"
+                    )
+            done, pending = await asyncio.wait(
+                {dereg_task, boot_task}, timeout=10.0, return_when=asyncio.ALL_COMPLETED
+            )
+            assert not pending, "both writer transactions should complete"
+            errors = [
+                type(task.exception()).__name__ for task in done if task.exception() is not None
+            ]
+            assert errors == [], f"concurrent actor_config writers deadlocked/aborted: {errors}"
+        finally:
+            for task in (dereg_task, boot_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+
+async def test_read_committed_retirement_self_heals_a_stale_assignment_marker(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A READ COMMITTED retirement clears the marker a snapshot-isolated
+    removal left behind, once its exclusive lifecycle lock proves the queue
+    truly unassigned — so the fail-closed skip never wedges a queue's
+    retirement forever."""
+    schema = module_pg_schema.schema_name
+    actor = f"heal_actor_{new_uuid().hex[:8]}"
+    queue = f"heal_q_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor, max_concurrent=None, queue=queue)],
+        schema=schema,
+    )
+
+    # The snapshot-isolated removal: its fixed snapshot cannot prove the
+    # queue vacated, so its trigger run SKIPS the queue-keyed marker DELETE
+    # and the stale marker survives the commit (fail closed for
+    # retirement, waiting for this self-heal).
+    async with (
+        module_pg_pool.acquire() as removing_conn,
+        removing_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await removing_conn.fetchval("SELECT 1") == 1
+        await removing_conn.execute(
+            f'DELETE FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a module fixture; actor is bound.
+            actor,
+        )
+    marker = await clean_pg_conn.fetchval(
+        f'SELECT queue FROM "{schema}".queue_assignment_fences WHERE queue = $1',  # noqa: S608  # Why: schema is a module fixture; queue is bound.
+        queue,
+    )
+    assert marker == queue, "the snapshot-isolated removal must leave the stale marker"
+
+    # The READ COMMITTED self-heal: the count proves zero assignments
+    # under the exclusive lifecycle lock, the marker DELETE runs, and the
+    # retirement commits cleanly.
+    row = await retire_queue(clean_pg_conn, queue, schema=schema)
+    assert row.retiring_at is not None
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT queue FROM "{schema}".queue_assignment_fences WHERE queue = $1',  # noqa: S608  # Why: schema is a module fixture; queue is bound.
+            queue,
+        )
+        is None
+    )
+
+    # The healed state serves the guard the marker exists for: after the
+    # unretire, a snapshot-isolated retirement (whose visible count cannot
+    # see past its own snapshot) now succeeds on the committed probe.
+    await unretire_queue(clean_pg_conn, queue, schema=schema)
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        retiring_conn.transaction(isolation="repeatable_read"),
+    ):
+        assert await retiring_conn.fetchval("SELECT 1") == 1
+        healed = await retire_queue(retiring_conn, queue, schema=schema)
+    assert healed.retiring_at is not None
+
+
+async def test_read_committed_retirement_requires_delete_on_the_assignment_marker(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """Least privilege for the self-heal: a retirement role needs DELETE on
+    queue_assignment_fences (PostgreSQL privilege-checks the statement even
+    when no stale row exists), and a role without it fails loudly instead
+    of the retirement silently skipping its own cleanup."""
+    schema = module_pg_schema.schema_name
+    queue = f"grant_q_{new_uuid().hex[:8]}"
+    role_with_delete = f"tq_retire_ok_{new_uuid().hex[:8]}"
+    role_without_delete = f"tq_retire_denied_{new_uuid().hex[:8]}"
+    for role in (role_with_delete, role_without_delete):
+        await clean_pg_conn.execute(f'CREATE ROLE "{role}" LOGIN')
+    base_grants = (
+        f'GRANT USAGE ON SCHEMA "{schema}" TO "{role_with_delete}", "{role_without_delete}"',
+        f'GRANT SELECT ON "{schema}".actor_config TO "{role_with_delete}", "{role_without_delete}"',
+        f'GRANT SELECT, INSERT, UPDATE ON "{schema}".queues TO "{role_with_delete}", "{role_without_delete}"',
+        f'GRANT SELECT, INSERT ON "{schema}".queue_retirement_fences TO "{role_with_delete}", "{role_without_delete}"',
+        f'GRANT SELECT, INSERT, DELETE ON "{schema}".queue_assignment_fences TO "{role_with_delete}"',
+        f'GRANT SELECT, INSERT ON "{schema}".queue_assignment_fences TO "{role_without_delete}"',
+    )
+    for grant in base_grants:
+        await clean_pg_conn.execute(grant)
+    try:
+        await clean_pg_conn.execute("SET ROLE " + f'"{role_with_delete}"')
+        row = await retire_queue(clean_pg_conn, queue, schema=schema)
+        assert row.retiring_at is not None
+        await clean_pg_conn.execute("RESET ROLE")
+        await unretire_queue(clean_pg_conn, queue, schema=schema)
+
+        await clean_pg_conn.execute("SET ROLE " + f'"{role_without_delete}"')
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await retire_queue(clean_pg_conn, queue, schema=schema)
+        await clean_pg_conn.execute("RESET ROLE")
+        # The refused retirement wrote nothing: the queue is still open
+        # (get_queue answers the defaults view for a never-configured
+        # queue, which is what an unretired-or-absent row means here).
+        state = await get_queue(clean_pg_conn, queue, schema=schema)
+        assert state is None or state.retiring_at is None
+    finally:
+        await clean_pg_conn.execute("RESET ROLE")
+        for role in (role_with_delete, role_without_delete):
+            await clean_pg_conn.execute(f'DROP OWNED BY "{role}" CASCADE')
+            await clean_pg_conn.execute(f'DROP ROLE IF EXISTS "{role}"')
+
+
+async def test_retirement_holding_the_lifecycle_lock_blocks_then_refuses_a_new_assignment(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """retire_queue holds the queue's EXCLUSIVE lifecycle lock through its
+    proof, so a boot sync creating an assignment on that queue waits on the
+    SHARED twin and then reads the committed retirement — it refuses
+    instead of racing a retirement in flight."""
+    schema = module_pg_schema.schema_name
+    actor = f"lock_excl_actor_{new_uuid().hex[:8]}"
+    queue = f"lock_excl_q_{new_uuid().hex[:8]}"
+    # A stale marker row whose pre-locked heap row parks the retirement
+    # mid-transaction, AFTER its upsert took the exclusive lifecycle lock.
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queue_assignment_fences (queue) VALUES ($1)',  # noqa: S608  # Why: schema is a module fixture; queue is bound.
+        queue,
+    )
+
+    async with (
+        module_pg_pool.acquire() as retiring_conn,
+        module_pg_pool.acquire() as boot_conn,
+        module_pg_pool.acquire() as holder_conn,
+        module_pg_pool.acquire() as monitor_conn,
+    ):
+        retire_task: asyncio.Task[object] | None = None
+        boot_task: asyncio.Task[object] | None = None
+        try:
+            async with holder_conn.transaction():
+                await holder_conn.fetchval(
+                    f'SELECT queue FROM "{schema}".queue_assignment_fences WHERE queue = $1 FOR UPDATE',  # noqa: S608  # Why: schema is a module fixture; queue is bound.
+                    queue,
+                )
+                retire_task = asyncio.create_task(retire_queue(retiring_conn, queue, schema=schema))
+                # The retirement is parked inside its self-heal DELETE on
+                # the pre-locked marker row, holding the exclusive
+                # lifecycle lock it already took through the queues upsert.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment=["DELETE FROM", "queue_assignment_fences"],
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+                boot_task = asyncio.create_task(
+                    sync_actor_config(
+                        boot_conn,
+                        [ActorConfig(actor=actor, max_concurrent=None, queue=queue)],
+                        schema=schema,
+                    )
+                )
+                # The boot's INSERT statement trigger waits on the SHARED
+                # lifecycle lock the retirement holds.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment=["INSERT INTO", "actor_config"],
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+            done, pending = await asyncio.wait(
+                {retire_task, boot_task}, timeout=10.0, return_when=asyncio.ALL_COMPLETED
+            )
+            assert not pending, "both transactions should complete"
+            retired = next(t for t in done if t is retire_task)
+            booted = next(t for t in done if t is boot_task)
+            assert retired.exception() is None, "the retirement should complete"
+            assert isinstance(booted.exception(), QueueRetiringError), (
+                "the boot must refuse on the committed retirement, not race it"
+            )
+        finally:
+            for task in (retire_task, boot_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+
+async def test_boot_sync_holding_the_lifecycle_lock_blocks_a_concurrent_retirement(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The other direction: a boot sync's created assignment holds the
+    queue's SHARED lifecycle lock through its commit, so a concurrent
+    retirement waits for it and then refuses on the now-committed
+    assignment."""
+    schema = module_pg_schema.schema_name
+    actor = f"lock_shr_actor_{new_uuid().hex[:8]}"
+    queue = f"lock_shr_q_{new_uuid().hex[:8]}"
+
+    async with (
+        module_pg_pool.acquire() as boot_conn,
+        module_pg_pool.acquire() as retiring_conn,
+        module_pg_pool.acquire() as holder_conn,
+        module_pg_pool.acquire() as monitor_conn,
+    ):
+        boot_task: asyncio.Task[object] | None = None
+        retire_task: asyncio.Task[object] | None = None
+        try:
+            async with holder_conn.transaction():
+                # Pre-insert the actor mirror row uncommitted: the boot's
+                # INSERT statement mirror insert waits on it, AFTER the
+                # trigger already took the actor lock and the queue's
+                # SHARED lifecycle lock.
+                await holder_conn.execute(
+                    f'INSERT INTO "{schema}".actor_assignment_fences (actor, queue) '  # noqa: S608  # Why: schema is a module fixture; values are $N-bound below.
+                    "VALUES ($1, $2)",
+                    actor,
+                    queue,
+                )
+                boot_task = asyncio.create_task(
+                    sync_actor_config(
+                        boot_conn,
+                        [ActorConfig(actor=actor, max_concurrent=None, queue=queue)],
+                        schema=schema,
+                    )
+                )
+                # The boot's upsert is parked inside its INSERT statement
+                # trigger on the holder's uncommitted mirror row — after the
+                # trigger already took the actor lock and the queue's SHARED
+                # lifecycle lock. The blocked session displays its outer
+                # statement (the actor_config upsert), so the barrier
+                # matches that.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment=["INSERT INTO", "actor_config"],
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+                retire_task = asyncio.create_task(retire_queue(retiring_conn, queue, schema=schema))
+                # The retirement's queues upsert waits on the EXCLUSIVE
+                # lifecycle lock the boot's placement holds.
+                await wait_for_lock_waiter(
+                    monitor_conn,
+                    query_fragment=["INSERT INTO", '"' + schema + '".queues'],
+                    schema=schema,
+                    timeout_s=5.0,
+                )
+            done, pending = await asyncio.wait(
+                {boot_task, retire_task}, timeout=10.0, return_when=asyncio.ALL_COMPLETED
+            )
+            assert not pending, "both transactions should complete"
+            booted = next(t for t in done if t is boot_task)
+            retired = next(t for t in done if t is retire_task)
+            assert booted.exception() is None, "the boot should complete"
+            assert isinstance(retired.exception(), QueueRetirementBlockedError), (
+                "the retirement must refuse on the committed assignment, not race it"
+            )
+        finally:
+            for task in (boot_task, retire_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+
+
+async def test_concurrent_retire_and_move_flip_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """retire_queue and move_actor_queue's final flip contend on the same
+    queue's lifecycle locks from opposite sides and must serialize, never
+    deadlock: the flip takes the actor_config row and the actor-scoped
+    lock before any queue lock, and both queues' lifecycle locks in
+    hashtextextended order."""
+    schema = module_pg_schema.schema_name
+    actor = f"retire_move_actor_{new_uuid().hex[:8]}"
+    from_queue = f"retire_move_a_{new_uuid().hex[:8]}"
+    to_queue = f"retire_move_b_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor, max_concurrent=None, queue=from_queue)],
+        schema=schema,
+    )
+
+    async with (
+        module_pg_pool.acquire() as retire_conn,
+        module_pg_pool.acquire() as move_conn,
+    ):
+        retire_task = asyncio.create_task(retire_queue(retire_conn, to_queue, schema=schema))
+        move_task = asyncio.create_task(move_actor_queue(move_conn, actor, to_queue, schema=schema))
+        done, pending = await asyncio.wait(
+            {retire_task, move_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+        )
+        assert not pending, "neither transaction should stall"
+        errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
+        # The retirement and the move race for the target queue: whichever
+        # commits its lifecycle decision first wins and the other refuses
+        # cleanly. Neither may fail with a deadlock or an unexpected error.
+        assert all(e in {"QueueRetirementBlockedError", "QueueRetiringError"} for e in errors), (
+            f"unexpected outcomes: {errors}"
+        )
+
+
+async def test_concurrent_purge_deregister_and_retire_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """deregister_actor(purge_queue=True) and retire_queue both write the
+    same queue's row and lifecycle state: the purge pre-locks the queues
+    ROW before its DELETE's trigger takes the lifecycle advisory lock —
+    the same row-then-advisory order retire_queue's upsert takes — so the
+    pair serializes on the row lock and never closes a cycle."""
+    schema = module_pg_schema.schema_name
+    actor = f"purge_retire_actor_{new_uuid().hex[:8]}"
+    queue = f"purge_retire_q_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor=actor, max_concurrent=None, queue=queue)],
+        schema=schema,
+    )
+
+    async with (
+        module_pg_pool.acquire() as dereg_conn,
+        module_pg_pool.acquire() as retire_conn,
+    ):
+        dereg_task = asyncio.create_task(
+            deregister_actor(dereg_conn, actor, purge_queue=True, schema=schema)
+        )
+        retire_task = asyncio.create_task(retire_queue(retire_conn, queue, schema=schema))
+        done, pending = await asyncio.wait(
+            {dereg_task, retire_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+        )
+        assert not pending, "neither transaction should stall"
+        errors = [
+            (t, type(t.exception()).__name__)
+            for t in done
+            if t.exception() is not None
+            and not isinstance(t.exception(), QueueRetirementBlockedError)
+        ]
+        assert errors == [], f"concurrent purge/retire deadlocked or aborted: {errors}"
+
+
+async def test_opposite_moves_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Two actors moving in opposite directions between the same two queues
+    take both endpoint lifecycle locks concurrently (each EXCLUSIVE on its
+    vacated queue, SHARED on its destination). The hashtextextended order
+    both flips use keeps the pair from closing a cycle."""
+    schema = module_pg_schema.schema_name
+    left = f"opp_q_a_{new_uuid().hex[:8]}"
+    right = f"opp_q_b_{new_uuid().hex[:8]}"
+    actor_a = f"opp_actor_a_{new_uuid().hex[:8]}"
+    actor_b = f"opp_actor_b_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [
+            ActorConfig(actor=actor_a, max_concurrent=None, queue=left),
+            ActorConfig(actor=actor_b, max_concurrent=None, queue=right),
+        ],
+        schema=schema,
+    )
+
+    async with (
+        module_pg_pool.acquire() as first_conn,
+        module_pg_pool.acquire() as second_conn,
+    ):
+        first = asyncio.create_task(move_actor_queue(first_conn, actor_a, right, schema=schema))
+        second = asyncio.create_task(move_actor_queue(second_conn, actor_b, left, schema=schema))
+        done, pending = await asyncio.wait(
+            {first, second}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+        )
+        assert not pending, "neither move should stall"
+        errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
+        assert errors == [], f"opposite moves deadlocked/aborted: {errors}"
+
+
+async def test_multi_actor_retarget_clear_vs_a_concurrent_move_do_not_deadlock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A --clear batch spanning two actors pre-acquires its actor-scoped
+    and queue lifecycle locks in the one global order, so a concurrent
+    move of one of those actors serializes against it instead of
+    interleaving into a cycle."""
+    schema = module_pg_schema.schema_name
+    actor_a = f"clear_move_a_{new_uuid().hex[:8]}"
+    actor_b = f"clear_move_b_{new_uuid().hex[:8]}"
+    origin = f"clear_origin_{new_uuid().hex[:8]}"
+    await sync_actor_config(
+        clean_pg_conn,
+        [
+            ActorConfig(actor=actor_a, max_concurrent=None, queue=origin),
+            ActorConfig(actor=actor_b, max_concurrent=None, queue="other_clear_q"),
+        ],
+        schema=schema,
+    )
+    for actor in (actor_a, actor_b):
+        await _enqueue_one(
+            clean_pg_conn, schema, actor=actor, queue="origin", queue_override=origin
+        )
+
+    async with (
+        module_pg_pool.acquire() as clear_conn,
+        module_pg_pool.acquire() as move_conn,
+    ):
+        clear_task = asyncio.create_task(
+            retarget_queue_overrides(clear_conn, origin, clear=True, schema=schema)
+        )
+        move_task = asyncio.create_task(
+            move_actor_queue(move_conn, actor_a, "clear_target", schema=schema)
+        )
+        done, pending = await asyncio.wait(
+            {clear_task, move_task}, timeout=15.0, return_when=asyncio.ALL_COMPLETED
+        )
+        assert not pending, "neither transaction should stall"
+        errors = [type(t.exception()).__name__ for t in done if t.exception() is not None]
+        assert errors == [], f"concurrent clear/move deadlocked or aborted: {errors}"

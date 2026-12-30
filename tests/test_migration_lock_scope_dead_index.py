@@ -277,9 +277,12 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # COALESCE(queue_override, queue)), the narrowed assignment-routed
         # unpinned probe, the all-statuses override retarget lookup, the
         # unpinned move-backlog drain, the queue-and-provenance backlog
-        # access for bounded status counts, and the queue-keyed running access
-        # path the admin queue-detail listing's running tab seeks. The four
-        # legacy dispatch indexes are dropped by the 01.00.61_04/05/06/07
+        # access for bounded status counts, the queue-keyed running access
+        # path the admin queue-detail listing's running tab seeks, the
+        # cursor-exempt override probe the strict-FIFO claim cursor's
+        # disjoint union arm rides, and the status-keyed override probe
+        # the bounded retirement-status read rides. The four legacy
+        # dispatch indexes are dropped by the 01.00.61_04/05/06/07
         # post-phase files.
         "jobs_row_routed_actor_dispatch_idx",
         "jobs_row_routed_round_robin_probe_idx",
@@ -289,6 +292,9 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         "jobs_unpinned_actor_queue_backlog_idx",
         "jobs_queue_running_idx",
         "jobs_unpinned_queue_backlog_idx",
+        "jobs_cursor_exempt_override_dispatch_idx",
+        "jobs_queue_override_status_idx",
+        "jobs_unpinned_queue_running_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

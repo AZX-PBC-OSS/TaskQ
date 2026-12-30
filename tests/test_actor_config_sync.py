@@ -77,6 +77,14 @@ class FakeAsyncpgConnection:
                         {
                             "created": existing is None,
                             "actor": actor_name,
+                            # NEW.queue: the stored queue for an existing row
+                            # (the conflict arm never writes queue), the
+                            # declared queue for a created one — the field
+                            # the boot's post-upsert retirement check reads
+                            # for its created assignments.
+                            "queue": (
+                                existing["queue"] if existing is not None else str(params[3][index])
+                            ),
                             "stored_default_priority": stored_priority,
                             "registered_default_priority": (
                                 stored_priority if declared_priority is None else declared_priority
@@ -629,7 +637,7 @@ async def test_upsert_sql_preserves_operator_owned_columns_on_conflict() -> None
     )
 
     sql, _params = fake_conn._execute_calls[0]
-    on_conflict = sql.split("DO UPDATE SET", 1)[1]
+    on_conflict = sql.split("DO UPDATE SET", 1)[1].split("RETURNING", 1)[0]
     assert "max_concurrent" not in on_conflict
     assert "max_pending" not in on_conflict
     assert "result_ttl" not in on_conflict

@@ -1,7 +1,10 @@
 -- Database-authoritative placement fence: refuse new job placements into a
 -- retiring queue (queues.retiring_at IS NOT NULL).
--- Forward-only; there is no down migration. To revert, drop the triggers,
--- functions, and marker table:
+-- Forward-only; there is no down migration. To revert, first restore the
+-- 01.00.47_01 body of notify_job_insert() (whose payload is NEW.queue), then
+-- drop the triggers, functions, and marker table. Restoring that body before
+-- dropping queue_override keeps the insert-wake trigger valid after the column
+-- goes away:
 --
 --   DROP TRIGGER IF EXISTS jobs_queue_not_retiring ON "{schema}".jobs;
 --   DROP FUNCTION IF EXISTS "{schema}".guard_jobs_queue_not_retiring();
@@ -78,6 +81,12 @@
 -- Shared locks let concurrent producers keep placing work without serializing
 -- against one another, and the advisory key also covers a queue with no queues
 -- row yet, where a row lock cannot exist.
+--
+-- WAKE ROUTING. The insert-wake function below resolves the same effective
+-- target as dispatch: the durable override first, then the current actor
+-- assignment for an assignment-routed unpinned row, then the placement label.
+-- Notifying only NEW.queue would wake workers on the placement label while the
+-- durable override's consumers stayed asleep until their fallback poll.
 
 CREATE TABLE IF NOT EXISTS "{schema}".queue_retirement_fences (
     queue pg_catalog.text PRIMARY KEY
@@ -225,3 +234,34 @@ CREATE TRIGGER jobs_queue_not_retiring
 BEFORE INSERT OR UPDATE OF queue, queue_override ON "{schema}".jobs
 FOR EACH ROW
 EXECUTE FUNCTION "{schema}".guard_jobs_queue_not_retiring();
+
+CREATE OR REPLACE FUNCTION "{schema}".notify_job_insert()
+RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.status OPERATOR(pg_catalog.=) 'pending'
+       AND NEW.deps_pending OPERATOR(pg_catalog.=) 0
+       AND (NEW.step_key IS NULL OR NEW.step_key OPERATOR(pg_catalog.<>) '__flow__') THEN
+        PERFORM pg_catalog.pg_notify(
+            'taskq_wake_' OPERATOR(pg_catalog.||) pg_catalog.left(
+                pg_catalog.encode(
+                    pg_catalog.sha224(pg_catalog.convert_to(TG_TABLE_SCHEMA::pg_catalog.text, 'UTF8')),
+                    'hex'
+                ),
+                10
+            ),
+            COALESCE(
+                NEW.queue_override,
+                CASE WHEN NEW.assignment_routed THEN COALESCE(
+                    (SELECT ac.queue
+                       FROM "{schema}".actor_config AS ac
+                      WHERE ac.actor OPERATOR(pg_catalog.=) NEW.actor),
+                    NEW.queue
+                ) ELSE NEW.queue END
+            )
+        );
+    END IF;
+    RETURN NEW;
+END;
+$$;

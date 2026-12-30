@@ -234,30 +234,42 @@ producers place new jobs there.
 ```bash
 # Move actors off the queue first.
 taskq actor-config move-queue mailer email_tier
-# Retarget or clear durable overrides still pinned to the old queue.
+# Retarget or clear durable overrides still pinned to the old queue
+# (choose one: --to moves them onto the new queue, --clear returns them
+# to ordinary routing).
 taskq queues retarget-overrides --from email --to email_tier
+#   -- or --
 taskq queues retarget-overrides --from email --clear
 # Announce retirement, then keep consumers running while work drains.
 taskq queues retire email
 taskq queues retirement-status email
 taskq queues retirement-status email --json
+# Optional recovery: reopen the queue if the retirement was a mistake.
 taskq queues unretire email
 ```
 
 The placement fence refuses every new insert or `queue`/`queue_override` update
 that targets a retiring queue, including raw SQL, batch and COPY, workflow and
-cron inserts, and DLQ redrive clones. The caller sees `QueueRetiringError` (an
-HTTP enqueue answers `409 queue_retiring`). Re-pend updates do not touch those
-columns, so rows already placed keep draining. `taskq queues retire` refuses
-while any actor is still assigned to the queue.
+cron inserts, and DLQ redrive clones. Which callers see the typed refusal
+depends on the boundary: TaskQ's enqueue and operator paths translate the
+database check violation into `QueueRetiringError` (an HTTP enqueue answers
+`409 queue_retiring`), a cron fire records a schedule strike, and raw SQL or a
+raw workflow insert raises the database's own `23514` `jobs_queue_not_retiring`
+check violation. Re-pend updates do not touch those columns, so rows already
+placed keep draining. `taskq queues retire` refuses while any actor is still
+assigned to the queue.
 
 Prove the queue safe to stop consuming with `taskq queues retirement-status`,
-which exits `0` when no blocker remains and `1` while any remains. Blockers are
-actor assignments, hot override rows in any status, non-override producer
-pending or scheduled rows, and assignment-routed pending or scheduled rows. The read is
-bounded per category (1000 by default), reports `capped` when a category
-saturates, and a reported `blocking` of `0` is exact. `taskq doctor` and the
-read-only Admin UI queue pages report the same state and counts. For the full
+which exits `0` — and reports `safe_to_stop_consumers: true` in `--json` — only
+when the queue is retiring (`retiring_at` set) and no blocker remains, and
+exits `1` when the queue is not retiring (it is still accepting new placements,
+so stopping consumers would strand them) or while any blocker remains. Blockers
+are actor assignments, hot override rows in any status, non-override producer
+pending or scheduled rows, and assignment-routed pending or scheduled rows. The
+read is bounded per category (1000 by default), reports `capped` when a
+category saturates, and a reported `blocking` of `0` is exact. `taskq doctor`
+and the read-only Admin UI queue pages report the same state and counts. For
+the full
 procedure see [Workers](workers.md#actorconfig-sync) and [CLI](cli.md#retire-a-queue-and-retarget-overrides).
 
 ### Starvation and fairness
