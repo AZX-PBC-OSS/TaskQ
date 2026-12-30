@@ -37,7 +37,7 @@ from taskq.backend._sql_templates import render
 from taskq.backend.postgres import PostgresBackend
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY
-from taskq.migrate import apply_pending
+from taskq.migrate import apply_pending, discover
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
 from tests._dispatch_explain import plan_nodes
@@ -288,18 +288,9 @@ async def test_root_descendant_index_build_accepts_oversized_legacy_metadata(
 
         applied = await apply_pending(conn, schema=schema)
 
-        assert [migration.key for migration in applied] == [
-            "01.00.54_01:pre",
-            "01.00.55_01:pre",
-            "01.00.55_02:pre",
-            "01.00.55_03:pre",
-            "01.00.56_01:pre",
-            "01.00.57_01:pre",
-            "01.00.58_01:pre",
-            "01.00.59_01:pre",
-            "01.00.59_02:pre",
-            "01.00.60_01:pre",
-        ]
+        discovered = [migration.key for migration in discover()]
+        expected = discovered[discovered.index("01.00.53_01:pre") + 1 :]
+        assert [migration.key for migration in applied] == expected
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

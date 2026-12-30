@@ -338,10 +338,15 @@ def test_a_flood_of_accepted_logins_cannot_evict_a_consumed_assertion(
                 "each flood round must be accepted so it actually writes a record"
             )
 
-        # The captured first POST, replayed after the flood.
-        replayer = TestClient(client.app, base_url=_TEST_BASE_URL)  # pyright: ignore[reportArgumentType]  # Why: TestClient accepts the ASGI app; client.app is the FastAPI instance.
-        replayer.cookies.set("taskq_saml_request", first_cookie)
-        replayed = _post_response(replayer, first)
+        # The captured first POST, replayed after the flood by a second
+        # replica over the shared store. A fresh replica owns its own app and
+        # pool on its own event loop; reusing the first app's pool from a new
+        # TestClient loop would use one asyncpg pool across two threads.
+        with TestClient(
+            _replica(_config(), migrated_dsn, saml_schema), base_url=_TEST_BASE_URL
+        ) as replayer:
+            replayer.cookies.set("taskq_saml_request", first_cookie)
+            replayed = _post_response(replayer, first)
 
     assert "error=authentication+failed" in replayed.headers.get("location", ""), (
         "a flood of accepted logins must not evict a consumed assertion from "

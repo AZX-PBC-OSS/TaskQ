@@ -51,7 +51,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker._leader_sweeps import _stranded_jobs_loop
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import LeaderFlag, WorkerDeps
 
 pytestmark = pytest.mark.integration
 
@@ -95,7 +95,7 @@ class _DetectorDeps:
         self.worker_pool = pool
         self.heartbeat_pool = pool
         self.dispatcher_pool = pool
-        self.is_leader = asyncio.Event()
+        self.is_leader = LeaderFlag()
         self.is_leader.set()
         self.liveness = Mock()
         self.leader_term = None
