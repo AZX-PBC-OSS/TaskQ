@@ -61,17 +61,16 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.otel import counter_data_points, counter_value
 from taskq.worker import cron_loop
 
-from . import test_cron_loop as cron_loop_tests
-from .test_cron_loop import (
-    _NOW,
-    _FakeCronConn,
-    _make_actor_config_row,
-    _make_schedule_row,
-    _SteppableClock,
-    _success_updates,
-    _suppression_updates,
-    _tick,
-)
+from . import _cron_helpers
+from ._cron_helpers import NOW as _NOW
+from ._cron_helpers import FakeCronConn as _FakeCronConn
+from ._cron_helpers import FakeCronRecord as _FakeCronRecord
+from ._cron_helpers import SteppableClock as _SteppableClock
+from ._cron_helpers import make_actor_config_row as _make_actor_config_row
+from ._cron_helpers import make_schedule_row as _make_schedule_row
+from ._cron_helpers import success_updates as _success_updates
+from ._cron_helpers import suppression_updates as _suppression_updates
+from ._cron_helpers import tick as _tick
 from .test_cron_skipped_slots import (
     _gauge_depths,
     _overdue_row,
@@ -838,8 +837,8 @@ async def test_a_dst_fold_counts_wall_fire_units_and_the_repeated_hour_is_one_sl
     runaway predicate compares fire units against the period, so a fold
     may never mint a phantom drop."""
     fold_now = datetime(2025, 11, 2, 6, 30, 0, tzinfo=UTC)  # 01:30 est
-    # The fake conn reads its planning clock from the shared _NOW.
-    monkeypatch.setattr(cron_loop_tests, "_NOW", fold_now)
+    # The fake conn reads its planning clock from the shared NOW.
+    monkeypatch.setattr(_cron_helpers, "NOW", fold_now)
 
     conn = _FakeCronConn(
         schedule_rows=[
@@ -885,7 +884,7 @@ async def test_a_dst_gap_collapses_nonexistent_wall_slots_into_real_ones(
     of slots no clock ever held. The 'hour missing' side of the fold
     changes no unit."""
     gap_now = datetime(2025, 3, 9, 7, 30, 0, tzinfo=UTC)  # 03:30 edt
-    monkeypatch.setattr(cron_loop_tests, "_NOW", gap_now)
+    monkeypatch.setattr(_cron_helpers, "NOW", gap_now)
 
     conn = _FakeCronConn(
         schedule_rows=[
@@ -1108,12 +1107,12 @@ async def test_missed_slots_warning_is_commit_gated_for_policy_suppressions(
         async def fetch(self, sql: str, *args: object) -> list[Any]:
             if '"taskq".jobs' in sql and "blocking_job_id" in sql:
                 return [
-                    cron_loop_tests._FakeCronRecord(
+                    _FakeCronRecord(
                         {"actor": actor, "active_count": 1, "blocking_job_id": blocker_id}
                     )
                 ]
             if '"taskq".jobs' in sql and "pending_count" in sql:
-                return [cron_loop_tests._FakeCronRecord({"actor": actor, "pending_count": 1})]
+                return [_FakeCronRecord({"actor": actor, "pending_count": 1})]
             return await super().fetch(sql, *args)
 
     conn = _PolicyPreflightGatedConn(

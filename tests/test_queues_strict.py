@@ -615,12 +615,11 @@ async def test_cron_fire_targets_the_stored_assignment() -> None:
     harness: the leader's configured consume set does not even contain
     the queue (the split-deployment shape), and the fire still lands on
     the stored assignment."""
-    from tests.test_cron_loop import (
-        _FakeCronConn,
-        _make_actor_config_row,
-        _make_schedule_row,
-        _tick,
-    )
+    from tests._cron_helpers import NOW as _NOW
+    from tests._cron_helpers import FakeCronConn as _FakeCronConn
+    from tests._cron_helpers import make_actor_config_row as _make_actor_config_row
+    from tests._cron_helpers import make_schedule_row as _make_schedule_row
+    from tests._cron_helpers import tick as _tick
 
     settings = WorkerSettings.load_from_dict(
         {"TASKQ_QUEUES": "unrelated", "TASKQ_QUEUES_STRICT": "true"}

@@ -100,16 +100,14 @@ from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.dispatch import dispatch_one_job
 from taskq.worker.notify import _NotifyEntry, _recover_notify_conn
+from tests._cron_helpers import NOW as _NOW
+from tests._cron_helpers import FakeCronConn as _FakeCronConn
+from tests._cron_helpers import cron_settings as _cron_settings
+from tests._cron_helpers import failure_updates as _failure_updates
+from tests._cron_helpers import make_actor_config_row as _make_actor_config_row
+from tests._cron_helpers import make_schedule_row as _make_schedule_row
+from tests._cron_helpers import tick as _tick
 from tests._di_scopes import bootstrap_scopes, make_scopes
-from tests.test_cron_loop import (
-    _NOW,
-    _cron_settings,
-    _failure_updates,
-    _FakeCronConn,
-    _make_actor_config_row,
-    _make_schedule_row,
-    _tick,
-)
 
 _WORKER_ID = new_uuid()
 

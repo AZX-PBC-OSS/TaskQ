@@ -441,16 +441,20 @@ async def seed_actor_config(
     queue: str = "rt_queue",
     max_attempts: int = 5,
     retry_kind: str = "transient",
+    max_pending: int | None = None,
 ) -> None:
     await conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind) '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
-        "VALUES ($1, $2, $3, $4) "
+        f'INSERT INTO "{schema}".actor_config '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+        "(actor, queue, max_attempts, retry_kind, max_pending) "
+        "VALUES ($1, $2, $3, $4, $5) "
         "ON CONFLICT (actor) DO UPDATE SET queue = EXCLUDED.queue, "
-        "max_attempts = EXCLUDED.max_attempts, retry_kind = EXCLUDED.retry_kind",
+        "max_attempts = EXCLUDED.max_attempts, retry_kind = EXCLUDED.retry_kind, "
+        "max_pending = COALESCE(EXCLUDED.max_pending, actor_config.max_pending)",
         actor,
         queue,
         max_attempts,
         retry_kind,
+        max_pending,
     )
 
 
