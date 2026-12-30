@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.12.4...v0.13.0) (2026-12-30)
+
+
+### Features
+
+* add durable queue overrides and queue retirement ([#1252](https://github.com/AZX-PBC-OSS/TaskQ/issues/1252)) ([955f620](https://github.com/AZX-PBC-OSS/TaskQ/commit/955f62056a2ab2ef54d7613510c5b8ac5958209a))
+
+
+### Bug Fixes
+
+* **obs:** contain OpenTelemetry span context-manager entry failures ([#1251](https://github.com/AZX-PBC-OSS/TaskQ/issues/1251)) ([542b1b8](https://github.com/AZX-PBC-OSS/TaskQ/commit/542b1b8f4ee6bb8bb153cce9178a1faff704f05d))
+
 ## [0.12.4](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.12.3...v0.12.4) (2026-12-30)
 
 
