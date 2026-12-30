@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq._json import dumps as _json_dumps
+from taskq.backend._protocol import JobRow
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.exceptions import ResultTooLarge
@@ -78,7 +79,7 @@ class _TxBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_with_conn_calls.append((conn, job_id, worker_id, result, result_bytes))
         return await self.mark_succeeded(
             job_id,

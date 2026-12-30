@@ -50,7 +50,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_base62, new_job_id, new_uuid
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import JobId, JobRow
 from taskq.backend._sql import UPDATE_JOBS_LOCK_SQL_TEMPLATE
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
@@ -250,7 +250,7 @@ async def test_full_fleet_geometry_saturates_without_livelock(pg_dsn: str) -> No
         )
 
         # ── Phase 1: the full geometry, concurrently, no over-saturation.
-        async def slot_job(job_id: JobId) -> bool:
+        async def slot_job(job_id: JobId) -> JobRow | None:
             # The dispatch_one_job shape: the slot's transaction conn is
             # held for the whole dispatch, across the terminal write's
             # worker-pool acquire.
@@ -286,7 +286,7 @@ async def test_full_fleet_geometry_saturates_without_livelock(pg_dsn: str) -> No
             ),
             timeout=_GEOMETRY_BOUND_S,
         )
-        assert results[0] is True and results[1] is True, (
+        assert results[0] is not None and results[1] is not None, (
             "both slot-held terminal writes must land - at the true default "
             "geometry (slots 3 / worker_pool 3 / heartbeat 4 / dispatcher 4) "
             "two concurrent slot jobs + heartbeat + sweep must not livelock; "
@@ -325,7 +325,7 @@ async def test_full_fleet_geometry_saturates_without_livelock(pg_dsn: str) -> No
         )
         saturator.release_one()
         landed = await asyncio.wait_for(queued_write, timeout=_RESOLVE_BOUND_S)
-        assert landed is True, "releasing ONE connection must resolve the queued write"
+        assert landed is not None, "releasing ONE connection must resolve the queued write"
         job_c_status = await admin.fetchval(
             f'SELECT status FROM "{schema}".jobs WHERE id = $1', job_c
         )

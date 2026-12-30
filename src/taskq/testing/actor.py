@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
@@ -117,10 +117,10 @@ class FakeBackend:
     happy path: Postgres and the in-memory twin both fence on
     ``(status='running', locked_by_worker, attempt)``, so once one
     terminal write has moved a job row out of ``running`` every later
-    terminal write for that job matches nothing and reports ``False``.
+    terminal write for that job matches nothing and reports ``None``.
     The double keeps the terminal-state half of that contract, the first
     ``mark_succeeded``/``mark_cancelled`` for a job id lands, any
-    subsequent one returns ``False``, so a test exercising a
+    subsequent one returns ``None``, so a test exercising a
     cancel/success race cannot pass vacuously against a backend that let
     both writes land. The worker/attempt conjuncts are subsumed by
     first-writer-wins: the landing write IS the holder's, and on the real
@@ -174,6 +174,23 @@ class FakeBackend:
         self._terminal_outcomes[job_id] = outcome
         return True
 
+    def _terminal_row(self, job_id: UUID, outcome: Literal["succeeded", "cancelled"]) -> JobRow:
+        """The row a landed terminal write reports.
+
+        The real backends return the row the write itself produced (PG's
+        ``RETURNING``, the in-memory twin's stored row); the minimal
+        double holds no rows, so it answers with the same terminal shape
+        for the id whose write just landed.
+        """
+        return replace(
+            _make_job_row(),
+            id=job_id,
+            status=outcome,
+            finished_at=datetime(2026, 1, 1, tzinfo=UTC),
+            locked_by_worker=None,
+            lock_expires_at=None,
+        )
+
     async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         if acquire_timeout is not None:
             validate_acquire_timeout(acquire_timeout)
@@ -217,9 +234,11 @@ class FakeBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_calls.append((job_id, worker_id, result, result_bytes))
-        return self._land_terminal_write(job_id, "succeeded")
+        if self._land_terminal_write(job_id, "succeeded"):
+            return self._terminal_row(job_id, "succeeded")
+        return None
 
     async def mark_succeeded_with_conn(
         self,
@@ -234,7 +253,7 @@ class FakeBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await self.mark_succeeded(
             job_id,
             worker_id,
@@ -278,7 +297,7 @@ class FakeBackend:
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_cancelled_calls.append(
             {
                 "job_id": job_id,
@@ -287,7 +306,9 @@ class FakeBackend:
                 "progress_state": progress_state,
             }
         )
-        return self._land_terminal_write(job_id, "cancelled")
+        if self._land_terminal_write(job_id, "cancelled"):
+            return self._terminal_row(job_id, "cancelled")
+        return None
 
     async def write_cancel_escalation(
         self, job_id: UUID, worker_id: UUID, phase: Literal[2]

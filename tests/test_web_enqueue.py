@@ -856,7 +856,7 @@ async def test_idempotent_retry_returns_200_and_reports_terminal_rededup() -> No
                 attempt=claimed[0].attempt,
                 claim_epoch=claimed[0].claim_epoch,
             )
-            is True
+            is not None
         )
 
         third = await client.post("/v1/jobs", json=_job_body(idempotency_key="dedup-key"))

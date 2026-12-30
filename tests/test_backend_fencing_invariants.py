@@ -78,13 +78,13 @@ class TestAbandonedJobStaysTerminal:
     async def test_mark_succeeded_does_not_apply(self, clean_jobs_app: JobsApp) -> None:
         worker_id, job_id = await _abandon(clean_jobs_app)
 
-        assert await clean_jobs_app.backend.mark_succeeded(job_id, worker_id, {"ok": True}) is False
+        assert await clean_jobs_app.backend.mark_succeeded(job_id, worker_id, {"ok": True}) is None
         assert await _status(clean_jobs_app, job_id) == "abandoned"
 
     async def test_mark_cancelled_does_not_apply(self, clean_jobs_app: JobsApp) -> None:
         worker_id, job_id = await _abandon(clean_jobs_app)
 
-        assert await clean_jobs_app.backend.mark_cancelled(job_id, worker_id) is False
+        assert await clean_jobs_app.backend.mark_cancelled(job_id, worker_id) is None
         assert await _status(clean_jobs_app, job_id) == "abandoned"
 
     async def test_mark_failed_does_not_apply(self, clean_jobs_app: JobsApp) -> None:

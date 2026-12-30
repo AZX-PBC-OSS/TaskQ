@@ -286,7 +286,7 @@ async def test_terminal_to_anything_blocked(
 
 
 async def test_succeeded_mark_succeeded_noop(memory_jobs: InMemoryBackend) -> None:
-    """mark_succeeded on a succeeded row returns False (no mutation).
+    """mark_succeeded on a succeeded row returns None (no mutation).
 
     The SQL-guard layer (in-memory WHERE-equivalent) rejects the write
     with a no-op return, confirming idempotent terminal-write semantics.
@@ -295,7 +295,7 @@ async def test_succeeded_mark_succeeded_noop(memory_jobs: InMemoryBackend) -> No
     ok = await memory_jobs.mark_succeeded(
         job_id, worker_id, result={"v": 1}, attempt=1, claim_epoch=1
     )
-    assert ok is True
+    assert ok is not None
 
     row = await memory_jobs.get(job_id)
     assert row is not None
@@ -304,7 +304,7 @@ async def test_succeeded_mark_succeeded_noop(memory_jobs: InMemoryBackend) -> No
     ok2 = await memory_jobs.mark_succeeded(
         job_id, worker_id, result={"v": 2}, attempt=1, claim_epoch=1
     )
-    assert ok2 is False
+    assert ok2 is None
 
 
 # ── running → running not in VALID_TRANSITIONS ────────────────────

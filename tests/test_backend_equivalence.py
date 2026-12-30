@@ -1745,7 +1745,7 @@ async def test_mark_succeeded_transitions_row_and_emits_attempt(
     result = await backend_pair.mark_succeeded(
         job_id, wid, {"ok": True}, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    assert result is True
+    assert result is not None
 
     row = await backend_pair.get(job_id)
     assert row is not None
@@ -1756,12 +1756,12 @@ async def test_mark_succeeded_transitions_row_and_emits_attempt(
     assert len(attempts) == 1
     _assert_attempt_row(attempts, 0, outcome="succeeded")
 
-    # second call is idempotent - returns False, no second attempt row
+    # second call is idempotent - returns None, no second attempt row
     # (the stale epoch presentation is the worker's own no-op shape)
     result2 = await backend_pair.mark_succeeded(
         job_id, wid, {"ok": True}, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    assert result2 is False
+    assert result2 is None
     attempts2 = await backend_pair.get_attempts(job_id)
     assert len(attempts2) == 1
 
@@ -1826,7 +1826,7 @@ async def test_mark_cancelled_transitions_row_and_emits_attempt(
     result = await backend_pair.mark_cancelled(
         job_id, wid, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    assert result is True
+    assert result is not None
 
     row = await backend_pair.get(job_id)
     assert row is not None
@@ -1837,12 +1837,12 @@ async def test_mark_cancelled_transitions_row_and_emits_attempt(
     assert len(attempts) == 1
     _assert_attempt_row(attempts, 0, outcome="cancelled")
 
-    # second call is idempotent - returns False, no second attempt row
+    # second call is idempotent - returns None, no second attempt row
     # (the stale epoch presentation is the worker's own no-op shape)
     result2 = await backend_pair.mark_cancelled(
         job_id, wid, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    assert result2 is False
+    assert result2 is None
     attempts2 = await backend_pair.get_attempts(job_id)
     assert len(attempts2) == 1
 
@@ -1868,7 +1868,7 @@ async def test_result_size_bytes_set_on_mark_succeeded(backend_pair: Backend) ->
     ok = await backend_pair.mark_succeeded(
         job_id, wid, result_payload, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    assert ok is True
+    assert ok is not None
 
     row = await backend_pair.get(job_id)
     assert row is not None
@@ -1930,8 +1930,8 @@ async def test_mark_failed_or_retry_ownership_mismatch_raises(backend_pair: Back
     assert exc.actual == correct_wid
 
 
-async def test_mark_succeeded_wrong_worker_returns_false(backend_pair: Backend) -> None:
-    """mark_succeeded with wrong worker_id returns False (no mismatch raise)."""
+async def test_mark_succeeded_wrong_worker_returns_none(backend_pair: Backend) -> None:
+    """mark_succeeded with wrong worker_id returns None (no mismatch raise)."""
     job_id, _ = await _enqueue_dispatch_any(backend_pair)
     wrong_wid = new_uuid()
 
@@ -1940,8 +1940,8 @@ async def test_mark_succeeded_wrong_worker_returns_false(backend_pair: Backend) 
     result = await backend_pair.mark_succeeded(
         job_id, wrong_wid, None, attempt=epoch_row.attempt, claim_epoch=epoch_row.claim_epoch
     )
-    # InMemoryBackend returns False for wrong worker (not an error path)
-    assert result is False
+    # The row-returning writes answer None for a wrong worker (not an error path)
+    assert result is None
 
 
 # ── error_class consistency for crashed jobs ─────────────────────

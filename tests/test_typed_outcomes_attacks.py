@@ -470,10 +470,10 @@ async def test_atk_stale_epoch_write_never_applies_to_the_live_attempt(
         await backend.mark_succeeded(
             job_id, worker_id, {"stale": True}, attempt=1, claim_epoch=stale_epoch
         )
-        is False
+        is None
     )
     assert (
-        await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=stale_epoch) is False
+        await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=stale_epoch) is None
     )
     with pytest.raises(WorkerOwnershipMismatch):
         await backend.mark_failed_or_retry(
@@ -499,7 +499,7 @@ async def test_atk_stale_epoch_write_never_applies_to_the_live_attempt(
         await backend.mark_succeeded(
             job_id, worker_id, {"hybrid": True}, attempt=1, claim_epoch=live_epoch
         )
-        is False
+        is None
     )
     row = await backend.get(job_id)
     assert row is not None and row.status == "running" and row.attempt == 2
@@ -510,7 +510,7 @@ async def test_atk_stale_epoch_write_never_applies_to_the_live_attempt(
         await backend.mark_succeeded(
             job_id, worker_id, {"ok": True}, attempt=live_attempt, claim_epoch=live_epoch
         )
-        is True
+        is not None
     )
     row = await backend.get(job_id)
     assert row is not None and row.status == "succeeded"
@@ -550,7 +550,7 @@ async def test_atk_stale_epoch_write_never_applies_to_the_live_attempt(
         await backend.mark_succeeded(
             job_id, worker_id, {"ok": True}, attempt=live_attempt, claim_epoch=live_epoch
         )
-        is True
+        is not None
     )
     row = await backend.get(job_id)
     assert row is not None and row.status == "succeeded"

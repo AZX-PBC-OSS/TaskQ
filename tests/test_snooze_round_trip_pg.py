@@ -442,7 +442,7 @@ async def test_concurrent_snooze_and_cancel(
     async def run_snooze() -> None:
         await _run_consume_with_actor(backend, row, worker_id, snooze_actor)
 
-    async def run_cancel() -> bool:
+    async def run_cancel() -> JobRow | None:
         return await backend.mark_cancelled(job_id, worker_id)
 
     snooze_task = asyncio.create_task(run_snooze())

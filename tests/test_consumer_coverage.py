@@ -107,7 +107,7 @@ class _TxBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self.mark_succeeded_with_conn_calls.append((conn, job_id, worker_id, result))
         return await self.mark_succeeded(
             job_id,

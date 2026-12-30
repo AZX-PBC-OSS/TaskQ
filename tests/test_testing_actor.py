@@ -172,12 +172,15 @@ async def test_fake_backend_dead_letter_summary_returns_empty_queue() -> None:
     assert summary.oldest_open_age_seconds is None
 
 
-async def test_fake_backend_mark_succeeded_records_call_and_returns_true() -> None:
+async def test_fake_backend_mark_succeeded_records_call_and_returns_the_terminal_row() -> None:
     backend = FakeBackend()
     job_id = new_job_id()
     worker_id = new_uuid()
     result = await backend.mark_succeeded(job_id, worker_id, {"ok": True})
-    assert result is True
+    assert result is not None
+    assert result.id == job_id
+    assert result.status == "succeeded"
+    assert result.finished_at is not None
     assert backend.mark_succeeded_calls == [(job_id, worker_id, {"ok": True}, None)]
 
 
@@ -186,7 +189,7 @@ async def test_fake_backend_mark_succeeded_with_conn_delegates_to_mark_succeeded
     job_id = new_job_id()
     worker_id = new_uuid()
     result = await backend.mark_succeeded_with_conn(object(), job_id, worker_id, {"ok": True})
-    assert result is True
+    assert result is not None and result.status == "succeeded"
     assert backend.mark_succeeded_calls == [(job_id, worker_id, {"ok": True}, None)]
 
 
@@ -207,12 +210,15 @@ async def test_fake_backend_mark_failed_or_retry_records_call_and_returns_job_ro
     ]
 
 
-async def test_fake_backend_mark_cancelled_records_call_and_returns_true() -> None:
+async def test_fake_backend_mark_cancelled_records_call_and_returns_the_terminal_row() -> None:
     backend = FakeBackend()
     job_id = new_job_id()
     worker_id = new_uuid()
     result = await backend.mark_cancelled(job_id, worker_id, progress_seq=5)
-    assert result is True
+    assert result is not None
+    assert result.id == job_id
+    assert result.status == "cancelled"
+    assert result.finished_at is not None
     assert backend.mark_cancelled_calls == [
         {
             "job_id": job_id,
@@ -228,26 +234,26 @@ async def test_fake_backend_mark_cancelled_records_call_and_returns_true() -> No
 # Real Postgres and the in-memory twin fence every terminal write on
 # ``(status='running', locked_by_worker, attempt)``: once a write has moved
 # the row out of ``running``, every later terminal write for that job
-# matches nothing and reports ``False``. The double must model the same
+# matches nothing and reports ``None``. The double must model the same
 # fence, or a test asserting on a cancel/success race can pass vacuously
 # against a backend that lets both writes land.
 
 
 async def test_fake_backend_cancel_after_succeeded_is_fenced_out() -> None:
-    """A mark_cancelled arriving after the row succeeded reports False.
+    """A mark_cancelled arriving after the row succeeded reports None.
 
     The race shape: the success write landed, then a stale handler's
     cancel write arrives for the same job. The real backend's fencing
     UPDATE matches no row (the job is no longer 'running') and returns
-    False; the double must say the same, or a consumer test asserting the
+    None; the double must say the same, or a consumer test asserting the
     stale path's behaviour cannot tell the writes apart.
     """
     backend = FakeBackend()
     job_id = new_job_id()
     worker_id = new_uuid()
 
-    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is True
-    assert await backend.mark_cancelled(job_id, worker_id) is False
+    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is not None
+    assert await backend.mark_cancelled(job_id, worker_id) is None
 
 
 async def test_fake_backend_succeed_after_cancelled_is_fenced_out() -> None:
@@ -256,8 +262,8 @@ async def test_fake_backend_succeed_after_cancelled_is_fenced_out() -> None:
     job_id = new_job_id()
     worker_id = new_uuid()
 
-    assert await backend.mark_cancelled(job_id, worker_id) is True
-    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is False
+    assert await backend.mark_cancelled(job_id, worker_id) is not None
+    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is None
 
 
 async def test_fake_backend_second_terminal_write_same_worker_is_fenced_out() -> None:
@@ -270,8 +276,8 @@ async def test_fake_backend_second_terminal_write_same_worker_is_fenced_out() ->
     job_id = new_job_id()
     worker_id = new_uuid()
 
-    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is True
-    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is False
+    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is not None
+    assert await backend.mark_succeeded(job_id, worker_id, {"ok": True}) is None
 
 
 async def test_fake_backend_fenced_out_write_still_records_the_call() -> None:
@@ -285,7 +291,7 @@ async def test_fake_backend_fenced_out_write_still_records_the_call() -> None:
     await backend.mark_succeeded(job_id, worker_id, {"ok": True})
     fenced = await backend.mark_cancelled(job_id, worker_id)
 
-    assert fenced is False
+    assert fenced is None
     assert len(backend.mark_succeeded_calls) == 1
     assert len(backend.mark_cancelled_calls) == 1
 
@@ -297,8 +303,8 @@ async def test_fake_backend_terminal_fence_is_per_job() -> None:
     job_a = new_job_id()
     job_b = new_job_id()
 
-    assert await backend.mark_succeeded(job_a, worker_id, None) is True
-    assert await backend.mark_cancelled(job_b, worker_id) is True
+    assert await backend.mark_succeeded(job_a, worker_id, None) is not None
+    assert await backend.mark_cancelled(job_b, worker_id) is not None
 
 
 async def test_fake_backend_mark_succeeded_with_conn_shares_the_fence() -> None:
@@ -308,8 +314,8 @@ async def test_fake_backend_mark_succeeded_with_conn_shares_the_fence() -> None:
     job_id = new_job_id()
     worker_id = new_uuid()
 
-    assert await backend.mark_succeeded_with_conn(object(), job_id, worker_id, None) is True
-    assert await backend.mark_succeeded(job_id, worker_id, None) is False
+    assert await backend.mark_succeeded_with_conn(object(), job_id, worker_id, None) is not None
+    assert await backend.mark_succeeded(job_id, worker_id, None) is None
 
 
 async def test_fake_backend_mark_snoozed_uses_configured_return_value() -> None:

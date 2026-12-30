@@ -30,7 +30,7 @@ from uuid import UUID
 import pytest
 
 from taskq._ids import new_base62, new_job_id, new_uuid
-from taskq.backend._protocol import EnqueueArgs, JobId
+from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
 from taskq.backend.postgres import PostgresBackend
 from taskq.retry import RetryPolicy
 from taskq.testing.actor import EmptyPayload, StubActorConfig
@@ -60,7 +60,7 @@ class _PoisonProxy:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    async def mark_succeeded(self, job_id: JobId, *args: Any, **kwargs: Any) -> bool:
+    async def mark_succeeded(self, job_id: JobId, *args: Any, **kwargs: Any) -> JobRow | None:
         if job_id in self._poisoned:
             self.terminal_write_calls += 1
             raise OSError("simulated: connection died mid-commit")

@@ -136,7 +136,7 @@ class TestFullLifecycle:
             attempt=dispatched2[0].attempt,
             claim_epoch=dispatched2[0].claim_epoch,
         )
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -279,7 +279,7 @@ class TestStateTransitionEquivalence:
         ok = await mem_backend.mark_succeeded(
             mem_job_id, mem_worker_id, result={"ok": True}, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         mem_transitions: list[tuple[str, str]] = []
         for e in await mem_backend.get_events(mem_job_id):
@@ -298,7 +298,7 @@ class TestStateTransitionEquivalence:
         ok = await pg_backend.mark_succeeded(
             pg_job_id, pg_worker_id, result={"ok": True}, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         async with deps.worker_pool.acquire() as conn:
             events = await conn.fetch(
@@ -454,7 +454,7 @@ class TestPollingLifecycle:
             attempt=dispatched2[0].attempt,
             claim_epoch=dispatched2[0].claim_epoch,
         )
-        assert ok is True
+        assert ok is not None
 
         expected_transitions = [
             # The snooze's running→scheduled row transition writes no

@@ -402,11 +402,11 @@ async def _perform_transition_pg(
         ok = await backend.mark_succeeded(
             job_id, worker_id, result={"ok": True}, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
     elif (from_status, to_status) == ("running", "cancelled"):
         ok = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert ok is True
+        assert ok is not None
 
     elif (from_status, to_status) == ("running", "failed"):
         error_info = ErrorInfo(
@@ -627,11 +627,11 @@ async def _perform_transition_memory(
         ok = await backend.mark_succeeded(
             job_id, worker_id, result={"ok": True}, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
     elif (from_status, to_status) == ("running", "cancelled"):
         ok = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert ok is True
+        assert ok is not None
 
     elif (from_status, to_status) == ("running", "failed"):
         error_info = ErrorInfo(

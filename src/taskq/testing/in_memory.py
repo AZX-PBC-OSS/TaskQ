@@ -311,7 +311,7 @@ __all__ = [
 
 logger = structlog.get_logger("taskq.testing.in_memory")
 
-_EXPECTED_PROTOCOL_VERSION = 4
+_EXPECTED_PROTOCOL_VERSION = 5
 if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
     raise RuntimeError(
         f"InMemoryBackend was built for protocol v{_EXPECTED_PROTOCOL_VERSION}; "
@@ -1094,7 +1094,7 @@ class InMemoryBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await _mark_succeeded(
             self,
             job_id,
@@ -1121,7 +1121,7 @@ class InMemoryBackend:
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await _mark_succeeded_with_conn(
             self,
             conn,
@@ -1169,7 +1169,7 @@ class InMemoryBackend:
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         return await _mark_cancelled(
             self,
             job_id,

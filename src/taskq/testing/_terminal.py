@@ -200,13 +200,13 @@ async def _mark_succeeded(
     result_bytes: bytes | None = None,
     attempt: int | None = None,
     claim_epoch: int | None = None,
-) -> bool:
+) -> JobRow | None:
     # Caller-input validation precedes the state fence, matching the PG
     # terminal's order (its guards run before the fencing UPDATE): a
     # misuse or a permanently-unstorable value raises loudly whatever the
     # job's state, and only a value PG would accept reaches the fence ,
-    # where a missing or mismatched job still returns False, exactly as
-    # PG's fencing UPDATE matching no row returns False.
+    # where a missing or mismatched job still returns None, exactly as
+    # PG's fencing UPDATE matching no row returns None.
     if result is not None and result_bytes is not None:
         raise ValueError(
             "result and result_bytes are mutually exclusive; pass the actor's "
@@ -258,7 +258,7 @@ async def _mark_succeeded(
     # docstring carries the conjuncts' contract, the attempt-epoch
     # mirror included).
     if row is None or _fenced(row, worker_id, attempt, claim_epoch):
-        return False
+        return None
     now = self._clock.now()
     # Mirror the PG COALESCE: stored (operator-owned) result_ttl applied at
     # completion; then the worker-supplied fallback (the @actor literal),
@@ -270,7 +270,10 @@ async def _mark_succeeded(
     elif fallback_result_ttl is not None:
         new_result_expires_at = now + fallback_result_ttl
     merged_progress = _merge_progress(row.progress_state, progress_state)
-    self._jobs[job_id] = replace(
+    # The write's own row is the twin's answer, captured before any later
+    # operator replay can replace it. Return a detached copy like PG's fresh
+    # record so hook or caller mutation cannot reach the stored JSON fields.
+    updated = replace(
         row,
         status="succeeded",
         finished_at=now,
@@ -286,6 +289,7 @@ async def _mark_succeeded(
         progress_seq=max(row.progress_seq, progress_seq),
         progress_state=merged_progress,
     )
+    self._jobs[job_id] = updated
     self._append_attempt(
         job_id=job_id,
         attempt=row.attempt,
@@ -314,7 +318,7 @@ async def _mark_succeeded(
         to_state="succeeded",
         job_id=str(job_id),
     )
-    return True
+    return _read_copy(updated)
 
 
 async def _mark_succeeded_with_conn(
@@ -330,7 +334,11 @@ async def _mark_succeeded_with_conn(
     result_bytes: bytes | None = None,
     attempt: int | None = None,
     claim_epoch: int | None = None,
-) -> bool:
+) -> JobRow | None:
+    # The in-memory twin has no real transaction isolation to honour the
+    # conn, so it delegates to the same core the autonomous form uses;
+    # the returned row is the one the write stored, captured by the
+    # write itself exactly as PG's in-transaction RETURNING captures it.
     return await _mark_succeeded(
         self,
         job_id,
@@ -581,14 +589,14 @@ async def _mark_cancelled(
     *,
     attempt: int | None = None,
     claim_epoch: int | None = None,
-) -> bool:
+) -> JobRow | None:
     row = self._jobs.get(job_id)
     if row is None:
-        return False
+        return None
     # Attempt-epoch fence, one predicate shared with the sibling writes
     # (_fenced's docstring).
     if _fenced(row, worker_id, attempt, claim_epoch):
-        return False
+        return None
 
     now = self._clock.now()
     merged_progress = _merge_progress(row.progress_state, progress_state)
@@ -607,7 +615,10 @@ async def _mark_cancelled(
         if row.cancel_requested_at is not None
         else CANCEL_ORIGIN_UNREQUESTED
     )
-    self._jobs[job_id] = replace(
+    # The write's own row is the twin's answer, captured before any later
+    # replay. Return a detached copy so hook or caller mutation cannot reach
+    # the stored JSON fields, matching PG's freshly materialised record.
+    updated = replace(
         row,
         status="cancelled",
         finished_at=now,
@@ -617,6 +628,7 @@ async def _mark_cancelled(
         progress_seq=max(row.progress_seq, progress_seq),
         progress_state=merged_progress,
     )
+    self._jobs[job_id] = updated
     self._append_attempt(
         job_id=job_id,
         attempt=row.attempt,
@@ -646,7 +658,7 @@ async def _mark_cancelled(
         to_state="cancelled",
         job_id=str(job_id),
     )
-    return True
+    return _read_copy(updated)
 
 
 async def _write_cancel_escalation(

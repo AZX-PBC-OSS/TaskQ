@@ -91,7 +91,7 @@ async def _enqueue_and_dispatch(
 class TestUnknownJobIdIsANoop:
     async def test_mark_cancelled_unknown_job_reports_false(self) -> None:
         backend = _make_backend()
-        assert await backend.mark_cancelled(new_job_id(), new_uuid()) is False
+        assert await backend.mark_cancelled(new_job_id(), new_uuid()) is None
 
     async def test_write_cancel_escalation_unknown_job_reports_false(self) -> None:
         backend = _make_backend()
@@ -164,7 +164,7 @@ class TestProgressSurrogateEscape:
             progress_state={"detail": {"name": "\udcff"}},
         )
 
-        assert landed is True
+        assert landed is not None
         stored = await backend.get(job_id)
         assert stored is not None
         assert stored.status == "succeeded"

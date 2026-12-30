@@ -25,21 +25,26 @@ worker logs that may already have rolled off.
 """
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 import structlog
 from pydantic import BaseModel
 
-from taskq._ids import new_uuid
+import taskq.obs as obs_mod
+from taskq._ids import new_job_id, new_uuid
 from taskq.actor import actor
-from taskq.backend._protocol import JobRow
+from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
 from taskq.backend._sql_templates import render
 from taskq.client import JobsClient
+from taskq.constants import CANCEL_ORIGIN_COOPERATIVE
+from taskq.context import JobContext
 from taskq.retry import OnCancel, RetryPolicy
+from taskq.testing.actor import EmptyPayload, StubActorConfig
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker._consumer import consume_one_job
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -342,19 +347,17 @@ async def test_on_cancel_fires_when_the_actor_ends_cancelled() -> None:
     remote session, a caller waiting on a callback. Without the
     invocation, an actor can declare cleanup that silently never runs, and
     the only trace of the cancelled job is a row quietly going terminal.
-    """
-    import asyncio
 
-    import taskq.obs as obs_mod
-    from taskq.context import JobContext
-    from taskq.testing.actor import EmptyPayload, FakeBackend, StubActorConfig, as_backend
-    from taskq.testing.clock import FakeClock
+    The row is the one the terminal write itself returned: on the minimal
+    double, the synthesized terminal row for the job id (status
+    ``cancelled``, lock released), so the wiring from the write's result
+    to the hook is observable even without a store."""
+    from taskq.testing.actor import FakeBackend, as_backend
     from taskq.testing.jobs import make_job_row
-    from taskq.worker._consumer import consume_one_job
 
-    calls: list[object] = []
+    calls: list[JobRow] = []
 
-    def hook(job_row: object) -> None:
+    def hook(job_row: JobRow) -> None:
         calls.append(job_row)
 
     async def cancelling_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
@@ -379,10 +382,15 @@ async def test_on_cancel_fires_when_the_actor_ends_cancelled() -> None:
             clock=FakeClock(_NOW),
         )
 
-    assert calls == [job], (
+    assert len(calls) == 1, (
         "the cooperative-cancel path completed its terminal write without "
         "invoking the actor's on_cancel hook, so declared cleanup never ran"
     )
+    hook_row = calls[0]
+    assert hook_row.id == job.id
+    assert hook_row.status == "cancelled"
+    assert hook_row.finished_at is not None
+    assert hook_row.locked_by_worker is None
 
 
 async def test_on_cancel_is_not_called_when_the_job_succeeds() -> None:
@@ -701,3 +709,166 @@ async def test_explicit_on_cancel_timeout_override_lets_inherited_hook_complete(
     assert completed == ["completed"]
     timeouts = [e for e in captured if e.get("event") == "on-cancel-hook-timeout"]
     assert timeouts == []
+
+
+# ── Persisted terminal row contract ─────────────────────────────────────
+
+
+async def test_on_cancel_receives_persisted_terminal_row_after_durable_cancel() -> None:
+    """After ``mark_cancelled`` confirms the cancel durably, ``on_cancel``
+    receives the persisted terminal ``JobRow`` (``cancelled``, finished time,
+    cancel origin, cancel request timestamp, released lock) rather than the
+    dispatch-time ``running`` snapshot."""
+    clock = FakeClock(_NOW)
+    backend = InMemoryBackend(clock=clock)
+    backend.register_actor_config(actor="terminal_cancel_row_actor")
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="terminal_cancel_row_actor",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_NOW,
+    )
+    await backend.enqueue(args)
+    dispatched = await backend.dispatch_batch(
+        _WORKER_ID, ["default"], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert len(dispatched) == 1
+    job = dispatched[0]
+
+    assert await backend.write_cancel_request(job.id, "operator stop") is True
+    finished_at = _NOW + timedelta(seconds=5)
+    clock.advance(timedelta(seconds=5))
+
+    calls: list[JobRow] = []
+
+    def hook(job_row: JobRow) -> None:
+        calls.append(job_row)
+
+    async def cancelling_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+        raise asyncio.CancelledError
+
+    cfg = StubActorConfig(
+        retry=RetryPolicy(kind="transient", max_attempts=3, jitter=0.0),
+        on_cancel=hook,
+    )
+    obs_mod.set_otel_enabled(False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await consume_one_job(
+            backend,
+            job,
+            _WORKER_ID,
+            run_actor=cancelling_actor,
+            actor_config=cfg,
+            payload_type=EmptyPayload,
+            clock=clock,
+        )
+
+    assert len(calls) == 1
+    hook_row = calls[0]
+    assert hook_row.status == "cancelled"
+    assert hook_row.finished_at == finished_at
+    assert hook_row.error_class == CANCEL_ORIGIN_COOPERATIVE
+    assert hook_row.cancel_requested_at == _NOW
+    assert hook_row.locked_by_worker is None
+    assert hook_row.lock_expires_at is None
+
+
+class _OperatorRetryAfterCancelBackend(InMemoryBackend):
+    """Replays the job through the real public ``retry_job`` the moment the
+    cancel write lands, before the consumer can touch the row again.
+
+    If the cancel site ever re-derived the hook row from a post-write
+    read, this double makes it read the re-pended row the replay left.
+    """
+
+    def __init__(self, *, clock: FakeClock) -> None:
+        super().__init__(clock=clock)
+        self.retry_landed: bool | None = None
+
+    async def mark_cancelled(
+        self,
+        job_id: JobId,
+        worker_id: UUID,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        *,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+    ) -> JobRow | None:
+        row = await super().mark_cancelled(
+            job_id,
+            worker_id,
+            progress_seq,
+            progress_state,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+        if row is not None:
+            self.retry_landed = await self.retry_job(job_id)
+        return row
+
+
+async def test_on_cancel_keeps_terminal_row_when_operator_retries_after_cancel_write() -> None:
+    """An operator replay can commit between the cancel write and the
+    hook-row delivery; the attempt's hook must still see its own cancelled
+    row, not the re-pended row the next run owns."""
+    clock = FakeClock(_NOW)
+    backend = _OperatorRetryAfterCancelBackend(clock=clock)
+    backend.register_actor_config(actor="replay_cancel_row_actor")
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="replay_cancel_row_actor",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_NOW,
+    )
+    await backend.enqueue(args)
+    dispatched = await backend.dispatch_batch(
+        _WORKER_ID, ["default"], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert len(dispatched) == 1
+    job = dispatched[0]
+
+    assert await backend.write_cancel_request(job.id, "operator stop") is True
+    clock.advance(timedelta(seconds=5))
+
+    calls: list[JobRow] = []
+
+    def hook(job_row: JobRow) -> None:
+        calls.append(job_row)
+
+    async def cancelling_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+        raise asyncio.CancelledError
+
+    cfg = StubActorConfig(
+        retry=RetryPolicy(kind="transient", max_attempts=3, jitter=0.0),
+        on_cancel=hook,
+    )
+    obs_mod.set_otel_enabled(False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await consume_one_job(
+            backend,
+            job,
+            _WORKER_ID,
+            run_actor=cancelling_actor,
+            actor_config=cfg,
+            payload_type=EmptyPayload,
+            clock=clock,
+        )
+
+    assert backend.retry_landed is True, "the operator replay must win the read-back race"
+    assert len(calls) == 1
+    hook_row = calls[0]
+    assert hook_row.status == "cancelled"
+    assert hook_row.finished_at is not None
+    assert hook_row.error_class == CANCEL_ORIGIN_COOPERATIVE
+    assert hook_row.cancel_requested_at == _NOW
+    assert hook_row.locked_by_worker is None
+    assert hook_row.lock_expires_at is None

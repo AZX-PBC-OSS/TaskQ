@@ -295,7 +295,7 @@ class TestInterruptArmAttemptEpoch:
         zombie_landed = await backend.mark_succeeded(
             job_id, wid, {"zombie": True}, attempt=1, claim_epoch=1
         )
-        assert zombie_landed is False, (
+        assert zombie_landed is None, (
             "the interrupted handler's terminal write landed on the "
             "re-dispatched attempt: the interrupt refund re-created the "
             "epoch the zombie holds, and the live execution's own outcome "
@@ -308,7 +308,7 @@ class TestInterruptArmAttemptEpoch:
         # The live execution's own terminal write lands.
         assert (
             await backend.mark_succeeded(job_id, wid, {"live": True}, attempt=2, claim_epoch=2)
-            is True
+            is not None
         )
         row = await backend.get(job_id)
         assert row is not None

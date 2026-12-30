@@ -160,7 +160,7 @@ async def test_jobs_app_enqueue_dispatch_round_trip(
 
     # Mark succeeded - reuse the same worker_id that acquired the lock
     ok = await backend.mark_succeeded(job_id, worker_id, {"result": True}, attempt=1, claim_epoch=1)
-    assert ok is True
+    assert ok is not None
 
     # Get attempts
     attempts = await backend.get_attempts(job_id)

@@ -1002,7 +1002,7 @@ def _consumed_terminal_seq(job: JobRow) -> int:
 
 async def _mark_cancelled_unstarted(
     backend: Backend, job: JobRow, worker_id: UUID, *, terminal_seq: int
-) -> bool:
+) -> JobRow | None:
     """Fenced terminal write for a row that never reached a registry entry.
 
     ``terminal_seq`` is one past the row's durable ``progress_seq`` (see
@@ -2092,7 +2092,13 @@ async def consume_one_job(
                 "lifecycle.cancelled",
                 attributes={"from_state": "running", "to_state": "cancelled"},
             )
-            cancel_landed: bool | None
+            cancel_row: JobRow | None
+            # The write's own answer: the row it produced when it landed,
+            # ``None`` when the fence declined it. The answered flag keeps
+            # the fence's noop distinct from an infra failure that never
+            # answered, so the noop debug line below never mislabels a
+            # write that already logged ``terminal-write-failed``.
+            cancel_write_answered = False
             # The write is retried inside the cancellation handler on the
             # same bounded budget as every other terminal write: the
             # task's cancellation has already been delivered, so awaiting
@@ -2108,7 +2114,7 @@ async def consume_one_job(
             # so it is disowned before the cancellation propagates.
             try:
                 cancel_ack = cancelled_ack_recovery(backend, job)
-                cancel_landed = await _terminal_write_with_retry(
+                cancel_row = await _terminal_write_with_retry(
                     lambda: backend.mark_cancelled(
                         job.id,
                         worker_id,
@@ -2123,6 +2129,7 @@ async def consume_one_job(
                     is_fence_miss=cancel_ack.is_fence_miss,
                     recover_committed=cancel_ack.recover_committed,
                 )
+                cancel_write_answered = True
             except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
                 # Why: the terminal write is best-effort on this path, the
                 # row stays 'running', disowned so lock-lease expiry
@@ -2130,7 +2137,7 @@ async def consume_one_job(
                 # failure). The CancelledError must still propagate below:
                 # routing the infra error into generic job-failure handling
                 # eats a TaskGroup cancellation and hangs __aexit__ forever.
-                cancel_landed = None
+                cancel_row = None
                 _log_terminal_write_failed(job_log, job, None, infra_exc)
                 _disown_job(_disowned_jobs, job)
             except asyncio.CancelledError:
@@ -2141,19 +2148,27 @@ async def consume_one_job(
             # or an infra-failed one (the row is still 'running'), a
             # 'cancelled' state-change log line and a terminal publish
             # would each report a move the row never made.
-            if cancel_landed:
+            if cancel_row is not None:
                 log_state_change(ctx.log, from_state="running", to_state="cancelled")
                 # Best-effort, bounded, and deliberately after the write:
                 # a hook that hangs or raises must not be able to leave the
                 # row 'running' behind a lease only the sweep clears. Fires
                 # only here, a job cancelled before it ever ran never
                 # enters a worker, so no hook can run for it.
-                await invoke_on_cancel(
-                    actor_config.on_cancel,
-                    job,
-                    actor_config.on_cancel_timeout,
-                    log=job_log,
-                )
+                if actor_config.on_cancel is not None:
+                    # The hook contract hands over the row the write
+                    # itself produced (status 'cancelled', the cancel
+                    # origin, the released lock): the write's return IS
+                    # that row, captured atomically by the statement, so
+                    # an operator retry_job replay landing after the
+                    # write cannot substitute its re-pended row the way a
+                    # post-write re-read could.
+                    await invoke_on_cancel(
+                        actor_config.on_cancel,
+                        cancel_row,
+                        actor_config.on_cancel_timeout,
+                        log=job_log,
+                    )
                 _cancelled_redis = _live_redis_client(deps, redis_client)
                 if _cancelled_redis is not None and _effective_settings is not None:
                     await _publish_state_change_event(
@@ -2169,7 +2184,7 @@ async def consume_one_job(
                         _override_seq=_cancel_seq,
                         _override_pending_state=_cancel_state,
                     )
-            elif cancel_landed is False:
+            elif cancel_write_answered:
                 _log.debug(
                     "consume-cancel-noop",
                     job_id=str(job.id),
@@ -2695,11 +2710,18 @@ async def _consume_transactional(
     """
     completion: object = None
     _tx_result: object = None
+    # The row the in-transaction success write produced, stashed by the
+    # write itself (captured before the commit, atomic with the
+    # statement) so the post-commit hook receives this attempt's terminal
+    # row even if an operator retry_job replay re-pends the committed row
+    # before the hook runs. ``completion is _OK`` implies this is set.
+    _tx_row: JobRow | None = None
     actor_finished = False
 
     async def _run_actor_in_tx() -> object:
         nonlocal completion
         nonlocal _tx_result
+        nonlocal _tx_row
         nonlocal actor_finished
         _preserved_exc: Snooze | RetryAfter | None = None
         _re_enqueue_list: list[_EnqueueOperation] = []
@@ -2786,7 +2808,7 @@ async def _consume_transactional(
                     settings.result_max_bytes if settings is not None else MAX_RESULT_BYTES,
                 )
                 try:
-                    succeeded_landed = await backend.mark_succeeded_with_conn(
+                    succeeded_row = await backend.mark_succeeded_with_conn(
                         transaction_conn,
                         job.id,
                         worker_id,
@@ -2800,7 +2822,7 @@ async def _consume_transactional(
                 except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
                     _log_terminal_write_failed(log, job, None, infra_exc)
                     raise _TerminalWriteFailed(infra_exc) from infra_exc
-                if not succeeded_landed:
+                if succeeded_row is None:
                     # Fenced out: the row moved underneath this attempt
                     # (reclaimed and re-claimed at a newer attempt epoch).
                     # The actor's writes must not join this transaction's
@@ -2819,6 +2841,12 @@ async def _consume_transactional(
                     )
                     enqueuer.discard_buffer()
                     raise _AttemptFencedOut()
+                # The row as the write itself produced it, inside this
+                # transaction: nothing else touches the row before the
+                # commit, so this is exactly the committed terminal row,
+                # captured where no post-commit reader can race an
+                # operator replay for it.
+                _tx_row = succeeded_row
                 if _pbuf is not None:
                     _pbuf.dirty = False
                 await transaction_conn.execute("RELEASE SAVEPOINT _tq_actor")
@@ -2946,13 +2974,22 @@ async def _consume_transactional(
                     " connection and the collision was re-labeled to the deadline"
                 ) from exc
             raise
-        await invoke_on_success(
-            actor_config.on_success,
-            job,
-            _tx_result,
-            actor_config.on_success_timeout,
-            log=log,
-        )
+        if actor_config.on_success is not None:
+            # The hook contract hands over the terminal row the commit
+            # just produced: the row the in-transaction write itself
+            # returned (stashed when it landed), not the dispatch-time
+            # running snapshot and not a post-commit re-read, which an
+            # operator retry_job replay can race for the row.
+            assert (
+                _tx_row is not None
+            )  # Why: the shielded task returned normally, and only the landed success write (which sets the stash) completes it that way.
+            await invoke_on_success(
+                actor_config.on_success,
+                _tx_row,
+                _tx_result,
+                actor_config.on_success_timeout,
+                log=log,
+            )
         _tx_redis = _live_redis_client(deps, redis_client)
         if _tx_redis is not None and settings is not None:
             _tx_pbuf = progress_buffers.get(job.id) if progress_buffers is not None else None
@@ -3131,7 +3168,7 @@ async def _consume_autonomous(
         hook_result = result
     try:
         succeeded_ack = succeeded_ack_recovery(backend, job)
-        succeeded_landed = await _terminal_write_with_retry(
+        succeeded_row = await _terminal_write_with_retry(
             lambda: backend.mark_succeeded(
                 job.id,
                 worker_id,
@@ -3151,7 +3188,7 @@ async def _consume_autonomous(
     except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
         _log_terminal_write_failed(log, job, None, infra_exc)
         raise _TerminalWriteFailed(infra_exc) from infra_exc
-    if not succeeded_landed:
+    if succeeded_row is None:
         # Fenced out: the row moved underneath this attempt (a lease
         # reclaim re-pended it; a later attempt owns it now). The actor's
         # result is not the job's outcome, no success hook (a hook with
@@ -3170,13 +3207,21 @@ async def _consume_autonomous(
         return "noop"
     if _pbuf is not None:
         _pbuf.dirty = False
-    await invoke_on_success(
-        actor_config.on_success,
-        job,
-        hook_result,
-        actor_config.on_success_timeout,
-        log=log,
-    )
+    if actor_config.on_success is not None:
+        # The hook contract hands over the terminal row the write itself
+        # produced, not the dispatch-time running snapshot and not a
+        # post-write re-read: the write's return IS the row it wrote
+        # (captured atomically by the statement, the same doctrine
+        # mark_failed_or_retry carries), so an operator retry_job replay
+        # landing after the write cannot substitute its re-pended row for
+        # this attempt's terminal row the way a separate read could.
+        await invoke_on_success(
+            actor_config.on_success,
+            succeeded_row,
+            hook_result,
+            actor_config.on_success_timeout,
+            log=log,
+        )
     _auto_redis = _live_redis_client(deps, redis_client)
     if _auto_redis is not None and _auto_settings is not None:
         await _publish_state_change_event(

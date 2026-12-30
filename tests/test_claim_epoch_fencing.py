@@ -187,7 +187,7 @@ class TestCeilingReproduction:
             landed = await backend.mark_succeeded(
                 job_id, worker_id, {"from": "STALE_A"}, attempt=_CEILING, claim_epoch=1
             )
-            assert landed is False, (
+            assert landed is None, (
                 "the stale claim's success write must be fenced out at the "
                 "ceiling: attempt alone can no longer distinguish the two "
                 "executions, the epoch does"
@@ -256,7 +256,7 @@ class TestCeilingReproduction:
                 await backend.mark_succeeded(
                     job_id, worker_id, {"from": "STALE_A"}, attempt=6, claim_epoch=1
                 )
-                is False
+                is None
             )
             # The stale attempt number alone is still a fence: a writer
             # presenting a wrong attempt against the live epoch lands
@@ -265,7 +265,7 @@ class TestCeilingReproduction:
                 await backend.mark_succeeded(
                     job_id, worker_id, {"from": "STALE_A"}, attempt=6, claim_epoch=2
                 )
-                is False
+                is None
             )
             row = await backend.mark_failed_or_retry(
                 job_id, worker_id, _ERROR_B, None, attempt=7, claim_epoch=2
@@ -426,14 +426,14 @@ _FENCED_ARMS = (
     (
         "mark_succeeded",
         lambda b, j, w, a, e: b.mark_succeeded(j, w, {"from": "LIVE_B"}, attempt=a, claim_epoch=e),
-        False,
-        True,
+        None,
+        "succeeded",
     ),
     (
         "mark_cancelled",
         lambda b, j, w, a, e: b.mark_cancelled(j, w, attempt=a, claim_epoch=e),
-        False,
-        True,
+        None,
+        "cancelled",
     ),
     (
         "mark_snoozed",
@@ -554,7 +554,7 @@ async def test_archived_row_keeps_the_live_row_claim_epoch(jobs_app: JobsApp) ->
         await backend.mark_succeeded(
             job_id, worker_id, {"done": True}, attempt=live[0], claim_epoch=live[1]
         )
-        is True
+        is not None
     )
 
     async with deps.worker_pool.acquire() as conn:

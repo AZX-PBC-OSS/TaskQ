@@ -318,7 +318,7 @@ class TestCancelOriginAuditability:
         job_id, worker_id = await _make_running_job(backend)
 
         assert await backend.write_cancel_request(job_id, "operator stop") is True
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -341,7 +341,7 @@ class TestCancelOriginAuditability:
         assert row_before.cancel_requested_at is None
         assert row_before.cancel_phase == CancelPhase.NONE
 
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         row = await backend.get(job_id)
         attempts = await backend.get_attempts(job_id)
@@ -365,13 +365,13 @@ class TestCancelOriginAuditability:
         assert await backend.write_cancel_request(requested_job, "operator stop") is True
         assert (
             await backend.mark_cancelled(requested_job, requested_worker, attempt=1, claim_epoch=1)
-            is True
+            is not None
         )
         assert (
             await backend.mark_cancelled(
                 unrequested_job, unrequested_worker, attempt=1, claim_epoch=1
             )
-            is True
+            is not None
         )
 
         requested_row = await backend.get(requested_job)
@@ -406,7 +406,10 @@ class TestCancelOriginAuditability:
         # real operator cancel lands the request on the row first, the
         # actor's yield terminalises it second.
         assert await backend.write_cancel_request(coop_job, "operator stop") is True
-        assert await backend.mark_cancelled(coop_job, coop_worker, attempt=1, claim_epoch=1) is True
+        assert (
+            await backend.mark_cancelled(coop_job, coop_worker, attempt=1, claim_epoch=1)
+            is not None
+        )
         # The abandon path requires the escalated phase the forcing ladder reaches.
         backend._jobs[abandon_job] = _dc_replace(backend._jobs[abandon_job], cancel_phase=2)
         assert await backend.mark_abandoned(abandon_job) is True
@@ -440,7 +443,7 @@ class TestCancelOriginAuditability:
         backend = _make_backend()
         job_id, worker_id = await _make_running_job(backend)
 
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         attempts = await backend.get_attempts(job_id)
         assert len(attempts) == 1
@@ -556,7 +559,7 @@ class TestCancelOriginAuditability:
         job_id, worker_id = await _make_running_job(backend)
 
         assert await backend.write_cancel_request(job_id, "operator stop") is True
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -577,7 +580,7 @@ class TestCancelOriginAuditability:
 
         assert await backend.write_cancel_request(job_id, "operator stop") is True
         assert await backend.write_cancel_escalation(job_id, worker_id, 2) is True
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
         row = await backend.get(job_id)
         assert row is not None

@@ -46,6 +46,10 @@ def _settings() -> WorkerSettings:
 
 def _backend_stub() -> Backend:
     class _Methods:
+        # Signature-only surface for create_autospec: the loop machinery
+        # never executes these bodies. The row-returning writes declare the
+        # protocol's JobRow | None contract so the double cannot drift
+        # behind a protocol bump.
         async def mark_succeeded(
             self,
             job_id: object,
@@ -54,8 +58,8 @@ def _backend_stub() -> Backend:
             fallback_result_ttl: object = None,
             *,
             result_bytes: object = None,
-        ) -> bool:
-            return True
+        ) -> JobRow | None:
+            return None
 
         async def mark_succeeded_with_conn(
             self,
@@ -66,11 +70,11 @@ def _backend_stub() -> Backend:
             fallback_result_ttl: object = None,
             *,
             result_bytes: object = None,
-        ) -> bool:
-            return True
+        ) -> JobRow | None:
+            return None
 
-        async def mark_cancelled(self, job_id: object, worker_id: object) -> bool:
-            return True
+        async def mark_cancelled(self, job_id: object, worker_id: object) -> JobRow | None:
+            return None
 
         async def write_cancel_escalation(
             self, job_id: object, worker_id: object, phase: object

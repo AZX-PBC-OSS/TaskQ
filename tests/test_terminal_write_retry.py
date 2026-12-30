@@ -120,7 +120,7 @@ class _BlippingBackend(InMemoryBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self._maybe_blip()
         return await super().mark_succeeded(
             job_id,
@@ -451,7 +451,7 @@ class _BlippingCancelBackend(_BlippingBackend):
         *,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         self._maybe_blip()
         return await super().mark_cancelled(
             job_id,
@@ -1055,7 +1055,7 @@ async def test_the_claim_epoch_keeps_a_saturated_attempt_a_noop() -> None:
         succeeded_ack_recovery(backend, stale),
     )
 
-    assert result is False
+    assert result is None
     assert _ack_lost_events(captured) == []
 
 
@@ -1142,7 +1142,7 @@ async def test_a_spent_budget_skips_the_read_back_rather_than_overrunning_it() -
             job=job,
             write_name="mark_succeeded",
             monotonic=monotonic,
-            is_fence_miss=lambda landed: landed is False,
+            is_fence_miss=lambda row: row is None,
             recover_committed=succeeded_ack_recovery(backend, job).recover_committed,
         )
 
@@ -1174,7 +1174,9 @@ async def test_an_exhausted_budget_reads_back_the_committed_write() -> None:
         succeeded_ack_recovery(backend, job),
     )
 
-    assert result is True
+    assert result is not None and result.status == "succeeded", (
+        "the read-back answers with the committed row the write would have returned"
+    )
     row = await backend.get(job.id)
     assert row is not None and row.status == "succeeded"
     assert backend.write_calls == 4
@@ -1203,11 +1205,13 @@ async def test_wall_time_exhaustion_reads_back_the_committed_write() -> None:
             job=job,
             write_name="mark_succeeded",
             monotonic=monotonic,
-            is_fence_miss=lambda landed: landed is False,
+            is_fence_miss=lambda row: row is None,
             recover_committed=succeeded_ack_recovery(backend, job).recover_committed,
         )
 
-    assert result is True
+    assert result is not None and result.status == "succeeded", (
+        "the recovered check answers with the committed row the write would have returned"
+    )
     assert backend.read_back_calls == 1
     assert [event["attempt"] for event in _ack_lost_events(captured)] == [2]
     assert len(_events(captured, "terminal-write-retry-budget-exhausted")) == 1
@@ -1421,7 +1425,9 @@ async def test_a_lost_ack_is_recovered_after_a_read_back_error() -> None:
         succeeded_ack_recovery(backend, job),
     )
 
-    assert result is True
+    assert result is not None and result.status == "succeeded", (
+        "the recovered check answers with the committed row the write would have returned"
+    )
     assert backend.read_back_calls == 2
     assert [e["attempt"] for e in _ack_lost_events(captured)] == [3]
     assert [e["attempt"] for e in _events(captured, "terminal-write-retry")] == [1, 2]
@@ -1540,7 +1546,9 @@ async def test_an_archived_success_row_still_proves_the_write_committed() -> Non
         succeeded_ack_recovery(backend, job),
     )
 
-    assert result is True
+    assert result is not None and result.status == "succeeded", (
+        "the archived terminal row still answers as this write's committed row"
+    )
     assert len(_ack_lost_events(captured)) == 1
 
 
@@ -1583,7 +1591,9 @@ async def test_a_lost_ack_on_the_cancel_write_recovers_the_cancelled_row() -> No
         cancelled_ack_recovery(backend, job),
     )
 
-    assert result is True
+    assert result is not None and result.status == "cancelled", (
+        "the read-back answers with the cancelled row the write would have returned"
+    )
     row = await backend.get(job.id)
     assert row is not None and row.status == "cancelled"
     assert len(_ack_lost_events(captured)) == 1
@@ -1621,7 +1631,9 @@ async def test_a_lost_ack_on_an_operator_requested_cancel_recovers_the_cancelled
         cancelled_ack_recovery(backend, job),
     )
 
-    assert result is True
+    assert result is not None and result.error_class == expected_origin, (
+        "the read-back answers with the cancelled row the write would have returned"
+    )
     row = await backend.get(job.id)
     assert row is not None and row.error_class == expected_origin
     assert len(_ack_lost_events(captured)) == 1
@@ -2072,7 +2084,7 @@ async def test_a_sweep_cancelled_row_is_not_this_writes_cancel() -> None:
         cancelled_ack_recovery(backend, stale),
     )
 
-    assert result is False
+    assert result is None
     assert _ack_lost_events(captured) == []
 
 

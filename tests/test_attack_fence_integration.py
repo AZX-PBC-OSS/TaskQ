@@ -119,7 +119,9 @@ def oracle(stmt: str, phase: int, evidence: str, deadline: str) -> dict[str, Any
     if stmt == "mark_cancelled":
         origin = forced if phase == 2 else (coop if request else unreq)
         return {
-            "ret": True,
+            # The write answers with the row it wrote; the matrix compares
+            # its identity (status, origin) against this doctrine cell.
+            "ret": ("cancelled", origin),
             "status": "cancelled",
             "origin": origin,
             "phase_kept": True,
@@ -492,7 +494,8 @@ async def _run_statement(backend: Any, stmt: str, job_id: JobId, wid: Any) -> An
     if stmt == "mark_interrupted":
         return await backend.mark_interrupted(job_id, wid, hold=timedelta(0), **kws)
     if stmt == "mark_cancelled":
-        return await backend.mark_cancelled(job_id, wid, **kws)
+        row = await backend.mark_cancelled(job_id, wid, **kws)
+        return None if row is None else (row.status, row.error_class)
     raise AssertionError(f"unknown statement {stmt!r}")
 
 
@@ -777,7 +780,7 @@ class TestTripleRace:
             if row.status == "running":
                 assert (
                     await backend.mark_cancelled(job_id, worker_id, attempt=2, claim_epoch=2)
-                    is True
+                    is not None
                 )
                 row = await _list_row(backend, job_id)
                 assert row.status == "cancelled"
@@ -1030,12 +1033,12 @@ class TestMisuseBattery:
             )
         assert (
             await backend.mark_succeeded(job_id, worker_id, {"ok": 1}, attempt=1, claim_epoch=1)
-            is False
+            is None
         ), "RED (a): the stale-epoch write terminalised a live row"
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is False, (
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is None, (
             "RED (a): the stale-epoch cancel landed"
         )
-        assert await backend.mark_cancelled(job_id, worker_id, attempt=2, claim_epoch=2) is True
+        assert await backend.mark_cancelled(job_id, worker_id, attempt=2, claim_epoch=2) is not None
         row = await _list_row(backend, job_id)
         assert row.status == "cancelled" and row.error_class == CANCEL_ORIGIN_COOPERATIVE
         assert row.cancel_phase == 1 and row.cancel_requested_at is not None, (
@@ -1053,7 +1056,7 @@ class TestMisuseBattery:
             )
         row = await _list_row(backend, job_b)
         assert row.status == "running" and row.cancel_phase == 1
-        assert await backend.mark_cancelled(job_b, worker_b, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_b, worker_b, attempt=1, claim_epoch=1) is not None
         row = await _list_row(backend, job_b)
         assert row.status == "cancelled" and row.error_class == CANCEL_ORIGIN_COOPERATIVE
 
@@ -1063,9 +1066,9 @@ class TestMisuseBattery:
             worker_c, job_c = await setup_running_job(conn, schema)
         assert (
             await backend.mark_succeeded(job_c, worker_c, {"ok": 1}, attempt=1, claim_epoch=1)
-            is True
+            is not None
         )
-        assert await backend.mark_cancelled(job_c, worker_c, attempt=1, claim_epoch=1) is False, (
+        assert await backend.mark_cancelled(job_c, worker_c, attempt=1, claim_epoch=1) is None, (
             "RED (c): a terminal row was cancelled"
         )
         row = await _list_row(backend, job_c)
@@ -1146,11 +1149,9 @@ class TestMisuseBattery:
         job_a = await _claimed_job()
         _arm(job_a, CancelPhase.COOPERATIVE)
         _bump(job_a)
-        assert (
-            await backend.mark_succeeded(job_a, wid, {"ok": 1}, attempt=1, claim_epoch=1) is False
-        )
-        assert await backend.mark_cancelled(job_a, wid, attempt=1, claim_epoch=1) is False
-        assert await backend.mark_cancelled(job_a, wid, attempt=2, claim_epoch=2) is True
+        assert await backend.mark_succeeded(job_a, wid, {"ok": 1}, attempt=1, claim_epoch=1) is None
+        assert await backend.mark_cancelled(job_a, wid, attempt=1, claim_epoch=1) is None
+        assert await backend.mark_cancelled(job_a, wid, attempt=2, claim_epoch=2) is not None
         row = await backend.get(job_a)
         assert row is not None
         assert row.status == "cancelled" and row.error_class == CANCEL_ORIGIN_COOPERATIVE
@@ -1162,15 +1163,18 @@ class TestMisuseBattery:
             await backend.mark_failed_or_retry(
                 job_b, wid, _BOOM, _RETRY_DELAY, attempt=1, claim_epoch=1
             )
-        assert await backend.mark_cancelled(job_b, wid, attempt=1, claim_epoch=1) is True
+        assert await backend.mark_cancelled(job_b, wid, attempt=1, claim_epoch=1) is not None
         row = await backend.get(job_b)
         assert row is not None
         assert row.status == "cancelled" and row.error_class == CANCEL_ORIGIN_COOPERATIVE
 
         # (c) cancel after terminal.
         job_c = await _claimed_job()
-        assert await backend.mark_succeeded(job_c, wid, {"ok": 1}, attempt=1, claim_epoch=1) is True
-        assert await backend.mark_cancelled(job_c, wid, attempt=1, claim_epoch=1) is False
+        assert (
+            await backend.mark_succeeded(job_c, wid, {"ok": 1}, attempt=1, claim_epoch=1)
+            is not None
+        )
+        assert await backend.mark_cancelled(job_c, wid, attempt=1, claim_epoch=1) is None
         row = await backend.get(job_c)
         assert row is not None
         assert row.status == "succeeded"

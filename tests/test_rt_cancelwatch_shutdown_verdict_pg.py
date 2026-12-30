@@ -219,7 +219,7 @@ async def test_drain_held_abandon_under_shutdown_lands_the_operators_verdict(
         # is already terminal, the write no-ops, nothing is relabelled and
         # no second attempt row appears.
         consumer_landed = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert consumer_landed is False
+        assert consumer_landed is None
         row = await _row(pool, schema, job_id)
         assert row["status"] == "cancelled"
         assert row["error_class"] == "CancelledForced"

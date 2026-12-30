@@ -1255,14 +1255,14 @@ class _LostAckSuccessBackend(FakeBackend):
         self._moved = moved
         self.write_calls = 0
 
-    async def mark_succeeded(self, *args: Any, **kwargs: Any) -> bool:
+    async def mark_succeeded(self, *args: Any, **kwargs: Any) -> JobRow | None:
         self.write_calls += 1
         if self.write_calls == 1:
             if not self._moved:
                 await super().mark_succeeded(*args, **kwargs)
             raise OSError("connection reset by peer (after COMMIT)")
         if self._moved:
-            return False
+            return None
         return await super().mark_succeeded(*args, **kwargs)
 
     async def get(self, job_id: UUID) -> JobRow | None:

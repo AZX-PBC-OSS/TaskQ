@@ -128,7 +128,7 @@ async def _backend_smoke(pg_dsn: str, schema: str) -> None:
             claim_epoch=dispatched[0].claim_epoch,
             attempt=dispatched[0].attempt,
         )
-        assert ok is True, "the terminal write fenced on the presented epoch must land"
+        assert ok is not None, "the terminal write fenced on the presented epoch must land"
 
         # Bulk cancel (the JobFilter surface, renamed predicate included)
         # on a fresh pending row.
@@ -200,7 +200,7 @@ async def _legacy_rows_round_trip(conn: asyncpg.Connection, pg_dsn: str, schema:
             claim_epoch=mine.claim_epoch,
             attempt=mine.attempt,
         )
-        assert ok is True
+        assert ok is not None
 
         # The stale-epoch write (the value a pre-fence reader would hold:
         # 0, the migration default) must be fenced out.
@@ -211,7 +211,7 @@ async def _legacy_rows_round_trip(conn: asyncpg.Connection, pg_dsn: str, schema:
             claim_epoch=0,
             attempt=mine.attempt,
         )
-        assert staled is False, "epoch 0 is the one epoch no post-migration claim stamps"
+        assert staled is None, "epoch 0 is the one epoch no post-migration claim stamps"
     finally:
         await stack.aclose()
 

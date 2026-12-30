@@ -675,7 +675,11 @@ async def _shielded_mark_cancelled(
     continues past it). "Did not land" and "did not answer" are different
     operational facts and the phase's account must not blur them."""
     try:
-        return await shield_with_retrieval(
+        # The backend answers with the row the write produced or ``None``
+        # when fenced; this walk's account only needs the applied bit, so
+        # the row folds to True/False here and ``None`` stays reserved for
+        # the did-not-answer arms below.
+        row = await shield_with_retrieval(
             backend.mark_cancelled(
                 job_id,
                 worker_id,
@@ -683,6 +687,7 @@ async def _shielded_mark_cancelled(
                 claim_epoch=claim_epoch,
             )
         )
+        return row is not None
     except asyncio.CancelledError:
         return None
     except Exception as exc:

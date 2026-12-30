@@ -300,7 +300,7 @@ async def test_property_operation_sequence_memory(ops: list[tuple[str, object]])
             attempt=fence.attempt,
             claim_epoch=fence.claim_epoch,
         )
-        assert second_ok is False, "second mark_succeeded on terminal job must return False"
+        assert second_ok is None, "second mark_succeeded on terminal job must return None"
         assert len(await backend.get_attempts(job_id)) == attempts_before, (
             "second mark_succeeded must not append an attempt row"
         )
@@ -362,7 +362,7 @@ async def test_property_operation_sequence_postgres(
             attempt=fence.attempt,
             claim_epoch=fence.claim_epoch,
         )
-        assert second_ok is False, "second mark_succeeded on terminal job must return False"
+        assert second_ok is None, "second mark_succeeded on terminal job must return None"
     succeeded_after = await backend.list_jobs(
         JobFilter(status="succeeded", queue="default", limit=_READ_LIMIT)
     )

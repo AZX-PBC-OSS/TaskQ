@@ -106,7 +106,7 @@ async def test_executed_job_leaves_exactly_its_terminal_event(
     ok = await backend.mark_succeeded(
         job_id, worker_id, result={"ok": True}, attempt=1, claim_epoch=1
     )
-    assert ok is True
+    assert ok is not None
 
     async with deps.worker_pool.acquire() as conn:
         events = await conn.fetch(

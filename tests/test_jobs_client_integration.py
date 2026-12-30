@@ -144,7 +144,7 @@ async def _drive_to_terminal(
         landed = await backend.mark_cancelled(
             claimed.id, worker_id, attempt=claimed.attempt, claim_epoch=claimed.claim_epoch
         )
-    assert landed is True, f"the terminal write for {terminal!r} did not land"
+    assert landed is not None, f"the terminal write for {terminal!r} did not land"
     row = await backend.get(enqueued.id)
     assert row is not None
     expected_status: JobStatus = "cancelled" if terminal == "cancelled" else "succeeded"

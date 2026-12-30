@@ -93,7 +93,7 @@ class _TransactionalBackend(FakeBackend):
         result_bytes: bytes | None = None,
         attempt: int | None = None,
         claim_epoch: int | None = None,
-    ) -> bool:
+    ) -> JobRow | None:
         # The consumer serializes the actor's return exactly once and hands
         # the backend ``result_bytes`` (the dict form stays None on that
         # path) - record the bytes so the assertions decode the exact value

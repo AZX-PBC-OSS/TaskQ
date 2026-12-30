@@ -390,7 +390,7 @@ async def test_concurrent_pods_cannot_both_finish_the_same_job(pg_dsn: str) -> N
             attempt=claimed[0].attempt,
             claim_epoch=claimed[0].claim_epoch,
         )
-        assert stale_write_landed is False, (
+        assert stale_write_landed is None, (
             "a pod whose claim on this job was already reclaimed reported the job "
             "succeeded and the write was accepted. Another pod holds the job and is "
             "running it now: its result will be overwritten, or its success replaced by "

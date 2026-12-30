@@ -1,10 +1,10 @@
 """Tests for InMemoryBackend data layer.
 
 Covers ``src/taskq/testing/in_memory.py``:
-- BACKEND_PROTOCOL_VERSION, bool-returning terminal writes
+- BACKEND_PROTOCOL_VERSION, row-returning terminal writes
 - heartbeat_jobs with wrong worker_id returns 0
 - isinstance(InMemoryBackend(...), Backend) returns True
-- Terminal-write happy-path and no-op (False return) tests
+- Terminal-write happy-path and no-op (None return) tests
 - write_cancel_request three cases (a)/(b)/(c)
 - Sweep methods: scheduled_to_pending, deadline_sweep, reclaim_expired_locks
 - isolation: two InMemoryBackend instances do not share state
@@ -131,8 +131,8 @@ async def _make_running_row(
 
 
 class TestProtocolVersion:
-    def test_version_is_four(self) -> None:
-        assert BACKEND_PROTOCOL_VERSION == 4
+    def test_version_is_five(self) -> None:
+        assert BACKEND_PROTOCOL_VERSION == 5
 
     def test_version_matches_backend(self) -> None:
         from taskq.backend import BACKEND_PROTOCOL_VERSION as backend_ver  # noqa: N811  # Why: alias avoids shadowing the un-aliased import above; inline import avoids name collision
@@ -392,7 +392,7 @@ class TestExtendLeasesForJobCount:
 
 
 class TestMarkSucceeded:
-    async def test_happy_path_returns_true(self) -> None:
+    async def test_happy_path_returns_the_written_row(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
 
@@ -403,7 +403,11 @@ class TestMarkSucceeded:
             attempt=1,
             claim_epoch=1,
         )
-        assert result is True
+        assert result is not None
+        assert result.status == "succeeded"
+        assert result.result == {"ok": True}
+        assert result.finished_at is not None
+        assert result.locked_by_worker is None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -411,30 +415,30 @@ class TestMarkSucceeded:
         assert row.result == {"ok": True}
         assert row.finished_at is not None
 
-    async def test_noop_returns_false(self) -> None:
-        """second call returns False (idempotent retry)."""
+    async def test_noop_returns_none(self) -> None:
+        """second call returns None (idempotent retry)."""
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wid = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only private access
 
-        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is True
-        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is False
+        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is not None
+        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is None
 
-    async def test_wrong_worker_returns_false(self) -> None:
+    async def test_wrong_worker_returns_none(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wrong_worker = new_uuid()
         assert (
             await backend.mark_succeeded(job_id, wrong_worker, None, attempt=1, claim_epoch=1)
-            is False
+            is None
         )
 
-    async def test_non_running_returns_false(self) -> None:
+    async def test_non_running_returns_none(self) -> None:
         backend = _make_backend()
         args = _enqueue_args()
         row = await backend.enqueue(args)
         # Job is pending, not running
-        assert await backend.mark_succeeded(row.id, new_uuid(), None) is False
+        assert await backend.mark_succeeded(row.id, new_uuid(), None) is None
 
 
 class TestMarkFailedOrRetry:
@@ -543,28 +547,32 @@ class TestMarkFailedOrRetry:
 
 
 class TestMarkCancelled:
-    async def test_happy_path_returns_true(self) -> None:
+    async def test_happy_path_returns_the_written_row(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wid = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only private access
 
-        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is True
+        result = await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1)
+        assert result is not None
+        assert result.status == "cancelled"
+        assert result.finished_at is not None
+        assert result.locked_by_worker is None
         row = await backend.get(job_id)
         assert row is not None
         assert row.status == "cancelled"
 
-    async def test_noop_returns_false(self) -> None:
+    async def test_noop_returns_none(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wid = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only private access
 
-        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is True
-        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is False
+        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is not None
+        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is None
 
-    async def test_wrong_worker_returns_false(self) -> None:
+    async def test_wrong_worker_returns_none(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
-        assert await backend.mark_cancelled(job_id, new_uuid()) is False
+        assert await backend.mark_cancelled(job_id, new_uuid()) is None
 
 
 class TestWriteCancelEscalation:
@@ -1436,25 +1444,26 @@ class TestCursorEncoding:
 
 
 class TestBoolReturningTerminalWrites:
-    """verify bool return types and True→False pattern."""
+    """Each write family's outcome vocabulary, and the first-write-lands /
+    later-write-fences pattern shared by every terminal write."""
 
-    async def test_mark_succeeded_bool(self) -> None:
+    async def test_mark_succeeded_row(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wid = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only private access
         r1 = await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1)
         r2 = await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1)
-        assert r1 is True
-        assert r2 is False
+        assert r1 is not None and r1.status == "succeeded"
+        assert r2 is None
 
-    async def test_mark_cancelled_bool(self) -> None:
+    async def test_mark_cancelled_row(self) -> None:
         backend = _make_backend()
         job_id, _ = await _make_running_row(backend)
         wid = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only private access
         r1 = await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1)
         r2 = await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1)
-        assert r1 is True
-        assert r2 is False
+        assert r1 is not None and r1.status == "cancelled"
+        assert r2 is None
 
     async def test_mark_abandoned_bool(self) -> None:
         backend = _make_backend()
@@ -1759,16 +1768,14 @@ class TestArchiveTerminalJobs:
         assert second[0].id == row.id
         assert second[0].claim_epoch == 2
 
-        assert (
-            await backend.mark_succeeded(
-                row.id,
-                backend._worker_id,  # type: ignore[reportPrivateUsage]
-                None,
-                attempt=second[0].attempt,
-                claim_epoch=second[0].claim_epoch,
-            )
-            is True
+        landed = await backend.mark_succeeded(
+            row.id,
+            backend._worker_id,  # type: ignore[reportPrivateUsage]
+            None,
+            attempt=second[0].attempt,
+            claim_epoch=second[0].claim_epoch,
         )
+        assert landed is not None and landed.claim_epoch == 2
         advance_clock_to(backend, clock.now() + timedelta(minutes=1))
 
         result = backend.archive_terminal_jobs(

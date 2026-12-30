@@ -228,7 +228,7 @@ async def test_count_after_job_completion_frees_capacity() -> None:
         ok = await backend.mark_succeeded(
             row.id, worker_id, result=None, attempt=row.attempt, claim_epoch=row.claim_epoch
         )
-        assert ok is True
+        assert ok is not None
 
     # 2 jobs succeeded (excluded from count); 3 remaining pending → count == 3.
     for _ in range(2):

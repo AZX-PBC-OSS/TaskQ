@@ -96,8 +96,8 @@ def _set_cancel_state(backend: InMemoryBackend, job_id: JobId, phase: CancelPhas
 
 
 class TestTerminalWriteIdempotency:
-    """enqueue → dispatch → mark_succeeded returns True; second call
-    returns False; exactly one AttemptRow and one EventRow.
+    """enqueue → dispatch → mark_succeeded returns its row; second call
+    returns None; exactly one AttemptRow and one EventRow.
     """
 
     async def test_mark_succeeded_single_attempt_and_event(self) -> None:
@@ -107,10 +107,10 @@ class TestTerminalWriteIdempotency:
         r1 = await backend.mark_succeeded(
             job_id, wid, result={"ok": True}, attempt=1, claim_epoch=1
         )
-        assert r1 is True
+        assert r1 is not None and r1.status == "succeeded"
 
         r2 = await backend.mark_succeeded(job_id, wid, result=None, attempt=1, claim_epoch=1)
-        assert r2 is False
+        assert r2 is None
 
         attempts = await backend.get_attempts(job_id)
         assert len(attempts) == 1
@@ -152,10 +152,10 @@ class TestTerminalWriteIdempotency:
         job_id, wid = await _enqueue_and_dispatch(backend)
 
         r1 = await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1)
-        assert r1 is True
+        assert r1 is not None and r1.status == "cancelled"
 
         r2 = await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1)
-        assert r2 is False
+        assert r2 is None
 
         attempts = await backend.get_attempts(job_id)
         assert len(attempts) == 1
@@ -171,20 +171,20 @@ class TestTerminalWriteIdempotency:
 
 
 class TestOwnershipMismatch:
-    """dispatch with worker_A; call mark_succeeded with worker_B → False.
+    """dispatch with worker_A; call mark_succeeded with worker_B → None.
     mark_failed_or_retry with wrong worker raises WorkerOwnershipMismatch.
     """
 
-    async def test_bool_returning_wrong_worker_returns_false(self) -> None:
+    async def test_row_returning_wrong_worker_returns_none(self) -> None:
         backend = _make_backend()
         job_id, _wid = await _enqueue_and_dispatch(backend)
         wrong_worker = new_uuid()
 
         assert (
             await backend.mark_succeeded(job_id, wrong_worker, None, attempt=1, claim_epoch=1)
-            is False
+            is None
         )
-        assert await backend.mark_cancelled(job_id, wrong_worker, attempt=1, claim_epoch=1) is False
+        assert await backend.mark_cancelled(job_id, wrong_worker, attempt=1, claim_epoch=1) is None
 
         assert (
             await backend.mark_snoozed(
@@ -587,7 +587,7 @@ class TestAttemptEpochFencing:
         job_id, wid = await _enqueue_and_dispatch(backend)
         _bump_to_attempt(backend, job_id, 2)
 
-        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is False, (
+        assert await backend.mark_succeeded(job_id, wid, None, attempt=1, claim_epoch=1) is None, (
             "a stale attempt's success write must not terminate the redispatched attempt"
         )
         row = await backend.get(job_id)
@@ -606,7 +606,7 @@ class TestAttemptEpochFencing:
         backend = _make_backend()
         job_id, wid = await _enqueue_and_dispatch(backend)
 
-        assert await backend.mark_succeeded(job_id, wid, None) is False
+        assert await backend.mark_succeeded(job_id, wid, None) is None
         row = await backend.get(job_id)
         assert row is not None
         assert row.status == "running"
@@ -616,7 +616,8 @@ class TestAttemptEpochFencing:
         job_id, wid = await _enqueue_and_dispatch(backend)
         _bump_to_attempt(backend, job_id, 2)
 
-        assert await backend.mark_succeeded(job_id, wid, None, attempt=2, claim_epoch=2) is True
+        landed = await backend.mark_succeeded(job_id, wid, None, attempt=2, claim_epoch=2)
+        assert landed is not None and landed.status == "succeeded"
         row = await backend.get(job_id)
         assert row is not None
         assert row.status == "succeeded"
@@ -626,7 +627,7 @@ class TestAttemptEpochFencing:
         job_id, wid = await _enqueue_and_dispatch(backend)
         _bump_to_attempt(backend, job_id, 2)
 
-        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is False
+        assert await backend.mark_cancelled(job_id, wid, attempt=1, claim_epoch=1) is None
         row = await backend.get(job_id)
         assert row is not None
         assert row.status == "running"
@@ -635,14 +636,14 @@ class TestAttemptEpochFencing:
         backend = _make_backend()
         job_id, wid = await _enqueue_and_dispatch(backend)
 
-        assert await backend.mark_cancelled(job_id, wid) is False
+        assert await backend.mark_cancelled(job_id, wid) is None
 
     async def test_mark_cancelled_live_attempt_lands(self) -> None:
         backend = _make_backend()
         job_id, wid = await _enqueue_and_dispatch(backend)
         _bump_to_attempt(backend, job_id, 2)
 
-        assert await backend.mark_cancelled(job_id, wid, attempt=2, claim_epoch=2) is True
+        assert await backend.mark_cancelled(job_id, wid, attempt=2, claim_epoch=2) is not None
 
     async def test_mark_snoozed_stale_attempt_no_ops(self) -> None:
         backend = _make_backend()
@@ -751,23 +752,22 @@ class TestAttemptEpochFencing:
 
 
 class TestWrongWorkerIdHandling:
-    """every bool-returning terminal write returns False (not raise)
+    """every fenced terminal write answers its fence outcome (not raise)
        when called on a running row with the wrong worker_id, EXCEPT
     mark_failed_or_retry which raises WorkerOwnershipMismatch per
     """
 
-    async def test_mark_succeeded_wrong_worker_false(self) -> None:
+    async def test_mark_succeeded_wrong_worker_none(self) -> None:
         backend = _make_backend()
         job_id, _wid = await _enqueue_and_dispatch(backend)
         assert (
-            await backend.mark_succeeded(job_id, new_uuid(), None, attempt=1, claim_epoch=1)
-            is False
+            await backend.mark_succeeded(job_id, new_uuid(), None, attempt=1, claim_epoch=1) is None
         )
 
-    async def test_mark_cancelled_wrong_worker_false(self) -> None:
+    async def test_mark_cancelled_wrong_worker_none(self) -> None:
         backend = _make_backend()
         job_id, _wid = await _enqueue_and_dispatch(backend)
-        assert await backend.mark_cancelled(job_id, new_uuid(), attempt=1, claim_epoch=1) is False
+        assert await backend.mark_cancelled(job_id, new_uuid(), attempt=1, claim_epoch=1) is None
 
     async def test_mark_snoozed_wrong_worker_false(self) -> None:
         backend = _make_backend()
@@ -1926,7 +1926,7 @@ class TestMarkSucceededResultExpiryFallback:
         ok = await backend.mark_succeeded(
             job_id, wid, {"ok": True}, fallback_result_ttl=ttl, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -1958,7 +1958,7 @@ class TestMarkSucceededResultExpiryFallback:
         ok = await backend.mark_succeeded(
             job_id, wid, {"ok": True}, fallback_result_ttl=ttl, attempt=1, claim_epoch=1
         )
-        assert ok is True
+        assert ok is not None
 
         row = await backend.get(job_id)
         assert row is not None
@@ -1980,7 +1980,7 @@ class TestMarkSucceededResultExpiryFallback:
         )
 
         ok = await backend.mark_succeeded(job_id, wid, {"ok": True}, attempt=1, claim_epoch=1)
-        assert ok is True
+        assert ok is not None
 
         # The pinned expiry is already 40s in the past at completion, so
         # the public get() read reports the post-sweep view (result gone -
@@ -2070,7 +2070,7 @@ class TestMarkSucceededResultExpiryFallback:
         assert [job.id for job in claimed] == [row.id]
 
         ok = await backend.mark_succeeded(row.id, worker_id, {"ok": True}, attempt=1, claim_epoch=1)
-        assert ok is True
+        assert ok is not None
 
         done = await backend.get(row.id)
         assert done is not None
@@ -2686,7 +2686,7 @@ class TestGetReturnsIsolatedRowCopies:
             attempt=1,
             claim_epoch=1,
         )
-        assert ok is True
+        assert ok is not None
         return dispatched[0].id
 
     async def test_mutating_non_expired_read_leaves_stored_state_intact(self) -> None:

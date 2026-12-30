@@ -5,7 +5,7 @@ infrastructure error: the socket dies after the server processed the
 statement, so the worker never sees the acknowledgement. The write's own
 retry then re-runs the fenced statement against a row that already left
 ``running``, the fence matches nothing, and the retry answers with the
-fence-miss sentinel (``False`` / ``None`` / ``"noop"``). That answer is
+fence-miss sentinel (``None`` / ``"noop"``). That answer is
 indistinguishable, at the call site, from a genuine lease-reclaim fence
 miss, and reading it as one skips the success-side work of a job that
 actually committed: the ``on_success`` hook, the terminal state-change
@@ -16,7 +16,10 @@ The factories here build the pair of callbacks
 ambiguity. ``is_fence_miss`` names the sentinel of the write's own result
 vocabulary, and ``recover_committed`` reads the row back through the
 existing :meth:`~taskq.backend._protocol.Backend.get` and answers the
-outcome the write would have returned had its acknowledgement arrived.
+outcome the write would have returned had its acknowledgement arrived:
+the row itself for the row-returning terminal writes, the written row
+for ``mark_failed_or_retry``, the tri-state branch for the deferral
+family.
 
 Every read-back predicate below is derived from the exact columns its
 statement writes, and fails closed: a row that does not prove the
@@ -101,13 +104,12 @@ class AckRecovery[T]:
 # ── Fence-miss sentinels, one per result vocabulary ────────────────────
 
 
-def _landed_is_false(landed: bool) -> bool:
-    return landed is False
-
-
 def _row_is_none(row: JobRow | None) -> bool:
-    """``None`` from ``mark_failed_or_retry``: its safe wrapper turns the
-    ownership mismatch of a fenced-out write into ``None``."""
+    """``None`` as a fenced-out write's answer: the row-returning terminal
+    writes (``mark_succeeded``, ``mark_succeeded_with_conn``,
+    ``mark_cancelled``) return ``None`` when their fence matched no row,
+    and ``mark_failed_or_retry``'s safe wrapper turns its ownership
+    mismatch into ``None``."""
     return row is None
 
 
@@ -190,22 +192,27 @@ def _finished(row: JobRow) -> bool:
 # ── mark_succeeded ─────────────────────────────────────────────────────
 
 
-def succeeded_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[bool]:
+def succeeded_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[JobRow | None]:
     """Read back a committed ``mark_succeeded``.
 
     Archived rows are eligible: :meth:`Backend.get` falls back to
     ``jobs_archive``, and a pruned terminal row is still proof the write
     landed. A newer claim (a higher ``claim_epoch``) or an operator
     ``retry_job`` re-pend (status ``pending``) does not match.
+
+    The recovered answer is the row itself, the same value the write
+    would have returned had its acknowledgement arrived, so the
+    ``on_success`` hook receives this attempt's terminal row on the
+    lost-ack path too.
     """
 
-    def classify(row: JobRow) -> bool | None:
+    def classify(row: JobRow) -> JobRow | None:
         if _finished(row) and _attempt_stands(row, job) and row.status == "succeeded":
-            return True
+            return row
         return None
 
     return AckRecovery(
-        is_fence_miss=_landed_is_false,
+        is_fence_miss=_row_is_none,
         recover_committed=_row_read_back(backend, job, classify),
     )
 
@@ -288,26 +295,30 @@ def retry_ack_recovery(
 # ── mark_cancelled ─────────────────────────────────────────────────────
 
 
-def cancelled_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[bool]:
+def cancelled_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[JobRow | None]:
     """Read back a committed ``mark_cancelled``.
 
     The origin marker is not pinned to the dispatch-time snapshot: an
     operator cancel request can arrive while the actor runs, so the row's own
     evidence decides between the three cancel origins.
+
+    The recovered answer is the row itself, the value the write would
+    have returned had its acknowledgement arrived, so the ``on_cancel``
+    hook receives this attempt's terminal row on the lost-ack path too.
     """
 
-    def classify(row: JobRow) -> bool | None:
+    def classify(row: JobRow) -> JobRow | None:
         if (
             row.status == "cancelled"
             and _attempt_stands(row, job)
             and _finished(row)
             and row.error_class in _CANCEL_ORIGINS
         ):
-            return True
+            return row
         return None
 
     return AckRecovery(
-        is_fence_miss=_landed_is_false,
+        is_fence_miss=_row_is_none,
         recover_committed=_row_read_back(backend, job, classify),
     )
 

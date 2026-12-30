@@ -242,7 +242,7 @@ async def test_a_pod_cannot_finish_a_job_it_has_already_handed_back(
         landed = await fleet.pod("next").backend.mark_succeeded(
             job_id, draining.worker_id, attempt=stale_attempt
         )
-        assert landed is False, (
+        assert landed is None, (
             "a pod that handed this job back during shutdown was still able to report it "
             "succeeded. Another pod holds it and is running it now, so the job is being "
             "executed twice and the first write decides the recorded outcome."

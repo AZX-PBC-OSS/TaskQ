@@ -2,12 +2,14 @@
 
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
-- BACKEND_PROTOCOL_VERSION == 4
+- BACKEND_PROTOCOL_VERSION == 5
 - All 78 public members present (71 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
   supports_transactional_simulation + supports_progress_stream)
-- Five bool-returning terminal-write methods have bool return annotations
+- mark_succeeded / mark_succeeded_with_conn / mark_cancelled return JobRow | None;
+  the two remaining bool-returning terminal writes (cancel escalation,
+  abandonment) have bool return annotations
 - mark_snoozed returns tri-state Literal; mark_retry_after returns cause-specific failed Literal
 - mark_failed_or_retry returns JobRow; write_attempt returns None
 - Each dataclass round-trips through dataclasses.asdict / construction
@@ -136,16 +138,17 @@ def _make_attempt_row(**overrides: object) -> AttemptRow:
 
 
 class TestProtocolVersion:
-    def test_version_is_four(self) -> None:
+    def test_version_is_five(self) -> None:
         """Pins the current protocol version and the bump rule.
 
-        v4: ``ScheduleCreateArgs``, ``ScheduleUpdateArgs``, and
-        ``ScheduleRecord`` gained ``overlap``, and the schedule write
-        methods persist and return it. A backend written against v3 accepts
-        the same args object but ignores ``overlap``, so a caller opting
-        into ``overlap="skip"`` gets success while every fire keeps
-        enqueuing - exactly the silent drift this constant exists to
-        prevent.
+        v5: ``mark_succeeded``, ``mark_succeeded_with_conn``, and
+        ``mark_cancelled`` return the ``JobRow`` the terminal write itself
+        produced, ``None`` when their fence matched no row, where v4
+        answered a bare ``bool``. A backend written against v4 answers
+        ``True`` for a landed write, and the consumer hands that ``True``
+        to a lifecycle hook as the attempt's terminal ``JobRow`` -
+        silently misbehaving instead of failing loudly, exactly the drift
+        this constant exists to prevent.
 
         Bump this constant whenever a change alters an existing protocol
         member's observable contract such that an implementation written
@@ -153,7 +156,7 @@ class TestProtocolVersion:
         failing loudly; purely additive, ignorably-compatible changes do
         not require a bump (see docs/architecture.md).
         """
-        assert BACKEND_PROTOCOL_VERSION == 4
+        assert BACKEND_PROTOCOL_VERSION == 5
 
     def test_version_is_int(self) -> None:
         assert isinstance(BACKEND_PROTOCOL_VERSION, int)
@@ -164,24 +167,24 @@ class TestProtocolVersion:
 
 class TestProtocolVersionConsistency:
     """B-TG-10: all three protocol-implementing modules must declare
-    BACKEND_PROTOCOL_VERSION == 4. Importing from each module's namespace
+    BACKEND_PROTOCOL_VERSION == 5. Importing from each module's namespace
     guards against accidental shadowing or divergence on future bumps.
     """
 
-    def test_protocol_module_version_is_four(self) -> None:
+    def test_protocol_module_version_is_five(self) -> None:
         import taskq.backend._protocol as proto_mod
 
-        assert proto_mod.BACKEND_PROTOCOL_VERSION == 4
+        assert proto_mod.BACKEND_PROTOCOL_VERSION == 5
 
-    def test_postgres_module_version_is_four(self) -> None:
+    def test_postgres_module_version_is_five(self) -> None:
         import taskq.backend.postgres as pg_mod
 
-        assert pg_mod.BACKEND_PROTOCOL_VERSION == 4
+        assert pg_mod.BACKEND_PROTOCOL_VERSION == 5
 
-    def test_in_memory_module_version_is_four(self) -> None:
+    def test_in_memory_module_version_is_five(self) -> None:
         import taskq.testing.in_memory as mem_mod
 
-        assert mem_mod.BACKEND_PROTOCOL_VERSION == 4
+        assert mem_mod.BACKEND_PROTOCOL_VERSION == 5
 
     def test_all_three_versions_equal(self) -> None:
         import taskq.backend._protocol as proto_mod
@@ -324,26 +327,33 @@ async def test_protocol_has_cancel_where() -> None:
 
 
 class TestReturnAnnotations:
-    """Four bool-returning terminal writes; mark_snoozed and mark_retry_after
-    return tri-state; mark_failed_or_retry -> JobRow; write_attempt -> None.
+    """The three terminal writes that hand back the row they wrote
+    (``JobRow | None``); the remaining bool writers (cancel escalation,
+    abandonment); mark_snoozed and mark_retry_after return tri-state;
+    mark_failed_or_retry -> JobRow; write_attempt -> None.
     """
 
-    BOOL_METHODS = frozenset(
+    ROW_METHODS = frozenset(
         {
             "mark_succeeded",
             "mark_succeeded_with_conn",
             "mark_cancelled",
+        }
+    )
+
+    BOOL_METHODS = frozenset(
+        {
             "write_cancel_escalation",
             "mark_abandoned",
         }
     )
 
-    def test_bool_returning_methods(self) -> None:
+    def test_row_returning_terminal_writes(self) -> None:
         import asyncpg
 
         from taskq.backend._protocol import ConnLike
 
-        for name in self.BOOL_METHODS:
+        for name in self.ROW_METHODS:
             fn = getattr(Backend, name)
             # Why the injected globalns: Backend's conn parameters carry
             # string annotations over TYPE_CHECKING-only imports, so the
@@ -351,6 +361,14 @@ class TestReturnAnnotations:
             hints = get_type_hints(
                 fn, globalns={**globals(), "asyncpg": asyncpg, "ConnLike": ConnLike}
             )
+            assert hints.get("return") == (JobRow | None), (
+                f"{name} return annotation should be JobRow | None, got {hints.get('return')}"
+            )
+
+    def test_bool_returning_methods(self) -> None:
+        for name in self.BOOL_METHODS:
+            fn = getattr(Backend, name)
+            hints = get_type_hints(fn)
             assert hints.get("return") is bool, (
                 f"{name} return annotation should be bool, got {hints.get('return')}"
             )

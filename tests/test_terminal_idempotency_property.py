@@ -92,7 +92,7 @@ async def _apply_first_terminal_write(
         result = await backend.mark_succeeded(
             job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1
         )
-        return result is True
+        return result is not None
 
     if terminal_state == "failed":
         error_info = ErrorInfo(
@@ -105,7 +105,7 @@ async def _apply_first_terminal_write(
 
     if terminal_state == "cancelled":
         result = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        return result is True
+        return result is not None
 
     if terminal_state == "snoozed":
         result = await backend.mark_snoozed(
@@ -129,13 +129,14 @@ async def _apply_second_terminal_write(
 ) -> bool:
     """Apply the second terminal write.
 
-    Returns True if the second write was a no-op (bool methods return
-    False, mark_failed_or_retry raises WorkerOwnershipMismatch).
+    Returns True if the second write was a no-op (the row-returning and
+    bool methods answer their fence outcome, mark_failed_or_retry raises
+    WorkerOwnershipMismatch).
     Returns False if the second write unexpectedly succeeded.
     """
     if terminal_state == "succeeded":
         return (
-            await backend.mark_succeeded(job_id, worker_id, None, attempt=1, claim_epoch=1) is False
+            await backend.mark_succeeded(job_id, worker_id, None, attempt=1, claim_epoch=1) is None
         )
 
     if terminal_state == "failed":
@@ -151,7 +152,7 @@ async def _apply_second_terminal_write(
         return False
 
     if terminal_state == "cancelled":
-        return await backend.mark_cancelled(job_id, worker_id) is False
+        return await backend.mark_cancelled(job_id, worker_id) is None
 
     if terminal_state == "snoozed":
         return await backend.mark_snoozed(job_id, worker_id, timedelta(seconds=60)) == "noop"
@@ -172,7 +173,7 @@ async def test_terminal_idempotency_memory(terminal_state: str) -> None:
 
     For each random terminal state, enqueue a job, dispatch it, write
     the terminal, write the same terminal again. Oracle: second call
-    returns False (or raises WorkerOwnershipMismatch for
+    answers the fence outcome (or raises WorkerOwnershipMismatch for
     mark_failed_or_retry); exactly one attempt row; one state_change
     event from the terminal write.
     """
@@ -263,10 +264,10 @@ async def test_terminal_idempotency_pg(
             await backend.mark_failed_or_retry(job_id, worker_id, error_info, None)
     elif terminal_state == "succeeded":
         result = await backend.mark_succeeded(job_id, worker_id, None, attempt=1, claim_epoch=1)
-        assert result is False
+        assert result is None
     elif terminal_state == "cancelled":
         result = await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
-        assert result is False
+        assert result is None
     elif terminal_state == "snoozed":
         result = await backend.mark_snoozed(
             job_id, worker_id, timedelta(seconds=60), attempt=1, claim_epoch=1
@@ -358,8 +359,9 @@ async def _pg_apply_first_terminal_write(
 ) -> bool:
     """Apply the first terminal write on PG and return True if it succeeded."""
     if terminal_state == "succeeded":
-        return await backend.mark_succeeded(
-            job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1
+        return (
+            await backend.mark_succeeded(job_id, worker_id, {"ok": True}, attempt=1, claim_epoch=1)
+            is not None
         )
 
     if terminal_state == "failed":
@@ -372,7 +374,7 @@ async def _pg_apply_first_terminal_write(
         return row.status == "failed"
 
     if terminal_state == "cancelled":
-        return await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1)
+        return await backend.mark_cancelled(job_id, worker_id, attempt=1, claim_epoch=1) is not None
 
     if terminal_state == "snoozed":
         return (
