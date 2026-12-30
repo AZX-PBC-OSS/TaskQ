@@ -105,7 +105,7 @@ async def require_logout_csrf(request: Request, session_manager: "SessionManager
     whose signature or expiry does not verify, or a missing/mismatched
     token. The token 403 names the remedy the action doors' CSRF refusals
     carry (the 403 loop's other carrier: submit → 403 → submit → 403,
-    forever, read as a bug) — the page's token is stale; a fresh page fixes
+    forever, read as a bug). The page's token is stale; a fresh page fixes
     it.
 
     The credential gate runs before any body work, and the form parse is

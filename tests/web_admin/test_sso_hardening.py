@@ -1,6 +1,5 @@
 """Session-cookie scoping and the empty-allowlist warning on the SSO backends."""
 
-from collections.abc import Sequence
 from typing import Any
 
 import httpx
@@ -16,6 +15,13 @@ from starlette.datastructures import UploadFile
 from taskq.web.admin.auth._session import (  # pyright: ignore[reportPrivateUsage]  # Why: SessionManager's cookie flags are the behaviour under test and are not re-exported.
     IdentityClaims,
     SessionManager,
+)
+from tests._http_body_bounds import (
+    TrackingChunkStream,
+    oversized_chunked_multipart,
+    oversized_chunked_urlencoded,
+    oversized_multipart_body,
+    oversized_urlencoded_body,
 )
 
 _CLAIMS = IdentityClaims(subject="u1", email=None, groups=frozenset(), raw={})
@@ -268,58 +274,6 @@ def test_saml_logout_is_post_with_a_session_bound_csrf_token() -> None:
 # ── logout body bounds and deterministic form closure, on both backends ──
 
 
-class _TrackingChunkStream(httpx.AsyncByteStream):
-    """Chunked request body that records how many chunks the server pulled."""
-
-    def __init__(self, chunks: Sequence[bytes]) -> None:
-        self._chunks = list(chunks)
-        self._index = 0
-
-    @property
-    def chunks_read(self) -> int:
-        return self._index
-
-    def __aiter__(self) -> "_TrackingChunkStream":
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._chunks):
-            raise StopAsyncIteration
-        chunk = self._chunks[self._index]
-        self._index += 1
-        return chunk
-
-    async def aclose(self) -> None:
-        return None
-
-
-def _oversized_urlencoded_body() -> bytes:
-    """Four 512 KiB fields (~2 MiB total) so Starlette's per-part default does not trigger."""
-    field = "a" * (512 * 1024)
-    return "&".join(f"f{i}={field}" for i in range(4)).encode("ascii")
-
-
-def _oversized_chunked_urlencoded() -> list[bytes]:
-    """Thirty-two 64 KiB chunks (~2 MiB total) without Content-Length."""
-    chunk = b"a" * (64 * 1024)
-    return [b"f0=" + chunk, *(f"&f{i}=".encode("ascii") + chunk for i in range(1, 32))]
-
-
-def _oversized_multipart_body() -> tuple[str, bytes]:
-    """Multipart upload carrying a 2 MiB file part."""
-    boundary = "----taskqlogoutboundary"
-    body = (
-        (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="file"; filename="oversized.bin"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("ascii")
-        + (b"x" * (2 * 1024 * 1024))
-        + f"\r\n--{boundary}--\r\n".encode("ascii")
-    )
-    return f"multipart/form-data; boundary={boundary}", body
-
-
 def _make_oidc_app() -> Any:
     pytest.importorskip("authlib")
     from fastapi import FastAPI
@@ -350,7 +304,7 @@ async def _assert_logout_rejects_oversized_urlencoded(app: Any) -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/admin/logout",
-            content=_oversized_urlencoded_body(),
+            content=oversized_urlencoded_body(),
             headers={
                 "content-type": "application/x-www-form-urlencoded",
                 "cookie": f"taskq_session={session_cookie}",
@@ -362,8 +316,8 @@ async def _assert_logout_rejects_oversized_urlencoded(app: Any) -> None:
 
 async def _assert_logout_rejects_oversized_chunked(app: Any) -> None:
     session_cookie = _crafted_session_cookie()
-    chunks = _oversized_chunked_urlencoded()
-    stream = _TrackingChunkStream(chunks)
+    chunks = oversized_chunked_urlencoded()
+    stream = TrackingChunkStream(chunks)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         request = httpx.Request(
@@ -382,7 +336,7 @@ async def _assert_logout_rejects_oversized_chunked(app: Any) -> None:
 
 async def _assert_logout_rejects_oversized_multipart(app: Any) -> None:
     session_cookie = _crafted_session_cookie()
-    content_type, body = _oversized_multipart_body()
+    content_type, body = oversized_multipart_body("----taskqlogoutboundary")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -448,6 +402,31 @@ async def _assert_logout_closes_parsed_multipart_form(
             assert all(upload.file.closed for upload in created), (
                 "parsed multipart upload handles leaked on logout success exit"
             )
+
+            # Parser-error exit path: chunked multipart over 16 KiB. The first
+            # chunk builds an UploadFile, then a later chunk crosses the body
+            # bound and fails the parse.
+            uploads_before_overflow = len(created)
+            boundary = "----taskqlogoutboundary"
+            overflow_stream = TrackingChunkStream(oversized_chunked_multipart(boundary))
+            overflow_request = httpx.Request(
+                "POST",
+                "http://test/admin/logout",
+                headers=[
+                    ("content-type", f"multipart/form-data; boundary={boundary}"),
+                    ("cookie", f"taskq_session={session_cookie}"),
+                ],
+                stream=overflow_stream,
+            )
+            overflow_resp = await client.send(overflow_request, follow_redirects=False)
+            assert overflow_resp.status_code == 413, overflow_resp.status_code
+            assert len(created) > uploads_before_overflow, (
+                "the oversized chunked multipart request constructed no upload, "
+                "so the parser-error closure check was vacuous"
+            )
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on logout parser error exit"
+            )
     finally:
         for upload in created:
             if not upload.file.closed:
@@ -503,11 +482,11 @@ async def _assert_forged_session_cookie_logout_reads_no_body(app: Any) -> None:
     read, whether the body declares an oversized length or streams chunked."""
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        shapes: list[tuple[list[tuple[str, str]], _TrackingChunkStream]] = [
+        shapes: list[tuple[list[tuple[str, str]], TrackingChunkStream]] = [
             # Oversized declared Content-Length with a one-chunk stream.
-            ([("content-length", str(2 * 1024 * 1024))], _TrackingChunkStream([b"csrf_token=x"])),
+            ([("content-length", str(2 * 1024 * 1024))], TrackingChunkStream([b"csrf_token=x"])),
             # No declaration; the bytes only arrive if the server pulls them.
-            ([], _TrackingChunkStream([b"csrf_token=", b"a" * 64])),
+            ([], TrackingChunkStream([b"csrf_token=", b"a" * 64])),
         ]
         for extra_headers, stream in shapes:
             request = httpx.Request(

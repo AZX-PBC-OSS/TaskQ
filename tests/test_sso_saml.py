@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import re
-from collections.abc import Sequence
 from typing import Any
 
 import httpx
@@ -23,6 +22,13 @@ from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile
 
 from taskq.web.admin.auth.saml import SAMLAuthConfig, create_saml_auth
+from tests._http_body_bounds import (
+    TrackingChunkStream,
+    oversized_chunked_multipart,
+    oversized_chunked_urlencoded,
+    oversized_multipart_body,
+    oversized_urlencoded_body,
+)
 from tests._sso_saml_crypto import (
     ACS_URL,
     IDP_CERT_PEM,
@@ -870,59 +876,6 @@ def test_cookieless_callback_is_refused_when_the_fallback_is_not_opted_in() -> N
 # ── Callback request body bounds and deterministic form closure ──────────
 
 
-class _TrackingChunkStream(httpx.AsyncByteStream):
-    """Chunked request body that records how many chunks the server pulled."""
-
-    def __init__(self, chunks: Sequence[bytes]) -> None:
-        self._chunks = list(chunks)
-        self._index = 0
-
-    @property
-    def chunks_read(self) -> int:
-        return self._index
-
-    def __aiter__(self) -> _TrackingChunkStream:
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._chunks):
-            raise StopAsyncIteration
-        chunk = self._chunks[self._index]
-        self._index += 1
-        return chunk
-
-    async def aclose(self) -> None:
-        return None
-
-
-def _oversized_urlencoded_body() -> bytes:
-    """Four 512 KiB fields (~2 MiB total): each field stays under Starlette's
-    1 MiB per-part default so only a total body limit can stop it."""
-    field = "a" * (512 * 1024)
-    return "&".join(f"f{i}={field}" for i in range(4)).encode("ascii")
-
-
-def _oversized_chunked_urlencoded() -> list[bytes]:
-    """Thirty-two 64 KiB chunks (~2 MiB total) without Content-Length."""
-    chunk = b"a" * (64 * 1024)
-    return [b"f0=" + chunk, *(f"&f{i}=".encode("ascii") + chunk for i in range(1, 32))]
-
-
-def _oversized_multipart_body() -> tuple[str, bytes]:
-    """Multipart upload carrying a 2 MiB file part."""
-    boundary = "----taskqsamlboundary"
-    body = (
-        (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="file"; filename="oversized.bin"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("ascii")
-        + (b"x" * (2 * 1024 * 1024))
-        + f"\r\n--{boundary}--\r\n".encode("ascii")
-    )
-    return f"multipart/form-data; boundary={boundary}", body
-
-
 def test_callback_rejects_oversized_urlencoded_body_with_413() -> None:
     app = _make_app(_config())
     client = _client(app)
@@ -930,7 +883,7 @@ def test_callback_rejects_oversized_urlencoded_body_with_413() -> None:
 
     resp = client.post(
         "/admin/callback",
-        content=_oversized_urlencoded_body(),
+        content=oversized_urlencoded_body(),
         headers={"content-type": "application/x-www-form-urlencoded"},
         follow_redirects=False,
     )
@@ -944,8 +897,8 @@ async def test_callback_rejects_oversized_chunked_body_with_413_before_full_pars
     _do_login(sync_client)
     cookie = _correlation_cookie(sync_client)
 
-    chunks = _oversized_chunked_urlencoded()
-    stream = _TrackingChunkStream(chunks)
+    chunks = oversized_chunked_urlencoded()
+    stream = TrackingChunkStream(chunks)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver.invalid:80"
@@ -970,7 +923,7 @@ def test_callback_rejects_oversized_multipart_body_with_413() -> None:
     app = _make_app(_config())
     client = _client(app)
     _do_login(client)
-    content_type, body = _oversized_multipart_body()
+    content_type, body = oversized_multipart_body("----taskqsamlboundary")
 
     resp = client.post(
         "/admin/callback",
@@ -1040,6 +993,32 @@ async def test_callback_closes_parsed_multipart_form_on_every_exit(
             assert all(upload.file.closed for upload in created), (
                 "parsed multipart upload handles leaked on callback success exit"
             )
+
+            # Parser-error exit path: chunked multipart over the cap. The first
+            # chunk builds an UploadFile, then a later chunk crosses the body
+            # bound and fails the parse.
+            uploads_before_overflow = len(created)
+            boundary = "----taskqsamlboundary"
+            overflow_stream = TrackingChunkStream(oversized_chunked_multipart(boundary))
+            overflow_request = httpx.Request(
+                "POST",
+                "http://testserver.invalid/admin/callback",
+                headers=[
+                    ("host", "testserver.invalid"),
+                    ("content-type", f"multipart/form-data; boundary={boundary}"),
+                    ("cookie", f"taskq_saml_request={cookie}"),
+                ],
+                stream=overflow_stream,
+            )
+            overflow_resp = await client.send(overflow_request, follow_redirects=False)
+            assert overflow_resp.status_code == 413, overflow_resp.status_code
+            assert len(created) > uploads_before_overflow, (
+                "the oversized chunked multipart request constructed no upload, "
+                "so the parser-error closure check was vacuous"
+            )
+            assert all(upload.file.closed for upload in created), (
+                "parsed multipart upload handles leaked on callback parser error exit"
+            )
     finally:
         for upload in created:
             if not upload.file.closed:
@@ -1051,7 +1030,7 @@ async def test_callback_without_a_correlation_cookie_refuses_before_reading_the_
     never mint a session, so it is refused without reading a single body byte."""
     app = _make_app(_config())
     chunks = [b"SAMLResponse=not-valid-base64", b"&padding=", b"a" * 64]
-    stream = _TrackingChunkStream(chunks)
+    stream = TrackingChunkStream(chunks)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver.invalid:80"
@@ -1075,8 +1054,8 @@ async def test_cookieless_fallback_still_bounds_the_callback_body() -> None:
     """With the fallback opted in, the callback still enforces the total body
     cap: an oversized chunked body is refused with 413 mid-stream."""
     app = _make_app(_config(allow_cookieless_fallback=True))
-    chunks = _oversized_chunked_urlencoded()
-    stream = _TrackingChunkStream(chunks)
+    chunks = oversized_chunked_urlencoded()
+    stream = TrackingChunkStream(chunks)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver.invalid:80"

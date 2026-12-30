@@ -154,17 +154,27 @@ Routes:
   correlation cookie, extracts NameID and attributes into `IdentityClaims`,
   sets the session cookie, and redirects to the admin root. A POST carrying
   no valid correlation cookie is refused before its body is read when
-  `allow_cookieless_fallback` is off. For requests admitted by that check,
-  including cookie-less fallback requests, the body is capped at 1 MiB: an
-  oversized urlencoded, chunked, or multipart body answers `413` before it is
-  fully parsed.
+  `allow_cookieless_fallback` is off, except that a declared-length host
+  limit can replace the response with plain-text `413` as noted below. For
+  requests admitted by that check, including cookie-less fallback requests,
+  the body is capped at 1 MiB: an oversized urlencoded, chunked, or multipart
+  body answers `413` before it is fully parsed.
 - `/metadata` returns SP metadata XML for provider configuration.
 - `/logout` is a POST with the session-bound CSRF token. The signed session
   cookie is verified before any form data is read, and the body is capped at
-  16 KiB on both SSO backends.
+  16 KiB on both SSO backends; a declared-length host limit can replace the
+  response with plain-text `413` as noted below.
 
-A host application that configures a tighter `FastAPI(max_body_size=...)`
-limit continues to apply it alongside these caps.
+A host application whose installed FastAPI version supports
+`FastAPI(max_body_size=...)` (the project floors are `fastapi>=0.140.0` and
+`starlette>=1.3.1`; older versions do not accept the option) can configure a
+tighter host limit that continues to apply alongside these caps. When a
+declared `Content-Length` exceeds that host limit, the framework replaces the
+response at response start with a plain-text `413 Content Too Large` even
+though the router's cookie and CSRF checks still run, so a declared oversized
+callback or logout POST can answer plain text `413` rather than the redirect
+or `403` described above. A streamed body without a declared length is bounded
+when it is read instead.
 
 Only identity-provider-initiated login is unsupported in this release; the
 user starts at `/login`.
@@ -434,10 +444,13 @@ CSRF token derived from the live session cookie (an HMAC under
 hidden field.
 
 The signed session cookie is verified before any form data is read, so a
-missing, forged, or expired cookie answers `403` without reading the body.
-For a verified session, logout bodies are capped at 16 KiB; anything larger
-answers `413` before the form is fully parsed. A tighter host-level
-`FastAPI(max_body_size=...)` limit continues to apply alongside the cap.
+missing, forged, or expired cookie answers `403` without reading the body,
+unless a host-level limit replaces the response with plain-text `413` for a
+declared oversized body as noted under SAML `Routes`. For a verified session,
+logout bodies are capped at 16 KiB; anything larger answers `413` before the
+form is fully parsed. A tighter host-level `FastAPI(max_body_size=...)` limit
+continues to apply alongside the cap where the installed FastAPI and Starlette
+versions support the option.
 
 Integrations that used `GET /admin/logout` must switch to an authenticated
 `POST /admin/logout` with the token. No endpoint ends a session without one.

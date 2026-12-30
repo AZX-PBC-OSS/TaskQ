@@ -82,6 +82,7 @@ from taskq.web.enqueue import (
     EnqueueValidationError,
     create_router,
 )
+from tests._http_body_bounds import TrackingChunkStream
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -318,31 +319,6 @@ async def _asgi_client(app: FastAPI) -> AsyncGenerator[httpx.AsyncClient, None]:
         yield client
 
 
-class _ChunkStream(httpx.AsyncByteStream):
-    """Chunked request body with a plain async iterator (no generator finalizer task)."""
-
-    def __init__(self, chunks: Sequence[bytes]) -> None:
-        self._chunks = list(chunks)
-        self._index = 0
-
-    @property
-    def chunks_read(self) -> int:
-        return self._index
-
-    def __aiter__(self) -> _ChunkStream:
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._chunks):
-            raise StopAsyncIteration
-        chunk = self._chunks[self._index]
-        self._index += 1
-        return chunk
-
-    async def aclose(self) -> None:
-        return None
-
-
 async def _post_stream(
     client: httpx.AsyncClient,
     path: str,
@@ -353,7 +329,7 @@ async def _post_stream(
         "POST",
         f"http://test{path}",
         headers=headers,
-        stream=_ChunkStream(chunks),
+        stream=TrackingChunkStream(chunks),
     )
     return await client.send(request)
 
@@ -550,7 +526,7 @@ async def test_unauthenticated_malformed_json_returns_401_without_reading_body(
         settings=settings,
         auth_dependency=None,
     )
-    stream = _ChunkStream([b"{not-valid-json"])
+    stream = TrackingChunkStream([b"{not-valid-json"])
     async with _asgi_client(app) as client:
         request = httpx.Request(
             "POST",
@@ -577,7 +553,7 @@ async def test_unauthenticated_wrong_media_type_returns_401_without_reading_body
         settings=settings,
         auth_dependency=None,
     )
-    stream = _ChunkStream([b"not json"])
+    stream = TrackingChunkStream([b"not json"])
     async with _asgi_client(app) as client:
         request = httpx.Request(
             "POST",
@@ -605,7 +581,7 @@ async def test_unauthenticated_oversized_declared_body_returns_401_without_readi
         auth_dependency=None,
         max_body_bytes=128,
     )
-    stream = _ChunkStream([b"x" * 200])
+    stream = TrackingChunkStream([b"x" * 200])
     async with _asgi_client(app) as client:
         request = httpx.Request(
             "POST",
@@ -637,7 +613,7 @@ async def test_unauthenticated_oversized_chunked_body_returns_401_without_readin
         auth_dependency=None,
         max_body_bytes=128,
     )
-    stream = _ChunkStream([b"x" * 80, b"x" * 80, b"x" * 80])
+    stream = TrackingChunkStream([b"x" * 80, b"x" * 80, b"x" * 80])
     async with _asgi_client(app) as client:
         request = httpx.Request(
             "POST",
@@ -664,7 +640,7 @@ async def test_unauthenticated_valid_json_returns_401_without_reading_body(
         settings=settings,
         auth_dependency=None,
     )
-    stream = _ChunkStream([json.dumps(_job_body()).encode()])
+    stream = TrackingChunkStream([json.dumps(_job_body()).encode()])
     async with _asgi_client(app) as client:
         request = httpx.Request(
             "POST",
@@ -940,6 +916,20 @@ async def test_malformed_json_returns_400_invalid_json_without_echoing_input() -
     assert response.status_code == 400
     assert response.json() == {"error": "invalid_json", "detail": "request body is not valid JSON"}
     assert "secret-input-not-echoed" not in response.text
+    assert await _job_count(backend) == 0
+
+
+async def test_authenticated_empty_json_body_returns_400_invalid_json() -> None:
+    """An authenticated JSON POST with an empty body is invalid JSON and writes no job."""
+    app, backend, _client = _make_jobs_app([_process_order])
+    async with _asgi_client(app) as client:
+        response = await client.post(
+            "/v1/jobs",
+            content=b"",
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid_json", "detail": "request body is not valid JSON"}
     assert await _job_count(backend) == 0
 
 

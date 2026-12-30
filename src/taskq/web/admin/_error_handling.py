@@ -724,11 +724,17 @@ def _admin_error_handlers(
             return RedirectResponse(
                 url=sign_in_url, status_code=302, headers=_without_header(headers, "location")
             )
+        detail: object = exc.detail
+        if isinstance(detail, Mapping):
+            nested_message = _nested_refusal_detail(cast("Mapping[object, object]", detail))
+            message = nested_message if nested_message is not None else str(detail)
+        else:
+            message = str(detail)
         return _render_error(
             request,
             status,
             _REFUSAL_HEADINGS.get(status, "Request refused"),
-            str(exc.detail),
+            message,
             retry=False,
             headers=headers,
             sign_in_url=sign_in_url,
@@ -830,6 +836,18 @@ def _admin_error_handlers(
     handlers[StarletteHTTPException] = _http_exception
     handlers[RequestValidationError] = _validation_error
     return handlers
+
+
+def _nested_refusal_detail(detail: Mapping[object, object]) -> str | None:
+    """The human-readable message inside a structured refusal detail, if any.
+
+    Body-limit refusals carry the router's ``{"error": ..., "detail": "..."}``
+    envelope as the exception detail. The browser refusal page shows the nested
+    message instead of the mapping's Python repr; any other mapping shape keeps
+    the repr.
+    """
+    nested = detail.get("detail")
+    return nested if isinstance(nested, str) else None
 
 
 def _answers_without_a_body(status: int) -> bool:
