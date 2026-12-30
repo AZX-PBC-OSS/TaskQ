@@ -28,10 +28,11 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 
 from taskq._fire_policy import (
     ActorFireConfig,
-    ActorFirePolicy,
+    ActorFirePolicyLike,
     build_fire_enqueue_args,
     resolve_max_pending,
 )
+from taskq._fire_policy import ActorFirePolicy as ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
@@ -1011,7 +1012,7 @@ async def _suppress_policy_collisions(
     conn: asyncpg.Connection,
     schema: str,
     successes: list[_FireSuccess],
-    actor_policies: Mapping[str, ActorFirePolicy],
+    actor_policies: Mapping[str, ActorFirePolicyLike],
     actor_configs: Mapping[str, _ActorConfig],
     overlap_advanced: set[UUID],
 ) -> tuple[list[_FireSuccess], list[_SuppressedFire]]:
@@ -1603,7 +1604,7 @@ async def tick_cron(
     worker_id: UUID,
     *,
     limit: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
-    actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     is_leader: Callable[[], bool] | None = None,
     tick_deadline_at: float | None = None,
 ) -> int:
@@ -1648,11 +1649,13 @@ async def tick_cron(
     the app↔DB skew and can recompute ``next_fire_at`` into the server's
     past (a fire loop).
 
-    *actor_policies* carries the worker's ``actor_registry`` fire defaults
-    (``None``, the default, and every pre-plumbing caller, stamps no declared
-    defaults and enforces no policy, exactly the previous behavior). With a
-    policy present, planned fires carry the same declared defaults a client
-    enqueue would get, and a fire blocked by an active singleton
+    *actor_policies* carries the fire defaults per actor: by default the
+    worker's ``actor_registry`` projection, optionally extended with supplied
+    policies for actors this leader does not register locally. ``None`` (the
+    default, and every pre-plumbing caller) stamps no declared defaults and
+    enforces no policy, exactly the previous behavior. With a policy present,
+    planned fires carry the same declared defaults a client enqueue would get,
+    and a fire blocked by an active singleton
     job or a full pending cap is SUPPRESSED: dropped from the batch,
     ``next_fire_at`` advanced, neither a fire nor a failure (suppressed
     slots are absent from the return count).  A schedule whose stored
@@ -2373,7 +2376,7 @@ async def _skip_already_delivered_overlap_twins(
     conn: asyncpg.Connection,
     schema: str,
     successes: list[_FireSuccess],
-    actor_policies: Mapping[str, ActorFirePolicy] | None,
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None,
 ) -> tuple[list[_FireSuccess], set[UUID]]:
     """Advance past repeated-range occurrences an earlier tick already
     delivered, when the plan's next fire lands inside a repeated range.
@@ -2517,7 +2520,7 @@ async def _plan_fire(
     server_now: datetime,
     settings: WorkerSettings,
     actor_configs: dict[str, _ActorConfig],
-    actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    actor_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     *,
     tick_deadline_at: float,
     walk_budget: _SkipWalkBudget,
@@ -2580,7 +2583,7 @@ async def _plan_fire(
     if ac is None:
         raise LookupError(f"Actor '{actor}' not found in actor_config")
 
-    policy: ActorFirePolicy | None = (
+    policy: ActorFirePolicyLike | None = (
         actor_policies.get(actor) if actor_policies is not None else None
     )
 

@@ -222,6 +222,9 @@ def test_signature_matches_worker_main() -> None:
     assert "configure_logging" in sync_params
     assert sync_params["configure_logging"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sync_params["configure_logging"].default is True
+    assert "actor_fire_policies" in sync_params
+    assert sync_params["actor_fire_policies"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sync_params["actor_fire_policies"].default is None
 
 
 def test_signature_exposes_no_private_seams() -> None:
@@ -231,6 +234,7 @@ def test_signature_exposes_no_private_seams() -> None:
     assert "cron_registry" in params
     assert "connections" in params
     assert "actor_registry" in params
+    assert "actor_fire_policies" in params
 
 
 # ── Runs to completion on a caller-owned loop ─────────────────────────

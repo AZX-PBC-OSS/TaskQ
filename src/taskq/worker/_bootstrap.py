@@ -41,7 +41,12 @@ from taskq._close import (
 from taskq._di import ProviderRegistry
 from taskq._di.scopes import LoopScope, open_scope_chain
 from taskq._dsn import dsn_host as _dsn_host
-from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
+from taskq._fire_policy import (
+    ActorFirePolicy,
+    ActorFirePolicyLike,
+    project_actor_fire_policy,
+    snapshot_actor_fire_policies,
+)
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._reaper import reap_cancelled_child
 from taskq._shield import shield_until_complete
@@ -2401,6 +2406,31 @@ def _is_static_own_reservation(reservation: ConcurrencyReservation) -> bool:
     )
 
 
+def _resolve_actor_fire_policies(
+    actor_registry: Mapping[str, ActorRef[Any, Any]] | None,
+    actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None,
+) -> Mapping[str, ActorFirePolicy] | None:
+    """Resolve the boot's fire-policy map from the registry and any supplied map.
+
+    The local registry projection is the default and stays the base; supplied
+    entries are validated and snapshot once, then overlaid on top so a caller
+    can pass a complete fleet-wide map or only remote actors without dropping
+    locally registered actors' policies. None is returned only when neither
+    source supplied one.
+    """
+    projected = (
+        {name: project_actor_fire_policy(ref) for name, ref in actor_registry.items()}
+        if actor_registry is not None
+        else None
+    )
+    if actor_fire_policies is None:
+        return projected
+    supplied = snapshot_actor_fire_policies(actor_fire_policies)
+    if projected is None:
+        return supplied
+    return {**projected, **supplied}
+
+
 async def _verify_own_reservation_slots(
     deps: WorkerDeps,
     own_reservations: list[ConcurrencyReservation],
@@ -2576,6 +2606,7 @@ async def _main(
     *,
     _local_queue_seed: list[JobRow] | None = None,
     actor_registry: Mapping[str, ActorRef[Any, Any]] | None = None,
+    actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     _registry: ProviderRegistry | None = None,
     _cron_registry: list[CronScheduleSpec] | None = None,
     connections: WorkerConnections | None = None,
@@ -2629,6 +2660,17 @@ async def _main(
     run. When not ``None``, :func:`sync_actor_config` is called after
     ``register_worker`` and before the ``TaskGroup`` opens so dispatch
     queries always see registered concurrency caps.
+
+    ``actor_fire_policies`` optionally supplies the declared fire policy for
+    actors this worker does not register locally, such as the other roles of a
+    multi-role fleet whose schema-wide schedules this worker's maintenance
+    leader may fire. When ``None`` (the default), the map is projected from
+    ``actor_registry`` as before (or ``None`` when the registry is also
+    ``None``). When supplied, entries are validated fail-closed before pools
+    open, snapshotted, and merged over the local registry projection so a
+    supplied entry overrides a local actor while unmentioned local actors keep
+    their projected policy. Supplied policies do not register actors for
+    dispatch or queue coverage.
 
     ``_registry`` is a test seam, keyword-only, defaults to ``None``,
     prefixed with ``_`` to mark it as non-production API.  When not ``None``,
@@ -2701,6 +2743,9 @@ async def _main(
     )
 
     try:
+        resolved_actor_fire_policies = _resolve_actor_fire_policies(
+            actor_registry, actor_fire_policies
+        )
         registry, resolved_rl_registry = _bootstrap_guards_and_registries(
             settings,
             actor_registry,
@@ -3435,17 +3480,11 @@ async def _main(
                 dump_after_fraction=settings.watchdog_dump_after_fraction,
             )
             # Cron parity: declared fire defaults reach client enqueues via
-            # the ActorRef stamps in client/_args.py; the cron
-            # tick builds its EnqueueArgs from the shared fire builder, so it
-            # needs the actor's whole declared fire policy (flags, priority, tags
-            # and deadlines) here or its fires silently drop every one of them.
-            # Derived once, at the one site holding the registry; None (no
-            # registry) keeps the tick's no-stamping behavior.
-            actor_fire_policies: Mapping[str, ActorFirePolicy] | None = (
-                {name: project_actor_fire_policy(ref) for name, ref in actor_registry.items()}
-                if actor_registry is not None
-                else None
-            )
+            # the ActorRef stamps in client/_args.py; the cron tick builds its
+            # EnqueueArgs from the shared fire builder, so it needs the
+            # resolved fire policies (flags, priority, tags and deadlines) here
+            # or its fires silently drop them. Resolved once before pools open
+            # from the local registry plus any supplied map.
             # A plain ``async with`` plus one finally satisfies both
             # requirements, see that finally for the ordering rationale. A
             # manual __aenter__/__aexit__ pair is not needed here and is a
@@ -3509,7 +3548,7 @@ async def _main(
                             backend,
                             clock=_clock,
                             rate_limit_registry=resolved_rl_registry,
-                            actor_policies=actor_fire_policies,
+                            actor_policies=resolved_actor_fire_policies,
                             cron_specs=_cron_registry,
                         ).run(shutdown_event)
                     )
@@ -4303,6 +4342,7 @@ def worker_main(
     settings: WorkerSettings,
     *,
     actor_registry: Mapping[str, ActorRef[Any, Any]] | None = None,
+    actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     di_registry: ProviderRegistry | None = None,
     cron_registry: list[CronScheduleSpec] | None = None,
     connections: WorkerConnections | None = None,
@@ -4332,6 +4372,15 @@ def worker_main(
     ``actor_registry`` is a mapping from short name to :class:`ActorRef`
     containing every ``@actor``-decorated handler this worker intends to
     run. Forwarded to :func:`_main` for the  bootstrap config sync.
+
+    ``actor_fire_policies`` optionally supplies the declared fire policy per
+    actor, for multi-role fleets where the maintenance leader may fire a
+    schema-wide schedule for an actor another role registered. Build each
+    entry with :func:`~taskq.project_actor_fire_policy`. Omit it to project
+    the local ``actor_registry``; when supplied it is validated at boot and
+    merged over the local projection (supplied entries win), without
+    registering remote actors for dispatch or queue coverage. See
+    :func:`_main` for the full precedence.
 
     ``connections`` replaces any subset of the connection roles TaskQ would
     otherwise build from the DSNs; see
@@ -4479,6 +4528,7 @@ def worker_main(
         worker_main_async(
             settings,
             actor_registry=actor_registry,
+            actor_fire_policies=actor_fire_policies,
             di_registry=di_registry,
             connections=connections,
             cron_registry=cron_registry,
@@ -4537,6 +4587,7 @@ async def worker_main_async(
     settings: WorkerSettings,
     *,
     actor_registry: Mapping[str, ActorRef[Any, Any]] | None = None,
+    actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     di_registry: ProviderRegistry | None = None,
     cron_registry: list[CronScheduleSpec] | None = None,
     connections: WorkerConnections | None = None,
@@ -4691,6 +4742,7 @@ async def worker_main_async(
         return await _main(
             settings,
             actor_registry=actor_registry,
+            actor_fire_policies=actor_fire_policies,
             _registry=di_registry,
             _cron_registry=schedule_specs,
             connections=connections,

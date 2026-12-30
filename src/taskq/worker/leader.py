@@ -117,6 +117,7 @@ from taskq._close import (
     close_conn_bounded,
     log_conn_timeout_terminating,
 )
+from taskq._fire_policy import ActorFirePolicyLike
 from taskq._json import dumps_str
 from taskq.auth import (
     credential_provider_of,
@@ -204,7 +205,7 @@ from taskq.worker._transient import (
     TRANSIENT_PG_ERRORS,
     UnexpectedLoopErrorGuard,
 )
-from taskq.worker.cron_loop import ActorFirePolicy, tick_cron
+from taskq.worker.cron_loop import tick_cron
 from taskq.worker.deps import (
     LeaderReloadFn,
     LeaderTerm,
@@ -529,7 +530,7 @@ class MaintenanceLeader:
         *,
         clock: Clock,
         rate_limit_registry: RateLimitRegistry | None = None,
-        actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+        actor_policies: Mapping[str, ActorFirePolicyLike] | None = None,
         cron_specs: Sequence[CronScheduleSpec] | None = None,
     ) -> None:
         self._deps = deps
