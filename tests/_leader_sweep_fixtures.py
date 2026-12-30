@@ -25,6 +25,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
+from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend.clock import Clock
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
@@ -449,6 +450,17 @@ class _FakeConnForPrune(FakeConn):
                     }
                 )
             ]
+        if "pg_catalog.pg_attribute" in sql:
+            rows = [
+                _FakeRecord({"relname": relation, "attname": column})
+                for relation in ("jobs", "jobs_archive")
+                for column in COPY_FROM_COLUMNS
+            ]
+            rows.extend(
+                _FakeRecord({"relname": relation, "attname": "id"})
+                for relation in ("wf_edge", "wf_outbox")
+            )
+            return rows
         if "actor_config" in sql:
             return self._actor_config_rows if self._actor_config_rows is not None else []
         if "locked AS MATERIALIZED" in sql:

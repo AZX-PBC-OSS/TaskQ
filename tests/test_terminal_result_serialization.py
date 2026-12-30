@@ -103,6 +103,7 @@ def _full_row_record() -> dict[str, object]:
         "assignment_routed": False,
         "claim_epoch": 1,
         "parent_id": None,
+        "queue_override": None,
     }
 
 
