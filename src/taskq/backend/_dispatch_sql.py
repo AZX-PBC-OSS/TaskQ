@@ -2493,7 +2493,7 @@ def _render_dispatch_sql(
                 )
                 .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
                 # The dispatch fence: the laterals arrive
-                # pre-fenced (baked at their definitions — the index pins execute
+                # pre-fenced (baked at their definitions - the index pins execute
                 # the fragments raw); the template's own sites are the lock steps
                 # (alias j2) and the terminal race guard (alias j).
                 .replace("__WF_FENCE_J2__", _wf_dispatch_fence("j2"))

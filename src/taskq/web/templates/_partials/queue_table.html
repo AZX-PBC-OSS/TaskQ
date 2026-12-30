@@ -68,7 +68,7 @@
             <td class="px-4 py-2.5">
                 {% if q.retiring_at %}
                 <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
-                      title="Retiring since {{ q.retiring_at | iso_attr }} — new placements are refused while existing work drains">
+                      title="Retiring since {{ q.retiring_at | iso_attr }} - new placements are refused while existing work drains">
                     Retiring {{ q.retiring_at | time_ago }}
                 </span>
                 {% set blockers = q.retirement_blocking | default(0) %}

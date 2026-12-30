@@ -1986,7 +1986,7 @@ class JobsClient:
           access paths). The worker-side leader
           sampler's cache is in-process on the worker and not readable
           cross-process; the depth here is a real count, not a
-          pretense. REPORTED, not verdict-bearing — the admission cap
+          pretense. REPORTED, not verdict-bearing - the admission cap
           is per-ACTOR and governs the actor's count across ALL
           queues, so a queue-local count against an actor cap would
           false-OK exactly when an actor's traffic splits across
@@ -2006,8 +2006,7 @@ class JobsClient:
           (01.00.23_01) and attributed, like ``depth``, to each child's
           effective routing queue. REPORTED, not verdict-bearing: every
           pending child already counts toward its own actor's cap
-          (wherever it sits), which is the number admission enforces —
-          the fan-out pressure reaches the verdict through the routing
+          (wherever it sits), which is the number admission enforces -           the fan-out pressure reaches the verdict through the routing
           actors' admission loads, and this field is the
           parent-attributed ledger view of the same rows. Children
           already in the queue are in its ``depth`` and never counted

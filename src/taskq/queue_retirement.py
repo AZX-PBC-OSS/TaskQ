@@ -114,7 +114,7 @@ hot-source FOR UPDATE both follow that row-before-advisory order.
 
 $2 names the queues to lock EXCLUSIVELY, $3 the queues to lock SHAREDLY
 (either may be empty). Both ride one statement whose rows are sorted by
-``hashtextextended(key, 0)`` — the total order every queue-lifecycle
+``hashtextextended(key, 0)`` - the total order every queue-lifecycle
 acquirer uses, for BOTH modes, because PostgreSQL's lock-manager FIFO
 fairness queues a later SHARED request behind an already-waiting EXCLUSIVE
 one and out-of-order shared acquisitions could otherwise close a cycle
@@ -132,7 +132,7 @@ ACTOR_ASSIGNMENT_LOCK_SQL: Final[str] = (
 Every writer that creates, moves, or removes an actor's assignment holds
 this through commit (the ``actor_config`` fence triggers take it
 themselves), so a reader holding the SHARED twin freezes the actor's whole
-assignment stream — including a proved absence — across its proof and
+assignment stream - including a proved absence - across its proof and
 write.
 """
 
@@ -150,7 +150,7 @@ SELECT pg_catalog.pg_advisory_xact_lock_shared(
 """Batch actor-scoped SHARED assignment locks, one statement.
 
 $2 must already be sorted in ascending ``COLLATE "C"`` order (Python's
-``sorted`` over the actor names — UTF-8 codepoint order): ``unnest``
+``sorted`` over the actor names - UTF-8 codepoint order): ``unnest``
 emits the array in order, so the locks are acquired in the one global
 actor order the EXCLUSIVE writers (the ``actor_config`` fence triggers,
 ``move_actor_queue``, ``deregister_actor``) use.
@@ -195,8 +195,8 @@ def retiring_queue_from_detail(exc: BaseException) -> str | None:
     """The queue named by the placement fence's structured DETAIL, if any.
 
     The ``01.00.61_13`` fence raises its refusal with
-    ``DETAIL = 'queue: <name>'`` — a machine-readable field the trigger
-    sets, never the human-facing message prose — so a caller can attribute
+    ``DETAIL = 'queue: <name>'`` - a machine-readable field the trigger
+    sets, never the human-facing message prose - so a caller can attribute
     the queue the trigger *actually proved*, which an assignment created
     or moved after the caller's own selection can have moved off the
     stored label. The value is accepted only when it matches the
@@ -223,8 +223,8 @@ def queue_retiring_error_from(
     The trigger's constraint name is the only signal read; server message text
     is never parsed. Callers that know the target queue pass it so the typed
     error attributes it; otherwise the bounded trigger message is carried.
-    The single-row write paths that need the fence's own — possibly
-    discovered — target attribute it with :func:`retiring_queue_from_detail`
+    The single-row write paths that need the fence's own - possibly
+    discovered - target attribute it with :func:`retiring_queue_from_detail`
     before falling back here; a multi-row operator verb (an override clear)
     deliberately leaves the attribution unset, so this helper never reads
     the detail channel. The optional committed-progress fields forward the
@@ -392,7 +392,7 @@ def _render_retirement_status_sql(*, schema: str) -> str:
     # when the queue's rows are concentrated in other shapes (the
     # retiring-queue shape: terminal history here, a deep producer or routed
     # backlog elsewhere), and then it walks the whole heap rejecting rows. The
-    # override arms order by (queue_override, status, id) — every key of
+    # override arms order by (queue_override, status, id) - every key of
     # jobs_queue_override_status_idx (01.00.61_16). The bound keys fold to
     # constants per probe, so the residual id order is what makes the ORDER
     # BY non-vacuous: without it a single-status probe's order folds away
@@ -400,9 +400,9 @@ def _render_retirement_status_sql(*, schema: str) -> str:
     # (the global running rows, say) that filters past the cap. For the same
     # reason override_running binds its single status as a one-element array
     # (a ScalarArrayOp the planner cannot fold into an equality). The
-    # unpinned arms — pending over jobs_unpinned_queue_backlog_idx
+    # unpinned arms - pending over jobs_unpinned_queue_backlog_idx
     # (01.00.61_14), running over jobs_unpinned_queue_running_idx
-    # (01.00.61_17) — order by (assignment_routed, id), the residual keys
+    # (01.00.61_17) - order by (assignment_routed, id), the residual keys
     # after the queue equality. An id-ordered override probe over jobs_pkey
     # would walk it rejecting rows of every other status, the original
     # defect, so no order rides the primary key.

@@ -14,7 +14,7 @@
 -- filter discards. The trailing id key exists for the probes' ORDER BY
 -- (queue_override, status, id): the queue and status keys are bound
 -- constants per probe, so only the residual id order makes that ORDER BY
--- non-vacuous — without it, a single-status probe's order folds away and
+-- non-vacuous - without it, a single-status probe's order folds away and
 -- the planner may pick a cheap scan of the wider population (for example
 -- the global running rows) that filters past the cap. 61_08 keeps serving
 -- retarget_queue_overrides' all-status keyset batches; its (queue_override,

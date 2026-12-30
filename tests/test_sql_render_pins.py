@@ -164,7 +164,7 @@ def test_bundle_render_is_the_direct_substitution() -> None:
 
 
 #: The dispatch claim renders' SEAT INVENTORY (issue #748's review, W2): the
-#: admission seats carrying the fence — candidate/lock laterals aliased
+#: admission seats carrying the fence - candidate/lock laterals aliased
 #: ``j2`` and the terminal UPDATE's race guard aliased ``j``. A seat added
 #: with the fence raises the count; a seat (and its capability InitPlan and
 #: hold leg) silently dropped lowers it. The per-alias split is what makes a
@@ -172,7 +172,7 @@ def test_bundle_render_is_the_direct_substitution() -> None:
 #: net-zero swap still moves the split.
 #:
 #: The plain and round-robin renders carry five seats; the strict-FIFO
-#: CURSOR render carries six — its row-routed candidates arm is a disjoint
+#: CURSOR render carries six - its row-routed candidates arm is a disjoint
 #: union whose second arm (the cursor-exempt override probe over
 #: ``jobs_cursor_exempt_override_dispatch_idx``) is itself an admission seat
 #: and carries its own hold leg.
@@ -248,7 +248,7 @@ def test_every_dispatch_fence_render_refuses_a_stamped_row(sql: str, variant: st
 def test_every_claimable_probe_render_refuses_a_stamped_row(sql: str, variant: str) -> None:
     """The probe fence agrees with the claim fence on held rows: a stamped
     row is never counted as routable work. An exact inventory, not a
-    self-referential count — two seats on the plain probe, three on the
+    self-referential count - two seats on the plain probe, three on the
     cursor probe (whose row-routed arm unions the cursor-exempt override
     probe as a third seat)."""
     # Count the fence's own executable leg, not its rationale comment:

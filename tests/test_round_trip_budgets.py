@@ -1281,7 +1281,7 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
     # clone: the actor-scoped shared lock (fence.shared_lock), the isolation
     # check (READ COMMITTED), the actor's stored-queue read (absent: the
     # label fallback), the target's shared lifecycle lock (the second
-    # fence.shared_lock — the single-key lock statements are textually
+    # fence.shared_lock - the single-key lock statements are textually
     # identical, position distinguishes them), and the retiring_at read
     # inside its own nested savepoint.
     assert _shape(conn.wire) == [

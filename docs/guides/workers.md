@@ -993,8 +993,8 @@ its assignment fence exists.
    `jobs_queue_not_retiring` check violation. Re-pend updates do not touch
    `queue` or `queue_override`, so rows already placed drain freely.
 4. Keep consumers running and prove the queue drained with `taskq queues
-   retirement-status QUEUE`. It exits `0` — and reports
-   `safe_to_stop_consumers: true` in `--json` — only when the queue is
+   retirement-status QUEUE`. It exits `0` - and reports
+   `safe_to_stop_consumers: true` in `--json` - only when the queue is
    retiring and no blocker remains, and `1` when the queue is not retiring
    (it still accepts new placements) or while blockers remain. Blockers
    include actor assignments, hot override rows in any status, non-override

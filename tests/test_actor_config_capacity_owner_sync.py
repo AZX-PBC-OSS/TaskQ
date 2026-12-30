@@ -4,7 +4,7 @@
 operator-owned row: an existing row's ``max_concurrent`` /
 ``max_pending`` / ``result_ttl`` survive every subsequent boot (the
 operator-owns law). Consequence: for an actor whose capacity terms ride
-the CODE — best-effort dampers riding ``max_concurrent`` — a changed
+the CODE - best-effort dampers riding ``max_concurrent`` - a changed
 literal deploys NOTHING after first boot; editing code silently does
 nothing.
 
@@ -261,7 +261,7 @@ async def test_a_mixed_code_owned_sync_binds_one_statement_and_exact_owner_sets(
     """The write shape: the operator row and every code-owned declaration
     face ride ONE statement, whose three owner sets name exactly the
     code-owned actors that declared each tri-state cap (and every
-    code-owned actor for result_ttl) — never one statement per actor or
+    code-owned actor for result_ttl) - never one statement per actor or
     per face."""
     fake_conn = FakeAsyncpgConnection()
     fake_conn.set_select_rows(
@@ -1090,8 +1090,8 @@ async def test_the_seed_insert_writes_null_for_an_undeclared_cap(
 @pytest.mark.asyncio
 async def test_sync_binds_its_one_statement_in_global_actor_order() -> None:
     """The one upsert binds its actors in global ascending actor order
-    (codepoint / ``COLLATE "C"``), so concurrent boots — mixed-owner or
-    homogeneous — lock rows in one total order."""
+    (codepoint / ``COLLATE "C"``), so concurrent boots - mixed-owner or
+    homogeneous - lock rows in one total order."""
     fake_conn = FakeAsyncpgConnection()
     configs = [
         _make_config("d", max_concurrent=UNSET, capacity_owner="operator"),

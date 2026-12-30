@@ -84,8 +84,7 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   `QueueRetiringError` (an HTTP enqueue answers `409 queue_retiring`), a cron
   fire records a schedule strike, and raw SQL or a raw workflow insert raises
   the database's own check violation directly. For an assignment-routed
-  unpinned row the fence refuses on the actor's committed current assignment —
-  the queue the row will actually dispatch through — proven under the
+  unpinned row the fence refuses on the actor's committed current assignment -   the queue the row will actually dispatch through - proven under the
   actor-scoped assignment lock and held through the write (`01.00.61_13`,
   which the post phase installs; until then, during the rolling-deploy
   window, the fence resolves the transaction-visible assignment), so

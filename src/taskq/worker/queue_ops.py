@@ -415,7 +415,7 @@ async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Q
     assignment-fence marker (a unique-index conflict is checked against
     committed rows, not the caller's snapshot). ``actor_assignments``
     reports the visible count, and at least one when only the committed
-    probe found the assignment — the lower bound a snapshot-isolated caller
+    probe found the assignment - the lower bound a snapshot-isolated caller
     can prove. Taking the queue row lock before the advisory lock also
     matches raw SQL retirement writers. A repeated retirement preserves the
     original ``retiring_at`` instant; ``unretire_queue`` clears it.
@@ -426,7 +426,7 @@ async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Q
     own trigger run could not safely delete). Least privilege follows from
     the DELETE: a retirement role needs ``DELETE`` on
     ``queue_assignment_fences`` in addition to ``INSERT`` (the
-    snapshot-isolated probes) — PostgreSQL privilege-checks the statement
+    snapshot-isolated probes) - PostgreSQL privilege-checks the statement
     even when no stale row exists.
     """
     _check_schema(schema)
@@ -456,7 +456,7 @@ async def retire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") -> Q
                 raise QueueRetirementBlockedError(name, assigned_count)
             # READ COMMITTED: the count above is a fresh statement read
             # taken while holding the queue's exclusive lifecycle lock, so
-            # it is the whole proof — including the proof that a stale
+            # it is the whole proof - including the proof that a stale
             # assignment marker (left by a snapshot-isolated removal whose
             # trigger run skipped its own DELETE) no longer names a live
             # assignment.

@@ -19,7 +19,7 @@
 -- statements inside one transaction (one per capacity-owner face), so during
 -- a rolling deploy its FIRST statement can hold the inserted actor's queue
 -- lock (shared, held to commit) while a LATER statement waits on an
--- actor_config row lock a concurrent deregistration already holds — and that
+-- actor_config row lock a concurrent deregistration already holds - and that
 -- deregistration's own fence trigger waits on the same queue's EXCLUSIVE
 -- lifecycle lock: a deadlock cycle the old binary cannot shed, turned loose
 -- by nothing more than a worker restart racing an operator verb. The pre
@@ -69,7 +69,7 @@
 -- queue-keyed marker DELETE unconditionally (the NOT EXISTS probe would
 -- read its fixed snapshot, miss an assignment committed onto the queue
 -- after that snapshot began, and erase a still-valid marker), which fails
--- closed for snapshot-isolated retirement — a READ COMMITTED retire_queue
+-- closed for snapshot-isolated retirement - a READ COMMITTED retire_queue
 -- self-heals the stale marker under the same exclusive lock once its
 -- count proves the queue truly unassigned.
 --

@@ -3198,7 +3198,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     update_queue_live_workers_cache(live_workers)
                     # All four reads share the tick's connection, so the ratio
                     # describes the same moment its due-depth and live-worker
-                    # operands do — a join across ticks would mix a pre-burst
+                    # operands do - a join across ticks would mix a pre-burst
                     # depth with a post-scale capacity. The numerator is the
                     # due population (fetch_queue_imbalance's own `depth`
                     # definition), not the pending+scheduled population the

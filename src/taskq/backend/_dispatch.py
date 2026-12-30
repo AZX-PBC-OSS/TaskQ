@@ -365,8 +365,7 @@ async def _claim_on_conn(
             # Cursor-exempt rows never arm a cursor: unpinned re-pends
             # (assignment_routed, no override) keep their old ids, and
             # so do the pinned re-pends and retargeted/mismatched
-            # overrides the cursor-exempt arm claims below the bound —
-            # advancing on their ids would misattribute the queue's
+            # overrides the cursor-exempt arm claims below the bound -             # advancing on their ids would misattribute the queue's
             # high-water mark to the retry/retarget stream instead of
             # the fresh producer stream the bound exists to bound. The
             # claimed row is running by now, so this is the status-free

@@ -8,9 +8,9 @@ type.
 
 The design, stated once here:
 
-* DEPTH — one grouped aggregate per call
+* DEPTH - one grouped aggregate per call
   (``count_pending_jobs_by_queue``, grouped by each row's effective
-  routing queue through selective provenance arms) — the queue-local OPS
+  routing queue through selective provenance arms) - the queue-local OPS
   view, a REPORTED field. It is not
   the verdict's basis: the admission cap is PER-ACTOR and governs the
   actor's count across ALL queues (``enqueue_max_pending_count``, WHERE

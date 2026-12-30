@@ -101,9 +101,9 @@ def _raise_queue_retiring_error(
 
     The mapping decision reads only constraint_name, never the server's
     message prose. The queue it attributes comes from the fence's
-    structured ``queue: <name>`` DETAIL first — the insert-side fence
+    structured ``queue: <name>`` DETAIL first - the insert-side fence
     re-proves an assignment-routed row's effective target, which a stale
-    selection can have moved off the enqueuer's own label — then from the
+    selection can have moved off the enqueuer's own label - then from the
     requested label pair when the whole batch agrees, and the bounded
     trigger message otherwise.
     """
@@ -2445,7 +2445,7 @@ async def _enqueue_batch_fast(
         # owns_transaction: the transaction on *conn* (if any) is this
         # call's own and ends with it, a refusal may abort it outright.
         # False on a caller-supplied connection, whose transaction (or
-        # autocommit state) outlives the call — the same contract
+        # autocommit state) outlives the call - the same contract
         # _insert_on_conn carries, so the savepoint below can scope the
         # retiring refusal for exactly the caller-owned transactions.
         # Never raises the partition refusal itself: the caller raises at

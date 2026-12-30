@@ -1995,7 +1995,7 @@ class QueueRetiringError(TaskQError):
             )
             message += (
                 f"; {committed_rows} row(s){batches_note}{carried} already "
-                "committed and remain in place — the run is incomplete and "
+                "committed and remain in place - the run is incomplete and "
                 "safe to re-run once the target is unretired or changed"
             )
         super().__init__(message)

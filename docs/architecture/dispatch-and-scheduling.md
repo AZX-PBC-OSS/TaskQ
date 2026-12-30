@@ -169,7 +169,7 @@ listings. On strict-FIFO queues the claim cursor bounds the row-routed probes
 at the worker's last claimed id; the cursor-rendered statements union a
 disjoint below-cursor probe over `jobs_cursor_exempt_override_dispatch_idx`,
 whose predicate covers exactly the two override shapes that re-enter pending
-below a live cursor — pinned re-pends and retargeted rows — so they claim
+below a live cursor - pinned re-pends and retargeted rows - so they claim
 immediately instead of stranding for a reset window, while the fresh
 explicit-queue producer path keeps the cursor's MVCC dead-tuple protection.
 The same version's post phase drops the four superseded pre-`01.00.61` dispatch

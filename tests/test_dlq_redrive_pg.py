@@ -444,7 +444,7 @@ async def test_snapshot_isolated_redrive_fences_an_assignment_created_after_targ
     assignment resolver runs, so no visible read can see either fact. The
     resolver holds the actor-scoped SHARED assignment lock and resolves
     once under it: the committed-marker probe discovers the moved-to
-    queue's name, and the committed-retirement probe refuses it — the
+    queue's name, and the committed-retirement probe refuses it - the
     redrive fails closed on the queue the snapshot never saw.
     """
     backend = clean_jobs_app.backend
@@ -514,7 +514,7 @@ async def test_snapshot_isolated_redrive_wakes_an_assignment_created_after_targe
     Same shape as the fencing test, with a late-committed assignment onto
     an OPEN queue: the resolver discovers the committed queue the snapshot
     cannot see, the clone insert's own fence re-proves and accepts it, and
-    the wake notifies that effective target — not the stored label the
+    the wake notifies that effective target - not the stored label the
     snapshot still believes in.
     """
     backend = clean_jobs_app.backend
@@ -587,8 +587,8 @@ async def test_snapshot_isolated_insert_fence_refuses_without_a_python_preflight
     """The insert-side fence owns the proof: no Python preflight required.
 
     A raw INSERT of the assignment-routed unpinned clone shape under a
-    fixed REPEATABLE READ snapshot — after an assignment onto a retiring
-    queue committed past that snapshot — is refused by
+    fixed REPEATABLE READ snapshot - after an assignment onto a retiring
+    queue committed past that snapshot - is refused by
     guard_jobs_queue_not_retiring itself: the trigger takes the
     actor-scoped shared lock, discovers the committed queue through the
     marker probe, and raises the placement check violation. The Python
@@ -642,7 +642,7 @@ async def test_redrive_holding_the_actor_lock_blocks_a_concurrent_boot_sync(
     until the redrive commits. The pause seam below parks the redrive
     between the resolver and the insert, wait_for_lock_waiter proves the
     boot sync is blocked, and releasing the pause lets both complete in
-    the one lock order — the redrive first, the registration after.
+    the one lock order - the redrive first, the registration after.
     """
     backend = clean_jobs_app.backend
     worker_id = fresh_worker_id()
@@ -1075,7 +1075,7 @@ async def test_snapshot_isolated_redrive_falls_back_to_the_label_once_the_actor_
     The three-way probe's clean arm (no committed marker row) must fall
     back to the clone's stored label exactly the way a visible absent
     assignment always has. A stale-visible implementation instead probes
-    the ghost queue — visible in the snapshot, deregistered after it — and
+    the ghost queue - visible in the snapshot, deregistered after it - and
     refuses once that queue retires, so the committed "no assignment"
     answer keeps the redrive publishable on the row's own label.
     """

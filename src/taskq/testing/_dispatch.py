@@ -385,9 +385,9 @@ async def _dispatch_batch(
                     if _effective_queue in queues and _effective_queue not in _paused:
                         # The claim cursor's bound (strict rounds only):
                         # PG's candidates lateral probes carry
-                        # ``and j2.id >= $6::uuid`` — a below-bound row
+                        # ``and j2.id >= $6::uuid`` - a below-bound row
                         # is invisible to the round until the jitter
-                        # reset — EXCEPT the cursor-exempt override
+                        # reset - EXCEPT the cursor-exempt override
                         # population (pinned re-pends and retargeted or
                         # mismatched overrides), whose disjoint
                         # ``j2.id < $6`` union arm PG's cursor render

@@ -905,7 +905,7 @@ async def test_snapshot_isolated_retire_succeeds_once_the_last_assignment_moves_
     The committed probe that refuses a snapshot-isolated retirement reads
     the marker table, so a marker the move-away arm failed to delete would
     fail-close every REPEATABLE READ retire of the queue forever while
-    READ COMMITTED callers retire fine — an invisible divergence. The move
+    READ COMMITTED callers retire fine - an invisible divergence. The move
     off the queue commits before this caller's snapshot begins, so the
     count and the committed probe must agree the queue is free.
     """
@@ -1850,8 +1850,8 @@ async def test_snapshot_isolated_retarget_clear_follows_an_assignment_moved_to_a
     The cleared pin returns the row to assignment routing, so the fence
     resolves the actor's committed queue. A stale-visible resolution names
     the old queue, and the old queue's post-snapshot retirement then
-    refuses a clear whose effective target — the open queue the actor
-    actually moved to — is perfectly safe. The committed resolution must
+    refuses a clear whose effective target - the open queue the actor
+    actually moved to - is perfectly safe. The committed resolution must
     follow the move and let the clear through.
     """
     schema = module_pg_schema.schema_name
@@ -2530,7 +2530,7 @@ async def test_read_committed_retirement_self_heals_a_stale_assignment_marker(
 ) -> None:
     """A READ COMMITTED retirement clears the marker a snapshot-isolated
     removal left behind, once its exclusive lifecycle lock proves the queue
-    truly unassigned — so the fail-closed skip never wedges a queue's
+    truly unassigned - so the fail-closed skip never wedges a queue's
     retirement forever."""
     schema = module_pg_schema.schema_name
     actor = f"heal_actor_{new_uuid().hex[:8]}"
@@ -2639,7 +2639,7 @@ async def test_retirement_holding_the_lifecycle_lock_blocks_then_refuses_a_new_a
 ) -> None:
     """retire_queue holds the queue's EXCLUSIVE lifecycle lock through its
     proof, so a boot sync creating an assignment on that queue waits on the
-    SHARED twin and then reads the committed retirement — it refuses
+    SHARED twin and then reads the committed retirement - it refuses
     instead of racing a retirement in flight."""
     schema = module_pg_schema.schema_name
     actor = f"lock_excl_actor_{new_uuid().hex[:8]}"
@@ -2749,7 +2749,7 @@ async def test_boot_sync_holding_the_lifecycle_lock_blocks_a_concurrent_retireme
                     )
                 )
                 # The boot's upsert is parked inside its INSERT statement
-                # trigger on the holder's uncommitted mirror row — after the
+                # trigger on the holder's uncommitted mirror row - after the
                 # trigger already took the actor lock and the queue's SHARED
                 # lifecycle lock. The blocked session displays its outer
                 # statement (the actor_config upsert), so the barrier

@@ -37,13 +37,13 @@ existing committed pair, so a guard can *discover* the moved-to queue's
 name under a fixed snapshot, where no read and no unique-index conflict
 can report which different key holds. The jobs fence repeats that proof at
 the write itself: it takes the actor-scoped SHARED assignment lock FIRST
-(the one lock order every writer takes — actor_config rows, then the
+(the one lock order every writer takes - actor_config rows, then the
 actor-scoped lock, then queue rows, then queue lifecycle locks), resolves
 the committed current assignment once under it, and then holds the
 resolved queue's SHARED lifecycle lock across the retirement proof and the
 row write, so neither the selected queue's retirement nor the selection
-itself — an assignment created or moved after the proof, including a
-proved *absence*, which no queue-keyed lock can freeze — can change
+itself - an assignment created or moved after the proof, including a
+proved *absence*, which no queue-keyed lock can freeze - can change
 between the proof and the commit. ``stable_current_assignment`` is that
 proof's Python twin: it takes the same actor-scoped SHARED lock first,
 resolves once under it, and returns the frozen answer (the redrive's
@@ -209,14 +209,14 @@ async def committed_current_assignment(
     value, so the probe's violation (or absence) answers without any
     index-order ambiguity:
 
-    * a unique violation on ``(actor, queue)`` — the committed assignment
+    * a unique violation on ``(actor, queue)`` - the committed assignment
       is exactly *candidate*;
-    * an exclusion violation on ``actor WITH =, queue WITH <>`` — the
+    * an exclusion violation on ``actor WITH =, queue WITH <>`` - the
       committed assignment is a different queue, and the violation's
       detail names it (the one channel PostgreSQL offers for
       committed-invisible *values*; a unique index can only prove a probed
       key exists, never report which different key holds);
-    * a clean insert — no committed marker row for the actor at all
+    * a clean insert - no committed marker row for the actor at all
       (deregistered), which the sentinel rollback discards.
 
     Raises :class:`AssignmentCurrencyUnattributableError` when the exclusion
@@ -261,8 +261,8 @@ async def stable_current_assignment(
     the *selection itself*, not only the selected queue's retirement: a move
     committed after the caller's snapshot began leaves a snapshot-visible
     selection naming the wrong queue. The actor-scoped SHARED assignment
-    lock is taken FIRST — before any queue lock, the one total order every
-    writer takes — and the resolution runs once under it: a fresh read for
+    lock is taken FIRST - before any queue lock, the one total order every
+    writer takes - and the resolution runs once under it: a fresh read for
     ``READ COMMITTED`` callers, the committed three-way probe (which also
     *discovers* the moved-to queue's name) for snapshot-isolated ones. No
     writer for this actor can commit while the lock is held (it would need
@@ -274,15 +274,15 @@ async def stable_current_assignment(
 
     *is_snapshot_isolated* and *lock_held* are the batch-loop elisions: a
     caller that has already answered the isolation question for its scope
-    and already holds this actor's shared lock — this helper's batch twin
+    and already holds this actor's shared lock - this helper's batch twin
     (:data:`ACTOR_ASSIGNMENT_SHARED_LOCKS_SQL`, pre-acquired for a whole
-    window) — passes both, so a per-entry resolution inside the loop pays
+    window) - passes both, so a per-entry resolution inside the loop pays
     neither the isolation probe nor the lock statement again. The lock is
     transaction-scoped, so a pre-acquired one covers this resolution's
     proof exactly as a per-call acquisition would.
 
     The answer is held, not advisory: holding the actor lock through the
-    caller's commit is exactly the freeze — an assignment created or moved
+    caller's commit is exactly the freeze - an assignment created or moved
     after this function returns cannot commit until the caller's
     transaction does, so the write the caller performs under this answer
     cannot land on a queue the assignment moved off of. The jobs fence's
@@ -313,8 +313,8 @@ async def stable_current_assignment(
 
     if not lock_held:
         # Level 2 of the one lock order, before any queue lock: freeze the
-        # actor's whole assignment stream — including a proved absence, which
-        # no queue-keyed lock can freeze — across the caller's proof and write.
+        # actor's whole assignment stream - including a proved absence, which
+        # no queue-keyed lock can freeze - across the caller's proof and write.
         await conn.execute(
             ACTOR_ASSIGNMENT_SHARED_LOCK_SQL,
             actor_assignment_lock_key(schema, actor),

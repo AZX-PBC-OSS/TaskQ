@@ -38,7 +38,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 """.strip()
 
 # ── The boot upsert ─────────────────────────────────────────────────────
-# ONE INSERT…SELECT…unnest statement — the shared fourteen-column bind
+# ONE INSERT…SELECT…unnest statement - the shared fourteen-column bind
 # list ($1..$14, unchanged for the test seeding that shares the body) plus
 # three bound actor-name sets ($15..$17) that decide, per row, which
 # capacity columns the conflict arm rewrites. One statement for the whole
@@ -46,7 +46,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 # ``actor_config`` row lock in the statement's ascending ``actor
 # COLLATE "C"`` order before the statement-level fence trigger runs once
 # at statement end for its actor and queue advisory locks, so no
-# trigger-held queue lock can precede a later statement's row locks — the
+# trigger-held queue lock can precede a later statement's row locks - the
 # split-statement shape that deadlocked against a concurrent
 # `deregister_actor` or `move_actor_queue`. The statement keeps
 # ``{schema}`` for the caller's ``.format(schema=schema)`` at the
@@ -77,8 +77,8 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 #   the ``DO UPDATE SET`` clause: Postgres leaves an unlisted column at
 #   its current value on conflict, so the queue assignment stays
 #   operator-owned for both owners (written only via the ``INSERT`` list
-#   or `taskq actor-config move-queue`) — a rolling deploy's stale
-#   literal cannot undo a move — and a re-boot never overwrites the
+#   or `taskq actor-config move-queue`) - a rolling deploy's stale
+#   literal cannot undo a move - and a re-boot never overwrites the
 #   seeded curve.
 # * ``metadata`` remains structural: it is always re-written from the
 #   registered value, which is safe because `sync_actor_config` has
@@ -239,8 +239,8 @@ async def sync_actor_config(
            assignment stays operator-owned for both owners.
       3. Sort registered rows globally by ``actor`` (codepoint /
          ``COLLATE "C"`` order) and run ONE upsert statement for the whole
-         boot inside the same transaction, so every boot — mixed-owner or
-         homogeneous — acquires all ``actor_config`` row locks in one
+         boot inside the same transaction, so every boot - mixed-owner or
+         homogeneous - acquires all ``actor_config`` row locks in one
          total order before the statement-level fence trigger takes its
          advisory locks, and no boot's write amplification exceeds one
          statement.
@@ -264,9 +264,8 @@ async def sync_actor_config(
     ``NEW.queue``, so the boot knows exactly which queues its CREATED
     assignments landed on and fences them against retirement after the
     upsert (see the post-upsert check): the sorted upsert acquires the
-    ``actor_config`` row locks in one total order — with no subset
-    pre-lock, which would invert against a peer boot's sorted upsert —
-    and the created queues' shared lifecycle locks follow it, the same
+    ``actor_config`` row locks in one total order - with no subset
+    pre-lock, which would invert against a peer boot's sorted upsert -     and the created queues' shared lifecycle locks follow it, the same
     row-then-advisory order every writer takes.
 
     Both phases run inside a single ``async with conn.transaction():``
@@ -308,8 +307,8 @@ async def sync_actor_config(
         # only hinder draining the retiring queue it is still assigned to.
         # The upsert itself establishes the actor_config row-lock order:
         # every boot processes its actors in one global ascending order
-        # (COLLATE "C"), so concurrent boots — including one whose actor set
-        # mixes new and existing rows — lock the rows in the same order and
+        # (COLLATE "C"), so concurrent boots - including one whose actor set
+        # mixes new and existing rows - lock the rows in the same order and
         # cannot deadlock. There is deliberately NO pre-upsert
         # SELECT ... FOR UPDATE on the existing subset: a subset pre-lock
         # would hold the EXISTING actors' row locks while the upsert goes
@@ -442,8 +441,7 @@ async def sync_actor_config(
 
         # Sort globally by actor name (UTF-8 codepoint order = PG
         # COLLATE "C") and run ONE statement for the whole boot, so
-        # concurrent boots — and the assignment writers they race —
-        # lock actor_config rows in one total order.
+        # concurrent boots - and the assignment writers they race -         # lock actor_config rows in one total order.
         ordered_configs = sorted(actor_configs, key=lambda cfg: cfg.actor)
         # UNSET never reaches the conflict arm: it becomes SQL NULL on
         # initial INSERT, and the owner-set CASE guards leave the stored
@@ -570,8 +568,8 @@ async def sync_actor_config(
             # The created assignments' queues, fenced at the placement level:
             # the SHARED lifecycle locks (one batched statement, the global
             # hashtextextended order) are a zero-wait re-entrant no-op on a
-            # 61_13+ schema — the upsert's INSERT statement trigger already
-            # holds exactly these keys in exactly this order — and the real
+            # 61_13+ schema - the upsert's INSERT statement trigger already
+            # holds exactly these keys in exactly this order - and the real
             # pre-acquisition on a pre-61_13 schema, where no trigger fences
             # the placement. A retiring queue refuses the new assignment and
             # rolls the whole sync back; a retirement that started earlier

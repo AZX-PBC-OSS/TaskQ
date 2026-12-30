@@ -791,7 +791,7 @@ def test_queue_overview_runs_one_read_only_transaction_per_statement(
     each preceded by a transaction-local 2 s statement_timeout: the reads are
     never grouped into one long transaction, and no bound outlives its
     statement on the pooled connection. A page with no retiring queue runs
-    seven statements — the retirement-status read is scoped to retiring
+    seven statements - the retirement-status read is scoped to retiring
     queues only, so a healthy fleet skips it entirely."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
@@ -836,7 +836,7 @@ def test_queue_overview_with_a_retiring_queue_reads_its_blocker_breakdown(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any], stub_pool: _StubPool
 ) -> None:
     """A retiring queue among the rendered rows adds exactly one more
-    read-only statement — the grouped retirement-status read — whose own
+    read-only statement - the grouped retirement-status read - whose own
     savepoint nests inside it: eight statements, nine transaction exits.
     The page shows the blocker breakdown for retiring queues and reads
     nothing extra for a healthy fleet."""

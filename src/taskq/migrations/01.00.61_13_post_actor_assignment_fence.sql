@@ -19,13 +19,13 @@
 --
 -- WHY --phase post, NOT pre. This file's statement triggers make every
 -- actor_config write acquire its actor-scoped and queue-lifecycle advisory
--- locks AFTER the statement's row locks — the strict total order below. The
+-- locks AFTER the statement's row locks - the strict total order below. The
 -- release being replaced here splits its boot sync across several upsert
 -- statements inside one transaction (one per capacity-owner face): its first
 -- statement's INSERT trigger holds the new actor's queue lifecycle lock
 -- (shared, held to commit) while a later statement waits on an actor_config
 -- row lock a concurrent deregistration holds, and that deregistration's own
--- DELETE trigger waits on the same queue's EXCLUSIVE lifecycle lock — a
+-- DELETE trigger waits on the same queue's EXCLUSIVE lifecycle lock - a
 -- deadlock cycle the old binary cannot shed. Installing these triggers in
 -- the pre phase would arm that cycle against every old worker restarting
 -- during the rolling window, so they install here, in the post phase, after
@@ -47,7 +47,7 @@
 --
 -- THE EXCLUSION ORACLE. Under a fixed MVCC snapshot no read and no locking
 -- read can see a row committed after the snapshot began, and a unique-index
--- conflict proves only that the probed key exists — it cannot report which
+-- conflict proves only that the probed key exists - it cannot report which
 -- different key holds. The one channel PostgreSQL offers for committed-
 -- invisible VALUES is an exclusion constraint's violation detail: probing
 -- (actor, candidate) against EXCLUDE (actor WITH =, queue WITH <>) raises
@@ -85,7 +85,7 @@
 -- assignment or a queue's lifecycle acquires its locks in ONE strict total
 -- order, so no pair of them can interleave into a deadlock cycle:
 --
---   1. R_ac(actor) — the actor_config row lock. PostgreSQL takes it
+--   1. R_ac(actor) - the actor_config row lock. PostgreSQL takes it
 --      natively on INSERT/UPDATE/DELETE before any AFTER trigger runs, and
 --      explicitly via SELECT ... FOR UPDATE. TaskQ's sorted boot UPSERT
 --      takes it in ascending actor order (COLLATE "C", the UTF-8
@@ -95,19 +95,19 @@
 --      assignment-routed jobs writes are outside it. The boot UPSERT is
 --      ONE statement for the whole boot (worker/startup.py), so its row
 --      locks are all taken before this migration's statement triggers
---      acquire any advisory lock — the property that makes this file safe
+--      acquire any advisory lock - the property that makes this file safe
 --      to install only once every worker runs that single-statement boot
 --      (the WHY --phase post block above names the split-statement release
 --      it protects against).
---   2. L_a(actor) — the actor-scoped assignment advisory lock (the
+--   2. L_a(actor) - the actor-scoped assignment advisory lock (the
 --      actor_assignment key family): EXCLUSIVE for writers, SHARED for
 --      assignment-resolving readers. Multiple actor keys acquired by one
 --      batch are ordered by actor COLLATE "C".
---   3. R_q(queue) — the queues row lock (retire_queue's upsert, the
+--   3. R_q(queue) - the queues row lock (retire_queue's upsert, the
 --      deregister purge's pre-lock); at most one queue per transaction.
---   4. L_q(queue) — the queue lifecycle advisory lock (the queue_retirement
+--   4. L_q(queue) - the queue lifecycle advisory lock (the queue_retirement
 --      key family), EXCLUSIVE or SHARED, multiple keys ordered by
---      pg_catalog.hashtextextended(key, 0) — for BOTH modes, because
+--      pg_catalog.hashtextextended(key, 0) - for BOTH modes, because
 --      PostgreSQL's lock-manager FIFO fairness queues a later SHARED
 --      request behind an already-waiting EXCLUSIVE one, so out-of-order
 --      SHARED acquisitions could otherwise form a three-party cycle with
@@ -116,10 +116,10 @@
 -- The actor_config maintenance below rides that order: the INSERT and
 -- DELETE arms are STATEMENT triggers that order their L_a and L_q
 -- acquisitions explicitly (a row-level arm would acquire them in whatever
--- order the rows happen to be visited), and the UPDATE arm — necessarily
+-- order the rows happen to be visited), and the UPDATE arm - necessarily
 -- row-level, because PostgreSQL forbids transition tables on an UPDATE OF
 -- <column> trigger and dropping the column filter would fire on every
--- dispatch round's capacity UPDATE — takes L_a(NEW.actor) first and then
+-- dispatch round's capacity UPDATE - takes L_a(NEW.actor) first and then
 -- both endpoint L_q locks in hashtextextended order, matching every Python
 -- writer (worker/startup.py's boot sync, actor_config_ops.py's move and
 -- deregister, backend/_dlq.py's redrive batches, worker/queue_ops.py's
@@ -133,7 +133,7 @@
 -- a still-valid marker (a later snapshot-isolated retire_queue then
 -- retires a queue an actor is still assigned to). Under those isolation
 -- levels the trigger therefore SKIPS the queue-keyed DELETE unconditionally
--- — failing closed: the stale marker only refuses retirement, and a READ
+-- - failing closed: the stale marker only refuses retirement, and a READ
 -- COMMITTED retire_queue self-heals it (worker/queue_ops.py) once its
 -- exclusive lifecycle lock proves the queue truly has no assignments.
 -- Under READ COMMITTED the trigger holds OLD.queue's exclusive lifecycle
@@ -149,9 +149,9 @@
 -- guard_jobs_queue_not_retiring needs no jobs lock: it is a catalog swap,
 -- and a jobs writer that began before the swap simply finishes on the prior
 -- body. The actor_config triggers are dropped and re-created purely to
--- re-take the triggers' table locks — DROP TRIGGER takes a brief ACCESS
+-- re-take the triggers' table locks - DROP TRIGGER takes a brief ACCESS
 -- EXCLUSIVE lock on actor_config, CREATE TRIGGER a brief SHARE ROW
--- EXCLUSIVE one — held through the seed so no actor_config writer can
+-- EXCLUSIVE one - held through the seed so no actor_config writer can
 -- commit between the seed and the extended bodies becoming active. No
 -- actor_config backfill, scan, or rewrite beyond the one seed read. The
 -- advisory locks the function bodies take are runtime locks inside those
@@ -201,10 +201,10 @@ BEGIN
 
     -- Level 2 of the total order: the actor-scoped EXCLUSIVE fence for
     -- every distinct actor the statement inserted, in ascending actor
-    -- order (COLLATE "C" — the order the sorted boot upsert and every
+    -- order (COLLATE "C" - the order the sorted boot upsert and every
     -- other multi-actor writer acquires its actor keys in). A jobs-fence
     -- reader holding an actor's SHARED lock proves that actor's committed
-    -- assignment — including a proved absence — and holds it through its
+    -- assignment - including a proved absence - and holds it through its
     -- write, so this writer must not commit while that proof stands.
     FOR r IN
         SELECT actor
@@ -222,8 +222,8 @@ BEGIN
 
     -- Level 4: the queues' SHARED lifecycle locks (the placement level,
     -- concurrent assignments do not serialize with each other), in
-    -- hashtextextended order so every multi-queue acquirer — this trigger,
-    -- the delete arm, retire_queue, move_actor_queue — walks one global
+    -- hashtextextended order so every multi-queue acquirer - this trigger,
+    -- the delete arm, retire_queue, move_actor_queue - walks one global
     -- order regardless of mode.
     FOR r IN
         SELECT queue
@@ -358,8 +358,7 @@ BEGIN
         END IF;
         -- Level 2 first: the moving actor's EXCLUSIVE assignment fence,
         -- taken before ANY queue lock (the one total order). A jobs-fence
-        -- reader holding this actor's SHARED lock has a frozen selection —
-        -- including a proved absence — so this move cannot commit while
+        -- reader holding this actor's SHARED lock has a frozen selection -         -- including a proved absence - so this move cannot commit while
         -- that proof stands; and taking the actor lock first means this
         -- trigger can never hold a queue lock while waiting for an actor
         -- lock a concurrent writer holds.
@@ -371,7 +370,7 @@ BEGIN
         );
         -- Level 4: the vacated queue EXCLUSIVE (a removal decision) and
         -- the destination queue SHARED (a placement), in hashtextextended
-        -- order — the same order every Python writer pre-acquires its
+        -- order - the same order every Python writer pre-acquires its
         -- endpoint pair in, making the re-entrant requests inside this
         -- body zero-wait.
         v_old_key := pg_catalog.hashtextextended(
@@ -494,8 +493,7 @@ BEGIN
             -- A fresh assignment-routed unpinned placement follows the
             -- actor's live assignment at dispatch, so the caller's label
             -- is only a candidate: the same proof names, at the write
-            -- itself, the committed queue the assignment actually names —
-            -- or holds a proved absence. A long-lived redrive transaction
+            -- itself, the committed queue the assignment actually names -             -- or holds a proved absence. A long-lived redrive transaction
             -- can select a target in its preflight and have an assignment
             -- created after that proof, so the write must be its own final
             -- authority. Pinned rows keep the plain label check below: an
@@ -511,9 +509,8 @@ BEGIN
         IF v_resolved IS NOT NULL THEN
             -- Level 2 FIRST: the actor-scoped SHARED assignment lock,
             -- taken before ANY queue lock (the one total order). Holding
-            -- it freezes the actor's whole assignment stream — including a
-            -- proved absence, which no queue-keyed lock can freeze —
-            -- through this transaction's commit: no actor_config write for
+            -- it freezes the actor's whole assignment stream - including a
+            -- proved absence, which no queue-keyed lock can freeze -             -- through this transaction's commit: no actor_config write for
             -- this actor can commit in between, so the resolution below is
             -- final and needs no re-proof loop; a move in flight either
             -- committed before the lock (the probe below sees it) or waits
@@ -592,7 +589,7 @@ BEGIN
     END IF;
 
     -- Level 4: the (possibly just-resolved) target's SHARED lifecycle
-    -- lock, then the retirement proof — a fresh read under READ COMMITTED
+    -- lock, then the retirement proof - a fresh read under READ COMMITTED
     -- (authoritative under the lock), the committed fence-marker probe
     -- under a fixed snapshot (a unique-index conflict is checked against
     -- committed rows, not the caller's snapshot).

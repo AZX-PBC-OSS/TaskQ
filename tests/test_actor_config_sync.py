@@ -79,7 +79,7 @@ class FakeAsyncpgConnection:
                             "actor": actor_name,
                             # NEW.queue: the stored queue for an existing row
                             # (the conflict arm never writes queue), the
-                            # declared queue for a created one — the field
+                            # declared queue for a created one - the field
                             # the boot's post-upsert retirement check reads
                             # for its created assignments.
                             "queue": (

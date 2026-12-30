@@ -2583,7 +2583,7 @@ async def test_cursor_exempt_override_rows_claim_below_the_live_cursor_on_both_b
             )
             assert outcome in {"pending", "scheduled"}, outcome
 
-    # Round 2, cursors live: every exempt override row must claim on both
+    # After the first dispatch, every exempt override row must claim on both
     # backends without waiting out a reset window.
     expected = {pinned.id, retargeted.id, pure_retarget.id}
     pg_round2 = await pg_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)

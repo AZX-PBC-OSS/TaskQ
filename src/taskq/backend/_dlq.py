@@ -365,7 +365,7 @@ async def _redrive_locked(
                 # snapshot began leaves the visible selection naming the
                 # wrong queue. The resolver takes the actor-scoped SHARED
                 # assignment lock FIRST (the one lock order every writer
-                # takes) and resolves once under it — the lock is held
+                # takes) and resolves once under it - the lock is held
                 # through this transaction's commit, so the answer is
                 # frozen: no assignment writer for this actor can commit
                 # until the clone and its wake land, and no post-insert
@@ -485,7 +485,7 @@ async def _redrive_locked(
         if exc.constraint_name == QueueRetiringError.constraint_name:
             # The insert-side fence re-proved this one row's effective
             # target under its locks, so its structured detail names the
-            # queue it refused — which an assignment created or moved
+            # queue it refused - which an assignment created or moved
             # after the preflight can have moved off the stored label.
             # The label pair is the fallback for fence bodies that raise
             # no detail channel.

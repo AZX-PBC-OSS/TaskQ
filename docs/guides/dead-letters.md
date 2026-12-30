@@ -175,8 +175,8 @@ moved-to queue, and refuses only when that queue is actually retiring; the
 marker and its trigger install with the `01.00.61` post phase, so during a
 rolling-deploy window the resolution is the transaction-visible assignment,
 the proof the pre-fence schema ships). The
-preflight takes the actor-scoped shared assignment lock FIRST — the one lock
-order every writer takes — resolves once under it, and the held lock freezes
+preflight takes the actor-scoped shared assignment lock FIRST - the one lock
+order every writer takes - resolves once under it, and the held lock freezes
 the answer through the clone's commit, so no post-insert re-resolution is
 needed for the wake. The preflight is advisory and refuses early, while the
 insert itself is the final

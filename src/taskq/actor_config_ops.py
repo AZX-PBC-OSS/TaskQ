@@ -468,7 +468,7 @@ class ActorQueueMoveResult:
     remainder it moved itself). ``running_jobs_left`` counts the actor's
     running rows, which are deliberately untouched, each finishes on the
     worker that claimed it — except a ``wf`` flow root, which is never
-    claimed and finishes when its run terminalizes — and a non-override row that
+    claimed and finishes when its run terminalizes - and a non-override row that
     instead re-pends (a failure
     retry, a lease/heartbeat reclaim, an operator retry) keeps its
     original queue label as an audit trail but is ROUTED, at dispatch, by
@@ -557,7 +557,7 @@ async def move_actor_queue(
       locked and validated first (``FOR UPDATE``), then the actor's
       EXCLUSIVE assignment advisory lock, then both queues' lifecycle
       locks in advisory-key order (the vacated queue EXCLUSIVE, the target
-      SHARED — the one lock order every writer takes, so the flip can
+      SHARED - the one lock order every writer takes, so the flip can
       never hold an advisory lock while waiting for a row lock), the
       target's retirement is re-checked inside the transaction (a fresh
       read for ``READ COMMITTED`` callers, the committed-marker probe for
@@ -1033,7 +1033,7 @@ async def _finalize_deregister(
     ``SELECT ... FOR UPDATE`` that also resolves the queue to purge and
     races the concurrent-delete check up front), the actor's EXCLUSIVE
     assignment advisory lock (L_a), the ``queues`` row lock (R_q, only when
-    the row exists), and only then the DELETE — whose statement trigger
+    the row exists), and only then the DELETE - whose statement trigger
     requests L_a and the queue's EXCLUSIVE lifecycle lock (L_q) re-entrantly
     under the pre-acquisitions. The purge itself runs only when the level-3
     row lock actually found a row: a queue row that appears concurrently

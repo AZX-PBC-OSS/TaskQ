@@ -2211,7 +2211,7 @@ WHERE actor = ANY($1::text[])
             # (COALESCE(queue_override, queue)) that received a 'pending'
             # row, on $6 (the wake channel), matching
             # WAKE_NOTIFY_QUEUES_SQL's queue-named payload contract in
-            # taskq.backend._sql — a backend caller may place a row on one
+            # taskq.backend._sql - a backend caller may place a row on one
             # queue while its durable override routes it to another, and
             # the workers that must claim it listen on the override. A
             # batch spanning routes wakes each of them once and no worker
@@ -2508,7 +2508,7 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
                 f") routed GROUP BY queue"
             ),
             # The fan-out half: the parent's pending children, exact (the
-            # parent_id ledger, 01.00.23_01) — grouped by each child's
+            # parent_id ledger, 01.00.23_01) - grouped by each child's
             # effective routing queue (the shared expression, so the
             # snapshot can attribute each queue's own children to its
             # depth and only the outside children to the fan-out inflow).

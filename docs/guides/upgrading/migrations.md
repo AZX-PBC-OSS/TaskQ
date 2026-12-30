@@ -1573,8 +1573,8 @@ raw SQL retirement serializes with placements. The
 `jobs_queue_not_retiring` `BEFORE INSERT OR UPDATE OF queue, queue_override`
 trigger on `jobs` refuses placements into a retiring queue with SQLSTATE
 `23514`, constraint name `jobs_queue_not_retiring`, and a bounded message naming
-the queue and remedy. Pinned rows and producer-placed rows — an insert or
-queue update that does not follow the actor's assignment — resolve
+the queue and remedy. Pinned rows and producer-placed rows - an insert or
+queue update that does not follow the actor's assignment - resolve
 `COALESCE(NEW.queue_override, NEW.queue)`: the label is their effective
 target, so there is no selection to prove. Two assignment-following shapes
 resolve the actor's *committed current assignment* instead, through
@@ -1582,8 +1582,8 @@ resolve the actor's *committed current assignment* instead, through
 insert that stamps `assignment_routed` with no override (the DLQ redrive's
 clone and any future insert of the same shape), and an update that clears
 `queue_override` on an `assignment_routed` row, which returns the row to
-assignment routing. Before `01.00.61_13` — which applies in the post phase,
-so the whole pre window is "before" it — those callers use the
+assignment routing. Before `01.00.61_13` - which applies in the post phase,
+so the whole pre window is "before" it - those callers use the
 transaction-visible `actor_config.queue`.
 Re-pend updates do not name `queue` or `queue_override`, so rows already placed
 drain freely. The same migration replaces `notify_job_insert()` so an insert
@@ -1622,7 +1622,7 @@ privilege.
 trigger on `actor_config`, the assignment-side twin of the `queues` fence. The file
 installs in the **post** phase: its trigger makes every `actor_config` write take the
 queue lifecycle advisory lock after its row locks, and the release being replaced
-splits its boot sync across several upsert statements in one transaction — so a
+splits its boot sync across several upsert statements in one transaction - so a
 pre-phase install would let an old worker's first statement hold a queue's shared
 lifecycle lock while a later statement waits on an `actor_config` row lock a concurrent
 deregistration holds, whose own trigger then waits on that queue's exclusive lifecycle
@@ -1646,7 +1646,7 @@ Under `REPEATABLE READ` or `SERIALIZABLE` the removal arm *skips* the
 queue-keyed marker DELETE unconditionally: its `NOT EXISTS` probe would read
 the caller's fixed snapshot, miss an assignment committed onto the queue
 after that snapshot began, and erase a still-valid marker. The skip fails
-closed — a stale marker only refuses retirement — and a `READ COMMITTED`
+closed - a stale marker only refuses retirement - and a `READ COMMITTED`
 `retire_queue` self-heals it: once its exclusive lifecycle lock proves the
 queue has zero assignments, it deletes the stale marker. The move arm takes
 both queues' locks in advisory-key order, giving opposite raw-SQL single-row
@@ -1679,8 +1679,8 @@ refuses rather than prove assignments with a visible count. Capacity-only
 updates fire no trigger and need no
 marker privilege. A
 `READ COMMITTED` retirement role also needs `DELETE` on
-`queue_assignment_fences` for the self-heal — PostgreSQL privilege-checks the
-statement even when no stale row exists — in addition to `INSERT` on it for
+`queue_assignment_fences` for the self-heal - PostgreSQL privilege-checks the
+statement even when no stale row exists - in addition to `INSERT` on it for
 the snapshot-isolated probe (a `REPEATABLE READ` or `SERIALIZABLE` caller of
 `retire_queue` needs that `INSERT`). Snapshot-isolated move, retarget,
 and worker-startup callers likewise need `INSERT` on
@@ -1700,7 +1700,7 @@ row per `(actor, queue)`, with two indexes that answer
 three ways from one probe: a `UNIQUE (actor, queue)` conflict proves the
 committed assignment is exactly the probed queue; the
 `EXCLUDE (actor WITH =, queue WITH <>)` conflict proves it is a different
-queue and names it in the violation's detail — the one channel PostgreSQL
+queue and names it in the violation's detail - the one channel PostgreSQL
 offers for committed-invisible *values*, since no read and no unique-index
 conflict can report which different key holds under a fixed MVCC snapshot;
 a clean insert (rolled back through the sentinel savepoint) means the actor
@@ -1713,15 +1713,15 @@ every `actor_config` write, and the release being replaced splits its boot
 sync across several upsert statements in one transaction, so an insert
 statement's trigger can hold a queue's shared lifecycle lock across the boot
 transaction while a later statement waits on an `actor_config` row lock a
-concurrent deregistration already holds — that deregistration's own trigger
+concurrent deregistration already holds - that deregistration's own trigger
 waiting for the same queue's exclusive lifecycle lock closes the cycle.
 Until the post phase applies, the jobs fence keeps `01.00.61_03`'s
 visible-read resolution for assignment-following writes and the Python
 guards keep the visible/fresh assignment resolution with its missing-marker
-fallbacks — the shipped proofs of the pre-fence schema.
+fallbacks - the shipped proofs of the pre-fence schema.
 
 The `actor_config` maintenance is split across three triggers, all ordered by
-one global lock hierarchy — the `actor_config` row lock first, then the
+one global lock hierarchy - the `actor_config` row lock first, then the
 actor-scoped assignment advisory lock (key family `actor_assignment`,
 EXCLUSIVE for writers), then the `queues` row lock, then the queue lifecycle
 advisory lock (key family `queue_retirement`, ordered by
@@ -1732,9 +1732,9 @@ advisory lock (key family `queue_retirement`, ordered by
   immediately when the statement inserted nothing (an `ON CONFLICT DO UPDATE`
   whose every row took the conflict arm), then takes each distinct inserted
   actor's exclusive assignment lock in `actor COLLATE "C"` order and each
-  distinct queue's shared lifecycle lock in `hashtextextended` order — the
+  distinct queue's shared lifecycle lock in `hashtextextended` order - the
   same orders the sorted boot upsert and every Python batch writer
-  pre-acquire — and upserts both marker tables. A statement-level arm is
+  pre-acquire - and upserts both marker tables. A statement-level arm is
   required here: a row-level arm would take its queue lock before finishing
   its actor locks, in whatever order the rows happen to be visited.
 - `actor_config_assignment_fence_sync_delete`, the `AFTER DELETE` statement
@@ -1754,27 +1754,25 @@ advisory lock (key family `queue_retirement`, ordered by
   `DELETE` statements remain the documented raw boundary: PostgreSQL takes
   their row locks in engine visit order, outside the global order; TaskQ's
   own writers either pre-acquire both levels in that order or write single
-  rows. The boot UPSERT is one statement for the whole boot, so every boot —
-  mixed-owner or homogeneous — takes all its row locks before the fence
+  rows. The boot UPSERT is one statement for the whole boot, so every boot -   mixed-owner or homogeneous - takes all its row locks before the fence
   triggers take any advisory lock.
 
 The jobs fence is the authority at the write itself. Its
-cleared-override branch — and its assignment-routed unpinned INSERT arm —
-takes the actor-scoped SHARED assignment lock FIRST (level 2 of the
+cleared-override branch - and its assignment-routed unpinned INSERT arm - takes the actor-scoped SHARED assignment lock FIRST (level 2 of the
 hierarchy, before any queue lock), resolves the committed current
 assignment once under it (a fresh read for `READ COMMITTED` callers, the
 three-way marker probe for snapshot-isolated ones), and only then takes the
 resolved queue's shared lifecycle lock and checks retirement: no
 re-resolution loop is needed, because no assignment writer for that actor
-can commit while the shared actor lock is held — the answer, including a
+can commit while the shared actor lock is held - the answer, including a
 proved *absence* (which no queue-keyed lock can freeze, since a created
 assignment may name any queue), is frozen through the row write and the
 caller's commit. The DLQ redrive's clone is the one shipped
 INSERT that stamps `assignment_routed`; producer-placed enqueues (workflow
 child emits included) leave it false and route by their label, and the other
 assignment-following writers are re-pend `UPDATE`s, which do not re-place
-the row — their live routing is owned by the retire path's assignment
-refusal — so the arm guards the clone today and any future or raw-SQL
+the row - their live routing is owned by the retire path's assignment
+refusal - so the arm guards the clone today and any future or raw-SQL
 insert of the same shape. The redrive's unpinned preflight resolves through
 the same shared-lock-first helper (`stable_current_assignment`), so its
 answer needs no post-insert re-resolution for the wake either: the held
@@ -1785,8 +1783,8 @@ can differ from every stored label), or reports honestly that the
 committed queue could not be attributed (an exotic raw-SQL queue name
 the detail parse refuses) with the `READ COMMITTED` retry as the
 remedy. An assignment-routed unpinned insert whose caller's snapshot
-predates a move onto a retiring queue — or whose actor is registered
-only after the caller's own proof — now refuses at the write instead of
+predates a move onto a retiring queue - or whose actor is registered
+only after the caller's own proof - now refuses at the write instead of
 publishing a row that would dispatch through a closed queue.
 Producer-placed rows (fresh enqueues, which carry `assignment_routed`
 false and route by their label) and pinned rows (an override) keep the
@@ -1797,7 +1795,7 @@ This file has one prerequisite the earlier `01.00.61` files do not: the
 exclusion constraint's gist operator classes for `text` come from the
 `btree_gist` extension, which the migration installs with
 `CREATE EXTENSION IF NOT EXISTS`. It is a trusted extension, so creating it
-needs `CREATE` privilege on the current database — the database owner has
+needs `CREATE` privilege on the current database - the database owner has
 that; a migration role limited to the TaskQ schema needs the DBA to install
 it once, the same class of prerequisite as creating the schema itself. Both
 official PostgreSQL packages and the TimescaleDB images ship it. Because
@@ -1880,7 +1878,7 @@ expression statistics object and analyzes the table:
 - `01.00.61_17_pre_jobs_unpinned_queue_running_idx.sql` builds
   `jobs_unpinned_queue_running_idx` on
   `(queue, assignment_routed, id) INCLUDE (actor)` over running rows with
-  `queue_override IS NULL` — the running-status mirror of `01.00.61_14`.
+  `queue_override IS NULL` - the running-status mirror of `01.00.61_14`.
   The retirement read's producer-placed and assignment-routed running arms
   order by the index's residual keys so each probe rides its own queue's
   range; the INCLUDE keeps the orphan arm's anti-join probe index-only, so
@@ -1895,7 +1893,7 @@ rollout: `01.00.61_04_post_drop_jobs_unrouted_actor_dispatch_idx.sql`,
 with its same-version pre-phase index build: the runner enforces same-version
 `pre`-before-`post` ordering for that version's own pair (its `04` post file
 cannot run until its `04` pre file has applied), which orders each drop after
-its own replacement build — the guarantee these files rely on. It is not a
+its own replacement build - the guarantee these files rely on. It is not a
 guarantee that the entire `01.00.61` pre phase has applied: a plain
 `migrate up` interleaves same-version pre/post pairs in one run (`04:pre`,
 `04:post`, then `05:pre`), so a rolling deploy that needs the whole pre window
@@ -1918,7 +1916,7 @@ current assignment once under it, and only then take the resolved queue's
 shared lifecycle lock at the write itself). They are post rather than pre
 because their triggers impose that lock order on every `actor_config` write,
 and the release being replaced splits its boot sync across several upsert
-statements in one transaction — a pre-phase install would arm the
+statements in one transaction - a pre-phase install would arm the
 boot-versus-deregistration deadlock cycle described above against every old
 worker restarting during the window. Until the post phase applies, the jobs
 fence and the Python assignment-resolution guards keep the visible-read
