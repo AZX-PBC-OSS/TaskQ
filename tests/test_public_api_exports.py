@@ -79,6 +79,7 @@ _NEW_EXPORTS = [
     "ReservationSlotShapeViolation",
     "SAMLSettings",
     "ScheduleConvergenceResult",
+    "ScheduleDisabledBy",
     "SystemClock",
     "TERMINAL_STATUSES",
     "LineageNode",
@@ -252,6 +253,27 @@ def test_cron_overlap_surface_is_one_public_object() -> None:
     assert frozenset({"allow", "skip"}) == taskq.CRON_OVERLAPS
     with pytest.raises(ValueError, match=r"'bogus'.*'allow'.*'skip'"):
         taskq.validate_cron_overlap("bogus")
+
+
+def test_schedule_disabled_by_surface_is_one_public_object() -> None:
+    """``ScheduleDisabledBy`` resolves to the same alias object from every
+    documented import path, and the list-page bound stays internal."""
+    import taskq.backend as backend_mod
+    from taskq.backend import _protocol as protocol_mod
+
+    cron_mod = importlib.import_module("taskq.cron")
+
+    expected = protocol_mod.ScheduleDisabledBy
+    assert taskq.ScheduleDisabledBy is expected
+    assert backend_mod.ScheduleDisabledBy is expected
+    assert cron_mod.ScheduleDisabledBy is expected
+    assert "ScheduleDisabledBy" in taskq.__all__
+    assert "ScheduleDisabledBy" in backend_mod.__all__
+    assert "ScheduleDisabledBy" in cron_mod.__all__
+
+    for module in (taskq, backend_mod, cron_mod):
+        assert not hasattr(module, "MAX_SCHEDULE_LIST_LIMIT")
+        assert "MAX_SCHEDULE_LIST_LIMIT" not in module.__all__
 
 
 def test_reload_schedule_is_one_public_surface() -> None:

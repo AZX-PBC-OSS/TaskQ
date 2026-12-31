@@ -10,16 +10,22 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from uuid import UUID
 
+import asyncpg
 import pytest
 
+from taskq import TaskQ, TaskQSettings
+from taskq._ids import new_base62
 from taskq._query import InvalidQueryError
 from taskq.backend import Backend
 from taskq.backend._protocol import ScheduleDisabledBy, ScheduleRecord
 from taskq.backend.postgres import PostgresBackend
+from taskq.client import JobsClient
+from taskq.exceptions import SchemaNotMigratedError
 from taskq.testing import FakeBackend, FakeClock, InMemoryBackend
+from taskq.testing.fixtures import JobsApp, ModulePgSchema
 
 from ._cron_helpers import PARITY_BACKEND_PARAMS, START_TIME, make_parity_backend
 from ._read_bounds import RefusingPool, postgres_backend
@@ -101,6 +107,15 @@ async def _seed_schedule(
 
 
 # ── Validation before storage ───────────────────────────────────────────
+
+
+class _RefusingListSchedulesBackend:
+    """Backend double whose ``list_schedules`` must never be reached."""
+
+    async def list_schedules(self, **kwargs: object) -> list[ScheduleRecord]:
+        raise AssertionError(
+            "client reached the backend before validating list_schedules arguments"
+        )
 
 
 class _NoScheduleStorageAccess:
@@ -203,6 +218,64 @@ async def test_list_schedules_rejects_non_canonical_cursor_before_storage(
 ) -> None:
     with pytest.raises(InvalidQueryError):
         await validation_backend.list_schedules(cursor=cursor)
+
+
+@pytest.mark.parametrize("kwargs", _TYPE_ERROR_CASES)
+async def test_jobs_client_list_schedules_rejects_wrong_types_before_backend(
+    kwargs: dict[str, object],
+) -> None:
+    client = JobsClient(
+        cast(
+            Any, _RefusingListSchedulesBackend()
+        )  # Why: the partial double stands in for the client's backend boundary; only list_schedules is reached.
+    )
+    with pytest.raises(TypeError):
+        await client.list_schedules(**kwargs)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+
+
+@pytest.mark.parametrize("kwargs", _VALUE_ERROR_CASES)
+async def test_jobs_client_list_schedules_rejects_invalid_values_before_backend(
+    kwargs: dict[str, object],
+) -> None:
+    client = JobsClient(
+        cast(
+            Any, _RefusingListSchedulesBackend()
+        )  # Why: the partial double stands in for the client's backend boundary; only list_schedules is reached.
+    )
+    with pytest.raises(ValueError):
+        await client.list_schedules(**kwargs)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+
+
+@pytest.mark.parametrize("cursor", _NON_CANONICAL_CURSORS)
+async def test_jobs_client_list_schedules_rejects_non_canonical_cursor_before_backend(
+    cursor: str,
+) -> None:
+    client = JobsClient(
+        cast(
+            Any, _RefusingListSchedulesBackend()
+        )  # Why: the partial double stands in for the client's backend boundary; only list_schedules is reached.
+    )
+    with pytest.raises(InvalidQueryError):
+        await client.list_schedules(cursor=cursor)
+
+
+_JOBS_CLIENT_STORAGE_VALIDATION_CASES = [
+    pytest.param({"actor": 123}, TypeError, id="actor_int"),
+    pytest.param({"disabled_by": "bogus"}, ValueError, id="disabled_by_unknown"),
+    pytest.param({"limit": 0}, ValueError, id="limit_zero"),
+    pytest.param({"cursor": "not-a-uuid"}, InvalidQueryError, id="cursor_malformed"),
+]
+
+
+@pytest.mark.parametrize(("kwargs", "error"), _JOBS_CLIENT_STORAGE_VALIDATION_CASES)
+async def test_jobs_client_list_schedules_validates_before_storage_on_both_backends(
+    validation_backend: Backend,
+    kwargs: dict[str, object],
+    error: type[Exception],
+) -> None:
+    client = JobsClient(validation_backend)
+    with pytest.raises(error):
+        await client.list_schedules(**kwargs)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
 
 
 async def test_postgres_list_schedules_validates_acquire_timeout_before_pool_checkout() -> None:
@@ -540,3 +613,162 @@ async def test_fake_backend_accepts_list_schedules_pagination_keywords() -> None
             limit=1,
             cursor=_sid(1),
         )
+
+
+# ── Client and facade entry points ──────────────────────────────────────
+
+
+class _LegacyListSchedulesBackend:
+    """The pre-pagination backend signature: only ``actor`` and ``enabled``."""
+
+    async def list_schedules(
+        self,
+        *,
+        actor: str | None = None,
+        enabled: bool | None = None,
+    ) -> list[ScheduleRecord]:
+        raise AssertionError("the client must forward the pagination keywords unconditionally")
+
+
+class _UndefinedTableListSchedulesBackend:
+    """Backend double whose storage answers with a missing-schema driver error."""
+
+    async def list_schedules(self, **kwargs: object) -> list[ScheduleRecord]:
+        raise asyncpg.exceptions.UndefinedTableError(
+            'relation "missing_schedule_schema.cron_schedules" does not exist'
+        )
+
+
+async def test_jobs_client_forwards_pagination_keywords_unconditionally_to_legacy_backend() -> None:
+    client = JobsClient(
+        cast(
+            Any, _LegacyListSchedulesBackend()
+        )  # Why: the double deliberately models the old backend signature; forwarding the new keywords must fail loudly.
+    )
+    with pytest.raises(TypeError, match="disabled_by"):
+        await client.list_schedules()
+
+
+async def test_jobs_client_translates_missing_schedules_table_to_schema_not_migrated() -> None:
+    client = JobsClient(
+        cast(
+            Any, _UndefinedTableListSchedulesBackend()
+        ),  # Why: the partial double provides only the failing list_schedules storage read.
+        settings=TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "missing_schedule_schema"}),
+    )
+
+    with pytest.raises(SchemaNotMigratedError) as exc_info:
+        await client.list_schedules()
+
+    assert exc_info.value.schema == "missing_schedule_schema"
+    assert isinstance(exc_info.value.__cause__, asyncpg.exceptions.UndefinedTableError)
+
+
+async def test_jobs_client_recovery_walk_pages_auto_disabled_schedules_in_memory() -> None:
+    backend = InMemoryBackend(clock=FakeClock(START_TIME))
+    client = JobsClient(backend)
+    for n in (1, 2, 3, 4):
+        await _seed_schedule(
+            backend,
+            _sid(n),
+            actor="recovery",
+            name=f"auto-{n}",
+            enabled=False,
+            disabled_by="auto",
+        )
+    await _seed_schedule(
+        backend, _sid(5), actor="recovery", name="operator", enabled=False, disabled_by="operator"
+    )
+    await _seed_schedule(backend, _sid(6), actor="recovery", name="enabled")
+
+    pages: list[list[UUID]] = []
+    cursor: UUID | None = None
+    while True:
+        page = await client.list_schedules(
+            enabled=False,
+            disabled_by="auto",
+            limit=2,
+            cursor=cursor,
+        )
+        pages.append(_ids(page))
+        if len(page) < 2:
+            break
+        cursor = page[-1].id
+
+    assert pages == [[_sid(1), _sid(2)], [_sid(3), _sid(4)], []]
+    assert _ids(await client.list_schedules(enabled=False, disabled_by="auto", cursor=_sid(2))) == [
+        _sid(3),
+        _sid(4),
+    ]
+
+
+@pytest.mark.integration
+async def test_taskq_list_schedules_validates_eagerly_and_translates_missing_schema(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = f"ttc_missing_{new_base62()}".lower()
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+        with pytest.raises(TypeError):
+            await tq.list_schedules(actor=123)  # type: ignore[arg-type]  # Why: non-str/non-ActorRef actor is the invalid input under test.
+        with pytest.raises(ValueError):
+            await tq.list_schedules(disabled_by="bogus")  # type: ignore[arg-type]  # Why: unknown disabled_by is the invalid input under test.
+        with pytest.raises(ValueError):
+            await tq.list_schedules(limit=0)
+        with pytest.raises(InvalidQueryError):
+            await tq.list_schedules(cursor="not-a-uuid")
+
+        with pytest.raises(SchemaNotMigratedError) as exc_info:
+            await tq.list_schedules()
+
+    assert exc_info.value.schema == schema
+    assert isinstance(exc_info.value.__cause__, asyncpg.exceptions.UndefinedTableError)
+
+
+@pytest.mark.integration
+async def test_taskq_recovery_walk_pages_auto_disabled_schedules_postgres(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    for n in (1, 2, 3, 4):
+        await _seed_schedule(
+            clean_jobs_app.backend,
+            _sid(n),
+            actor="recovery_pg",
+            name=f"auto-{n}",
+            enabled=False,
+            disabled_by="auto",
+        )
+    await _seed_schedule(
+        clean_jobs_app.backend,
+        _sid(5),
+        actor="recovery_pg",
+        name="operator",
+        enabled=False,
+        disabled_by="operator",
+    )
+    await _seed_schedule(clean_jobs_app.backend, _sid(6), actor="recovery_pg", name="enabled")
+
+    async with TaskQ(
+        dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        enable_redis=False,
+    ) as tq:
+        pages: list[list[UUID]] = []
+        cursor: UUID | None = None
+        while True:
+            page = await tq.list_schedules(
+                enabled=False,
+                disabled_by="auto",
+                limit=2,
+                cursor=cursor,
+            )
+            pages.append(_ids(page))
+            if len(page) < 2:
+                break
+            cursor = page[-1].id
+
+        assert pages == [[_sid(1), _sid(2)], [_sid(3), _sid(4)], []]
+        assert _ids(await tq.list_schedules(enabled=False, disabled_by="auto", cursor=_sid(2))) == [
+            _sid(3),
+            _sid(4),
+        ]

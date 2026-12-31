@@ -77,6 +77,7 @@ from taskq.backend._protocol import (
     RateLimitBackend,
     RetryKind,
     ScheduleConvergenceResult,
+    ScheduleDisabledBy,
     ScheduleRecord,
     validate_cron_overlap,
 )
@@ -375,6 +376,7 @@ __all__ = [
     "RetryPolicy",
     "SAMLSettings",
     "ScheduleConvergenceResult",
+    "ScheduleDisabledBy",
     "ScheduleHandle",
     "ScheduleRecord",
     "SchemaNotMigratedError",

@@ -232,9 +232,14 @@ silently misbehave, returning wrong rows or ignoring inputs, instead of failing
 loudly. Purely additive changes that an old implementation can ignore without
 producing incorrect behavior do not require a bump.
 
-Version 5 adds durable queue overrides, queue retirement, and terminal-row
-returns:
+Version 5 adds durable queue overrides, queue retirement, schedule-listing
+pagination, and terminal-row returns:
 
+- `list_schedules` gained keyword-only `disabled_by`, `limit`, and `cursor` and
+  always orders by `id ASC` over the existing primary key. `JobsClient.list_schedules`
+  passes the three keywords unconditionally, so an older third-party backend fails loudly
+  with `TypeError` on its first listing instead of silently returning unordered rows (the
+  same no-bump precedent as v3's `enqueue_batch_atomic`).
 - The three success/cancel terminal writes return the `JobRow` their statement
   produced, or `None` when fenced out. A v4 backend's `True` would otherwise
   reach a lifecycle hook as though it were the terminal row, which is exactly

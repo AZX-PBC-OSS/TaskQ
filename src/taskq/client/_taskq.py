@@ -110,6 +110,7 @@ from taskq.backend._protocol import (
     JobStatus,
     QueueName,
     ScheduleConvergenceResult,
+    ScheduleDisabledBy,
     ScheduleRecord,
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -3361,9 +3362,28 @@ class TaskQ:
         *,
         actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> builtins.list[ScheduleRecord]:
-        """List cron schedules.  Delegates to :meth:`JobsClient.list_schedules`."""
-        return await self._require_open().list_schedules(actor=actor, enabled=enabled)
+        """List cron schedules in deterministic ``id ASC`` keyset order.
+
+        Delegates to :meth:`JobsClient.list_schedules`, which validates the
+        arguments before any storage is touched. Filters compose with literal
+        ``AND``; *disabled_by* (a :data:`~taskq.ScheduleDisabledBy`) is
+        unfiltered when ``None``, *limit* caps the page (``1..10_000``,
+        ``None`` unbounded), and *cursor* is an exclusive ``id > cursor``
+        keyset bound. See
+        :meth:`JobsClient.list_schedules` for the full ordering, paging, and
+        validation contract.
+        """
+        return await self._require_open().list_schedules(
+            actor=actor,
+            enabled=enabled,
+            disabled_by=disabled_by,
+            limit=limit,
+            cursor=cursor,
+        )
 
     async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
         self,

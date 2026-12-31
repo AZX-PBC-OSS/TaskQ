@@ -54,10 +54,12 @@ from taskq.backend._protocol import (
     QueueName,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
     ScheduleUpdateArgs,
     normalize_orphan_schedule_prune_scope,
     validate_schedule_definition_fields,
     validate_schedule_key,
+    validate_schedule_list_args,
 )
 from taskq.backend._records import (
     _nul_item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: the shared per-item jsonb NUL annotation helper, the same contract the streaming boundary re-locates; redefining it here would let client and backend drift
@@ -3128,10 +3130,47 @@ class JobsClient:
         *,
         actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> "builtins.list[ScheduleRecord]":
-        """List cron schedules, optionally filtered by actor or enabled status."""
+        """List cron schedules in deterministic ``id ASC`` keyset order.
+
+        Filters compose with literal ``AND``: *actor* matches the actor name
+        exactly (an :class:`~taskq.actor.ActorRef` is stored as its name, and
+        ``""`` is a legal actor), *enabled* matches the stored flag, and
+        *disabled_by* (a :data:`~taskq.ScheduleDisabledBy`) matches the
+        provenance (``"auto"`` or ``"operator"``); ``None`` leaves that filter
+        unfiltered rather than selecting ``IS NULL`` rows.
+
+        *limit* caps the page (``1..10_000``); ``None`` preserves the unbounded
+        read. *cursor* is an exclusive ``id > cursor`` keyset bound given as a
+        :class:`~uuid.UUID` or canonical lowercase hyphenated UUID string.
+        Callers advance with ``cursor=page[-1].id`` and stop on a short page
+        (``len(page) < limit``); an exact multiple costs one trailing empty
+        probe, and a cursor-only call returns the unbounded suffix.
+
+        Arguments are validated eagerly before any storage is touched: wrong
+        types raise :class:`TypeError`; a NUL in *actor*, an unknown
+        *disabled_by*, an out-of-range *limit*, or a malformed or non-canonical
+        *cursor* (``InvalidQueryError``) raise :class:`ValueError`.
+        """
         actor_name = None if actor is None else _resolve_actor_name(actor)
-        return await self._backend.list_schedules(actor=actor_name, enabled=enabled)
+        validated = validate_schedule_list_args(
+            actor=actor_name,
+            enabled=enabled,
+            disabled_by=disabled_by,
+            limit=limit,
+            cursor=cursor,
+        )
+        with self._translate_schema_errors():
+            return await self._backend.list_schedules(
+                actor=validated.actor,
+                enabled=validated.enabled,
+                disabled_by=validated.disabled_by,
+                limit=validated.limit,
+                cursor=validated.cursor,
+            )
 
     async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
         self,
