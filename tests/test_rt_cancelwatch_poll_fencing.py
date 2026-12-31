@@ -187,13 +187,20 @@ async def test_stale_cancel_request_on_terminal_row_is_inert(
             assert len(poll_rows) == 0, "fixture broken: the poll must fence on status='running'"
             # The stale flag must not block a fresh singleton enqueue for the
             # same actor: jobs_singleton_uniq only covers active statuses.
+            fresh_job_id = new_job_id()
             await conn.execute(
                 f'INSERT INTO "{schema}".jobs '
                 "(id, actor, queue, payload, max_attempts, retry_kind, "
                 "status, priority, scheduled_at, schedule_to_close, metadata) "
                 "VALUES ($1, 'test_actor', 'default', '{}'::jsonb, 3, 'transient', "
                 "'pending', 0, clock_timestamp(), NULL, '{\"singleton\": true}'::jsonb)",
-                new_job_id(),
+                fresh_job_id,
+            )
+            # Remove the temporary due pending row now so it cannot leak into
+            # the shared module schema and be claimed by later tests.
+            await conn.execute(
+                f'DELETE FROM "{schema}".jobs WHERE id = $1',
+                fresh_job_id,
             )
 
         # Registry entry maximally triggerable: already cooperative, both
@@ -363,6 +370,18 @@ async def test_renewal_noops_after_reclaim_and_spares_new_holder(
                 f'UPDATE "{schema}".jobs SET scheduled_at = clock_timestamp() '
                 f"- interval '1 second' WHERE id = $1",
                 job_id,
+            )
+            pending_ids = [
+                row["id"]
+                for row in await conn.fetch(
+                    f'SELECT id FROM "{schema}".jobs '
+                    "WHERE queue = 'default' AND status = 'pending' "
+                    "AND scheduled_at <= clock_timestamp()"
+                )
+            ]
+            assert pending_ids == [job_id], (
+                "fixture broken: expected only the reclaimed job to be pending and due "
+                f"on the default queue, found {pending_ids!r}"
             )
 
         dispatched = await backend.dispatch_batch(
