@@ -209,9 +209,11 @@ into `jobs_archive` and `job_attempts_archive`, preserving job and attempt
 history. On vanilla Postgres, a separate archive-expiry sweep hard-deletes
 `jobs_archive` rows when their `expire_at`, stamped as archive time plus
 `TASKQ_ARCHIVE_RETENTION_PERIOD`, passes, cascading their archived attempts.
-TimescaleDB Apache mode runs the same row-level `expire_at` expiry, but a
+TimescaleDB Apache mode runs the same row-level `expire_at` expiry. Because a
 converted schema drops the `job_attempts_archive` to `jobs_archive` foreign key,
-so expired archive parents can leave parentless attempts behind (see
+the expiry sweep deletes each expired parent's attempts explicitly in the same
+bounded batch and runs a bounded keyset cleanup for any pre-existing orphan
+attempts (see
 [Parentless archive attempts](timescaledb.md#parentless-archive-attempts)).
 TimescaleDB TSL retention policies use the archive tables' partition timestamps
 instead and can drop archived jobs before that stamp (see

@@ -598,7 +598,12 @@ before any SQL runs.
 
 `PruneResult` and `ArchiveExpiryResult` live in the driver-free `taskq.types` module and
 are re-exported unchanged from `taskq.testing` and `taskq.testing.pg`, so importing the
-helper never loads the asyncpg driver.
+helper never loads the asyncpg driver. `ArchiveExpiryResult` carries the same
+`exhausted: bool = True` flag: it is `True` when the expired-parent drain finished and,
+on a no-FK schema, the automatic orphan-attempt cleanup also completed, and `False`
+when the drain stopped at its bounded attempt cap, a drain gate, or skipped the automatic
+orphan phase because the retention-policy probe was ambiguous (so the loop retries
+rather than stamping the day complete).
 
 ## OTel test utilities
 

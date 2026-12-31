@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from uuid import UUID
 
@@ -25,7 +25,10 @@ from taskq._reaper import cancel_and_reap_tasks
 from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
 from taskq.backend._protocol import Backend, ConnLike
-from taskq.backend._retention_floor import retention_policy_floor
+from taskq.backend._retention_floor import (
+    probe_retention_policy_with_availability,
+    retention_policy_floor,
+)
 from taskq.backend._sql_fragments import effective_routing_queue_sql
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import (
@@ -69,6 +72,7 @@ __all__ = [
     "PruneResult",
     "SweepContext",
     "archive_expiry_sweep",
+    "cleanup_orphan_archive_attempts",
     "cleanup_stale_workers",
     "complete_stale_batches",
     "prune_terminal_jobs",
@@ -1155,6 +1159,16 @@ _EXPIRY_DELETE_ANCHOR = "WHERE id IN (SELECT id FROM expired)"
 _EXPIRY_FLOOR_PRED = " AND finished_at >= $2::timestamptz"
 
 
+def _apply_expiry_floor(sql: str, floor: datetime | None) -> str:
+    """Apply the optional policy-floor conjunct to both expiry arms."""
+    if floor is None:
+        return sql
+    assert _EXPIRY_WINDOW_ANCHOR in sql, "expiry floor window anchor drifted"
+    assert _EXPIRY_DELETE_ANCHOR in sql, "expiry floor write anchor drifted"
+    sql = sql.replace(_EXPIRY_WINDOW_ANCHOR, _EXPIRY_WINDOW_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+    return sql.replace(_EXPIRY_DELETE_ANCHOR, _EXPIRY_DELETE_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+
+
 def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     """Render ``_EXPIRY_CTE_SQL`` with the optional policy floor.
 
@@ -1181,13 +1195,368 @@ def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     therefore pin ``SET LOCAL plan_cache_mode = 'force_custom_plan'`` for
     the batch (``force_custom_plan=True`` on :func:`_run_prune_batch`).
     """
-    sql = _EXPIRY_CTE_SQL.format(schema=schema)
-    if floor is None:
-        return sql
-    assert _EXPIRY_WINDOW_ANCHOR in sql, "expiry floor window anchor drifted"
-    assert _EXPIRY_DELETE_ANCHOR in sql, "expiry floor write anchor drifted"
-    sql = sql.replace(_EXPIRY_WINDOW_ANCHOR, _EXPIRY_WINDOW_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
-    return sql.replace(_EXPIRY_DELETE_ANCHOR, _EXPIRY_DELETE_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+    return _apply_expiry_floor(_EXPIRY_CTE_SQL.format(schema=schema), floor)
+
+
+# The no-foreign-key expiry variant is the same materialized window and
+# delete, returning the deleted ids so the follow-up attempt delete in the
+# same transaction targets exactly the parents this batch removed. The bare
+# `_EXPIRY_CTE_SQL` stays byte-identical for every existing plan/prepare pin.
+_NOFK_EXPIRY_CTE_SQL = _EXPIRY_CTE_SQL.replace(
+    ") SELECT status, count(*) AS cnt FROM deleted GROUP BY status",
+    ") SELECT id, status FROM deleted",
+    1,
+)
+
+
+def _compose_expiry_ids_sql(schema: str, floor: datetime | None) -> str:
+    """Render the no-FK expiry statement that returns deleted parent ids."""
+    require_schema(schema)
+    return _apply_expiry_floor(_NOFK_EXPIRY_CTE_SQL.format(schema=schema), floor)
+
+
+def _compose_expiry_remaining_sql(schema: str, floor: datetime | None) -> str:
+    """One bounded existence probe for expired parents after a short/empty batch."""
+    require_schema(schema)
+    floor_pred = " AND finished_at >= $1::timestamptz" if floor is not None else ""
+    return (
+        'SELECT EXISTS (SELECT 1 FROM "{schema}".jobs_archive'
+        " WHERE expire_at < statement_timestamp()" + floor_pred + ") AS remaining"
+    ).format(schema=schema)
+
+
+#: The archive-attempt foreign key and hypertable unique key names, mirroring
+#: `taskq.timescale` / migration 01.00.44. Probed from pg_catalog only.
+_ARCHIVE_ATTEMPTS_PARENT_FK = "job_attempts_archive_job_id_fkey"
+_ARCHIVE_ATTEMPTS_TRIPLE_UNIQUE = "job_attempts_archive_job_attempt_started_at_uniq"
+_ARCHIVE_ATTEMPT_SHAPE_SQL = (
+    "SELECT "
+    "EXISTS ("
+    "  SELECT 1 FROM pg_catalog.pg_constraint c"
+    "  JOIN pg_catalog.pg_class t ON t.oid = c.conrelid"
+    "  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace"
+    "  WHERE c.conname = $1 AND c.contype = 'f'"
+    "    AND n.nspname = $2 AND t.relname = 'job_attempts_archive'"
+    ") AS has_parent_fk, "
+    "EXISTS ("
+    "  SELECT 1 FROM pg_catalog.pg_constraint c"
+    "  JOIN pg_catalog.pg_class t ON t.oid = c.conrelid"
+    "  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace"
+    "  WHERE c.conname = $3 AND c.contype = 'u'"
+    "    AND n.nspname = $2 AND t.relname = 'job_attempts_archive'"
+    ") AS has_triple_key"
+)
+
+
+def _delete_expired_parent_attempts_sql(schema: str) -> str:
+    """Delete every attempt of the expired parent ids, with no floor filter."""
+    require_schema(schema)
+    return f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = ANY($1::uuid[])'
+
+
+def _orphan_attempts_slice_sql(schema: str, *, triple_key: bool, with_floor: bool = False) -> str:
+    """Render one bounded keyset slice of ``job_attempts_archive``.
+
+    The slice seeks along the table's existing leading unique key —
+    ``(job_id, attempt)`` on plain tables, ``(job_id, attempt, started_at)``
+    on converted hypertables — and returns at most the limit's rows in index
+    order. The caller probes ``jobs_archive`` for the slice's distinct job ids
+    and advances the cursor to the slice's last key.
+    """
+    require_schema(schema)
+    if triple_key:
+        cols = "job_id, attempt, started_at"
+        cursor = "(job_id, attempt, started_at) > ($1::uuid, $2::smallint, $3::timestamptz)"
+        floor = " AND started_at >= $4::timestamptz" if with_floor else ""
+        limit = "$5" if with_floor else "$4"
+    else:
+        if with_floor:
+            raise ValueError("an attempts floor requires the hypertable triple-key shape")
+        cols = "job_id, attempt"
+        cursor = "(job_id, attempt) > ($1::uuid, $2::smallint)"
+        floor = ""
+        limit = "$3"
+    return (
+        f'SELECT {cols} FROM "{schema}".job_attempts_archive'
+        f" WHERE {cursor}{floor}"
+        f" ORDER BY {cols}"
+        f" LIMIT {limit}"
+    )
+
+
+def _orphan_attempts_parent_probe_sql(schema: str, *, with_floor: bool) -> str:
+    """Probe jobs_archive for the slice's distinct job ids.
+
+    The optional floor repeats the same partition-column bound as the slice so
+    an armed TSL policy's aged jobs_archive chunks are excluded and never read
+    even when an above-floor attempt is present.
+    """
+    require_schema(schema)
+    floor = " AND p.finished_at >= $2::timestamptz" if with_floor else ""
+    return f'SELECT p.id AS id FROM "{schema}".jobs_archive p WHERE p.id = ANY($1::uuid[]){floor}'
+
+
+def _orphan_attempts_delete_sql(schema: str, *, triple_key: bool, with_floor: bool = False) -> str:
+    """Delete exactly the orphan keys bound by one slice.
+
+    The parent-absence predicate is repeated on the DELETE itself so a parent
+    that appears between the slice probe and the write (for example a concurrent
+    re-archive) is spared; with an armed policy floor the same partition-column
+    bound carries onto the guard so aged jobs_archive chunks stay unread.
+    """
+    require_schema(schema)
+    if with_floor and not triple_key:
+        raise ValueError("an attempts floor requires the hypertable triple-key shape")
+    if triple_key:
+        unnest = (
+            "unnest($1::uuid[], $2::smallint[], $3::timestamptz[])"
+            " AS o(job_id, attempt, started_at)"
+        )
+        match = "t.job_id = o.job_id AND t.attempt = o.attempt AND t.started_at = o.started_at"
+        floor = " AND p.finished_at >= $4::timestamptz" if with_floor else ""
+    else:
+        unnest = "unnest($1::uuid[], $2::smallint[]) AS o(job_id, attempt)"
+        match = "t.job_id = o.job_id AND t.attempt = o.attempt"
+        floor = ""
+    return (
+        f'DELETE FROM "{schema}".job_attempts_archive t'
+        f" USING {unnest}"
+        f" WHERE {match}"
+        f' AND NOT EXISTS (SELECT 1 FROM "{schema}".jobs_archive p WHERE p.id = t.job_id{floor})'
+        " RETURNING t.job_id"
+    )
+
+
+_EXPIRY_DRAIN_MAX_ATTEMPTS: int = 1000
+"""Bounded parent-expiry batches before reporting non-exhaustion.
+
+A zero/short batch over compressed chunks can trail the chunk's compression
+state by one execution, so the drain retries while an existence probe still
+sees expired rows; the cap keeps a persistent zero-row state from hot-looping.
+"""
+_ORPHAN_DRAIN_MAX_ATTEMPTS: int = 1000
+"""Bounded keyset slices one orphan-backlog cleanup may scan."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveAttemptShape:
+    """Catalog facts the archive-expiry path needs about job_attempts_archive."""
+
+    has_parent_fk: bool
+    has_triple_key: bool
+
+
+async def _archive_attempt_shape(conn: ConnLike, *, schema: str) -> _ArchiveAttemptShape:
+    rows = await conn.fetch(
+        _ARCHIVE_ATTEMPT_SHAPE_SQL,
+        _ARCHIVE_ATTEMPTS_PARENT_FK,
+        schema,
+        _ARCHIVE_ATTEMPTS_TRIPLE_UNIQUE,
+    )
+    if not rows:
+        raise RuntimeError("archive attempt shape probe returned no row")
+    row = rows[0]
+    return _ArchiveAttemptShape(
+        has_parent_fk=bool(row["has_parent_fk"]),
+        has_triple_key=bool(row["has_triple_key"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _OrphanSliceOutcome:
+    slice_rows: int
+    deleted_rows: int
+    last_job_id: UUID | None = None
+    last_attempt: int | None = None
+    last_started_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _OrphanDrainOutcome:
+    deleted: int
+    exhausted: bool
+
+
+async def _run_orphan_attempts_slice(
+    conn: ConnLike,
+    *,
+    schema: str,
+    triple_key: bool,
+    with_floor: bool,
+    cursor_job_id: UUID,
+    cursor_attempt: int,
+    cursor_started_at: datetime,
+    attempts_floor: datetime | None,
+    limit: int,
+    statement_timeout_ms: int,
+    sizer: SweepBatchSizer | None,
+) -> _OrphanSliceOutcome:
+    slice_sql = _orphan_attempts_slice_sql(schema, triple_key=triple_key, with_floor=with_floor)
+    parent_probe_sql = _orphan_attempts_parent_probe_sql(schema, with_floor=with_floor)
+    delete_sql = _orphan_attempts_delete_sql(schema, triple_key=triple_key, with_floor=with_floor)
+
+    async def work() -> _OrphanSliceOutcome:
+        if triple_key:
+            args: tuple[object, ...] = (cursor_job_id, cursor_attempt, cursor_started_at)
+            if with_floor:
+                args += (attempts_floor,)
+            args += (limit,)
+        else:
+            args = (cursor_job_id, cursor_attempt, limit)
+        rows = await conn.fetch(slice_sql, *args)
+        if not rows:
+            return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0)
+        job_ids = list(dict.fromkeys(row["job_id"] for row in rows))
+        probe_args: tuple[object, ...] = (job_ids,)
+        if with_floor:
+            probe_args += (attempts_floor,)
+        parent_rows = await conn.fetch(parent_probe_sql, *probe_args)
+        present = {row["id"] for row in parent_rows}
+        orphan_rows = [row for row in rows if row["job_id"] not in present]
+        deleted = 0
+        if orphan_rows:
+            if triple_key:
+                delete_args: tuple[object, ...] = (
+                    [row["job_id"] for row in orphan_rows],
+                    [row["attempt"] for row in orphan_rows],
+                    [row["started_at"] for row in orphan_rows],
+                )
+                if with_floor:
+                    delete_args += (attempts_floor,)
+            else:
+                delete_args = (
+                    [row["job_id"] for row in orphan_rows],
+                    [row["attempt"] for row in orphan_rows],
+                )
+            deleted_rows = await conn.fetch(delete_sql, *delete_args)
+            deleted = len(deleted_rows)
+        if triple_key:
+            last = max(rows, key=lambda r: (r["job_id"], r["attempt"], r["started_at"]))
+        else:
+            last = max(rows, key=lambda r: (r["job_id"], r["attempt"]))
+        return _OrphanSliceOutcome(
+            slice_rows=len(rows),
+            deleted_rows=deleted,
+            last_job_id=last["job_id"],
+            last_attempt=int(last["attempt"]),
+            last_started_at=last["started_at"] if triple_key else None,
+        )
+
+    return await _run_bounded_batch(
+        conn,
+        work,
+        statement_timeout_ms=statement_timeout_ms,
+        statement_count=3,
+        sweep_name="archive_expiry",
+        sizer=sizer,
+        force_custom_plan=with_floor,
+    )
+
+
+async def _drain_orphan_archive_attempts(
+    conn: ConnLike,
+    *,
+    schema: str,
+    batch_size: int,
+    drain_gate: Callable[[], bool] | None,
+    statement_timeout_ms: int,
+    sizer: SweepBatchSizer | None,
+    attempts_floor: datetime | None,
+    triple_key: bool,
+) -> _OrphanDrainOutcome:
+    require_schema(schema)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if sizer is None:
+        validate_positive("batch_size", batch_size)
+    cursor_job_id = UUID(int=0)
+    cursor_attempt = -32768
+    cursor_started_at = datetime.min.replace(tzinfo=UTC)
+    with_floor = attempts_floor is not None
+    deleted = 0
+    attempts = 0
+    while True:
+        if drain_gate is not None and not drain_gate():
+            return _OrphanDrainOutcome(deleted=deleted, exhausted=False)
+        size = _effective_prune_batch_size(batch_size, sizer)
+        _record_prune_batch_size("archive_expiry", size, sizer)
+        attempts += 1
+        outcome = await _run_orphan_attempts_slice(
+            conn,
+            schema=schema,
+            triple_key=triple_key,
+            with_floor=with_floor,
+            cursor_job_id=cursor_job_id,
+            cursor_attempt=cursor_attempt,
+            cursor_started_at=cursor_started_at,
+            attempts_floor=attempts_floor,
+            limit=size,
+            statement_timeout_ms=statement_timeout_ms,
+            sizer=sizer,
+        )
+        deleted += outcome.deleted_rows
+        if outcome.slice_rows < size:
+            return _OrphanDrainOutcome(deleted=deleted, exhausted=True)
+        assert outcome.last_job_id is not None and outcome.last_attempt is not None
+        cursor_job_id = outcome.last_job_id
+        cursor_attempt = outcome.last_attempt
+        if triple_key:
+            assert outcome.last_started_at is not None
+            cursor_started_at = outcome.last_started_at
+        if attempts >= _ORPHAN_DRAIN_MAX_ATTEMPTS:
+            log.warning(
+                "archive-orphan-cleanup-capped",
+                kind="archive_expiry",
+                schema=schema,
+                attempts=attempts,
+                deleted_attempts=deleted,
+            )
+            return _OrphanDrainOutcome(deleted=deleted, exhausted=False)
+
+
+async def cleanup_orphan_archive_attempts(
+    conn: ConnLike,
+    *,
+    schema: str = "taskq",
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    drain_gate: Callable[[], bool] | None = None,
+    statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    sizer: SweepBatchSizer | None = None,
+) -> int:
+    """Delete pre-existing orphaned ``job_attempts_archive`` rows in bounded slices.
+
+    A direct remediation entry point: it ignores any active retention-policy
+    floor (full-range), keyset-scanning the table's existing unique key under
+    the shared batch timeout/breaker machinery, and returns the number of
+    attempt rows deleted. A run capped at the bounded attempt limit logs
+    ``archive-orphan-cleanup-capped`` and stops with the remainder left. Every
+    invocation starts at the beginning because no cursor is persisted. The
+    automatic orphan phase inside :func:`archive_expiry_sweep` respects the
+    policy floor and surfaces that cap on ``ArchiveExpiryResult.exhausted``.
+    """
+    require_schema(schema)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if sizer is None:
+        validate_positive("batch_size", batch_size)
+    shape = await _archive_attempt_shape(conn, schema=schema)
+    outcome = await _drain_orphan_archive_attempts(
+        conn,
+        schema=schema,
+        batch_size=batch_size,
+        drain_gate=drain_gate,
+        statement_timeout_ms=statement_timeout_ms,
+        sizer=sizer,
+        attempts_floor=None,
+        triple_key=shape.has_triple_key,
+    )
+    if outcome.deleted:
+        log.info(
+            "archive-orphans-cleaned",
+            kind="archive_orphan_cleanup",
+            schema=schema,
+            deleted_attempts=outcome.deleted,
+            exhausted=outcome.exhausted,
+        )
+    return outcome.deleted
 
 
 _PRUNE_DRAIN_MAX_ATTEMPTS: int = 1000
@@ -1741,6 +2110,59 @@ async def prune_terminal_jobs(
             record_sweep_rows("prune", total_deleted)
 
 
+async def _run_parent_linked_expiry_batch(
+    conn: ConnLike,
+    *,
+    parent_sql: str,
+    args: tuple[object, ...],
+    delete_attempts_sql: str,
+    statement_timeout_ms: int,
+    sizer: SweepBatchSizer | None,
+    force_custom_plan: bool,
+) -> Sequence[asyncpg.Record]:
+    """Delete one bounded batch of expired parents and all their attempts."""
+
+    async def work() -> Sequence[asyncpg.Record]:
+        rows = await conn.fetch(parent_sql, *args)
+        if not rows:
+            return rows
+        parent_ids = [row["id"] for row in rows]
+        await conn.execute(delete_attempts_sql, parent_ids)
+        return rows
+
+    return await _run_bounded_batch(
+        conn,
+        work,
+        statement_timeout_ms=statement_timeout_ms,
+        statement_count=2,
+        sweep_name="archive_expiry",
+        sizer=sizer,
+        force_custom_plan=force_custom_plan,
+    )
+
+
+async def _expiry_rows_remaining(
+    conn: ConnLike,
+    *,
+    schema: str,
+    floor: datetime | None,
+    statement_timeout_ms: int,
+    sizer: SweepBatchSizer | None,
+) -> bool:
+    sql = _compose_expiry_remaining_sql(schema, floor)
+    args: tuple[object, ...] = (floor,) if floor is not None else ()
+    rows = await _run_prune_batch(
+        conn,
+        sql,
+        *args,
+        statement_timeout_ms=statement_timeout_ms,
+        sweep_name="archive_expiry",
+        sizer=sizer,
+        force_custom_plan=floor is not None,
+    )
+    return bool(rows[0]["remaining"])
+
+
 async def archive_expiry_sweep(
     conn: ConnLike,
     *,
@@ -1753,40 +2175,38 @@ async def archive_expiry_sweep(
     """Hard-delete expired ``jobs_archive`` rows, one bounded,
     self-committing batch at a time.
 
-    Each batch is one ``_EXPIRY_CTE_SQL`` statement, committed before the
-    next runs, under the same server-side ``statement_timeout`` and
-    breaker semantics as :func:`prune_terminal_jobs`, see that
-    function's docstring and
-    :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS` for the
-    timeout/breaker contract. *drain_gate* is called before every batch;
-    a ``False`` return stops the drain with the batches already
+    Each batch is one ``_EXPIRY_CTE_SQL`` statement on the vanilla
+    (foreign-key) shape, or the same expired-parent delete followed in the
+    same transaction by an explicit ``DELETE FROM job_attempts_archive WHERE
+    job_id = ANY($ids)`` on a no-FK shape (converted hypertables, where the
+    conversion dropped the cascade). Every batch commits before the next
+    runs, under the same server-side ``statement_timeout`` and breaker
+    semantics as :func:`prune_terminal_jobs`. *drain_gate* is called before
+    every batch; a ``False`` return stops the drain with the batches already
     committed.
+
+    A zero or short batch does not end the drain while an existence probe
+    still sees expired parents: a compressed chunk can trail its compression
+    state by one execution. The drain retries up to its bounded attempt cap
+    and reports ``exhausted=False`` if capped with expired rows still present.
+
+    On no-FK shapes the automatic orphan-attempt phase runs after parent
+    expiry: an ambiguity-preserving ``job_attempts_archive`` policy probe
+    restricts the keyset cleanup to ``started_at >= floor`` when an armed
+    policy horizon exists, runs full-range when the answer is a clean
+    no-policy, and skips the phase with zero orphan deletes and
+    ``exhausted=False`` when the probe is ambiguous.
 
     The POLICY FLOOR (hypertable deployments only): when the connected
     server has a ``policy_retention`` job registered against
     ``jobs_archive`` (:func:`taskq.backend._retention_floor.retention_policy_floor`,
-    probed once per run — before the batch loop, never per batch — and
-    failing open to None on any probe error), rows older than the
-    policy's own ``drop_after`` horizon gain the ``and finished_at >=
-    $floor`` conjunct and are left to the policy, which drops them
-    whole-chunk silently. the BOUNDARY, stated honestly: OLDER than the
-    floor, the POLICY owns deletion (silent, chunk-granular,
-    watermark-blind — see the pinned boundary in
-    ``tests/test_timescale_retention_interplay.py``); NEWER than it
-    (inside the window), this sweep owns deletion (row-exact on
-    ``expire_at``, the stamp honored exactly inside the window — the
-    young chunk whose rows have passed ``expire_at`` while their chunk
-    survives is still this sweep's work, and remains so). The floor's
-    clock is the POLICY's clock
-    (``finished_at``, the chunk alignment column) and the floor's value
-    is the policy's own horizon (parsed from the registered config, not
-    re-derived), so a policy registered with a different interval than
-    the current setting still governs the aged end exactly. A row older
-    than the floor inside a young chunk is dropped when the chunk itself
-    ages past the boundary, at most one chunk interval late — chunk
-    granularity is the trade. On vanilla Postgres the probe fails open
-    to None and this sweep runs full-range, byte-identical to the
-    no-floor behavior.
+    probed once per run and failing open to None on any probe error), rows
+    older than the policy's own ``drop_after`` horizon gain the ``and
+    finished_at >= $floor`` conjunct and are left to the policy. The floor's
+    clock is ``finished_at`` (the chunk alignment column) and its value is
+    the policy's own horizon. On vanilla Postgres the probe fails open to
+    None and this sweep runs full-range, byte-identical to the no-floor
+    behavior.
     """
     require_schema(schema)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
@@ -1796,47 +2216,148 @@ async def archive_expiry_sweep(
     total_deleted = 0
     by_status: dict[str, int] = {}
     failed = False
+    exhausted = True
     try:
         # Reported on the result for observability; the DELETE predicate itself
         # is server-side (`expire_at < statement_timestamp()` in _EXPIRY_CTE_SQL).
         # Read from the database anyway so the reported instant stays in the
-        # predicate's own clock domain, the sibling cutoffs above were
-        # documented as display-only and then quietly grew a second consumer.
+        # predicate's own clock domain.
         expire_before: datetime = await conn.fetchval(_DB_NOW_SQL)
         # One probe per sweep run, anchored to the clock domain the reported
         # cutoff above already uses (the database's), never per batch.
         floor = await retention_policy_floor(
             conn, schema, "jobs_archive", "finished_at", now=expire_before
         )
-        sql = _compose_expiry_sql(schema, floor)
+        shape = await _archive_attempt_shape(conn, schema=schema)
+        if shape.has_parent_fk:
+            expiry_sql = _compose_expiry_sql(schema, floor)
+            delete_attempts_sql = ""
+        else:
+            expiry_sql = _compose_expiry_ids_sql(schema, floor)
+            delete_attempts_sql = _delete_expired_parent_attempts_sql(schema)
 
+        attempts = 0
+        gate_stopped = False
+        capped = False
         while True:
             if drain_gate is not None and not drain_gate():
+                gate_stopped = True
+                exhausted = False
                 break
             size = _effective_prune_batch_size(batch_size, sizer)
             _record_prune_batch_size("archive_expiry", size, sizer)
+            attempts += 1
             args: tuple[object, ...] = (size,) if floor is None else (size, floor)
-            rows = await _run_prune_batch(
-                conn,
-                sql,
-                *args,
-                statement_timeout_ms=statement_timeout_ms,
-                sweep_name="archive_expiry",
-                sizer=sizer,
-                force_custom_plan=floor is not None,
-            )
-            if not rows:
-                break
-            batch_total = 0
-            for row in rows:
-                row_status: str = row["status"]
-                cnt: int = row["cnt"]
-                batch_total += cnt
+            batch_counts: dict[str, int]
+            if shape.has_parent_fk:
+                rows = await _run_prune_batch(
+                    conn,
+                    expiry_sql,
+                    *args,
+                    statement_timeout_ms=statement_timeout_ms,
+                    sweep_name="archive_expiry",
+                    sizer=sizer,
+                    force_custom_plan=floor is not None,
+                )
+                batch_total = 0
+                batch_counts = {}
+                for row in rows:
+                    row_status: str = row["status"]
+                    cnt: int = row["cnt"]
+                    batch_total += cnt
+                    batch_counts[row_status] = batch_counts.get(row_status, 0) + cnt
+            else:
+                rows = await _run_parent_linked_expiry_batch(
+                    conn,
+                    parent_sql=expiry_sql,
+                    args=args,
+                    delete_attempts_sql=delete_attempts_sql,
+                    statement_timeout_ms=statement_timeout_ms,
+                    sizer=sizer,
+                    force_custom_plan=floor is not None,
+                )
+                batch_counts = {}
+                batch_total = len(rows)
+                for row in rows:
+                    row_status = row["status"]
+                    batch_counts[row_status] = batch_counts.get(row_status, 0) + 1
+            for row_status, cnt in batch_counts.items():
                 by_status[row_status] = by_status.get(row_status, 0) + cnt
                 record_expired_archive_jobs(row_status, cnt)
             total_deleted += batch_total
-            if batch_total < size:
+            if batch_total >= size:
+                if attempts >= _EXPIRY_DRAIN_MAX_ATTEMPTS:
+                    capped = True
+                    break
+                continue
+            if drain_gate is not None and not drain_gate():
+                gate_stopped = True
+                exhausted = False
                 break
+            remaining = await _expiry_rows_remaining(
+                conn,
+                schema=schema,
+                floor=floor,
+                statement_timeout_ms=statement_timeout_ms,
+                sizer=sizer,
+            )
+            if not remaining:
+                break
+            if attempts >= _EXPIRY_DRAIN_MAX_ATTEMPTS:
+                capped = True
+                break
+
+        if not gate_stopped and drain_gate is not None and not drain_gate():
+            gate_stopped = True
+            exhausted = False
+
+        if capped:
+            log.warning(
+                "archive-expiry-batch-capped",
+                kind="archive_expiry",
+                schema=schema,
+                attempts=attempts,
+                deleted_so_far=total_deleted,
+            )
+            exhausted = False
+
+        if not shape.has_parent_fk and not gate_stopped:
+            orphan_probe = await probe_retention_policy_with_availability(
+                conn, schema, "job_attempts_archive", "started_at", now=expire_before
+            )
+            if orphan_probe.ambiguous:
+                log.warning(
+                    "archive-orphan-policy-probe-ambiguous",
+                    kind="archive_expiry",
+                    schema=schema,
+                    table="job_attempts_archive",
+                    reason=(
+                        "retention-policy probe ambiguous; skipping automatic orphan cleanup "
+                        "this run"
+                    ),
+                )
+                exhausted = False
+            else:
+                orphan_outcome = await _drain_orphan_archive_attempts(
+                    conn,
+                    schema=schema,
+                    batch_size=batch_size,
+                    drain_gate=drain_gate,
+                    statement_timeout_ms=statement_timeout_ms,
+                    sizer=sizer,
+                    attempts_floor=orphan_probe.horizon,
+                    triple_key=shape.has_triple_key,
+                )
+                if orphan_outcome.deleted:
+                    log.info(
+                        "archive-orphans-cleaned",
+                        kind="archive_expiry",
+                        schema=schema,
+                        deleted_attempts=orphan_outcome.deleted,
+                        exhausted=orphan_outcome.exhausted,
+                    )
+                if not orphan_outcome.exhausted:
+                    exhausted = False
 
         duration_ms = int((time.monotonic() - start) * 1000)
         return ArchiveExpiryResult(
@@ -1844,6 +2365,7 @@ async def archive_expiry_sweep(
             by_status=by_status,
             expire_before=expire_before,
             duration_ms=duration_ms,
+            exhausted=exhausted,
         )
     except BaseException:
         failed = True

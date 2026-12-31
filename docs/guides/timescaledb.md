@@ -39,8 +39,12 @@ What to choose:
 
 Two facts about the matrix:
 
-- `timescale-apache` and `vanilla` differ only in the hypertables. Retention
-  behavior, guarantees, and the prune watermark are identical.
+- `timescale-apache` and `vanilla` run the same row-level expiry clock
+  (`expire_at`) and the same prune watermark, and both delete expired parents
+  together with their archived attempts in bounded batches. The structural
+  difference is the dropped `job_attempts_archive` foreign key on the
+  converted schema, which is why the expiry sweep deletes those attempts
+  explicitly and runs a bounded orphan-attempt cleanup pass.
 - The mode summaries in `taskq doctor` and this table come from the same code,
   so they change together.
 
@@ -183,9 +187,13 @@ policy's `drop_after`. Two consequences:
   everything.
 - **The sweeps still run above the policy floor.** Each sweep reads the registered
   policy's `drop_after` horizon through `retention_policy_floor` and bounds its
-  DELETE with it, so it does not re-delete rows the policy owns. The check
-  fails open to "no floor" on vanilla or any error, which reverts to the
-  unguarded sweep.
+  DELETE with it, so it does not re-delete rows the policy owns. The floor check
+  fails open to "no floor" on vanilla or any probe error, which reverts the
+  parent sweep to the unguarded range. The automatic orphan-attempt cleanup is
+  stricter: it preserves probe ambiguity (including an unavailable
+  `pg_extension` check) and skips its automatic orphan deletes with an
+  incomplete-day retry when the answer cannot be established, rather than
+  scanning policy-owned chunks.
 
 A policy registered under TSL survives a later downgrade to Apache, and then
 fails on every background run. Rows older than the dead policy's horizon are
@@ -337,15 +345,34 @@ Transaction ownership determines lock lifetime:
 ### Parentless archive attempts
 
 A converted schema has no `job_attempts_archive` to `jobs_archive` foreign key,
-because no table may reference a hypertable. Three shapes can leave a
-parentless attempt behind:
+because no table may reference a hypertable. The expiry sweep handles that
+schema explicitly:
 
-- **Apache mode or policy-less row-exact expiry.** Under `timescale-apache`
-  (which registers no chunk-drop policy), when no scheduled retention policy is
-  active, or when the policy-floor probe fails open, the row-level
-  `archive_expiry_sweep` owns retention. It deletes expired rows from
-  `jobs_archive` by each row's `expire_at` and does not delete from
-  `job_attempts_archive`, so those attempts stay behind.
+- **Parent-linked attempt deletion.** Whenever the foreign key is absent, an
+  expiry batch that deletes expired `jobs_archive` parents also deletes every
+  `job_attempts_archive` row for those parent job ids in the same bounded
+  transaction (`WHERE job_id = ANY(...)`), with **no** `started_at` floor
+  filter. This covers Apache, policy-less, and TSL deployments, including a
+  cross-floor attempt (`attempt.started_at < floor <= parent.finished_at`) whose
+  parent expires above the policy floor: the attempt leaves with its parent
+  instead of becoming an orphan.
+- **Bounded automatic orphan-backlog cleanup.** After parent expiry on a no-FK
+  schema, the sweep keyset-scans `job_attempts_archive` along its existing
+  unique key — `(job_id, attempt)` on plain tables, `(job_id, attempt,
+  started_at)` on hypertables — probes `jobs_archive` per bounded slice, and
+  deletes pre-existing parentless attempts under the batch timeout, breaker,
+  drain gate, and an attempt cap. The DELETE re-checks parent absence itself
+  so a parent re-archived between the slice probe and the write is spared. An armed TSL retention policy bounds this
+  automatic scan to `started_at >= floor` so aged chunks stay the chunk policy's
+  work; a clean no-policy answer runs full-range; an ambiguous policy probe
+  skips the automatic orphan phase with zero orphan deletes and reports the run
+  as incomplete so the loop retries. The standalone
+  `taskq.worker.leader.cleanup_orphan_archive_attempts(conn, schema=...)` helper
+  targets the same keyset cleanup full-range, ignoring any policy floor, for
+  targeted pre-disable backlog remediation. Every automatic or standalone run
+  is capped and restarts from the beginning because no cursor is persisted. A
+  capped run logs `archive-orphan-cleanup-capped`; the automatic run also reports
+  the day incomplete, while the standalone helper returns the count it deleted.
 - **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
   `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
   (partitioned on `started_at`) derive the same chunk interval and retention
@@ -355,18 +382,21 @@ parentless attempt behind:
   schedules, however, so `jobs_archive`'s policy can drop an aged chunk before
   `job_attempts_archive`'s next run drops its matching chunk. Waiting for both
   policies to run clears that transient without manual deletes.
-- **Mismatch between row `expire_at` stamps and the policy's `drop_after`
-  horizon (non-self-healing).** With an armed TSL retention policy,
-  `archive_expiry_sweep` restricts itself to rows at or above the policy's
-  `now - drop_after` floor, while new archive rows receive
-  `expire_at = clock_timestamp() + archive_retention_period`. If row
-  `expire_at` values fall earlier than the registered policy's horizon (for
-  example, after lowering `TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before
-  re-running `taskq migrate up` to update the policy, or writing earlier custom
-  `expire_at` timestamps), the sweep deletes those `jobs_archive` rows above
-  the policy floor and leaves their attempts behind. Reconcile the retention
-  settings and registered policies in addition to cleaning up the existing
-  parentless rows so the sweep does not recreate them.
+- **Pre-existing or direct-SQL orphan backlog.** Rows written while the foreign
+  key was absent by an older release or direct SQL can still be parentless.
+  The automatic cleanup removes the ones the active policy does not own; the
+  standalone helper removes the rest full-range. Until they are gone,
+  `disable-hypertables` refuses as described below.
+
+With an armed TSL retention policy, `archive_expiry_sweep` restricts its
+parent-row work to rows at or above the policy's `now - drop_after` floor, while
+new archive rows receive `expire_at = clock_timestamp() +
+archive_retention_period`. If row `expire_at` stamps fall earlier than the
+registered policy's horizon (for example after lowering
+`TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before re-running `taskq migrate up`
+to update the policy, or writing earlier custom stamps), the sweep deletes those
+parents *and* their attempts together above the floor; rows below the floor
+remain policy-owned on both archive tables.
 
 Restoring the foreign key over such rows would fail after the tables had
 already been swapped back to plain, which leaves a vanilla schema with no
@@ -396,7 +426,11 @@ The printed statements delete from every relation that holds a parentless key,
 against the union of every parent relation that exists at that moment.
 
 Export the rows you want to keep first, then run every printed statement and
-re-run the command. The refusal never deletes anything itself. With no crash
+re-run the command. When the refusal names only the live
+`job_attempts_archive`, `cleanup_orphan_archive_attempts` is a bounded,
+full-range alternative to its printed DELETE. The helper does not clean
+crash-recovery copies, so every printed statement remains required when those
+copies are present. The refusal never deletes anything itself. With no crash
 copies, the cleanup looks like this:
 
 ```sql

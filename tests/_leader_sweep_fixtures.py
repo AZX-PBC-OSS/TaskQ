@@ -421,6 +421,12 @@ class _FakeConnForPrune(FakeConn):
         actor_config_rows: list[_FakeRecord] | None = None,
         fetchval_result: object = None,
         db_now: datetime | None = None,
+        archive_attempts_fk: bool = True,
+        archive_attempts_triple_key: bool = False,
+        expiry_remaining: bool = False,
+        expiry_remaining_sequence: list[bool] | None = None,
+        orphan_slices: list[list[_FakeRecord]] | None = None,
+        present_parent_ids: set[UUID] | None = None,
     ) -> None:
         super().__init__(fetchval_result=fetchval_result)
         self._batch_rows = batch_rows or []
@@ -429,6 +435,13 @@ class _FakeConnForPrune(FakeConn):
         self._pending_ids: list[UUID] | None = None
         self._actor_config_rows = actor_config_rows
         self._db_now = db_now
+        self.archive_attempts_fk = archive_attempts_fk
+        self.archive_attempts_triple_key = archive_attempts_triple_key
+        self.expiry_remaining = expiry_remaining
+        self._expiry_remaining_sequence = list(expiry_remaining_sequence or [])
+        self._orphan_slices = orphan_slices or []
+        self._orphan_slice_index = 0
+        self._present_parent_ids = set(present_parent_ids or ())
 
     async def fetchval(self, sql: str, *args: object) -> object:
         if sql != _DB_NOW_SQL:
@@ -461,6 +474,22 @@ class _FakeConnForPrune(FakeConn):
                 for relation in ("wf_edge", "wf_outbox")
             )
             return rows
+        if "pg_catalog.pg_constraint" in sql:
+            return [
+                _FakeRecord(
+                    {
+                        "has_parent_fk": self.archive_attempts_fk,
+                        "has_triple_key": self.archive_attempts_triple_key,
+                    }
+                )
+            ]
+        if "AS remaining" in sql:
+            remaining = (
+                self._expiry_remaining_sequence.pop(0)
+                if self._expiry_remaining_sequence
+                else self.expiry_remaining
+            )
+            return [_FakeRecord({"remaining": remaining})]
         if "actor_config" in sql:
             return self._actor_config_rows if self._actor_config_rows is not None else []
         if "locked AS MATERIALIZED" in sql:
@@ -479,6 +508,18 @@ class _FakeConnForPrune(FakeConn):
             return pending if pending is not None else []
         if "WITH expired AS MATERIALIZED" in sql:
             return self._next_scripted_batch()
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql:
+            return self._next_orphan_slice()
+        if "jobs_archive p WHERE p.id = ANY" in sql:
+            job_ids = args[0] if args and isinstance(args[0], list) else []
+            return [
+                _FakeRecord({"id": job_id})
+                for job_id in job_ids
+                if job_id in self._present_parent_ids
+            ]
+        if "USING unnest(" in sql:
+            job_ids = args[0] if args and isinstance(args[0], list) else []
+            return [_FakeRecord({"job_id": job_id}) for job_id in job_ids]
         if "pg_extension" in sql:
             return []
         if _is_prune_candidate_sql(sql):
@@ -493,6 +534,13 @@ class _FakeConnForPrune(FakeConn):
         if self._batch_index < len(self._batch_rows):
             rows = self._batch_rows[self._batch_index]
             self._batch_index += 1
+            return rows
+        return []
+
+    def _next_orphan_slice(self) -> list[_FakeRecord]:
+        if self._orphan_slice_index < len(self._orphan_slices):
+            rows = self._orphan_slices[self._orphan_slice_index]
+            self._orphan_slice_index += 1
             return rows
         return []
 

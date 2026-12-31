@@ -194,13 +194,19 @@ class ArchiveExpiryResult:
     ``expire_before`` is a database-clock reading taken before the batch loop;
     each batch's expiry predicate uses its own ``statement_timestamp()``.
     ``by_status`` is the deleted-row counts per status and ``duration_ms`` is
-    the elapsed run time in milliseconds.
+    the elapsed run time in milliseconds. ``exhausted`` is ``True`` when every
+    expired-parent window and the automatic no-foreign-key orphan cleanup (when
+    it runs) reached a drained state, and ``False`` when the drain stopped
+    before proving exhaustion (its bounded attempt cap, a drain gate) or skipped
+    the automatic orphan phase because the retention-policy probe was
+    ambiguous; the default keeps direct constructors compatible.
     """
 
     total_deleted: int
     by_status: dict[str, int]
     expire_before: datetime
     duration_ms: int
+    exhausted: bool = True
 
 
 class CancelResult(BaseModel):

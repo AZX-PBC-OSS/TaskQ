@@ -23,6 +23,7 @@ uses (``fetch`` / ``execute`` / ``transaction``), scripted per statement.
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -31,16 +32,19 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 import taskq.worker._leader_shared as leader_shared_mod
 from taskq._ids import new_uuid
+from taskq.backend._retention_floor import RetentionPolicyProbe
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.worker._leader_shared import (
     _run_prune_archive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the unit under test is the batch machinery; its callers are pinned end-to-end in tests/test_leader.py
     _run_prune_batch,  # pyright: ignore[reportPrivateUsage]
     archive_expiry_sweep,
+    cleanup_orphan_archive_attempts,
     cleanup_stale_workers,  # pyright: ignore[reportPrivateUsage]
     complete_stale_batches_sql,  # pyright: ignore[reportPrivateUsage]
     prune_terminal_jobs,
 )
+from tests._leader_sweep_fixtures import _FakeConnForPrune, _FakeRecord
 
 _CLOCK_SQL = "statement_timestamp"
 _CATALOG_MARKER = "pg_catalog.pg_attribute"
@@ -1040,6 +1044,12 @@ async def test_archive_expiry_sweep_emits_canonical_duration_and_committed_rows(
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
             if "current_setting(" in sql:
                 return await super().fetch(sql, *args)
+            if "pg_catalog.pg_constraint" in sql:
+                return [{"has_parent_fk": True, "has_triple_key": False}]
+            if "pg_extension" in sql:
+                return []
+            if "AS remaining" in sql:
+                return [{"remaining": False}]
             if "DELETE FROM" not in sql:
                 return []
             nxt = self._responses.pop(0)
@@ -1086,3 +1096,247 @@ async def test_archive_expiry_sweep_emits_canonical_duration_and_committed_rows(
         if point.attributes == {"sweep_name": "archive_expiry"}
     ]
     assert sum(int(p.value) for p in row_points) == 10
+
+
+async def test_archive_expiry_retries_a_zero_row_batch_while_expired_rows_remain() -> None:
+    """A zero-row compressed first batch is not treated as drained while the
+    existence probe still sees expired parents; the next batch finishes the day."""
+    conn = _FakeConnForPrune(
+        batch_rows=[[], [_FakeRecord({"status": "succeeded", "cnt": 5})]],
+        expiry_remaining_sequence=[True, False],
+    )
+
+    result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.total_deleted == 5
+    assert result.exhausted is True
+    expiry_calls = [sql for sql, _ in conn.fetch_calls if "WITH expired AS MATERIALIZED" in sql]
+    assert len(expiry_calls) == 2, "the zero-row batch must retry, not terminate"
+    remaining_calls = [sql for sql, _ in conn.fetch_calls if "AS remaining" in sql]
+    assert len(remaining_calls) == 2
+
+
+async def test_archive_expiry_rechecks_drain_gate_before_remaining_read() -> None:
+    """A short parent batch is a batch boundary: demotion or stop must close
+    the gate before the separate remaining-rows transaction starts."""
+    conn = _FakeConnForPrune(
+        batch_rows=[[_FakeRecord({"status": "succeeded", "cnt": 1})]],
+        expiry_remaining=True,
+    )
+    gate_answers = iter([True, False])
+
+    result = await archive_expiry_sweep(  # type: ignore[arg-type]
+        conn,
+        batch_size=10,
+        schema="taskq",
+        drain_gate=lambda: next(gate_answers),
+    )
+
+    assert result.exhausted is False
+    assert not any("AS remaining" in sql for sql, _ in conn.fetch_calls)
+
+
+async def test_archive_expiry_rechecks_drain_gate_before_orphan_policy_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The remaining-rows read is also a boundary: a cut there must not start
+    the no-FK orphan phase's policy probe."""
+
+    async def _unexpected_policy_read(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        raise AssertionError("the orphan policy read started after the drain gate closed")
+
+    monkeypatch.setattr(
+        leader_shared_mod, "probe_retention_policy_with_availability", _unexpected_policy_read
+    )
+    conn = _FakeConnForPrune(
+        batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+        archive_attempts_fk=False,
+        expiry_remaining=False,
+    )
+    gate_answers = iter([True, True, False])
+
+    result = await archive_expiry_sweep(  # type: ignore[arg-type]
+        conn,
+        batch_size=10,
+        schema="taskq",
+        drain_gate=lambda: next(gate_answers),
+    )
+
+    assert result.exhausted is False
+    assert any("AS remaining" in sql for sql, _ in conn.fetch_calls)
+
+
+async def test_archive_expiry_no_fk_batch_deletes_attempts_for_expired_parent_ids() -> None:
+    """On a no-FK schema the expired-parent batch explicitly deletes every
+    attempt of the parents it removed, with no started_at floor filter."""
+    parent_one = new_uuid()
+    parent_two = new_uuid()
+    conn = _FakeConnForPrune(
+        batch_rows=[
+            [
+                _FakeRecord({"id": parent_one, "status": "succeeded"}),
+                _FakeRecord({"id": parent_two, "status": "failed"}),
+            ]
+        ],
+        archive_attempts_fk=False,
+    )
+
+    result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.total_deleted == 2
+    assert result.by_status == {"succeeded": 1, "failed": 1}
+    assert result.exhausted is True
+    attempt_deletes = [
+        (sql, args)
+        for sql, args in conn.execute_calls
+        if "DELETE FROM" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(attempt_deletes) == 1
+    delete_sql, delete_args = attempt_deletes[0]
+    assert "started_at" not in delete_sql
+    assert list(delete_args[0]) == [parent_one, parent_two]  # type: ignore[arg-type]
+
+
+async def test_archive_expiry_automatic_orphan_phase_advances_its_keyset_cursor() -> None:
+    """The automatic orphan phase keyset-scans attempt slices and deletes only
+    the orphan rows, advancing the cursor to each full slice's last key."""
+    first_job = new_uuid()
+    second_job = new_uuid()
+    kept_job = new_uuid()
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        present_parent_ids={kept_job},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": first_job, "attempt": 1}),
+                _FakeRecord({"job_id": second_job, "attempt": 2}),
+            ],
+            [_FakeRecord({"job_id": kept_job, "attempt": 1})],
+        ],
+    )
+
+    result = await archive_expiry_sweep(conn, batch_size=2, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is True
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 2
+    assert list(slice_calls[0][1][:2]) == [UUID(int=0), -32768]
+    assert list(slice_calls[1][1][:2]) == [second_job, 2]
+    assert slice_calls[1][1][2] == 2
+    orphan_deletes = [args for sql, args in conn.fetch_calls if "USING unnest(" in sql]
+    assert len(orphan_deletes) == 1
+    assert list(orphan_deletes[0][0]) == [first_job, second_job]  # type: ignore[arg-type]
+
+
+async def test_archive_expiry_automatic_orphan_phase_honors_a_policy_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An armed job_attempts_archive policy bounds the automatic orphan slice
+    to started_at >= horizon on the hypertable triple-key shape."""
+    floor = datetime(2025, 1, 1, tzinfo=UTC)
+
+    async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        del args, kwargs
+        return RetentionPolicyProbe(horizon=floor, ambiguous=False)
+
+    monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _probe)
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        archive_attempts_triple_key=True,
+        orphan_slices=[[_FakeRecord({"job_id": new_uuid(), "attempt": 1, "started_at": floor})]],
+    )
+
+    result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is True
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert "started_at >= $4::timestamptz" in slice_calls[0][0]
+    assert slice_calls[0][1][3] == floor
+    parent_probes = [
+        args for sql, args in conn.fetch_calls if "jobs_archive p WHERE p.id = ANY" in sql
+    ]
+    assert len(parent_probes) == 1
+    assert parent_probes[0][1] == floor
+    orphan_deletes = [(sql, args) for sql, args in conn.fetch_calls if "USING unnest(" in sql]
+    assert len(orphan_deletes) == 1
+    delete_sql, delete_args = orphan_deletes[0]
+    assert "NOT EXISTS" in delete_sql
+    assert delete_args[3] == floor
+
+
+async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ambiguous policy probe fails closed: zero automatic orphan DELETEs
+    are issued and the result reports non-exhaustion so the loop retries."""
+
+    async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        del args, kwargs
+        return RetentionPolicyProbe(ambiguous=True)
+
+    monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _probe)
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        orphan_slices=[[_FakeRecord({"job_id": new_uuid(), "attempt": 1})]],
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is False
+    assert not any("ORDER BY job_id" in sql for sql, _ in conn.fetch_calls)
+    assert not any("USING unnest(" in sql for sql, _ in conn.fetch_calls)
+    assert not any("job_attempts_archive" in sql for sql, _ in conn.execute_calls)
+    assert any(event.get("event") == "archive-orphan-policy-probe-ambiguous" for event in captured)
+
+
+async def test_archive_expiry_orphan_phase_cap_reports_non_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        orphan_slices=[[_FakeRecord({"job_id": new_uuid(), "attempt": 1})]],
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await archive_expiry_sweep(conn, batch_size=1, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is False
+    assert any(event.get("event") == "archive-orphan-cleanup-capped" for event in captured)
+
+
+async def test_cleanup_orphan_archive_attempts_runs_full_range_standalone() -> None:
+    """The standalone helper deletes orphan keys in bounded slices without
+    consulting the retention-policy probe or applying a floor."""
+    orphan_job = new_uuid()
+    conn = _FakeConnForPrune(
+        archive_attempts_fk=False,
+        orphan_slices=[[_FakeRecord({"job_id": orphan_job, "attempt": 1})]],
+    )
+
+    deleted = await cleanup_orphan_archive_attempts(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert deleted == 1
+    assert not any("pg_extension" in sql for sql, _ in conn.fetch_calls)
+    assert not any("timescaledb_information" in sql for sql, _ in conn.fetch_calls)
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert "started_at >=" not in slice_calls[0][0]

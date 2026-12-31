@@ -596,7 +596,9 @@ def _batch_drain_gate(
 
     The DEMOTION clause: the gate also returns False once ``leading()``
     is false, so a leader demoted mid-drain stops between batches - the
-    same boundary ``_drain_bounded`` pins for the every-tick sweeps.
+    same boundary ``_drain_bounded`` pins for the every-tick sweeps. The
+    retention loops wrap it with their attempt's demotion-count parity so a
+    demote/re-elect gap closes the same boundary before the final cut fence.
     Committed batches stay committed and nothing further starts under a
     pod that no longer leads: the retention deletes and the schema's
     session-advisory lock must not outlive the authority that started
@@ -2609,6 +2611,12 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
                 attempt_start = time.monotonic()
                 demotion_count = ctx.deps.is_leader.demotion_count
+
+                def attempt_drain_gate(demotion_count: int = demotion_count) -> bool:
+                    # A demote/re-elect gap cuts this attempt even when the
+                    # replacement term already has leading() true again.
+                    return ctx.deps.is_leader.demotion_count == demotion_count and drain_gate()
+
                 batch_count: int | None = None
                 try:
                     try:
@@ -2622,7 +2630,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             archive_retention=ctx.deps.settings.archive_retention_period,
                             schema=ctx.deps.settings.schema_name,
                             actor_overrides=actor_overrides if actor_overrides else None,
-                            drain_gate=drain_gate,
+                            drain_gate=attempt_drain_gate,
                             statement_timeout_ms=statement_timeout_ms,
                             sizer=prune_sizer,
                             workflows_enabled=ctx.deps.settings.workflows_enabled,
@@ -2652,14 +2660,20 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # them is the batch cutoff: a batch is prunable once no
                     # status could still be holding a job for it.
                     max_cutoff = max(result.cutoffs.values())
-                    # Skip the batch drain once the terminal drain was cut (see
-                    # the cut handling below): nothing further starts under a
-                    # pod that no longer leads or a worker that is stopping.
-                    if not _retention_stopping(ctx, shutdown) and ctx.deps.leading():
+                    # Batch cleanup is part of the same finished attempt: a
+                    # capped drain still has terminal rows to archive, and a
+                    # demote/re-elect gap cuts this attempt even when leading()
+                    # reads true again. Neither may start the follow-up write.
+                    if (
+                        result.exhausted
+                        and not _retention_stopping(ctx, shutdown)
+                        and ctx.deps.leading()
+                        and ctx.deps.is_leader.demotion_count == demotion_count
+                    ):
                         try:
                             batch_count = await ctx.backend.prune_old_batches(
                                 max_cutoff,
-                                drain_gate=drain_gate,
+                                drain_gate=attempt_drain_gate,
                                 acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
                                 statement_timeout_ms=statement_timeout_ms,
                             )
@@ -2931,11 +2945,17 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
 
                 attempt_start = time.monotonic()
                 demotion_count = ctx.deps.is_leader.demotion_count
+
+                def attempt_drain_gate(demotion_count: int = demotion_count) -> bool:
+                    # Keep the post-attempt demotion fence inside every
+                    # parent-expiry and orphan-cleanup batch boundary too.
+                    return ctx.deps.is_leader.demotion_count == demotion_count and drain_gate()
+
                 try:
                     result = await archive_expiry_sweep(
                         conn,
                         schema=ctx.deps.settings.schema_name,
-                        drain_gate=drain_gate,
+                        drain_gate=attempt_drain_gate,
                         statement_timeout_ms=statement_timeout_ms,
                         sizer=expiry_sizer,
                     )
@@ -2964,6 +2984,20 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                                 **cut_fields,
                                 retry_in_secs=retry_in_secs,
                             )
+                        continue
+                    if not result.exhausted:
+                        # The expired-parent drain hit its bounded attempt cap,
+                        # or the automatic no-FK orphan phase was skipped/capped.
+                        # Not a done day: leave the latch unstamped and let the
+                        # intra-day retry ladder land the remainder.
+                        retry_in_secs = state.arm_retry(turn.fire_date)
+                        log.warning(
+                            "archive-expiry-drain-capped",
+                            kind="archive_expiry",
+                            worker_id=str(ctx.worker_id),
+                            deleted_so_far=result.total_deleted,
+                            retry_in_secs=retry_in_secs,
+                        )
                         continue
                     state.last_completed_date = turn.fire_date
                     state.clear_retry()
@@ -4189,7 +4223,7 @@ async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     try:
         while not shutdown.is_set():
             ctx.deps.liveness.tick("leader.queue_caps", period=settings.sweep_interval)
-            if ctx.deps.leading():
+            if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
                 iteration_clean = True
                 still_leading = partial(
                     _leader_tick_active, ctx, shutdown, _leadership_token(ctx.deps)

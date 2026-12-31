@@ -26,11 +26,13 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -40,6 +42,7 @@ from typer.testing import CliRunner
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
+from taskq.backend._retention_floor import RetentionPolicyProbe
 from taskq.cli import app
 from taskq.doctor.fetchers import (
     _read_hot_tables,  # pyright: ignore[reportPrivateUsage]  # Why: this is the production aggregate the live hypertable must answer, not a restated query.
@@ -65,7 +68,16 @@ from taskq.timescale import (
     disable_hypertables,
     enable_hypertables,
 )
-from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
+from taskq.worker import _leader_shared as leader_shared_mod
+from taskq.worker._leader_shared import (
+    _orphan_attempts_delete_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production orphan-slice statements, not a copy.
+    _orphan_attempts_slice_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+)
+from taskq.worker.leader import (
+    archive_expiry_sweep,
+    cleanup_orphan_archive_attempts,
+    prune_terminal_jobs,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
@@ -949,8 +961,8 @@ async def test_archive_expiry_sweep_still_honors_expire_at(
     Chunks drop on the NEWEST finished_at they contain, so a row can
     pass its own expire_at while its chunk is still alive; the expiry
     sweep is the only mechanism that honors expire_at exactly, and the
-    hypertable mode keeps it running (compose, not skip). No runtime
-    code branches on whether hypertables exist.
+    hypertable mode keeps it running (compose, not skip), with the attempt
+    deletion strategy discovered from the archive's catalog shape.
     """
     now = datetime.now(UTC)
     jid = await _seed_archive_row(ts_conn, schema=ts_schema, finished_at=now)
@@ -964,6 +976,216 @@ async def test_archive_expiry_sweep_still_honors_expire_at(
     assert result.by_status == {"succeeded": 1}
     n = await ts_conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive WHERE id = $1", jid)
     assert n == 0
+
+
+async def test_archive_expiry_deletes_cross_floor_attempt_and_disable_succeeds(
+    ts_conn: asyncpg.Connection, ts_schema: str, timescale_dsn: str
+) -> None:
+    """A parent above the active TSL policy floor whose attempt started below
+    the floor still loses that attempt with its parent (no floor filter on the
+    parent-linked attempt delete), so ``disable_hypertables`` then succeeds."""
+    now = datetime.now(UTC)
+    parent = await _seed_archived_parent_with_attempt(
+        ts_conn,
+        ts_schema,
+        finished_at=now - timedelta(days=1, hours=12),  # above the 2-day floor
+        expire_at=now - timedelta(hours=1),
+        attempt_started_at=now - timedelta(days=2, hours=6),  # below the floor
+    )
+
+    result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=100)
+
+    assert result.total_deleted == 1
+    assert result.exhausted is True
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.jobs_archive WHERE id = $1", parent
+        )
+        == 0
+    )
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1", parent
+        )
+        == 0
+    )
+    report = await disable_hypertables(
+        ts_conn, schema=ts_schema, settings=_vanilla_settings(timescale_dsn, ts_schema)
+    )
+    assert set(report.converted) == {
+        "job_events",
+        "jobs_archive",
+        "job_attempts_archive",
+    }
+    assert await _archive_attempts_fk_validated(ts_conn, ts_schema)
+
+
+async def test_orphan_attempt_cleanup_respects_policy_floor_and_standalone_is_full_range(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """The automatic orphan phase respects the armed policy floor
+    (``started_at >= floor``); the standalone helper runs full-range and clears
+    the policy-owned orphan too."""
+    now = datetime.now(UTC)
+    above_floor = await _seed_orphan_attempt(
+        ts_conn, ts_schema, started_at=now - timedelta(hours=1)
+    )
+    below_floor = await _seed_orphan_attempt(ts_conn, ts_schema, started_at=now - timedelta(days=3))
+
+    result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=100)
+
+    assert result.total_deleted == 0
+    assert result.exhausted is True
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1",
+            above_floor,
+        )
+        == 0
+    )
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1",
+            below_floor,
+        )
+        == 1
+    ), "a below-floor orphan belongs to the chunk policy, not the automatic scan"
+
+    deleted = await cleanup_orphan_archive_attempts(ts_conn, schema=ts_schema, batch_size=100)
+    assert deleted == 1
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1",
+            below_floor,
+        )
+        == 0
+    )
+
+
+async def test_archive_expiry_ambiguous_orphan_policy_skips_deletes_and_reports_unexhausted(
+    monkeypatch: pytest.MonkeyPatch, ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    now = datetime.now(UTC)
+    orphan = await _seed_orphan_attempt(ts_conn, ts_schema, started_at=now - timedelta(hours=1))
+
+    async def _ambiguous(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        del args, kwargs
+        return RetentionPolicyProbe(ambiguous=True)
+
+    monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _ambiguous)
+    result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=100)
+
+    assert result.exhausted is False
+    assert (
+        await ts_conn.fetchval(
+            f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1", orphan
+        )
+        == 1
+    ), "an ambiguous policy probe must execute zero automatic orphan deletes"
+
+
+async def test_archive_expiry_drains_compressed_chunk_and_reports_exhausted(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """A live compressed ``jobs_archive`` chunk with expired parents and
+    attempts drains completely on the pinned TimescaleDB image and reports a
+    completed (non-capped) day."""
+    now = datetime.now(UTC)
+    finished_at = now - timedelta(days=1, hours=2)  # above the 2-day floor, compressible
+    parents = [
+        await _seed_archived_parent_with_attempt(
+            ts_conn,
+            ts_schema,
+            finished_at=finished_at,
+            expire_at=now - timedelta(hours=1),
+        )
+        for _ in range(20)
+    ]
+    chunk = await ts_conn.fetchrow(
+        "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
+        "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+        "AND range_start <= $2 AND range_end > $2",
+        ts_schema,
+        finished_at,
+    )
+    assert chunk is not None, "the seeded rows must live in a jobs_archive chunk"
+    await ts_conn.execute(
+        "SELECT compress_chunk($1)", f'"{chunk["chunk_schema"]}"."{chunk["chunk_name"]}"'
+    )
+    assert (
+        await ts_conn.fetchval(
+            "SELECT COALESCE(is_compressed, false) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+            "AND chunk_name = $2",
+            ts_schema,
+            chunk["chunk_name"],
+        )
+        is True
+    )
+
+    result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=6)
+
+    assert result.total_deleted == len(parents)
+    assert result.exhausted is True
+    assert await ts_conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive") == 0
+    assert await ts_conn.fetchval(f"SELECT count(*) FROM {ts_schema}.job_attempts_archive") == 0
+
+
+async def test_archive_orphan_attempts_keyset_is_index_bounded_on_converted_hypertable(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """On the converted hypertable the orphan keyset slice and key-bound
+    delete ride the existing ``(job_id, attempt, started_at)`` unique key per
+    chunk, never a full-table Seq Scan + Sort per slice."""
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        SELECT gen_random_uuid(), 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'succeeded', now(), now() + interval '1 hour',
+            now() - interval '1 hour', now(), now() + interval '365 days'
+        FROM generate_series(1, 1500)"""
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        SELECT id, 1, finished_at, finished_at, 'succeeded'
+        FROM "{ts_schema}".jobs_archive"""
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        SELECT gen_random_uuid(), 1, now() - interval '1 hour', now(), 'failed'
+        FROM generate_series(1, 1500)"""
+    )
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".jobs_archive')
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".job_attempts_archive')
+
+    slice_sql = _orphan_attempts_slice_sql(ts_schema, triple_key=True)
+    plan_rows = await ts_conn.fetch(
+        f"EXPLAIN (FORMAT TEXT) {slice_sql}",
+        UUID(int=0),
+        -32768,
+        datetime.min.replace(tzinfo=UTC),
+        1000,
+    )
+    plan = "\n".join(r[0] for r in plan_rows)
+    slice_plan = plan.split("SubPlan", 1)[0]
+    assert "job_attempts_archive_job_attempt_started_at_uniq" in slice_plan, plan
+    assert "Index Scan" in slice_plan or "Index Only Scan" in slice_plan, plan
+    assert "Seq Scan" not in slice_plan, plan
+    assert not re.search(r"Sort\s+\(cost", slice_plan), plan
+
+    delete_sql = _orphan_attempts_delete_sql(ts_schema, triple_key=True)
+    delete_plan_rows = await ts_conn.fetch(
+        f"EXPLAIN (FORMAT TEXT) {delete_sql}",
+        [new_uuid()],
+        [1],
+        [datetime.now(UTC)],
+    )
+    delete_plan = "\n".join(r[0] for r in delete_plan_rows)
+    assert "job_attempts_archive_job_attempt_started_at_uniq" in delete_plan, delete_plan
+    assert "Seq Scan on _hyper" not in delete_plan, delete_plan
 
 
 # ── Differential: prune agrees across vanilla and hypertable ──────────────
@@ -2785,6 +3007,7 @@ async def _seed_archived_parent_with_attempt(
     *,
     finished_at: datetime,
     expire_at: datetime,
+    attempt_started_at: datetime | None = None,
 ) -> Any:
     """One archived parent and its first attempt, the archive family's
     production shape once the conversion has dropped the foreign key.
@@ -2802,13 +3025,30 @@ async def _seed_archived_parent_with_attempt(
         finished_at,
         expire_at,
     )
+    started_at = attempt_started_at or finished_at
     await conn.execute(
         f"""INSERT INTO {schema}.job_attempts_archive
             (job_id, attempt, started_at, finished_at, outcome)
         VALUES ($1, 1, $2, $3, 'succeeded')""",
         job_id,
-        finished_at,
-        finished_at + timedelta(minutes=1),
+        started_at,
+        started_at + timedelta(minutes=1),
+    )
+    return job_id
+
+
+async def _seed_orphan_attempt(
+    conn: asyncpg.Connection, schema: str, *, started_at: datetime
+) -> Any:
+    """One parentless archived attempt at the given started_at age."""
+    job_id = new_uuid()
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'failed')""",
+        job_id,
+        started_at,
+        started_at + timedelta(minutes=1),
     )
     return job_id
 
@@ -2848,18 +3088,12 @@ async def _assert_no_disable_debris(conn: asyncpg.Connection, schema: str) -> No
     await _assert_no_staging_schema(conn, schema)
 
 
-async def test_disable_refuses_the_orphan_the_archive_expiry_sweep_leaves_behind(
+async def test_archive_expiry_removes_expired_parent_attempt_so_disable_succeeds(
     timescale_dsn: str,
 ) -> None:
-    """The real producer path, end to end: the archive expiry sweep deletes
-    an expired parent from ``jobs_archive`` and leaves the attempt behind,
-    because the conversion dropped the foreign key that would have cascaded.
-
-    The disable must refuse with the exact count and the remediation before
-    it removes a policy or renames a table, so the converted schema is
-    byte-identical afterwards. Once the orphan is gone the same command
-    converges to vanilla with the validated foreign key.
-    """
+    """The real producer path, end to end: on a converted no-FK schema the
+    archive expiry sweep deletes an expired parent AND its scheduled attempt,
+    so ``disable_hypertables`` converges to vanilla without manual cleanup."""
     schema = "tsorph_" + new_uuid().hex[:12]
     conn = await asyncpg.connect(timescale_dsn)
     try:
@@ -2873,11 +3107,10 @@ async def test_disable_refuses_the_orphan_the_archive_expiry_sweep_leaves_behind
         kept = await _seed_archived_parent_with_attempt(
             conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
         )
-        policies_before = await _registered_policies(conn, schema)
-        assert policies_before, "the conversion must register policies worth preserving"
 
         swept = await archive_expiry_sweep(conn, schema=schema, batch_size=100)
         assert swept.total_deleted == 1, "the expired parent is the sweep's only work"
+        assert swept.exhausted is True
         assert (
             await conn.fetchval(
                 f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', expired
@@ -2889,35 +3122,10 @@ async def test_disable_refuses_the_orphan_the_archive_expiry_sweep_leaves_behind
                 f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
                 expired,
             )
-            == 1
-        ), "the sweep deletes parents only, so the attempt is now parentless"
+            == 0
+        ), "the explicit no-FK deleter removes the expired parent's attempts"
 
         settings = _vanilla_settings(timescale_dsn, schema)
-        with pytest.raises(TimescaleDBUnavailableError) as refusal:
-            await disable_hypertables(conn, schema=schema, settings=settings)
-        message = str(refusal.value)
-        assert "1 archived job attempt key(s)" in message, message
-        assert f'"{schema}".job_attempts_archive' in message
-        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message, (
-            "the refusal must carry the live-table remediation"
-        )
-
-        # Zero mutation: every hypertable, every policy, the rows as the
-        # sweep left them, and no staging or crash-copy relation.
-        assert await _hypertable_names(conn, schema) == {
-            "job_events",
-            "jobs_archive",
-            "job_attempts_archive",
-        }
-        assert await _registered_policies(conn, schema) == policies_before
-        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 1
-        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive') == 2
-        await _assert_no_disable_debris(conn, schema)
-
-        # The documented remedy, then the same command converges.
-        await conn.execute(
-            f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1', expired
-        )
         report = await disable_hypertables(conn, schema=schema, settings=settings)
         assert set(report.converted) == {
             "job_events",
@@ -2938,6 +3146,58 @@ async def test_disable_refuses_the_orphan_the_archive_expiry_sweep_leaves_behind
             )
             == 1
         )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_still_refuses_a_preexisting_orphan_attempt(
+    timescale_dsn: str,
+) -> None:
+    """A pre-existing/direct-SQL orphan (not produced by the fixed sweep) still
+    refuses with the exact count and remediation; the standalone cleanup helper
+    removes it full-range and the same disable then converges."""
+    schema = "tsorphpre_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        orphan = new_uuid()
+        await conn.execute(
+            f"""INSERT INTO "{schema}".job_attempts_archive
+                (job_id, attempt, started_at, finished_at, outcome)
+            VALUES ($1, 1, $2, $3, 'failed')""",
+            orphan,
+            datetime.now(UTC) - timedelta(hours=1),
+            datetime.now(UTC),
+        )
+        policies_before = await _registered_policies(conn, schema)
+        settings = _vanilla_settings(timescale_dsn, schema)
+
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(conn, schema=schema, settings=settings)
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'"{schema}".job_attempts_archive' in message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message
+        assert await _registered_policies(conn, schema) == policies_before
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        await _assert_no_disable_debris(conn, schema)
+
+        deleted = await cleanup_orphan_archive_attempts(conn, schema=schema, batch_size=100)
+        assert deleted == 1
+        report = await disable_hypertables(conn, schema=schema, settings=settings)
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _archive_attempts_fk_validated(conn, schema)
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

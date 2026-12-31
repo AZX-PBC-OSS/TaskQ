@@ -445,7 +445,7 @@ async def _seed_terminal_job(
 
 async def _seed_expired_archive_row(conn: asyncpg.Connection, schema: str) -> uuid.UUID:
     """One archive row whose ``expire_at`` passed: the row-level sweep's
-    own prey on every mode."""
+    own prey on every mode, with one archived attempt beside it."""
     jid = new_uuid()
     now = datetime.now(UTC)
     await conn.execute(
@@ -459,6 +459,14 @@ async def _seed_expired_archive_row(conn: asyncpg.Connection, schema: str) -> uu
         now + timedelta(hours=1),
         now - timedelta(hours=2),
         now - timedelta(minutes=1),
+    )
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'succeeded')""",
+        jid,
+        now - timedelta(hours=2),
+        now - timedelta(hours=2) + timedelta(minutes=1),
     )
     return jid
 
@@ -565,6 +573,16 @@ async def _assert_phase_three_drain(
             f"on {mode.value} the row-level sweep owns the whole range: the "
             "expired row goes on expire_at exactly, no policy floor to stop it"
         )
+
+    assert (
+        int(
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                expired_jid,
+            )
+        )
+        == 0
+    ), f"the expiry sweep must delete the expired parent's attempts on {mode.value}"
 
     # The folded archive rows (fresh, far-future expire_at) survive the
     # drain on every mode.

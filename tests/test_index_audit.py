@@ -99,6 +99,8 @@ from taskq.worker._leader_shared import (
     _CLEANUP_STALE_WORKERS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _EXPIRY_CTE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: same - the queue-depth gauge's exact statement.
+    _orphan_attempts_delete_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production orphan-slice statements, not a copy.
+    _orphan_attempts_slice_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
 )
 from taskq.worker._leader_sweeps import (
     _QUERY_ACTOR_BACKLOG_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
@@ -3383,6 +3385,95 @@ async def test_archive_expiry_cte_prepared_statement_stays_index_bounded(
         )
         _assert_bound_is_not_a_post_scan_filter(plan, "expire_at <")
     finally:
+        await conn.close()
+
+
+async def test_archive_orphan_attempts_keyset_is_index_bounded_on_plain_no_fk(
+    pg_dsn: str,
+) -> None:
+    """The orphan-attempt keyset slice and its key-bound delete are index-backed
+    on the plain no-FK shape (PK ``(job_id, attempt)``), never a full-table
+    Seq Scan + Sort per slice."""
+    schema = f"idx_orphan_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_attempts_archive '
+            "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+        )
+        now = datetime.now(UTC)
+        parent_ids = [new_uuid() for _ in range(2500)]
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=[
+                "id",
+                "actor",
+                "queue",
+                "payload",
+                "max_attempts",
+                "retry_kind",
+                "status",
+                "priority",
+                "scheduled_at",
+                "schedule_to_close",
+                "finished_at",
+                "archived_at",
+                "expire_at",
+                "metadata",
+                "payload_schema_ver",
+            ],
+            records=[
+                (
+                    jid,
+                    "test_actor",
+                    "default",
+                    '{"v": 1}',
+                    3,
+                    "transient",
+                    "succeeded",
+                    0,
+                    now,
+                    now + timedelta(hours=1),
+                    now - timedelta(days=31),
+                    now,
+                    now + timedelta(days=365),
+                    "{}",
+                    1,
+                )
+                for jid in parent_ids
+            ],
+        )
+        attempt_rows = [
+            (jid, 1, now - timedelta(minutes=5), now - timedelta(minutes=4)) for jid in parent_ids
+        ] + [
+            (new_uuid(), 1, now - timedelta(minutes=5), now - timedelta(minutes=4))
+            for _ in range(2500)
+        ]
+        await conn.copy_records_to_table(
+            "job_attempts_archive",
+            schema_name=schema,
+            columns=["job_id", "attempt", "started_at", "finished_at"],
+            records=attempt_rows,
+        )
+        await conn.execute(f'ANALYZE "{schema}".jobs_archive')
+        await conn.execute(f'ANALYZE "{schema}".job_attempts_archive')
+
+        slice_sql = _orphan_attempts_slice_sql(schema, triple_key=False)
+        plan = await _explain(conn, slice_sql, UUID(int=0), -32768, 1000)
+        assert "job_attempts_archive_pkey" in plan, plan
+        assert "Index Scan" in plan or "Index Only Scan" in plan, plan
+        assert "Seq Scan on job_attempts_archive" not in plan, plan
+        assert not re.search(r"Sort\s+\(cost", plan), plan
+
+        delete_sql = _orphan_attempts_delete_sql(schema, triple_key=False)
+        delete_plan = await _explain(conn, delete_sql, [parent_ids[0]], [1])
+        assert "job_attempts_archive_pkey" in delete_plan, delete_plan
+        assert "Seq Scan on job_attempts_archive" not in delete_plan, delete_plan
+    finally:
+        await _drop_schema(conn, schema)
         await conn.close()
 
 

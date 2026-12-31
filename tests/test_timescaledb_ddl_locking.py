@@ -430,14 +430,15 @@ async def test_disable_preserves_archive_rows_expiring_during_row_return(
                 f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
                 expired,
             )
-            == 1
-        )
+            == 0
+        ), "the no-FK sweep's parent-linked attempt deleter removes the attempt too"
         assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == (
             seeded["jobs_archive"] + 1
         )
-        assert await setup_conn.fetchval(
-            f'SELECT count(*) FROM "{schema}".job_attempts_archive'
-        ) == (seeded["job_attempts_archive"] + 1)
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive')
+            == seeded["job_attempts_archive"]
+        )
         await _assert_no_disable_debris(setup_conn, schema)
     finally:
         hold.release.set()

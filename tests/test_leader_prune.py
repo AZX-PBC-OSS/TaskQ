@@ -26,11 +26,13 @@ from taskq.settings import TaskQSettings
 from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]  # Why: the rendered expiry statement is the unit under test; re-deriving it here would let the pin drift from the SQL the sweep actually runs.
     _EXPIRY_CTE_SQL,
     _compose_expiry_sql,
+    _orphan_attempts_delete_sql,
 )
 from taskq.worker.leader import (
     PruneResult,
     _load_actor_retention_overrides,
     archive_expiry_sweep,
+    cleanup_orphan_archive_attempts,
     prune_terminal_jobs,
 )
 
@@ -1140,6 +1142,109 @@ async def test_attempts_archive_cascade_at_expiry(
         pg_conn, "job_attempts_archive", where=f"job_id = '{jid}'", schema=schema
     )
     assert attempts_archive_after == 0
+
+
+# ── No-foreign-key attempt expiry and orphan cleanup ─────────────
+
+
+async def test_no_fk_expiry_deletes_expired_parent_attempts_and_spares_kept(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """On a plain no-FK shape the explicit parent-linked deleter removes all
+    attempts of expired parents in the same bounded batch and leaves kept ones."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    expired = await _seed_archive_row(pg_conn, schema, expire_at=now - timedelta(hours=1))
+    for attempt in (1, 2):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+    kept = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, kept, schema=schema)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=10, schema=schema)
+
+    assert result.total_deleted == 1
+    assert result.exhausted is True
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 0
+    )
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{kept}'", schema=schema)
+        == 1
+    )
+
+
+async def test_no_fk_orphan_backlog_drains_automatically_and_standalone(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Pre-existing orphan attempt rows (parentless) are removed in bounded
+    keyset slices by the automatic phase and by the standalone helper."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    orphan_a = new_uuid()
+    orphan_b = new_uuid()
+    orphan_c = new_uuid()
+    for jid, attempts in ((orphan_a, (1, 2)), (orphan_b, (1,))):
+        for attempt in attempts:
+            await _seed_archive_attempt(pg_conn, jid, schema=schema, attempt=attempt)
+    kept = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, kept, schema=schema)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=1, schema=schema)
+
+    assert result.total_deleted == 0
+    assert result.exhausted is True
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{kept}'", schema=schema)
+        == 1
+    )
+
+    await _seed_archive_attempt(pg_conn, orphan_c, schema=schema)
+    deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert deleted == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+
+
+async def test_no_fk_orphan_delete_guard_spares_a_row_whose_parent_exists(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The orphan DELETE re-checks parent absence at write time: even with a
+    key bound by an earlier probe, an attempt whose parent exists is spared."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    parent = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    orphan = new_uuid()
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+
+    delete_sql = _orphan_attempts_delete_sql(schema, triple_key=False)
+    deleted = await pg_conn.fetch(delete_sql, [parent, orphan], [1, 1])
+
+    assert len(deleted) == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema)
+        == 1
+    )
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    )
 
 
 # ── Non-terminal untouched ────────────────────────────────────────

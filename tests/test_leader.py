@@ -1838,6 +1838,10 @@ class _FakeConnForPrune(FakeConn):
             ]
         if "pg_catalog.pg_attribute" in sql:
             return _default_prune_catalog_rows()
+        if "pg_catalog.pg_constraint" in sql:
+            return [_FakeRecord({"has_parent_fk": True, "has_triple_key": False})]
+        if "AS remaining" in sql:
+            return [_FakeRecord({"remaining": False})]
         if "actor_config" in sql:
             # named shape, never the scripted batches: the config read
             # answers its own scripted rows, or the empty table (a
@@ -7637,6 +7641,14 @@ async def test_a_confirmed_noop_resign_parks_the_stopping_worker_once(
     )
     deps.shutdown_start_event.set()
 
+    parked = asyncio.Event()
+    shutdown_wait = shutdown.wait
+
+    async def _observe_write_free_park() -> None:
+        parked.set()
+        await shutdown_wait()
+
+    monkeypatch.setattr(shutdown, "wait", _observe_write_free_park)
     task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]  # Why: the stopping gate is the behavior under test.
     try:
         await wait_for_condition(
@@ -7646,10 +7658,9 @@ async def test_a_confirmed_noop_resign_parks_the_stopping_worker_once(
         )
         attempts_at_fence_clear = conn.resign_attempts
         assert attempts_at_fence_clear >= 1, "sanity: the hand-over issued its DELETE"
-        # The drain keeps the heartbeats ticking after the hand-over; the
-        # park must stay write-free across them - a fence left set on the
-        # no-op row re-demotes and re-deletes on every single one.
-        await asyncio.sleep(10 * deps.settings.heartbeat_interval)
+        # Reaching shutdown.wait() is the deterministic proof: a fence left
+        # set would take the heartbeat retry branch and re-delete instead.
+        await asyncio.wait_for(parked.wait(), timeout=2.0)
         assert conn.resign_attempts == attempts_at_fence_clear, (
             f"the stopping gate re-issued the resign "
             f"{conn.resign_attempts - attempts_at_fence_clear} time(s) after a confirmed DELETE 0"

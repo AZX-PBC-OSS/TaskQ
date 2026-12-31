@@ -1501,6 +1501,14 @@ async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day
     deps.settings.prune_batch_size = 10
     deps_holder.append(deps)
     completed_event = _scheduler_event_name(kind, "completed")
+    batch_prune_calls: list[object] = []
+    if kind == "prune":
+
+        async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+            batch_prune_calls.append(cutoff)
+            return 0
+
+        monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
 
     with structlog.testing.capture_logs() as captured:
         task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
@@ -1544,6 +1552,21 @@ async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day
     completed = [event for event in captured if event.get("event") == completed_event]
     assert completed and completed[0].get("count") == 9
     assert _lock_attempts(conn) == 3
+    if kind == "prune":
+        assert conn.batches == 8, (
+            "the cut attempt must stop at its third batch instead of walking the "
+            "remaining status arms under the replacement term; the retry owns "
+            "one partial window and the four other empty status windows"
+        )
+        assert len(batch_prune_calls) == 1, (
+            "batch cleanup belongs only to the uninterrupted retry, never the cut attempt"
+        )
+    else:
+        remaining_reads = sum("AS remaining" in sql for sql, _ in conn.fetch_calls)
+        assert remaining_reads == 1, (
+            "the demote/re-elect cut must not run the remaining-rows read; "
+            "only the uninterrupted retry may do so"
+        )
     assert len(ok_instants) == 1, "exactly the completed retry may reset the streak"
     assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
     assert observer.sleep_calls[-1][1] is None, (
@@ -1592,6 +1615,13 @@ async def test_capped_prune_drain_arms_retry_without_stamping_the_day(
     leader, deps, _conn, _pool, worker_id = _scheduler_rig("prune", is_leader=True, conn=conn)
     deps.settings.prune_batch_size = batch_size
     completed_event = "prune-completed"
+    batch_prune_calls: list[object] = []
+
+    async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+        batch_prune_calls.append(cutoff)
+        return 0
+
+    monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
 
     with structlog.testing.capture_logs() as captured:
         task = asyncio.create_task(_retention_loop_for(leader, "prune")(shutdown))
@@ -1620,12 +1650,117 @@ async def test_capped_prune_drain_arms_retry_without_stamping_the_day(
     completed = [event for event in captured if event.get("event") == completed_event]
     assert completed and completed[0].get("count") == batch_size - 1
     assert events.index("prune-drain-capped") < events.index(completed_event)
+    assert len(batch_prune_calls) == 1, (
+        "a capped terminal drain must not prune batch rows before the exhausted retry"
+    )
     assert len(ok_instants) == 1, "only the exhausted retry resets the backstop streak"
     assert observer.sleep_calls[1][1] == 0.02, "the capped drain must arm the retry ladder"
     assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
     assert observer.sleep_calls[-1][1] is None, (
         "the completed retry leaves no retry debt for the next wake"
     )
+
+
+async def test_archive_expiry_retries_zero_row_batch_without_stamping_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A zero-row archive-expiry batch with remaining expired rows continues
+    within the attempt, and only the completed retry emits the completion event."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    RetentionLoopObserver(monkeypatch)
+    conn = _FakeConnForPrune(
+        batch_rows=[[], [_FakeRecord({"status": "succeeded", "cnt": 1})]],
+        expiry_remaining_sequence=[True, False],
+        fetchval_result=True,
+    )
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 10
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the retried archive-expiry drain must complete the day",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    assert "archive-expiry-drain-capped" not in events
+    completed = [event for event in captured if event.get("event") == "archive-expiry-completed"]
+    assert completed and completed[0].get("count") == 1
+
+
+async def test_capped_archive_expiry_drain_arms_retry_without_stamping_the_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An archive-expiry drain capped with expired rows remaining leaves the
+    day unstamped, arms the retry ladder, and only the later exhausted retry
+    completes the day."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(leader_shared_mod, "_EXPIRY_DRAIN_MAX_ATTEMPTS", 2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    batch_size = 10
+    full = _FakeRecord({"status": "succeeded", "cnt": batch_size})
+    partial = _FakeRecord({"status": "succeeded", "cnt": 1})
+
+    class _CappedThenPartialConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            super().__init__(batch_rows=[[full], [full], [partial]], fetchval_result=True)
+            self._expiry_batches = 0
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if "WITH expired AS MATERIALIZED" in sql:
+                self._expiry_batches += 1
+                if self._expiry_batches == 2:
+                    clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return await super().fetch(sql, *args)
+
+    conn = _CappedThenPartialConn()
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = batch_size
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the retry after the capped archive-expiry drain must complete the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    capped_events = [
+        event for event in captured if event.get("event") == "archive-expiry-drain-capped"
+    ]
+    assert len(capped_events) == 1, f"expected one capped-drain warning; got {events!r}"
+    capped = capped_events[0]
+    assert capped.get("kind") == "archive_expiry"
+    assert capped.get("worker_id") == str(worker_id)
+    assert capped.get("deleted_so_far") == 2 * batch_size
+    assert capped.get("retry_in_secs") == 0.02
+    assert any(event.get("event") == "archive-expiry-batch-capped" for event in captured)
+    completed = [event for event in captured if event.get("event") == "archive-expiry-completed"]
+    assert completed and completed[0].get("count") == 1
+    assert len(ok_instants) == 1, "only the exhausted retry resets the backstop streak"
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None
 
 
 @pytest.mark.parametrize("kind", _SCHEDULER_KINDS)

@@ -1264,6 +1264,34 @@ async def test_queue_caps_loop_is_leader_gated_and_forgets_its_liveness(
     )
 
 
+async def test_queue_caps_loop_does_not_start_a_batch_after_shutdown_begins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The early stop signal closes the initial-batch gate even before the
+    election loop has asynchronously cleared the leadership flag."""
+    calls: list[int] = []
+
+    async def _reconcile(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        calls.append(1)
+        return 0, ""
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _reconcile)
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.shutdown_start_event.set()
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: "leader.queue_caps" in deps.liveness.ages(),
+            description="the stopping queue-cap loop must reach its first tick",
+        )
+    finally:
+        await _stop_loop(task, shutdown)
+
+    assert calls == []
+
+
 async def test_queue_caps_loop_invalid_schema_logs_error_disabled() -> None:
     """An invalid schema permanently mutes the queue-cap backstop.
 

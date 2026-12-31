@@ -49,13 +49,14 @@ Three tables, each partitioned on its own time column:
 
 The one structural loss, stated loudly: ``job_attempts_archive``'s
 foreign key to ``jobs_archive(id) ON DELETE CASCADE`` must drop, because
-no table (regular or hypertable) may reference a hypertable. Chunk drops
-replace the cascade: both tables convert with retention policies derived
-from the same ``archive_retention_period`` setting, so an archived job's
-attempts drop on the same clock instead of through the parent's DELETE.
-The alignment is by chunk, not by row: an attempt whose ``started_at``
-precedes its job's ``finished_at`` can outlive the parent's chunk by up
-to one chunk interval.
+no table (regular or hypertable) may reference a hypertable. The expiry
+sweep therefore deletes each expired parent's attempts explicitly and
+runs a bounded orphan-attempt cleanup. On TSL, both tables also convert
+with retention policies derived from the same
+``archive_retention_period`` setting, so their aged chunks drop on related
+clocks. The policy alignment is by chunk, not by row: an attempt whose
+``started_at`` precedes its job's ``finished_at`` can outlive the parent's
+chunk by up to one chunk interval.
 
 Retention policies and the sweeps compose
 -----------------------------------------
@@ -69,8 +70,9 @@ running unchanged: the event TTL sweep and the archive expiry sweep
 still delete eligible rows inside young chunks, and the expiry sweep
 remains the only mechanism that honors ``expire_at`` exactly (a chunk
 drops on the newest ``finished_at`` it contains, so a row can pass its
-``expire_at`` while its chunk is still present). No runtime code branches
-on whether hypertables are enabled.
+``expire_at`` while its chunk is still present). The sweep discovers the
+archive foreign-key shape from the catalog rather than consulting the
+deploy-time hypertables flag.
 
 Columnstore (compression) is adopted for the archive tables only
 ----------------------------------------------------------------
@@ -124,11 +126,13 @@ The orphan archive attempts (the disable's pre-flight refusal)
 --------------------------------------------------------------
 
 A converted schema has no ``job_attempts_archive → jobs_archive``
-foreign key (no table may reference a hypertable), so the archive
-expiry sweep can delete an expired parent row and leave its attempts
-behind. Restoring the foreign key over such rows raises
-ForeignKeyViolationError *after* the swaps have committed, stranding
-plain tables without the constraint on every re-run.
+foreign key (no table may reference a hypertable). The archive expiry
+sweep now deletes every attempt of each expired parent explicitly in the
+same bounded batch and runs a bounded orphan-attempt cleanup pass, but an
+older release or direct SQL can still leave parentless attempt rows.
+Restoring the foreign key over such rows raises ForeignKeyViolationError
+*after* the swaps have committed, stranding plain tables without the
+constraint on every re-run.
 
 So the disable censuses first and refuses loudly, before removing a
 policy or moving a table name. The census spans the live tables AND the
@@ -1944,10 +1948,10 @@ async def _refuse_effective_archive_orphans(conn: asyncpg.Connection, schema: st
         )
     else:
         origin = (
-            "No foreign key is in place to cascade these rows: the conversion drops "
+            "No foreign key is in place to constrain these rows: the conversion drops "
             "it (no table may reference a hypertable) and a failed earlier disable "
-            "can leave it absent, and the archive expiry sweep deletes expired rows "
-            "from jobs_archive alone, so the matching attempts stay behind."
+            "can leave it absent; parentless attempts can be pre-existing rows from an "
+            "older release or direct SQL writes while no key was present."
         )
     raise TimescaleDBUnavailableError(
         "taskq migrate disable-hypertables refuses to run: the archive holds "
@@ -3093,10 +3097,11 @@ async def disable_hypertables(
     before any table is renamed (only the recovery anchor's forward-only
     sequence move can precede it, touching no row): a parentless
     ``job_attempts_archive``
-    row (the expiry sweep deletes expired parents and leaves the attempts
-    behind, and the conversion has no foreign key to stop it) would
-    otherwise surface as a ForeignKeyViolationError after the swaps had
-    committed, stranding exactly the tables this run was restoring. See
+    row (pre-existing or direct-SQL attempts from before the explicit
+    no-FK deleter, or while a failed earlier disable left no key, and the
+    conversion has no foreign key to stop them) would otherwise surface as
+    a ForeignKeyViolationError after the swaps had committed, stranding
+    exactly the tables this run was restoring. See
     :func:`_refuse_effective_archive_orphans` for the population the census
     covers and :func:`_restore_archive_attempts_foreign_key` for the locked
     final check.

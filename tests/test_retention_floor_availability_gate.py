@@ -41,6 +41,7 @@ from taskq.backend._retention_floor import (
     RetentionPolicyProbe,
     probe_decision_retention_state,
     probe_retention_policy_horizon,
+    probe_retention_policy_with_availability,
     retention_policy_floor,
 )
 from taskq.backend._sweeps import sweep_expired_events
@@ -581,6 +582,86 @@ async def test_decision_retention_read_records_oldest_chunk_and_flags_missing_co
     assert await probe_decision_retention_state(
         empty_hypertable, "t_schema", "job_events", "occurred_at"
     ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+
+
+async def test_availability_preserving_policy_read_distinguishes_absent_and_ambiguous() -> None:
+    """The strict availability probe fails closed on both ambiguity sources:
+    a failed ``pg_extension`` check and a failed/parse-garbled policy probe
+    return ``ambiguous=True``, while a confirmed absent extension is a clean
+    no-policy answer."""
+    now = datetime(2025, 1, 10, tzinfo=UTC)
+
+    vanilla = _RecordingConn()
+    assert await probe_retention_policy_with_availability(
+        vanilla, "v_schema", "job_attempts_archive", "started_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=False)
+    assert vanilla.tsdb_statements() == []
+
+    availability_error = _RecordingConn(availability_error=RuntimeError("catalog down"))
+    assert await probe_retention_policy_with_availability(
+        availability_error, "t_schema", "job_attempts_archive", "started_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+
+    unreadable = _RecordingConn(
+        availability_rows=[{"?column?": 1}],
+        probe_rows=[{"rows_examined": 3}],
+    )
+    assert await probe_retention_policy_with_availability(
+        unreadable, "t_schema", "job_attempts_archive", "started_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+
+    armed = _RecordingConn(
+        availability_rows=[{"?column?": 1}],
+        probe_rows=[{"drop_after": timedelta(days=2), "db_now": now, "has_armed_policy": True}],
+    )
+    assert await probe_retention_policy_with_availability(
+        armed, "t_schema", "job_attempts_archive", "started_at", now=now
+    ) == RetentionPolicyProbe(horizon=now - timedelta(days=2), ambiguous=False)
+
+    no_policy = _RecordingConn(
+        availability_rows=[{"?column?": 1}],
+        probe_rows=[{"drop_after": None, "db_now": now, "has_armed_policy": False}],
+    )
+    assert await probe_retention_policy_with_availability(
+        no_policy, "t_schema", "job_attempts_archive", "started_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=False)
+
+
+async def test_strict_policy_read_rechecks_cached_absence_before_cleanup() -> None:
+    """A negative cached before another process enables TimescaleDB is not a
+    confirmed no-policy answer for the fail-closed orphan cleanup."""
+    now = datetime(2025, 1, 10, tzinfo=UTC)
+    conn = _RecordingConn()
+    assert await retention_policy_floor(conn, "t_schema", "jobs_archive", "finished_at") is None
+    assert len(conn.availability_statements()) == 1
+
+    conn._availability_rows = [{"?column?": 1}]
+    conn._probe_rows = [{"drop_after": timedelta(days=2), "db_now": now, "has_armed_policy": True}]
+
+    assert await probe_retention_policy_with_availability(
+        conn, "t_schema", "job_attempts_archive", "started_at", now=now
+    ) == RetentionPolicyProbe(horizon=now - timedelta(days=2), ambiguous=False)
+    assert len(conn.availability_statements()) == 2
+
+
+async def test_strict_policy_read_preserves_an_enable_cache_bust_race() -> None:
+    """An availability answer that raced the enable path's cache bust is not
+    confirmed absence for policy-bounded cleanup."""
+    from taskq.backend._retention_floor import clear_timescaledb_availability_cache
+
+    conn = _RecordingConn()
+    ordinary_fetch = conn.fetch
+
+    async def _fetch_with_enable_bust(sql: str, *args: object) -> list[dict[str, Any]]:
+        if "pg_extension" in sql:
+            clear_timescaledb_availability_cache()
+        return await ordinary_fetch(sql, *args)
+
+    conn.fetch = _fetch_with_enable_bust  # type: ignore[method-assign]  # Why: fire the real cache bust exactly at the availability-read boundary.
+
+    assert await probe_retention_policy_with_availability(
+        conn, "t_schema", "job_attempts_archive", "started_at"
+    ) == RetentionPolicyProbe(ambiguous=True)
 
 
 async def test_an_unhashable_underlying_connection_is_answered_not_raised() -> None:

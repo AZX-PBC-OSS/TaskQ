@@ -51,7 +51,11 @@ from weakref import WeakKeyDictionary, ref
 from taskq.backend._protocol import ConnLike
 from taskq.connections import unwrap_physical_conn
 
-__all__ = ["clear_timescaledb_availability_cache", "retention_policy_floor"]
+__all__ = [
+    "clear_timescaledb_availability_cache",
+    "probe_retention_policy_with_availability",
+    "retention_policy_floor",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +410,27 @@ async def retention_policy_floor(
     chunk interval after the row crosses the floor — chunk granularity,
     not row precision, is the trade.
     """
+    present = await _timescaledb_availability(conn, schema=schema, table=table)
+    if not present:
+        return None
+
+    probe = await probe_retention_policy_horizon(conn, schema, table, partition_col, now=now)
+    return probe.horizon
+
+
+async def _timescaledb_availability(
+    conn: ConnLike, *, schema: str, table: str, refresh: bool = False
+) -> bool | None:
+    """Whether the ``timescaledb`` extension is installed on *conn*'s server.
+
+    Returns ``True``/``False`` for a cached or freshly observed answer, and
+    ``None`` when the pre-check itself failed (ambiguity, never cached). The
+    availability answer is cached per underlying connection with a bounded
+    TTL so a vanilla deployment pays one ``pg_extension`` read per TTL, not
+    one guaranteed-failing catalog probe per sweep. ``refresh=True`` bypasses
+    a previously cached answer for callers that need a currently confirmed
+    answer rather than the ordinary sweep's bounded-staleness contract.
+    """
     # ask whether the extension is installed before building the catalog
     # statement its absence would fail (on vanilla Postgres that statement can
     # never succeed — one guaranteed-failing round trip and one
@@ -415,7 +440,7 @@ async def retention_policy_floor(
     # before.
     cache_key = _availability_cache_key(conn)
     cached: tuple[bool, float] | None = None
-    if cache_key is not None:
+    if cache_key is not None and not refresh:
         try:
             cached = _TIMESCALEDB_PRESENT.get(cache_key)
         except Exception:  # Why: the cache lookup is best-effort — a mapping failure is an unmemorized caller, never a sweep failure.
@@ -435,6 +460,11 @@ async def retention_policy_floor(
                 table,
                 exc,
             )
+            return None
+        if refresh and generation_at_miss != _cache_generation:
+            # A strict caller cannot treat an answer that raced the enable
+            # path's bust as currently confirmed, even though the ordinary
+            # fail-open sweep may still use that bounded-staleness answer.
             return None
         present = bool(available)
         cached_answer = False
@@ -463,8 +493,32 @@ async def retention_policy_floor(
                 schema,
                 table,
             )
-    if not present:
-        return None
+    return present
 
-    probe = await probe_retention_policy_horizon(conn, schema, table, partition_col, now=now)
-    return probe.horizon
+
+async def probe_retention_policy_with_availability(
+    conn: ConnLike,
+    schema: str,
+    table: str,
+    partition_col: str,
+    now: datetime | None = None,
+) -> RetentionPolicyProbe:
+    """Probe one table's armed retention policy with availability ambiguity preserved.
+
+    Unlike :func:`retention_policy_floor`, which fails open to ``None`` for
+    sweeps, this probe distinguishes a confirmed absence of the extension
+    (``horizon=None, ambiguous=False``) from a failed ``pg_extension``
+    pre-check (``ambiguous=True``) and from any catalog/parse failure inside
+    :func:`probe_retention_policy_horizon` (``ambiguous=True``). Availability
+    is freshly read rather than trusted from the ordinary sweep's TTL cache,
+    and an answer racing the enable path's cache bust is ambiguous. Callers
+    that must not touch rows an armed policy owns — such as the automatic
+    orphan-attempt cleanup — fail closed on ``ambiguous=True`` instead of
+    treating it as a clean no-policy answer.
+    """
+    present = await _timescaledb_availability(conn, schema=schema, table=table, refresh=True)
+    if present is None:
+        return RetentionPolicyProbe(ambiguous=True)
+    if not present:
+        return RetentionPolicyProbe(horizon=None, ambiguous=False)
+    return await probe_retention_policy_horizon(conn, schema, table, partition_col, now=now)
