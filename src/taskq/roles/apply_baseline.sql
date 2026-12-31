@@ -1,0 +1,573 @@
+-- TaskQ database role baseline (apply).
+--
+-- Parameters are read from session settings written by `taskq roles apply`
+-- and `render_role_baseline_sql` (or set manually with
+-- pg_catalog.set_config):
+--
+--   taskq_roles.schema             schema identifier
+--   taskq_roles.owner_role         shared owner role name
+--   taskq_roles.migration_roles    JSON array of migration role names
+--   taskq_roles.runtime_roles      JSON array of runtime role names
+--   taskq_roles.exclude_workflows  boolean
+--   taskq_roles.exclude_leader     boolean
+--
+-- The block is idempotent and safe to re-run. Identifier values are quoted
+-- inside SQL with pg_catalog.format('%I', ...); no caller value is ever
+-- interpolated as raw SQL text.
+
+DO $taskq_roles$
+DECLARE
+    v_schema text := NULLIF(pg_catalog.current_setting('taskq_roles.schema', true), '');
+    v_owner text := NULLIF(pg_catalog.current_setting('taskq_roles.owner_role', true), '');
+    v_migration_roles text[];
+    v_runtime_roles text[];
+    v_exclude_workflows boolean;
+    v_exclude_leader boolean;
+    v_owner_oid oid;
+    v_schema_oid oid;
+    v_schema_owner oid;
+    v_migration text;
+    v_runtime text;
+    v_grantor text;
+    v_rec record;
+BEGIN
+    IF v_schema IS NULL THEN
+        RAISE EXCEPTION
+            'taskq_roles.schema must be set before applying the TaskQ role baseline';
+    END IF;
+    IF v_owner IS NULL THEN
+        RAISE EXCEPTION
+            'taskq_roles.owner_role must be set before applying the TaskQ role baseline';
+    END IF;
+
+    SELECT COALESCE(array_agg(role_name), ARRAY[]::text[])
+      INTO v_migration_roles
+      FROM jsonb_array_elements_text(
+               COALESCE(
+                   NULLIF(pg_catalog.current_setting('taskq_roles.migration_roles', true), ''),
+                   '[]'
+               )::jsonb
+           ) AS roles(role_name);
+
+    SELECT COALESCE(array_agg(role_name), ARRAY[]::text[])
+      INTO v_runtime_roles
+      FROM jsonb_array_elements_text(
+               COALESCE(
+                   NULLIF(pg_catalog.current_setting('taskq_roles.runtime_roles', true), ''),
+                   '[]'
+               )::jsonb
+           ) AS roles(role_name);
+
+    v_exclude_workflows := COALESCE(
+        NULLIF(pg_catalog.current_setting('taskq_roles.exclude_workflows', true), ''),
+        'false'
+    )::boolean;
+    v_exclude_leader := COALESCE(
+        NULLIF(pg_catalog.current_setting('taskq_roles.exclude_leader', true), ''),
+        'false'
+    )::boolean;
+
+    IF v_owner = ANY(v_migration_roles) THEN
+        RAISE EXCEPTION
+            'owner role % must not also be a migration role', format('%I', v_owner);
+    END IF;
+    IF v_owner = ANY(v_runtime_roles) THEN
+        RAISE EXCEPTION
+            'owner role % must not also be a runtime role', format('%I', v_owner);
+    END IF;
+    FOREACH v_migration IN ARRAY v_migration_roles LOOP
+        IF v_migration = ANY(v_runtime_roles) THEN
+            RAISE EXCEPTION
+                'role % must not be both a migration role and a runtime role',
+                format('%I', v_migration);
+        END IF;
+    END LOOP;
+
+    SELECT r.oid
+      INTO v_owner_oid
+      FROM pg_catalog.pg_roles AS r
+     WHERE r.rolname = v_owner;
+    IF v_owner_oid IS NULL THEN
+        RAISE EXCEPTION 'owner role % does not exist', format('%I', v_owner)
+            USING ERRCODE = '42704';
+    END IF;
+
+    FOREACH v_migration IN ARRAY v_migration_roles LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles AS r WHERE r.rolname = v_migration
+        ) THEN
+            RAISE EXCEPTION 'migration role % does not exist', format('%I', v_migration)
+                USING ERRCODE = '42704';
+        END IF;
+    END LOOP;
+
+    FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles AS r WHERE r.rolname = v_runtime
+        ) THEN
+            RAISE EXCEPTION 'runtime role % does not exist', format('%I', v_runtime)
+                USING ERRCODE = '42704';
+        END IF;
+    END LOOP;
+
+    -- ── Schema ownership ────────────────────────────────────────────────
+
+    -- require_schema admits ASCII identifiers. PostgreSQL truncates names
+    -- longer than its 63-byte limit, so catalog lookups use the same form.
+    SELECT n.oid, n.nspowner
+      INTO v_schema_oid, v_schema_owner
+      FROM pg_catalog.pg_namespace AS n
+     WHERE n.nspname = left(v_schema, 63);
+
+    IF v_schema_oid IS NULL THEN
+        EXECUTE format(
+            'CREATE SCHEMA IF NOT EXISTS %I AUTHORIZATION %I',
+            v_schema,
+            v_owner
+        );
+        SELECT n.oid, n.nspowner
+          INTO v_schema_oid, v_schema_owner
+          FROM pg_catalog.pg_namespace AS n
+         WHERE n.nspname = left(v_schema, 63);
+    END IF;
+
+    IF v_schema_owner <> v_owner_oid THEN
+        EXECUTE format('ALTER SCHEMA %I OWNER TO %I', v_schema, v_owner);
+    END IF;
+
+    -- ── Shared-ownership membership ─────────────────────────────────────
+
+    FOREACH v_migration IN ARRAY v_migration_roles LOOP
+        EXECUTE format(
+            'GRANT %I TO %I WITH INHERIT TRUE, SET TRUE',
+            v_owner,
+            v_migration
+        );
+    END LOOP;
+
+    FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
+        EXECUTE format('REVOKE %I FROM %I', v_owner, v_runtime);
+        FOREACH v_migration IN ARRAY v_migration_roles LOOP
+            EXECUTE format('REVOKE %I FROM %I', v_migration, v_runtime);
+        END LOOP;
+    END LOOP;
+
+    -- ── Existing object ownership normalization ────────────────────────
+    -- Only objects owned by another role are altered, so re-runs take no
+    -- ACCESS EXCLUSIVE locks on already-normalized tables.
+
+    FOR v_rec IN
+        SELECT c.relkind, c.relname
+          FROM pg_catalog.pg_class AS c
+         WHERE c.relnamespace = v_schema_oid
+           AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+           AND c.relowner <> v_owner_oid
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                  AND d.objid = c.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY c.relname
+    LOOP
+        IF v_rec.relkind IN ('r', 'p') THEN
+            EXECUTE format(
+                'ALTER TABLE %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.relname,
+                v_owner
+            );
+        ELSIF v_rec.relkind = 'f' THEN
+            EXECUTE format(
+                'ALTER FOREIGN TABLE %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.relname,
+                v_owner
+            );
+        ELSIF v_rec.relkind = 'v' THEN
+            EXECUTE format(
+                'ALTER VIEW %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.relname,
+                v_owner
+            );
+        ELSIF v_rec.relkind = 'm' THEN
+            EXECUTE format(
+                'ALTER MATERIALIZED VIEW %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.relname,
+                v_owner
+            );
+        END IF;
+    END LOOP;
+
+    -- Table ownership changes also move owned sequences and indexes, so
+    -- query the sequence owners again after the relation loop.
+    FOR v_rec IN
+        SELECT c.relname
+          FROM pg_catalog.pg_class AS c
+         WHERE c.relnamespace = v_schema_oid
+           AND c.relkind = 'S'
+           AND c.relowner <> v_owner_oid
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                  AND d.objid = c.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY c.relname
+    LOOP
+        EXECUTE format(
+            'ALTER SEQUENCE %I.%I OWNER TO %I',
+            v_schema,
+            v_rec.relname,
+            v_owner
+        );
+    END LOOP;
+
+    FOR v_rec IN
+        SELECT
+            p.proname,
+            p.prokind,
+            pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
+          FROM pg_catalog.pg_proc AS p
+         WHERE p.pronamespace = v_schema_oid
+           AND p.proowner <> v_owner_oid
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                  AND d.objid = p.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY p.proname, identity_args
+    LOOP
+        IF v_rec.prokind = 'p' THEN
+            EXECUTE format(
+                'ALTER PROCEDURE %I.%I(%s) OWNER TO %I',
+                v_schema,
+                v_rec.proname,
+                v_rec.identity_args,
+                v_owner
+            );
+        ELSIF v_rec.prokind = 'a' THEN
+            EXECUTE format(
+                'ALTER AGGREGATE %I.%I(%s) OWNER TO %I',
+                v_schema,
+                v_rec.proname,
+                v_rec.identity_args,
+                v_owner
+            );
+        ELSE
+            EXECUTE format(
+                'ALTER FUNCTION %I.%I(%s) OWNER TO %I',
+                v_schema,
+                v_rec.proname,
+                v_rec.identity_args,
+                v_owner
+            );
+        END IF;
+    END LOOP;
+
+    FOR v_rec IN
+        SELECT t.typtype, t.typname
+          FROM pg_catalog.pg_type AS t
+         WHERE t.typnamespace = v_schema_oid
+           AND t.typowner <> v_owner_oid
+           AND (
+               t.typtype IN ('e', 'r', 'd')
+               OR (
+                   t.typtype = 'c'
+                   AND EXISTS (
+                       SELECT 1
+                         FROM pg_catalog.pg_class AS c
+                        WHERE c.oid = t.typrelid
+                          AND c.relkind = 'c'
+                   )
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_type'::regclass
+                  AND d.objid = t.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY t.typname
+    LOOP
+        IF v_rec.typtype = 'd' THEN
+            EXECUTE format(
+                'ALTER DOMAIN %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.typname,
+                v_owner
+            );
+        ELSE
+            EXECUTE format(
+                'ALTER TYPE %I.%I OWNER TO %I',
+                v_schema,
+                v_rec.typname,
+                v_owner
+            );
+        END IF;
+    END LOOP;
+
+    -- ── Existing object privileges for runtime roles ──────────────────
+
+    FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', v_schema, v_runtime);
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', v_schema, v_runtime);
+
+        FOR v_rec IN
+            SELECT c.relkind, c.relname
+              FROM pg_catalog.pg_class AS c
+             WHERE c.relnamespace = v_schema_oid
+               AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                      AND d.objid = c.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY c.relname
+        LOOP
+            IF (
+                v_exclude_workflows AND left(v_rec.relname, 3) = 'wf_'
+            ) OR (
+                v_exclude_leader
+                AND v_rec.relkind IN ('r', 'p', 'f')
+                AND v_rec.relname = 'maintenance_leader'
+            ) THEN
+                EXECUTE format(
+                    'REVOKE ALL ON TABLE %I.%I FROM %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+            ELSIF (
+                v_rec.relkind IN ('v', 'm')
+                OR v_rec.relname = 'schema_migrations'
+            ) THEN
+                EXECUTE format(
+                    'REVOKE ALL ON TABLE %I.%I FROM %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+                EXECUTE format(
+                    'GRANT SELECT ON TABLE %I.%I TO %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+            ELSE
+                EXECUTE format(
+                    'REVOKE ALL ON TABLE %I.%I FROM %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+                EXECUTE format(
+                    'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I.%I TO %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+            END IF;
+        END LOOP;
+
+        FOR v_rec IN
+            SELECT c.relname
+              FROM pg_catalog.pg_class AS c
+             WHERE c.relnamespace = v_schema_oid
+               AND c.relkind = 'S'
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                      AND d.objid = c.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY c.relname
+        LOOP
+            IF v_exclude_workflows AND left(v_rec.relname, 3) = 'wf_' THEN
+                EXECUTE format(
+                    'REVOKE ALL ON SEQUENCE %I.%I FROM %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+            ELSE
+                EXECUTE format(
+                    'REVOKE ALL ON SEQUENCE %I.%I FROM %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+                EXECUTE format(
+                    'GRANT USAGE, SELECT ON SEQUENCE %I.%I TO %I',
+                    v_schema,
+                    v_rec.relname,
+                    v_runtime
+                );
+            END IF;
+        END LOOP;
+
+        FOR v_rec IN
+            SELECT
+                p.proname,
+                p.prokind,
+                pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
+              FROM pg_catalog.pg_proc AS p
+             WHERE p.pronamespace = v_schema_oid
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                      AND d.objid = p.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY p.proname, identity_args
+        LOOP
+            IF v_rec.prokind = 'p' THEN
+                EXECUTE format(
+                    'GRANT EXECUTE ON PROCEDURE %I.%I(%s) TO %I',
+                    v_schema,
+                    v_rec.proname,
+                    v_rec.identity_args,
+                    v_runtime
+                );
+            ELSIF v_rec.prokind = 'a' THEN
+                EXECUTE format(
+                    'GRANT EXECUTE ON AGGREGATE %I.%I(%s) TO %I',
+                    v_schema,
+                    v_rec.proname,
+                    v_rec.identity_args,
+                    v_runtime
+                );
+            ELSE
+                EXECUTE format(
+                    'GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
+                    v_schema,
+                    v_rec.proname,
+                    v_rec.identity_args,
+                    v_runtime
+                );
+            END IF;
+        END LOOP;
+
+        FOR v_rec IN
+            SELECT t.typname
+              FROM pg_catalog.pg_type AS t
+             WHERE t.typnamespace = v_schema_oid
+               AND (
+                   t.typtype IN ('e', 'r', 'd')
+                   OR (
+                       t.typtype = 'c'
+                       AND EXISTS (
+                           SELECT 1
+                             FROM pg_catalog.pg_class AS c
+                            WHERE c.oid = t.typrelid
+                              AND c.relkind = 'c'
+                       )
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_type'::regclass
+                      AND d.objid = t.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY t.typname
+        LOOP
+            EXECUTE format(
+                'GRANT USAGE ON TYPE %I.%I TO %I',
+                v_schema,
+                v_rec.typname,
+                v_runtime
+            );
+        END LOOP;
+    END LOOP;
+
+    -- ── Default privileges for future objects ─────────────────────────
+    -- PostgreSQL default privileges are class-wide, so excluded runtime
+    -- roles suppress the whole TABLES class (and SEQUENCES for
+    -- exclude_workflows). Narrowed deployments re-run apply after each
+    -- migration before verify and rollout.
+
+    FOR v_grantor IN
+        SELECT DISTINCT g.role_name
+          FROM unnest(ARRAY[v_owner] || v_migration_roles) AS g(role_name)
+    LOOP
+        FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'REVOKE ALL ON TABLES FROM %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+            IF NOT (v_exclude_workflows OR v_exclude_leader) THEN
+                EXECUTE format(
+                    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                    'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I',
+                    v_grantor,
+                    v_schema,
+                    v_runtime
+                );
+            END IF;
+
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'REVOKE ALL ON SEQUENCES FROM %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+            IF NOT v_exclude_workflows THEN
+                EXECUTE format(
+                    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                    'GRANT USAGE, SELECT ON SEQUENCES TO %I',
+                    v_grantor,
+                    v_schema,
+                    v_runtime
+                );
+            END IF;
+
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'REVOKE ALL ON FUNCTIONS FROM %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'GRANT EXECUTE ON FUNCTIONS TO %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'REVOKE ALL ON TYPES FROM %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+            EXECUTE format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+                'GRANT USAGE ON TYPES TO %I',
+                v_grantor,
+                v_schema,
+                v_runtime
+            );
+        END LOOP;
+    END LOOP;
+END
+$taskq_roles$;

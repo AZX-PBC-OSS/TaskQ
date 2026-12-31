@@ -28,6 +28,7 @@ import pytest_asyncio
 
 from taskq.migrate import Phase
 from taskq.testing._shared_containers import (
+    _PG_IMAGE,
     creator_labels,
     skip_test_without_docker,
     with_ephemeral_data,
@@ -70,7 +71,6 @@ __all__ = [
     "templates",
 ]
 
-_POSTGRES_IMAGE = "postgres:18-alpine"
 _ROLE_PASSWORD = "tplrole"
 
 #: Hex chars of the run token qualifying every database name built here.
@@ -438,7 +438,7 @@ def role_container() -> Iterator[Any]:
     skip_test_without_docker()
     with with_ephemeral_data(
         PostgresContainer(
-            image=_POSTGRES_IMAGE,
+            image=_PG_IMAGE,
             username="taskq",
             password="taskq",
             dbname="taskq",
