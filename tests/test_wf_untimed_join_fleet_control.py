@@ -814,18 +814,21 @@ async def test_an_in_process_reentry_re_parks_onto_its_standing_hold(
 
 
 @pytest.mark.integration
-async def test_a_stale_writer_sharing_the_attempt_never_collapses_the_live_claim_s_slots(
+async def test_a_stale_writer_sharing_the_attempt_is_fenced_while_live_claims_keep_adoption(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
     """Two executions can share one attempt number while both run: a chain
     source's ``ctx.attempt`` is its logical attempt, which a lease reclaim
-    never advances. The live claim's first unkeyed spawn adopts slot 0 (the
-    re-run law); a stale body's later spawn must not reset the counter under
-    it, or the live claim's next spawn re-derives slot 0 and adopts its own
-    first child (the silent fabricated result). The epoch only moves forward:
-    the stale writer takes the next slot instead (base's duplicate)."""
+    never advances. The live claim owns the row at its current
+    ``claim_epoch``: its unkeyed spawns take slots 0 and 1, and a new live
+    claim's epoch resets the counter to 0 and adopts those same children. A
+    stale writer at an older ``claim_epoch`` is fenced out on BOTH unkeyed
+    and keyed spawns: it neither advances ``metadata.spawn_slot_*`` nor mints
+    a duplicate child."""
+    from taskq.workflows.api._childflow import SpawnClaimFencedError
+
     suffix = new_uuid().hex[:12]
     child_name = f"i748_child_{suffix}"
 
@@ -835,6 +838,12 @@ async def test_a_stale_writer_sharing_the_attempt_never_collapses_the_live_claim
     _child_c, parent_c = _compile(suffix, wrap)
     flow_id = (await FlowRunner(parent_c, wf_pool, wf_schema).create_flow()).flow_id
     wrap_id = JobId((await _wrap(wf_conn, wf_schema, flow_id))["id"])
+    # The live claim's row: running at claim_epoch 2 (the stale context is 1).
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $$running$$, attempt = 1, claim_epoch = 2 '
+        "WHERE id = $1",
+        wrap_id,
+    )
     wsql = render_workflow_sql(wf_schema)
 
     def ctx_at(epoch: int) -> StepContext:
@@ -850,39 +859,40 @@ async def test_a_stale_writer_sharing_the_attempt_never_collapses_the_live_claim
         )
 
     stale, live = ctx_at(1), ctx_at(2)
-    s1 = await stale.spawn_flow(child_name, result=_Leaf)  # before its lease lapsed
-    l1 = await live.spawn_flow(child_name, result=_Leaf)  # the re-run adopts slot 0
-    s2 = await stale.spawn_flow(child_name, result=_Leaf)
-    l2 = await live.spawn_flow(child_name, result=_Leaf)
-    meta = _meta((await _wrap(wf_conn, wf_schema, flow_id))["metadata"])
-    assert l1.flow_id == s1.flow_id  # the adoption law, unchanged
-    assert len({l1.flow_id, s2.flow_id, l2.flow_id}) == 3, (
-        "an older claim_epoch reset the attempt's slot counter under the live "
-        f"claim: live=({l1.flow_id}, {l2.flow_id}) stale=({s1.flow_id}, {s2.flow_id}) "
-        f"spawn_slot_1={meta.get('spawn_slot_1')}"
+    with pytest.raises(SpawnClaimFencedError):
+        await stale.spawn_flow(child_name, result=_Leaf)
+    with pytest.raises(SpawnClaimFencedError):
+        await stale.spawn_flow(child_name, result=_Leaf, key="fixed-site")
+    after_stale = _meta((await _wrap(wf_conn, wf_schema, flow_id))["metadata"])
+    assert not any(key.startswith(("spawn_slot_", "spawn_cursor_")) for key in after_stale), (
+        after_stale
     )
-    assert meta.get("spawn_slot_1") == {"epoch": 2, "n": 2}
+    assert await _children(wf_conn, wf_schema, flow_id) == 0
 
-    # WHAT THE NEXT CLAIM ADOPTS is the documented price of the forward-only
-    # rule: an epoch-3 re-run resets the counter to 0 and walks the slots in
-    # ARRIVAL order across the writers that took them — slot 0 is s1 (which
-    # l1 adopted), slot 1 is the STALE body's second child s2, slot 2 is the
-    # live claim's l2. Its second LOGICAL spawn therefore adopts s2, a child
-    # from another execution; the guide states this and prescribes `key=` for
-    # a fan-out that must stay stable across resumes.
+    l1 = await live.spawn_flow(child_name, result=_Leaf)
+    l2 = await live.spawn_flow(child_name, result=_Leaf)
+    lk = await live.spawn_flow(child_name, result=_Leaf, key="fixed-site")
+    meta = _meta((await _wrap(wf_conn, wf_schema, flow_id))["metadata"])
+    assert len({l1.flow_id, l2.flow_id, lk.flow_id}) == 3
+    assert meta.get("spawn_slot_1") == {"epoch": 2, "n": 1}
+    assert await _children(wf_conn, wf_schema, flow_id) == 3
+
+    # A NEW live claim (epoch 3, same attempt number) restarts the counter at 0
+    # and adopts the live claim's own children in order; the stale epoch stays
+    # fenced even against the new row.
+    await wf_conn.execute(f'UPDATE "{wf_schema}".jobs SET claim_epoch = 3 WHERE id = $1', wrap_id)
+    with pytest.raises(SpawnClaimFencedError):
+        await stale.spawn_flow(child_name, result=_Leaf)
     rerun = ctx_at(3)
-    r1 = await rerun.spawn_flow(child_name, result=_Leaf)  # logical #1 -> slot 0
-    r2 = await rerun.spawn_flow(child_name, result=_Leaf)  # logical #2 -> slot 1
-    assert r1.flow_id == s1.flow_id
-    assert r2.flow_id == s2.flow_id and r2.flow_id != l2.flow_id, (
-        "the epoch-3 re-run's second logical spawn should take slot 1 (the stale "
-        f"body's first child s2={s2.flow_id}); got {r2.flow_id} "
-        f"(live #2 l2={l2.flow_id}). The slot index is the ARRIVAL order across "
-        "every writer of the key, so a re-run's logical #2 adopts another "
-        "execution's child — the documented rule a stable fan-out avoids with key="
-    )
+    r1 = await rerun.spawn_flow(child_name, result=_Leaf)
+    r2 = await rerun.spawn_flow(child_name, result=_Leaf)
+    rk = await rerun.spawn_flow(child_name, result=_Leaf, key="fixed-site")
+    assert r1.flow_id == l1.flow_id
+    assert r2.flow_id == l2.flow_id
+    assert rk.flow_id == lk.flow_id
     meta = _meta((await _wrap(wf_conn, wf_schema, flow_id))["metadata"])
     assert meta.get("spawn_slot_1") == {"epoch": 3, "n": 1}
+    assert await _children(wf_conn, wf_schema, flow_id) == 3
 
 
 @pytest.mark.integration
@@ -1016,7 +1026,8 @@ async def test_a_deferred_loop_iteration_re_runs_onto_its_own_iteration_s_child(
     deferred = await _wrap(wf_conn, wf_schema, flow_id)
     assert (deferred["status"], deferred["attempt"]) == ("scheduled", 0)  # the refund
     await wf_conn.execute(
-        f'UPDATE "{wf_schema}".jobs SET scheduled_at = now() WHERE id = $1', first[0]["id"]
+        f"UPDATE \"{wf_schema}\".jobs SET scheduled_at = now() - interval '1 second' WHERE id = $1",
+        deferred["id"],
     )
     assert await sweep_scheduled_to_pending(wf_conn, schema=wf_schema) == 1
     again = [

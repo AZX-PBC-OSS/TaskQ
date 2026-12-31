@@ -132,6 +132,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnDepthExceededError,
         SpawnKeyReservedError,
         SpawnResultModelError,
+        SpawnRootNotLiveError,
         SpawnTargetNotAWorkflowError,
     )
     from taskq.workflows.api._runner_errors import (
@@ -174,6 +175,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnKeyReservedError,
         ChildFlowLostError,
         SpawnResultModelError,  # never plain TypeError: every body TypeError would turn terminal.
+        SpawnRootNotLiveError,  # a cancelled or terminal spawning root cannot revive on retry.
         ChildResultContractError,  # the join's decode refusal (the declared result= model cannot read the child's row).
         ChildWorkflowNoTerminalError,  # never plain ChildWorkflowUnknownError: the unregistered-NAME refusal keeps its rolling-deploy retry tolerance.
         SpawnTargetNotAWorkflowError,  # a symbol-less callable never becomes a workflow; same split from the base as above.

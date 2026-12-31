@@ -25,7 +25,7 @@ schema rather than against the statement text:
    row stays ``running``.
 
 3. **Every statement that splices ``WORKFLOW_NODE_ROW_SQL`` still parses, binds and
-   executes.** The predicate rides nine statements across five modules; the sweep-1
+   executes.** The predicate rides ten statements across five modules; the sweep-1
    arms, the two heartbeat templates and the leader gauge have plan pins, and the
    workflow-side statements have bind pins, but ``drain_local_queue_to_pending``'s
    statement is monkeypatched out by every test that reaches the shutdown orchestrator,
@@ -232,6 +232,7 @@ async def test_every_spliced_maintenance_statement_prepares(
         "select_running_jobs": _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=wf_schema),
         "running_lease_expired": _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=wf_schema),
         "mark_snoozed": templates.mark_snoozed,
+        "mark_retry": templates.mark_retry,
         "mark_retry_after_consume_true": templates.mark_retry_after_consume_true,
         "mark_retry_after_consume_false": templates.mark_retry_after_consume_false,
         "mark_interrupted": templates.mark_interrupted,

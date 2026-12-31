@@ -6,7 +6,7 @@ event is the hold's resolver; the wake arm delivers + resumes; the sweep
 belt reaps the orphaned waiter).
 
 Maintainer note: the compatibility facade at
-``src/taskq/workflows/_childflow.py`` carries the same 14-name ``__all__``
+``src/taskq/workflows/_childflow.py`` carries the same 15-name ``__all__``
 and must stay in sync when adding public child-flow exports.
 
 the SPAWN = the child's ``create_flow`` inside the parent's step — the
@@ -29,18 +29,22 @@ the retried body re-decides off the same terminal child.
 
 The per-claim spawn cursor on the executing node's
 row (``metadata.spawn_slot_{attempt}`` holds the claim's ``claim_epoch``
-beside the counter): every execution, including a re-claim at a refunded
-attempt number (a ``Snooze``, the lost-claim refund), restarts at slot 0,
-so the re-run re-derives the same slots and the arbiter adopts. A loop's
-iterations run on the loop node's own row under one claim, so each iteration
-keeps its own cursor (``spawn_slot_{attempt}.iter{i}``) and its own run keys:
-a resume or a deferral that re-runs iteration k restarts at k's slot 0 and
-adopts k's children. A map item is its OWN job row, so its cursor is already
-per-sibling; the run key carries the item (``{node_key}.item{m}``) because
-its siblings share one ``step_key``. An explicit ``key=`` overrides the slot
-(the author's identity, never scoped to an iteration) and may not be a bare
-decimal string: that spelling is byte-identical to the slot segment, so the
-spawn refuses it.
+beside the counter): every live claim's execution, including a re-claim at a
+refunded attempt number (a ``Snooze``, the lost-claim refund), restarts at
+slot 0, so the re-run re-derives the same slots and the arbiter adopts. A
+stale execution (an older epoch, a missing row, or a node no longer running)
+is fenced before any cursor write, so it neither advances nor re-slots on the
+successor's row; a still-running claim that carries a cancel mark refuses the
+spawn and settles cancelled. A loop's iterations run on the loop node's own
+row under one claim, so each iteration keeps its own cursor
+(``spawn_slot_{attempt}.iter{i}``) and its own run keys: a resume or a
+deferral that re-runs iteration k restarts at k's slot 0 and adopts k's
+children. A map item is its OWN job row, so its cursor is already per-sibling;
+the run key carries the item (``{node_key}.item{m}``) because its siblings
+share one ``step_key``. An explicit ``key=`` overrides the slot (the author's
+identity, never scoped to an iteration) and may not be a bare decimal string:
+that spelling is byte-identical to the slot segment, so the spawn refuses
+it.
 
 The parent's node row
 carries the child's flow id (``metadata.child_flows`` — the idempotent
@@ -91,7 +95,7 @@ from __future__ import annotations
 import re
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol, cast, get_origin
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, cast, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -136,6 +140,7 @@ __all__ = [
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",
+    "SpawnRootNotLiveError",
     "SpawnTargetNotAWorkflowError",
 ]
 
@@ -259,6 +264,135 @@ class SpawnKeyReservedError(ValueError):
     (``f"item-{i}"``) or drop ``key=`` to use the slot."""
 
 
+class SpawnRootNotLiveError(WorkflowRunError):
+    """``ctx.spawn_flow`` was called from a run whose ``__flow__`` root is no
+    longer live: cancelled, another terminal status, or missing.
+
+    A cancelled or terminal run cannot mint children: its cancellation walk
+    has already read (or will never walk again) the lineage, so a new child
+    would be an orphan outside the cancellation promise. The refusal is
+    deterministic (re-running cannot revive the root), so the retry ladder
+    never burns its budget on it. The remedy is to spawn from a live step of
+    a running flow or start a new run."""
+
+    def __init__(
+        self,
+        *,
+        flow_id: object,
+        status: str | None,
+        child_workflow: str | None = None,
+    ) -> None:
+        self.flow_id = flow_id
+        self.status = status
+        self.child_workflow = child_workflow
+        target = (
+            f" for child {_display_spawn_name(child_workflow)}"
+            if child_workflow is not None
+            else ""
+        )
+        state = f"status {status!r}" if status is not None else "its __flow__ root row is missing"
+        super().__init__(
+            f"ctx.spawn_flow{target} from flow {flow_id} refused: the spawning root "
+            f"is not live ({state}); a cancelled or terminal run cannot mint a "
+            "child flow. Spawn from a live step of a running flow or start a new run."
+        )
+
+
+class SpawnClaimFencedError(Exception):
+    """INTERNAL control-flow unwind: the spawn slot claim or the parent-node
+    guard matched no live claim at the executing ``claim_epoch``: the node
+    row is missing, its ``claim_epoch`` moved on, or it is no longer running.
+    Nothing was written (no slot cursor advance, no child root, no receipt),
+    so the runner unwinds the stale attempt as ``"fenced"``, mirroring
+    :class:`~taskq.workflows.api._ctx_wait.HoldMintFencedError`. A live claim
+    at this epoch that carries a cooperative cancel mark is refused as
+    :class:`SpawnClaimCancelMarkedError` and settles ``"cancelled"`` instead.
+    Never a ``WorkflowRunError``: the worker translates that family into
+    body-unresolvable parking, which a stale claim must not reach."""
+
+    _action: ClassVar[str] = "was fenced"
+
+    def __init__(
+        self,
+        *,
+        flow_id: JobId,
+        node_id: JobId,
+        claim_epoch: int,
+        reason: str,
+    ) -> None:
+        self.flow_id = flow_id
+        self.node_id = node_id
+        self.claim_epoch = claim_epoch
+        self.reason = reason
+        super().__init__(
+            f"ctx.spawn_flow on node {node_id} of flow {flow_id} at "
+            f"claim_epoch={claim_epoch} {self._action}: {reason}"
+        )
+
+
+class SpawnClaimCancelMarkedError(SpawnClaimFencedError):
+    """INTERNAL control-flow unwind: the spawning node still runs at the
+    executing ``claim_epoch`` but carries a cooperative cancel mark (the
+    column or ``metadata.cancel_phase``). The spawn refuses without side
+    effects and the runner settles the live claim as ``"cancelled"`` (keeping
+    the peer cause when the cancel came from a peer's failure) rather than
+    fencing it as stale."""
+
+    _action: ClassVar[str] = "was refused"
+
+
+def spawn_claim_fence_leaf(exc: BaseException) -> SpawnClaimFencedError | None:
+    """The spawn-claim fence carried by *exc* when it is a direct fence or a
+    ``BaseExceptionGroup`` made only of fences; ``None`` for a mixed group or
+    any other exception. Explicit ``__cause__`` chains are not followed.
+
+    A group that carries any cancel-marked live-claim leaf returns that leaf,
+    so the runner records the cancellation instead of fencing the group."""
+    if isinstance(exc, SpawnClaimFencedError):
+        return exc
+    if not isinstance(exc, BaseExceptionGroup):
+        return None
+    group = cast("BaseExceptionGroup[BaseException]", exc)
+    if group.split(SpawnClaimFencedError)[1] is not None:
+        return None
+    from taskq.workflows.api._runner_ladder import find_embedded_exception
+
+    cancel_marked = find_embedded_exception(
+        group, (SpawnClaimCancelMarkedError,), follow_cause=False
+    )
+    if cancel_marked is not None:
+        return cancel_marked
+    return find_embedded_exception(group, (SpawnClaimFencedError,), follow_cause=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SpawnParentGuard:
+    """The child-create transaction's parent fence (internal): the spawning
+    flow root, the executing node row, and the claim epoch the caller holds.
+    ``FlowRunner.create_flow`` locks and verifies these inside its child-root
+    transaction so the child cannot commit after the parent's cancel walk and a
+    stale claim cannot mint."""
+
+    parent_flow_id: JobId
+    parent_node_id: JobId
+    claim_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class SpawnSlotClaim:
+    """The unkeyed spawn's slot-claim request (internal): carried into the
+    child-create transaction so the per-claim cursor advance commits or rolls
+    back with the child root, after the parent guard has fenced the claim."""
+
+    parent_flow_id: JobId
+    parent_node_id: JobId
+    node_key: str
+    attempt: int
+    claim_epoch: int
+    loop_iteration: int | None
+    map_index: int | None
+
+
 #: the ancestor chain the spawn walks is bounded here; a deeper fan-out is the
 #: typed refusal's, never an unbounded generation machine. A spawn site that
 #: genuinely needs more depth declares ``max_depth=`` — the author's identity,
@@ -295,8 +429,8 @@ class ChildFailed:
 
 @dataclass(frozen=True, slots=True)
 class ChildCancelled:
-    """The child was CANCELLED (the cascade: the parent's cancel walks
-    the receipts)."""
+    """The child was CANCELLED (the cascade: the parent's cancel walks both
+    the child-root lineage and the parent's receipts)."""
 
     flow_id: str
 
@@ -902,36 +1036,30 @@ class CtxSpawnOps(_SpawnHost):
                 "build(...) it) instead of sink-ing it"
             )
 
-        # The fail-close: a dangling child pointer on the
-        # parent's own receipts — a receipt whose child rows are gone —
-        # is the typed refusal, never a silent respawn (a respawn would
-        # run the child's side effects twice while the parent reads
-        # succeeded).
-        async with machinery_region(
-            self._pool, timeout=self._acquire_timeout, operation="spawn dangling receipt"
-        ) as conn:
-            dangling = await conn.fetchval(
-                render_sql(_DANGLING_RECEIPT_SQL, self._wsql.schema), self.flow_id
-            )
-            if dangling is not None:
-                raise ChildFlowLostError(
-                    f"the parent flow {self.flow_id} still names child flow "
-                    f"{dangling} and that child's rows are GONE (the retention "
-                    "purge). The spawn REFUSES to re-execute the child — a "
-                    "silent respawn runs the child's side effects twice. The "
-                    "purge must walk the parent links (the operator's law); "
-                    "to proceed, clear the dangling receipt from the parent's "
-                    "row and re-run the flow on the current code."
-                )
-
-                # the ancestor chain read from the rows' parent links — one walk serves
-        # both (a cycle's walk reaches the cap and fires the same bound).
+        # The ancestor chain read from the rows' parent links: one walk serves
+        # the spawning root's liveness check, the depth bound, the reservation
+        # conflict check and the capability lineage (a cycle's walk reaches the
+        # cap and fires the bound).
         bound = DEFAULT_SPAWN_MAX_DEPTH if max_depth is None else max_depth
         async with machinery_region(
             self._pool, timeout=self._acquire_timeout, operation="spawn ancestor chain"
         ) as conn:
             chain = await conn.fetch(
                 render_sql(_ANCESTOR_CHAIN_SQL, self._wsql.schema), self.flow_id, bound
+            )
+        root_row = next((row for row in chain if int(row["depth"]) == 0), None)
+        if root_row is None:
+            raise SpawnRootNotLiveError(
+                flow_id=self.flow_id,
+                status=None,
+                child_workflow=workflow_name,
+            )
+        root_status = str(root_row["status"])
+        if root_status in TERMINAL_STATUSES:
+            raise SpawnRootNotLiveError(
+                flow_id=self.flow_id,
+                status=root_status,
+                child_workflow=workflow_name,
             )
         chain_depth = max((int(row["depth"]) for row in chain), default=0)
         if chain_depth >= bound:
@@ -1003,11 +1131,48 @@ class CtxSpawnOps(_SpawnHost):
             or parent_floor == RUN_RESERVATIONS_SCHEMA
         )
 
-        # the per-claim spawn cursor is claimed in one atomic statement — the
-        # increment and the returned slot are one row-CAS, so concurrent spawns
-        # take distinct slots. The attempt's key carries claim_epoch, because a
-        # refund (a deferral, the lost-claim reconcile) re-uses the attempt
-        # number: every execution restarts at 0 and the arbiter adopts.
+        # The fail-close: a dangling child pointer on the parent's own
+        # receipts (a receipt whose child rows are gone) is the typed
+        # refusal, never a silent respawn (a respawn would run the child's
+        # side effects twice while the parent reads succeeded).
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="spawn dangling receipt"
+        ) as conn:
+            dangling = await conn.fetchval(
+                render_sql(_DANGLING_RECEIPT_SQL, self._wsql.schema), self.flow_id
+            )
+            if dangling is not None:
+                raise ChildFlowLostError(
+                    f"the parent flow {self.flow_id} still names child flow "
+                    f"{dangling} and that child's rows are GONE (the retention "
+                    "purge). The spawn REFUSES to re-execute the child; a "
+                    "silent respawn runs the child's side effects twice. The "
+                    "purge must walk the parent links (the operator's law); "
+                    "to proceed, clear the dangling receipt from the parent's "
+                    "row and re-run the flow on the current code."
+                )
+
+        # The claim epoch is required on every spawn path (keyed and unkeyed):
+        # the child-create guard fences the node claim on it, and the unkeyed
+        # cursor's reset law compares the stored epoch against it. At 0 every
+        # comparison is NULL/false and a re-claim never resets, minting a
+        # duplicate child per resume, so an unsupplied epoch must be loud.
+        if self.claim_epoch <= 0:
+            raise WorkflowRunError(
+                f"spawn_flow on node {self.node_key!r} of flow {self.flow_id} has "
+                f"claim_epoch={self.claim_epoch!r}; an executing claim's epoch is "
+                "at least 1 (both claim doors increment it). Building a context "
+                "without the real claim epoch would leave the spawn slot's reset "
+                "law inert; pass the claim's granted epoch."
+            )
+
+        # The per-claim spawn cursor is claimed inside the child-create
+        # transaction after the parent guard: the cursor advance and the child
+        # root commit or roll back together, so a fenced stale execution never
+        # leaves a cursor on the live claim's row. A keyed site never touches
+        # the cursor.
+        slot_request: SpawnSlotClaim | None = None
+        spawn_key: str | None = None
         if key is not None:
             # The author's identity is the key: no slot claimed (the parent
             # row's counter never moves for a keyed site), and the derivation
@@ -1031,35 +1196,15 @@ class CtxSpawnOps(_SpawnHost):
             # A map item is its own row (its cursor is already per-sibling);
             # its run key carries the sibling's map_index, because every map
             # item shares one step_key (the fork's own :{map_index} law).
-            iter_suffix = "" if self._loop_iteration is None else f".iter{self._loop_iteration}"
-            map_suffix = "" if self._map_index is None else f".item{self._map_index}"
-            cursor_key = f"spawn_slot_{self.attempt}{iter_suffix}"
-            if self.claim_epoch <= 0:
-                # The cursor's reset law compares the stored epoch against the
-                # executing claim's: at 0 every comparison is NULL/false and a
-                # re-claim never resets, minting a duplicate child per resume.
-                # An unsupplied epoch must be loud, never a silent mis-claim.
-                raise WorkflowRunError(
-                    f"spawn_flow on node {self.node_key!r} of flow {self.flow_id} has "
-                    f"claim_epoch={self.claim_epoch!r} — an executing claim's epoch is "
-                    "at least 1 (both claim doors increment it). Building a context "
-                    "without the real claim epoch would leave the spawn slot's reset "
-                    "law inert; pass the claim's granted epoch."
-                )
-            async with machinery_region(
-                self._pool, timeout=self._acquire_timeout, operation="spawn slot claim"
-            ) as conn:
-                slot = await conn.fetchval(
-                    render_sql(_SPAWN_SLOT_CLAIM_SQL, self._wsql.schema),
-                    self.job_id,
-                    cursor_key,
-                    self.claim_epoch,
-                )
-            assert slot is not None  # the claim's UPDATE hit the executing node's row
-            spawn_key = (
-                f"childflow:{self.flow_id}:{self.node_key}{map_suffix}{iter_suffix}:{int(slot)}"
+            slot_request = SpawnSlotClaim(
+                parent_flow_id=self.flow_id,
+                parent_node_id=self.job_id,
+                node_key=self.node_key,
+                attempt=self.attempt,
+                claim_epoch=self.claim_epoch,
+                loop_iteration=self._loop_iteration,
+                map_index=self._map_index,
             )
-
         from taskq.workflows.api._runner import FlowRunner
 
         # NB: this runner only creates the child run's rows (the spawn +
@@ -1087,6 +1232,12 @@ class CtxSpawnOps(_SpawnHost):
                 "parent_step_key": self.node_key,
             },
             _inherited_reservation_lineage=inherited_reservation_lineage,
+            _spawn_guard=SpawnParentGuard(
+                parent_flow_id=self.flow_id,
+                parent_node_id=self.job_id,
+                claim_epoch=self.claim_epoch,
+            ),
+            _spawn_slot=slot_request,
             _checkout_operation="child create",
         )
         handle = ChildHandle[G](
@@ -1106,7 +1257,10 @@ class CtxSpawnOps(_SpawnHost):
             terminal_key=compiled_obj.terminal,
         )
 
-        # the ensure-append is dedup'd (an adoption re-run never duplicates).
+        # the ensure-append is dedup'd (an adoption re-run never duplicates) and
+        # fenced to the executing claim: a late receipt after a reclaim or
+        # cancel must not touch the newer owner's row. If skipped, the child's
+        # parent_flow_id still carries the lineage (the rows law).
         async with machinery_region(
             self._pool, timeout=self._acquire_timeout, operation="spawn receipt"
         ) as conn:
@@ -1114,6 +1268,7 @@ class CtxSpawnOps(_SpawnHost):
                 render_sql(_CHILD_RECEIPT_ENSURE_SQL, self._wsql.schema),
                 self.job_id,
                 str(claim.flow_id),
+                self.claim_epoch,
             )
         return handle
 
@@ -1121,6 +1276,10 @@ class CtxSpawnOps(_SpawnHost):
 # ── the named statements (never an inline f-string — the schema is the
 # bundle's validated identifier; every value is $-bound) ─────────────────
 
+#: The receipt append is the spawn's post-commit late write, so it is fenced
+#: to the executing claim: a newer claim or a cancel must never see the stale
+#: execution mutate its row. If the fence skips the receipt, the child root's
+#: parent_flow_id already carries the lineage (the rows law).
 _CHILD_RECEIPT_ENSURE_SQL = """
 UPDATE {schema}.jobs
 SET metadata = jsonb_set(
@@ -1132,28 +1291,37 @@ SET metadata = jsonb_set(
     END
 )
 WHERE id = $1
+  AND status = 'running'
+  AND claim_epoch = $3::bigint
+  AND cancel_phase = 0
+  AND NOT metadata ? 'cancel_phase'
 """
 
 #: the per-claim cursor's read+write is one statement — the attempt's key
 #: holds ``{epoch, n}``: the counter increments under the same claim_epoch
-#: and restarts at 0 under any other, and the allocated slot returns from
-#: the UPDATE. Concurrent claims serialize on the row lock and each receives
-#: a DISTINCT slot; a same-key spawn never reaches this statement (the
-#: explicit key bypasses the slot). One key per attempt number keeps the
-#: metadata bounded under a polling deferral; a loop body keys per attempt
-#: and iteration, so a spawning loop adds one key per spawning iteration,
-#: growing at the rate of the ``child_flows`` receipts those spawns append.
-#: The stored epoch only moves forward: a writer with an older epoch on the
-#: same key (a stale body whose lease lapsed, sharing the attempt number as
-#: a chain source's logical attempt does) takes the next slot and never
-#: resets the live claim's counter, or the live claim's next spawn would
-#: re-derive slot 0 and adopt its own first child. The price of that rule is
-#: the slot's meaning: it indexes ARRIVAL order across every writer of the
-#: key, not one execution's logical spawn ordinal. While one execution owns
-#: the key they coincide; after a stale writer interleaves (or a concurrent
-#: unkeyed fan-out permutes), a later claim's slot k is the k-th child in
-#: that interleaved order — which is why a fan-out that must join to a
-#: per-item identity across resumes passes ``key=``.
+#: and restarts at 0 under a newer claim's epoch, and the allocated slot
+#: returns from the UPDATE. Concurrent claims serialize on the row lock and
+#: each receives a DISTINCT slot; a same-key spawn never reaches this
+#: statement (the explicit key bypasses the slot). One key per attempt number
+#: keeps the metadata bounded under a polling deferral; a loop body keys per
+#: attempt and iteration, so a spawning loop adds one key per spawning
+#: iteration, growing at the rate of the ``child_flows`` receipts those
+#: spawns append.
+#:
+#: The statement is FENCED to the executing claim: the row must still be
+#: ``running`` at this exact ``claim_epoch`` and carry neither cancel mark.
+#: A stale writer whose lease lapsed (a missing row, an older ``claim_epoch``
+#: on the same row, or a non-running row) matches no row, so it neither
+#: advances the cursor nor mints a duplicate child; the stale execution
+#: unwinds as fenced. A still-running cancel-marked node refuses earlier in
+#: the parent guard (``SpawnClaimCancelMarkedError``), so it never reaches
+#: this statement. A live claim keeps slot adoption intact: its fresh epoch
+#: resets the counter to 0 so the re-run re-derives slot 0 and the run-key
+#: arbiter adopts its own child. It runs inside the child-create transaction
+#: after the parent guard (``claim_spawn_slot``), so a fence rolls back the
+#: cursor and the child together; the explicit ``key=`` site bypasses this
+#: statement, while the parent-node guard applies the same live-claim fence
+#: to both spawn paths.
 _SPAWN_SLOT_CLAIM_SQL = """
 UPDATE {schema}.jobs
 SET metadata = jsonb_set(
@@ -1166,8 +1334,174 @@ SET metadata = jsonb_set(
     )
 )
 WHERE id = $1
+  AND status = 'running'
+  AND claim_epoch = $3::bigint
+  AND cancel_phase = 0
+  AND NOT metadata ? 'cancel_phase'
 RETURNING (metadata->$2->>'n')::int
 """
+
+#: The child-create transaction's parent-root lock: FOR SHARE serializes with
+#: ``_cancel_one_run``'s root UPDATE (which must win or wait, never interleave
+#: a child create between the root flip and the cascade's child read) while
+#: concurrent sibling spawns share the lock. Root-before-node matches the
+#: cancel walk's lock order, so the two cannot deadlock.
+_SPAWN_PARENT_ROOT_GUARD_SQL = """
+SELECT status::text AS status
+FROM {schema}.jobs
+WHERE id = $1 AND step_key = '__flow__'
+FOR SHARE
+"""
+
+#: The spawning node's live-claim check under that lock: status running, the
+#: exact executing claim_epoch, and neither cancel carrier. FOR SHARE holds
+#: the node's claim against a concurrent re-claim until the child root commits,
+#: so the epoch checked is the epoch serialized with this create. An unkeyed
+#: spawn claims its slot in this same transaction after the guard and so takes
+#: FOR UPDATE upfront instead: upgrading SHARE to UPDATE after another sibling
+#: also held SHARE would deadlock. Exclusive acquisition serializes unkeyed
+#: siblings through the cursor claim and child-create transaction; the root
+#: remains FOR SHARE, so it does not add another exclusive fan-out bottleneck.
+_SPAWN_PARENT_NODE_GUARD_BASE_SQL = """
+SELECT status::text AS status,
+       claim_epoch::bigint AS claim_epoch,
+       cancel_phase::int AS cancel_phase,
+       (metadata ? 'cancel_phase') AS cancel_marked
+FROM {schema}.jobs
+WHERE id = $1 AND (metadata->>'flow_id')::uuid = $2
+"""
+_SPAWN_PARENT_NODE_GUARD_SQL = _SPAWN_PARENT_NODE_GUARD_BASE_SQL + "FOR SHARE\n"
+_SPAWN_PARENT_NODE_GUARD_FOR_UPDATE_SQL = _SPAWN_PARENT_NODE_GUARD_BASE_SQL + "FOR UPDATE\n"
+
+
+async def enforce_spawn_parent_guard(
+    conn: ConnLike,
+    *,
+    schema: str,
+    guard: SpawnParentGuard,
+    child_workflow: str,
+    lock_node_for_update: bool = False,
+) -> None:
+    """Lock and verify the spawning root + node inside the child-create
+    transaction, before any child row can land.
+
+    The parent root's ``FOR SHARE`` lock serializes child creation with
+    ``_cancel_one_run``: if cancellation already committed, the root reads
+    terminal and the spawn refuses typed; if this create holds the lock first,
+    cancellation waits for the child commit and its cascade's child read then
+    observes the child. Either interleaving leaves no live orphan. The node
+    check then fences a stale claim (a missing row, a wrong ``claim_epoch``,
+    or a node no longer running) on both unkeyed and keyed spawns, writing
+    nothing; a node still running at this epoch that carries a cancel mark
+    refuses with :class:`SpawnClaimCancelMarkedError` so its execution settles
+    cancelled instead of unwinding as stale. ``lock_node_for_update`` is set
+    when an unkeyed slot claim will update this same node row later in the
+    transaction."""
+    root = await machinery_statement(
+        conn.fetchrow(
+            render_sql(_SPAWN_PARENT_ROOT_GUARD_SQL, schema),
+            guard.parent_flow_id,
+        ),
+        operation="spawn parent root guard",
+    )
+    if root is None:
+        raise SpawnRootNotLiveError(
+            flow_id=guard.parent_flow_id,
+            status=None,
+            child_workflow=child_workflow,
+        )
+    root_status = str(root["status"])
+    if root_status in TERMINAL_STATUSES:
+        raise SpawnRootNotLiveError(
+            flow_id=guard.parent_flow_id,
+            status=root_status,
+            child_workflow=child_workflow,
+        )
+    node = await machinery_statement(
+        conn.fetchrow(
+            render_sql(
+                _SPAWN_PARENT_NODE_GUARD_FOR_UPDATE_SQL
+                if lock_node_for_update
+                else _SPAWN_PARENT_NODE_GUARD_SQL,
+                schema,
+            ),
+            guard.parent_node_id,
+            guard.parent_flow_id,
+        ),
+        operation="spawn parent node guard",
+    )
+    if node is None:
+        raise SpawnClaimFencedError(
+            flow_id=guard.parent_flow_id,
+            node_id=guard.parent_node_id,
+            claim_epoch=guard.claim_epoch,
+            reason="the spawning node row is missing",
+        )
+    node_status = str(node["status"])
+    node_epoch = int(node["claim_epoch"])
+    cancel_phase = int(node["cancel_phase"])
+    cancel_marked = bool(node["cancel_marked"])
+    if node_status != "running" or node_epoch != guard.claim_epoch:
+        raise SpawnClaimFencedError(
+            flow_id=guard.parent_flow_id,
+            node_id=guard.parent_node_id,
+            claim_epoch=guard.claim_epoch,
+            reason=(f"the spawning node is status={node_status!r}, claim_epoch={node_epoch}"),
+        )
+    if cancel_phase != 0 or cancel_marked:
+        raise SpawnClaimCancelMarkedError(
+            flow_id=guard.parent_flow_id,
+            node_id=guard.parent_node_id,
+            claim_epoch=guard.claim_epoch,
+            reason=(
+                "the live claim is cancel-marked "
+                f"(cancel_phase={cancel_phase}, "
+                f"metadata_cancel_marked={cancel_marked})"
+            ),
+        )
+
+
+async def claim_spawn_slot(
+    conn: ConnLike,
+    *,
+    schema: str,
+    slot: SpawnSlotClaim,
+) -> str:
+    """Claim the unkeyed spawn's slot inside the child-create transaction,
+    after :func:`enforce_spawn_parent_guard` has locked the parent, and return
+    the derived child run key.
+
+    The row-CAS increment and the child insert share this transaction, so a
+    fence or any later create failure rolls both back: a stale execution never
+    leaves its cursor on the live claim's row. A loop iteration's suffix rides
+    the cursor key and the run key; a map item's sibling index rides the run
+    key (the cursor is already per-sibling row)."""
+    iter_suffix = "" if slot.loop_iteration is None else f".iter{slot.loop_iteration}"
+    map_suffix = "" if slot.map_index is None else f".item{slot.map_index}"
+    cursor_key = f"spawn_slot_{slot.attempt}{iter_suffix}"
+    raw_slot = await machinery_statement(
+        conn.fetchval(
+            render_sql(_SPAWN_SLOT_CLAIM_SQL, schema),
+            slot.parent_node_id,
+            cursor_key,
+            slot.claim_epoch,
+        ),
+        operation="spawn slot claim",
+    )
+    if raw_slot is None:
+        raise SpawnClaimFencedError(
+            flow_id=slot.parent_flow_id,
+            node_id=slot.parent_node_id,
+            claim_epoch=slot.claim_epoch,
+            reason=(
+                "the spawn slot claim matched no live claim (the node is "
+                "no longer running at this claim_epoch)"
+            ),
+        )
+    return (
+        f"childflow:{slot.parent_flow_id}:{slot.node_key}{map_suffix}{iter_suffix}:{int(raw_slot)}"
+    )
+
 
 #: a receipt on the parent's rows whose child's root row is gone. one id is
 #: enough to refuse the spawn (the purge's own law: it must walk the parent
@@ -1283,21 +1617,34 @@ SELECT DISTINCT cid FROM (
 """
 
 #: The descendants' drive (the dev-loop driver's face — the child is a
-#: real flow and its rows need a claimer): the recursive CTE walks the
-#: receipts; the union's dedup terminates it; the seed itself is
-#: EXCLUDED (``fid <> $1`` — the parent's own claim pass is tick's
-#: first half, never the descendants' walk; re-including it would
-#: re-claim the parent's rows and the fork's fresh children in the
-#: same pass — the mid-flight world the progress pins stage).
+#: real flow and its rows need a claimer): the recursive CTE walks BOTH
+#: lineage directions, like the cancellation walk. Receipts accelerate the
+#: common case; the child root's ``parent_flow_id`` is the crash-safe law
+#: when a create committed but its receipt was skipped or lost. The union's
+#: dedup terminates the walk; the seed itself is EXCLUDED (``fid <> $1``;
+#: the parent's own claim pass is tick's first half, never the descendants'
+#: walk; re-including it would re-claim the parent's rows and the fork's
+#: fresh children in the same pass; the mid-flight world the progress pins
+#: stage).
 DESCENDANT_FLOWS_SQL_TEMPLATE = """
 WITH RECURSIVE tree AS (
     SELECT $1::uuid AS fid
     UNION
-    SELECT (e.val)::uuid AS fid
+    SELECT child.cid
     FROM tree t
-    JOIN {schema}.jobs j ON (j.metadata->>'flow_id')::uuid = t.fid
-    CROSS JOIN LATERAL jsonb_array_elements_text(j.metadata->'child_flows') AS e(val)
-    WHERE j.metadata ? 'child_flows'
+    JOIN LATERAL (
+        SELECT (e.val)::uuid AS cid
+        FROM {schema}.jobs j
+        CROSS JOIN LATERAL jsonb_array_elements_text(j.metadata->'child_flows') AS e(val)
+        WHERE (j.metadata->>'flow_id')::uuid = t.fid
+          AND j.metadata ? 'child_flows'
+        UNION
+        SELECT (j.metadata->>'flow_id')::uuid AS cid
+        FROM {schema}.jobs j
+        WHERE j.step_key = '__flow__'
+          AND j.metadata @> jsonb_build_object('parent_flow_id', t.fid)
+          AND j.metadata ? 'flow_id'
+    ) child ON true
 )
 SELECT fid FROM tree WHERE fid <> $1
 """

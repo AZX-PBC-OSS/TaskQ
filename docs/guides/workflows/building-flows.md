@@ -599,15 +599,30 @@ the join's typed contract is declared explicitly rather than inferred.
 
 **Lineage both ways.** The parent's node row records the child run ids under
 `metadata.child_flows`; the child's root row records `parent_flow_id`,
-`parent_node_id`, and `parent_step_key`. Cancelling the parent walks that
-lineage and cancels the children.
+`parent_node_id`, and `parent_step_key`. Cancelling the parent walks the
+child-root lineage and cancels the children, including a child whose
+post-commit receipt append lost a race with the cancel or a newer claim (the
+child row itself carries the parent pointers). A spawn from an already
+cancelled or terminal run is refused with `SpawnRootNotLiveError` before any
+child or cursor write. The refusal is deterministic, so an uncaught refusal
+spends no retry budget, and child creation locks the parent root against
+cancellation: a spawn that commits before the cancel is walked and cancelled
+with the rest of the lineage, while one that arrives after refuses, so no live
+orphan child survives a cancelled parent.
 
 **Slots and keys.** The default child key derives from the parent run, the
 node, and a per-claim slot counter, so a retry adopts the child it already
 created. Concurrent spawns take distinct slots and mint distinct children. A
 fan-out that must survive resumes should pass `key=`: slot order is the
 scheduler's, your key is yours. Numeric-only keys are refused with
-`SpawnKeyReservedError`, because that spelling is the default slot's.
+`SpawnKeyReservedError`, because that spelling is the default slot's. A stale
+claim (an older `claim_epoch`, a missing node row, or a node that is no longer
+running) is fenced out on both unkeyed and keyed spawns: it neither advances
+the slot cursor nor mints a duplicate child, and the stale execution unwinds as
+fenced without touching the live claim. A still-running claim that carries a
+cancel mark also refuses the spawn without side effects, and its execution
+settles cancelled (keeping the peer cause when the cancel came from a peer's
+failure) instead of fencing as stale.
 
 **Depth.** The spawn walks the parent chain, capped at 32 levels by default.
 Past the bound the node fails with `SpawnDepthExceededError` without spending

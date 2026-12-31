@@ -81,10 +81,11 @@ def workflow_node_row_sql(alias: str = "") -> str:
 #: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
 #: Vanilla jobs may carry a user ``flow_id``/fairness cohort with NULL
 #: ``step_key``; those rows remain the generic writers' responsibility (a
-#: cancel, a snooze, an interruption, a reclaim). The workflow recovery arm,
-#: the generic reclaim owner's exclusion, and the generic deferral/release
-#: arms' cancel fences splice this same predicate so none of them can strand
-#: or double-own that public vanilla shape. Lives here, in the driver-free
+#: cancel, a snooze, a retry, an interruption, a reclaim). The workflow
+#: recovery arm, the generic reclaim owner's exclusion, and the generic
+#: deferral/release/retry arms' cancel fences splice this same predicate so
+#: none of them can strand or double-own that public vanilla shape. Lives
+#: here, in the driver-free
 #: fragment module, because both ``backend/_sweeps.py`` and
 #: ``backend/_sql_templates.py`` consume it and the sweep implementation must
 #: not become a template dependency.
