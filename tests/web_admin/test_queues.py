@@ -39,8 +39,9 @@ from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
 from taskq.web.admin.queues import _QUEUE_PARTITIONS_PAGE_SIZE
+from tests._dispatch_explain import plan_tree
 
-from . import StubConnection, StubRecord, _StubPool
+from . import StubConnection, StubRecord, _StubPool, queue_overview_row
 from ._fixtures import (
     QUEUE_DRAINING_BADGE_RE,
     admin_app,
@@ -611,16 +612,49 @@ async def _seed_pending_job(
     *,
     queue: str,
     actor: str = "test_actor",
+    queue_override: str | None = None,
+    assignment_routed: bool = False,
 ) -> None:
     """One minimal pending job row (the batch-detail pack's insert shape)."""
     await conn.execute(
         f"""INSERT INTO "{schema}".jobs (
-                id, actor, queue, payload, payload_schema_ver, max_attempts,
-                retry_kind, status, priority, attempt, metadata,
-                created_at, scheduled_at)
-            VALUES ($1, $2, $3, '{{}}'::jsonb, 1, 3, 'transient', 'pending', 0, 0,
-                '{{}}'::jsonb, now(), now())""",
+                id, actor, queue, queue_override, assignment_routed, payload,
+                payload_schema_ver, max_attempts, retry_kind, status, priority,
+                attempt, metadata, created_at, scheduled_at)
+            VALUES ($1, $2, $3, $4, $5, '{{}}'::jsonb, 1, 3, 'transient', 'pending',
+                0, 0, '{{}}'::jsonb, now(), now())""",
         new_uuid(),
+        actor,
+        queue,
+        queue_override,
+        assignment_routed,
+    )
+
+
+async def _seed_live_worker(
+    conn: asyncpg.Connection,
+    schema: str,
+    queues: list[str],
+    *,
+    hostname: str = "worker-live",
+) -> None:
+    """One live worker heartbeating now on *queues*."""
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) '
+        "VALUES ($1, $2, 1234, $3::text[])",
+        new_uuid(),
+        hostname,
+        queues,
+    )
+
+
+async def _seed_actor_queue(
+    conn: asyncpg.Connection, schema: str, *, actor: str, queue: str
+) -> None:
+    """Register *actor* with its stored queue assignment."""
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, max_concurrent, max_pending, queue) '
+        "VALUES ($1, NULL, NULL, $2)",
         actor,
         queue,
     )
@@ -668,6 +702,205 @@ async def test_queue_overview_merges_live_workers_and_stranded(
     )
     # The stranded queue's own row rendered (its count rides the merge).
     assert "stuck" in html
+
+
+async def test_queue_overview_served_routing_queue_raises_no_orphan_or_stranded(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A routed job whose effective queue has a live worker is served even
+    when its stale placement label has no worker: no orphan banner, no
+    stranded count, and both routed shapes land on the routing queue."""
+    schema = module_pg_schema.schema_name
+    await _seed_actor_queue(clean_pg_conn, schema, actor="routed_actor", queue="served_q")
+    await _seed_pending_job(
+        clean_pg_conn,
+        schema,
+        queue="stale_label",
+        actor="routed_actor",
+        queue_override="served_q",
+    )
+    await _seed_pending_job(
+        clean_pg_conn,
+        schema,
+        queue="stale_label",
+        actor="routed_actor",
+        assignment_routed=True,
+    )
+    await _seed_live_worker(clean_pg_conn, schema, ["served_q"])
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "no alive worker" not in html, "a served routing queue must not raise the orphan banner"
+    served = queue_overview_row(html, "served_q")
+    assert served["Pending"] == "2"
+    assert served["Live Workers"] == "1"
+    assert served["Stranded"] == "0"
+    assert "/queues/stale_label" not in html, "the stale placement label must not render"
+
+
+async def test_queue_overview_no_config_job_on_served_queue_is_stranded_not_orphan(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A job whose actor has no actor_config row is stranded even when its
+    queue has a live worker, and that served queue raises no orphan banner."""
+    schema = module_pg_schema.schema_name
+    queue = "served_no_config"
+    await _seed_pending_job(clean_pg_conn, schema, queue=queue, actor="no_config_actor")
+    await _seed_live_worker(clean_pg_conn, schema, [queue])
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "no alive worker" not in html, "a served queue must not raise the orphan banner"
+    row = queue_overview_row(html, queue)
+    assert row["Pending"] == "1"
+    assert row["Live Workers"] == "1"
+    assert row["Stranded"] == "1"
+
+
+async def test_queue_overview_unserved_routing_queue_is_orphan_and_stranded(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A routed job whose effective queue has no live worker is orphaned and
+    stranded under that routing queue, even when its stale placement label is
+    served; the stale label is never falsely marked."""
+    schema = module_pg_schema.schema_name
+    await _seed_actor_queue(clean_pg_conn, schema, actor="routed_actor", queue="unserved_q")
+    await _seed_pending_job(
+        clean_pg_conn,
+        schema,
+        queue="served_stale_label",
+        actor="routed_actor",
+        queue_override="unserved_q",
+    )
+    await _seed_pending_job(
+        clean_pg_conn,
+        schema,
+        queue="served_stale_label",
+        actor="routed_actor",
+        assignment_routed=True,
+    )
+    await _seed_live_worker(clean_pg_conn, schema, ["served_stale_label"])
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert _orphan_banner_names(html) == ["unserved_q"]
+    unserved = queue_overview_row(html, "unserved_q")
+    assert unserved["Pending"] == "2"
+    assert unserved["Live Workers"] == "0"
+    assert unserved["Stranded"] == "2"
+    assert html.count('title="No alive worker"') == 1, (
+        "only the unserved routing queue row carries the orphan marker"
+    )
+    assert "/queues/served_stale_label" not in html, (
+        "the served stale placement label must not render as an orphan row"
+    )
+
+
+async def test_queue_overview_marks_scheduled_only_orphan_in_banner_and_row(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A scheduled-only orphan must not be described or marked as pending-only."""
+    schema = module_pg_schema.schema_name
+    queue = "scheduled_only_orphan"
+    await _seed_pending_job(clean_pg_conn, schema, queue=queue)
+    await clean_pg_conn.execute(
+        f"UPDATE \"{schema}\".jobs SET status = 'scheduled', "
+        "scheduled_at = clock_timestamp() + interval '1 hour' WHERE queue = $1",
+        queue,
+    )
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert _orphan_banner_names(html) == [queue]
+    row = queue_overview_row(html, queue)
+    assert row["Pending"] == "0"
+    assert row["Scheduled"] == "1"
+    assert row["Stranded"] == "1"
+    assert html.count('title="No alive worker"') == 1
+    assert "pending or scheduled jobs" in html
+    row_html = next(
+        block
+        for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+        if f"/queues/{queue}" in block
+    )
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.DOTALL)
+    assert 'title="No alive worker"' not in cells[4], (
+        "a scheduled-only orphan must not paint a zero Pending count as the affected work"
+    )
+    assert 'title="No alive worker"' in cells[5], (
+        "the orphan marker belongs on the scheduled work that has no alive worker"
+    )
+
+
+async def test_queue_live_workers_cap_preserves_a_rendered_queue_worker_count(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The global live-worker cap must not hide a rendered queue's own worker."""
+    from taskq.web.admin.queues import _QUEUE_LIVE_WORKERS_SQL, _QUEUE_ROW_CAP
+
+    schema = module_pg_schema.schema_name
+    names = [f"worker-cap-{i:03d}" for i in range(_QUEUE_ROW_CAP + 1)]
+    await clean_pg_conn.executemany(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) '
+        "VALUES ($1, $2, 1234, $3::text[])",
+        [(new_uuid(), f"cap-worker-{i:03d}", [name]) for i, name in enumerate(names)],
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, payload_schema_ver, max_attempts,
+                retry_kind, status, priority, attempt, metadata,
+                created_at, scheduled_at)
+            VALUES ($1, 'test_actor', $2, '{{}}'::jsonb, 1, 3, 'transient',
+                'pending', 0, 0, '{{}}'::jsonb, now(), now())""",
+        new_uuid(),
+        names[-1],
+    )
+
+    live_rows = await clean_pg_conn.fetch(_QUEUE_LIVE_WORKERS_SQL.format(schema=schema), 60, names)
+    assert [str(row["queue"]) for row in live_rows] == sorted(names)[:_QUEUE_ROW_CAP]
+    assert {int(row["worker_count"]) for row in live_rows} == {1}
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert f"/queues/{names[0]}" not in html
+    assert queue_overview_row(html, names[-1])["Live Workers"] == "1"
+
+
+async def test_queue_stranded_cap_preserves_a_rendered_queue_count(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Higher-count queues must not evict a rendered queue's stranded count."""
+    from taskq.web.admin.queues import _QUEUE_ROW_CAP
+
+    schema = module_pg_schema.schema_name
+    rendered = "a-rendered-stranded"
+    others = [f"z-stranded-{i:03d}" for i in range(_QUEUE_ROW_CAP)]
+    await _seed_pending_job(clean_pg_conn, schema, queue=rendered)
+    await clean_pg_conn.executemany(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, payload_schema_ver, max_attempts,
+                retry_kind, status, priority, attempt, metadata,
+                created_at, scheduled_at)
+            VALUES ($1, 'test_actor', $2, '{{}}'::jsonb, 1, 3, 'transient',
+                'pending', 0, 0, '{{}}'::jsonb, now(), now())""",
+        [(new_uuid(), name) for name in others for _ in range(2)],
+    )
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert queue_overview_row(html, rendered)["Stranded"] == "1"
 
 
 def test_queue_list_renders_live_workers_and_stranded(
@@ -722,9 +955,13 @@ def test_queue_list_defaults_new_columns_when_absent(
 
 
 def test_queue_pressure_reads_are_parameterized_and_bounded() -> None:
-    """The live-worker and stranded reads take the liveness window as $1,
-    bound the server clock with statement_timestamp(), and cap their rows."""
+    """Every overview and detail liveness read binds its window as a
+    parameter against statement_timestamp(), caps its rows where it can, and
+    orders deterministically before its limit."""
     from taskq.web.admin.queues import (
+        _ORPHAN_QUEUES_LIMIT,
+        _ORPHAN_QUEUES_SQL,
+        _QUEUE_HAS_ALIVE_WORKER_SQL,
         _QUEUE_LIVE_WORKERS_SQL,
         _QUEUE_ROW_CAP,
         _QUEUE_STRANDED_SQL,
@@ -733,22 +970,41 @@ def test_queue_pressure_reads_are_parameterized_and_bounded() -> None:
     for name, sql in (
         ("_QUEUE_LIVE_WORKERS_SQL", _QUEUE_LIVE_WORKERS_SQL),
         ("_QUEUE_STRANDED_SQL", _QUEUE_STRANDED_SQL),
+        ("_ORPHAN_QUEUES_SQL", _ORPHAN_QUEUES_SQL),
     ):
-        assert "$1" in sql, f"{name} must bind the liveness window as a parameter"
+        assert "$1" in sql, f"{name} must bind the liveness window as $1"
         assert "statement_timestamp()" in sql, (
             f"{name} must use the STABLE server clock so the bound stays a "
             "btree index condition (the samplers' two-clock rule)"
         )
-        assert f"LIMIT {_QUEUE_ROW_CAP}" in sql, f"{name} must cap its row count"
+        assert "clock_timestamp()" not in sql, f"{name} must not use the volatile server clock"
+        assert f"LIMIT {_QUEUE_ROW_CAP}" in sql or f"LIMIT {_ORPHAN_QUEUES_LIMIT + 1}" in sql, (
+            f"{name} must cap its row count"
+        )
+        assert "ORDER BY " in sql, f"{name} must order deterministically before its cap"
 
+    assert f"LIMIT {_ORPHAN_QUEUES_LIMIT + 1}" in _ORPHAN_QUEUES_SQL
+    assert "WITH live_queues AS MATERIALIZED (" in _ORPHAN_QUEUES_SQL
+    assert "WITH live_queues AS MATERIALIZED (" in _QUEUE_STRANDED_SQL
+    assert "ORDER BY q " in _QUEUE_LIVE_WORKERS_SQL
+    assert "ORDER BY stranded_count DESC, queue ASC" in _QUEUE_STRANDED_SQL
+    assert "$2" in _QUEUE_HAS_ALIVE_WORKER_SQL, (
+        "the detail alive-worker probe binds the queue as $1 and the window as $2"
+    )
+    assert "statement_timestamp()" in _QUEUE_HAS_ALIVE_WORKER_SQL
+    assert "clock_timestamp()" not in _QUEUE_HAS_ALIVE_WORKER_SQL
+
+    orphan = _ORPHAN_QUEUES_SQL.format(schema="taskq")
     stranded = _QUEUE_STRANDED_SQL.format(schema="taskq")
     live = _QUEUE_LIVE_WORKERS_SQL.format(schema="taskq")
     assert 'FROM "taskq".workers' in live
-    # The stranded read covers only the live statuses: no terminal row
-    # enters it, and nothing reads the archive here.
-    assert "status IN ('pending', 'scheduled')" in stranded
+    # The stranded and orphan reads cover only the live statuses: no terminal
+    # row enters them, and nothing reads the archive here.
+    for read in (orphan, stranded):
+        assert "status IN ('pending', 'scheduled')" in read
+        for terminal in ("succeeded", "failed", "crashed", "abandoned", "cancelled"):
+            assert terminal not in read
     for terminal in ("succeeded", "failed", "crashed", "abandoned", "cancelled"):
-        assert terminal not in stranded
         assert terminal not in live
 
 
@@ -2609,3 +2865,146 @@ async def test_orphan_banner_at_201_queues_truncates_to_200_with_a_notice(
         "every rendered orphan row must carry its Pending orphan badge alongside the banner"
     )
     assert _orphan_notice() in html, "a truncated orphan list must say it is truncated"
+
+    from taskq.web.admin.queues import _QUEUE_STRANDED_SQL
+
+    stranded_rows = await clean_pg_conn.fetch(
+        _QUEUE_STRANDED_SQL.format(schema=schema), 30, sorted(names)
+    )
+    assert [str(row["queue"]) for row in stranded_rows] == sorted(names)[:200], (
+        "the capped stranded read must break equal counts by queue name"
+    )
+
+
+# ── Queue overview query plans at a 500k-row pending backlog ─────────────
+#
+# The plan contract for the orphan and stranded reads: the live queue set is
+# materialized once from workers_last_seen_idx, both routing checks join it
+# instead of running a correlated worker subquery per job row, actor_config is
+# probed once per row, and the planner cost stays bounded at 500k pending rows
+# with 100 live workers. The assertions are deterministic plan properties, not
+# wall-clock measurements.
+
+_PLAN_BACKLOG_DEPTH: int = 500_000
+_PLAN_WORKER_COUNT: int = 100
+_PLAN_STALE_WORKER_COUNT: int = 20_000
+_PLAN_ACTOR_COUNT: int = 100
+_PLAN_MAX_TOTAL_COST: float = 100_000.0
+
+
+async def _seed_plan_backlog(conn: asyncpg.Connection, schema: str) -> None:
+    """Seed 500k pending rows and 100 live workers for the plan oracle."""
+    await conn.execute("SET synchronous_commit = off")
+    await conn.execute(
+        f"""INSERT INTO "{schema}".actor_config (actor, max_concurrent, max_pending, queue)
+            SELECT 'plan_actor_' || g::text, NULL, NULL, 'plan_q_' || g::text
+            FROM generate_series(0, {_PLAN_ACTOR_COUNT - 1}) AS g"""
+    )
+    await conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, status, priority, scheduled_at,
+                max_attempts, retry_kind, assignment_routed)
+            SELECT gen_random_uuid(),
+                   'plan_actor_' || (g % {_PLAN_ACTOR_COUNT})::text,
+                   'plan_q_' || (g % {_PLAN_ACTOR_COUNT})::text,
+                   '{{"v": 1}}'::jsonb, 'pending', 0::smallint,
+                   clock_timestamp() - interval '1 minute', 3, 'transient',
+                   (g % 2 = 0)
+            FROM generate_series(1, {_PLAN_BACKLOG_DEPTH}) AS g"""
+    )
+    # Stale worker history makes workers_last_seen_idx the planner's choice
+    # for the liveness predicate, so the oracle proves the stable bound is
+    # index-served rather than hidden behind a sequential scan of a tiny table.
+    await conn.execute(
+        f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at)
+            SELECT gen_random_uuid(), 'plan-stale-worker-' || g::text, 3000 + g,
+                   ARRAY['plan_q_' || (g % {_PLAN_ACTOR_COUNT})::text],
+                   clock_timestamp() - interval '1 hour'
+            FROM generate_series(1, {_PLAN_STALE_WORKER_COUNT}) AS g"""
+    )
+    await conn.execute(
+        f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues)
+            SELECT gen_random_uuid(), 'plan-worker-' || g::text, 2000 + g,
+                   ARRAY['plan_q_' || g::text]
+            FROM generate_series(0, {_PLAN_WORKER_COUNT - 1}) AS g"""
+    )
+    for table in ("jobs", "workers", "actor_config"):
+        await conn.execute(f'ANALYZE "{schema}".{table}')
+
+
+async def _explain_plan(conn: asyncpg.Connection, sql: str, *args: object) -> dict[str, Any]:
+    rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}", *args)
+    payload = rows[0][0]
+    document: Any = json.loads(payload) if isinstance(payload, str) else payload
+    return document[0]["Plan"]
+
+
+def _assert_bounded_queue_read_plan(plan: dict[str, Any], *, name: str) -> None:
+    nodes = list(plan_tree(plan))
+
+    cte_roots = [n for n in nodes if n.get("Subplan Name") == "CTE live_queues"]
+    assert len(cte_roots) == 1, f"{name} must materialize one live_queues CTE: {cte_roots}"
+    cte_nodes = list(plan_tree(cte_roots[0]))
+    cte_scans = [n for n in nodes if n.get("CTE Name") == "live_queues"]
+    assert len(cte_scans) == 1, f"{name} must join the live_queues CTE once"
+
+    correlated = [
+        n.get("Subplan Name")
+        for n in nodes
+        if str(n.get("Subplan Name", "")).startswith("SubPlan")
+        or n.get("Parent Relationship") == "SubPlan"
+    ]
+    assert not correlated, f"{name} must not run a correlated subplan per job row: {correlated}"
+
+    worker_nodes = [n for n in nodes if n.get("Relation Name") == "workers"]
+    assert len(worker_nodes) == 1, f"{name} must read workers once: {worker_nodes}"
+    worker_node = worker_nodes[0]
+    assert any(node is worker_node for node in cte_nodes), (
+        f"{name} must read workers only inside the live_queues CTE"
+    )
+    assert worker_node.get("Index Name") == "workers_last_seen_idx", (
+        f"{name} must read live workers through workers_last_seen_idx: {worker_node}"
+    )
+    assert worker_node.get("Node Type") in {"Index Scan", "Index Only Scan"}
+    index_cond = str(worker_node.get("Index Cond", ""))
+    assert "last_seen_at" in index_cond and "statement_timestamp()" in index_cond, (
+        f"{name} must keep the stable liveness bound as an index condition: {index_cond}"
+    )
+    assert int(worker_node.get("Actual Loops", 0) or 0) == 1, (
+        f"{name} must evaluate the live worker set once, not once per job row"
+    )
+
+    config_nodes = [n for n in nodes if n.get("Relation Name") == "actor_config"]
+    assert len(config_nodes) == 1, (
+        f"{name} must probe actor_config at most once per row: {config_nodes}"
+    )
+
+    assert float(plan["Total Cost"]) < _PLAN_MAX_TOTAL_COST, (
+        f"{name} planner cost {plan['Total Cost']} exceeds {_PLAN_MAX_TOTAL_COST} "
+        "at 500k pending rows and 100 workers"
+    )
+
+
+@pytest.mark.integration
+async def test_queue_overview_reads_plan_stays_bounded_at_500k_pending_rows(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The orphan and stranded reads keep their materialized live queue set,
+    hash-joinable worker routing check, single actor_config probe, index-served
+    workers_last_seen_idx bound, and bounded planner cost at 500k pending rows
+    with 100 live workers."""
+    from taskq.web.admin.queues import _ORPHAN_QUEUES_SQL, _QUEUE_STRANDED_SQL
+
+    schema = module_pg_schema.schema_name
+    await _seed_plan_backlog(clean_pg_conn, schema)
+
+    for name, template in (
+        ("orphan", _ORPHAN_QUEUES_SQL),
+        ("stranded", _QUEUE_STRANDED_SQL),
+    ):
+        args: tuple[object, ...] = (30,)
+        if name == "stranded":
+            args = (30, [f"plan_q_{i}" for i in range(_PLAN_ACTOR_COUNT)])
+        plan = await _explain_plan(clean_pg_conn, template.format(schema=schema), *args)
+        _assert_bounded_queue_read_plan(plan, name=name)

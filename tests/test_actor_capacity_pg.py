@@ -529,6 +529,7 @@ async def test_get_actor_snapshots_pg_matches_in_memory(
 
 async def test_resolve_actor_queue_uses_stored_assignment_and_follows_move_queue(
     jobs_app: JobsApp,
+    pg_dsn: str,
 ) -> None:
     """Real PostgreSQL: stored assignment wins, a move converges after the
     snapshot refreshes, and an unregistered actor keeps its declared queue."""
@@ -540,13 +541,17 @@ async def test_resolve_actor_queue_uses_stored_assignment_and_follows_move_queue
 
     assert await client.resolve_actor_queue(_producer_defaults_actor) == "queue_one"
 
-    async with jobs_app.deps.dispatcher_pool.acquire() as conn:
+    conn = await asyncpg.connect(pg_dsn)
+    try:
         await move_actor_queue(
-            conn,  # type: ignore[arg-type] # Why: PoolConnectionProxy delegates to the real Connection; asyncpg accepts it interchangeably.
+            conn,
             _producer_defaults_actor.name,
             "queue_two",
             schema=jobs_app.deps.settings.schema_name,
         )
+    finally:
+        if not conn.is_closed():
+            await conn.close()
     assert await client.resolve_actor_queue(_producer_defaults_actor) == "queue_two"
     assert await client.resolve_actor_queue(_live_mp_uncapped) == _live_mp_uncapped.queue
 

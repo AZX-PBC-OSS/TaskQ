@@ -1414,9 +1414,11 @@ foreign key, so terminal rows stay queryable by actor name.
 
 Pass `purge_queue=True` to delete the `queues` row when no other `actor_config`
 shares that queue, no hot job has a `queue_override` pointing at it in any
-status, and no pending, scheduled, or running non-override job is effectively
-routed to it. A shared or still-referenced queue is never purged, and the result
-reports `queue_purged`.
+status, no pending, scheduled, or running non-override job is effectively
+routed to it, and no actor queue move onto it is in flight (a move holds the
+queue's move slot from its carry to its flip). A shared, still-referenced, or
+mid-move-target queue is never purged, and the result reports
+`queue_purged`.
 
 ### Refusals and the return value
 

@@ -35,6 +35,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+import asyncpg
 import pytest
 
 from taskq._ids import new_base62, new_uuid
@@ -83,8 +84,12 @@ async def _claim_then_repend_routed(
         "setup: the source-queue round must claim every seeded row"
     )
 
-    async with pod.deps.worker_pool.acquire() as conn:
+    conn = await asyncpg.connect(fleet.dsn)
+    try:
         await move_actor_queue(conn, _ACTOR, _TARGET_QUEUE, schema=fleet.schema)
+    finally:
+        if not conn.is_closed():
+            await conn.close()
 
     for job in claimed:
         await pod.backend.mark_retry_after(

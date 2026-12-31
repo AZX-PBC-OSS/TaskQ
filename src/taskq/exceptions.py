@@ -24,6 +24,7 @@ __all__ = [
     "ActorDeregistrationError",
     "ActorHasActiveJobsError",
     "ActorHasEnabledSchedulesError",
+    "ActorMoveLockTimeoutError",
     "ActorNotFoundError",
     "ActorQueueAssignmentDriftError",
     "ActorQueueCoverageError",
@@ -440,6 +441,33 @@ class MaxActiveRunsLockTimeoutError(BackpressureError):
             f"the active-run admission lock within {timeout_ms:g} ms of contention "
             "(the cap check was not reached). Retry later or shed load, exactly "
             "as for MaxActiveRunsExceededError.",
+        )
+
+
+class ActorMoveLockTimeoutError(TaskQError):
+    """Raised when a bounded advisory lock an actor queue move needs was not acquired.
+
+    A move serializes on two advisory locks: the per-actor move lock, so two
+    moves of one actor cannot interleave their carry, backlog drain, and
+    assignment flip, and the target queue's move slot, so a concurrent queue
+    purge cannot delete the configuration the move's committed drain batches
+    rely on before the assignment flip protects it. When the wait for either
+    expires because another operator action holds it or the holder is wedged,
+    the move raises this error before writing anything. ``actor`` names the
+    actor whose move was refused, ``timeout_ms`` is the budget that expired,
+    and ``lock`` names which of the two locks was contended. Retry once the
+    holder releases the lock.
+    """
+
+    def __init__(self, actor: str, timeout_ms: float, *, lock: str = "per-actor move") -> None:
+        self.actor = actor
+        self.timeout_ms = timeout_ms
+        self.lock = lock
+        super().__init__(
+            f"actor queue move for {actor!r} could not acquire the {lock} "
+            f"advisory lock within {timeout_ms:g} ms: another operator action "
+            "holds it or the holder is wedged. Nothing was written; retry once "
+            "the holder releases the lock."
         )
 
 

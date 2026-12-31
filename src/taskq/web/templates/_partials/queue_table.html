@@ -19,12 +19,12 @@
     <strong>Warning:</strong>
     {% set orphan_list = orphan_queues | list | sort %}
     {% if orphan_list | length == 1 %}
-    Queue <em>{{ orphan_list[0] }}</em> has pending jobs but no alive worker.
+    Queue <em>{{ orphan_list[0] }}</em> has pending or scheduled jobs but no alive worker.
     {% else %}
-    Queues {% for q in orphan_list %}<em>{{ q }}</em>{% if not loop.last %}, {% endif %}{% endfor %} have pending jobs but no alive worker.
+    Queues {% for q in orphan_list %}<em>{{ q }}</em>{% if not loop.last %}, {% endif %}{% endfor %} have pending or scheduled jobs but no alive worker.
     {% endif %}
     {% if orphan_queues_truncated %}
-    <p class="mt-1">Showing the first {{ orphan_queue_cap }} orphaned queues; there are more queues with pending jobs and no alive worker than the banner lists.</p>
+    <p class="mt-1">Showing the first {{ orphan_queue_cap }} orphaned queues; there are more queues with pending or scheduled jobs and no alive worker than the banner lists.</p>
     {% endif %}
     <a href="{{ base_path }}/workers" class="underline font-medium ml-1">Check workers</a>
 </div>
@@ -135,7 +135,12 @@
                 {% endif %}
             </td>
             <td class="px-4 py-2.5">
-                {% if q.scheduled_count > 0 %}
+                {% if orphan_queues and q.queue in orphan_queues and q.scheduled_count > 0 %}
+                <span class="inline-flex items-center gap-1">
+                    <span class="w-2 h-2 rounded-full bg-yellow-500" title="No alive worker"></span>
+                    <span class="font-semibold text-yellow-600 dark:text-yellow-400">{{ q.scheduled_count }}</span>
+                </span>
+                {% elif q.scheduled_count > 0 %}
                 <span class="text-purple-600 dark:text-purple-400">{{ q.scheduled_count }}</span>
                 {% else %}
                 <span class="text-slate-400">{{ q.scheduled_count }}</span>

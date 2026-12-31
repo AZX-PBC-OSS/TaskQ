@@ -364,8 +364,12 @@ async def test_budgeted_dispatch_discovers_assignment_routed_repended_rows(
         claimed_initial = await backend.dispatch_batch(worker_id, ["retired"], 1, _LEASE)
         assert [r.id for r in claimed_initial] == [row.id]
 
-        async with pool.acquire() as conn:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
             await move_actor_queue(conn, "moved", "q1", schema=schema)
+        finally:
+            if not conn.is_closed():
+                await conn.close()
 
         outcome = await backend.mark_retry_after(
             row.id,

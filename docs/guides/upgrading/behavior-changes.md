@@ -122,6 +122,51 @@ pin, then follows the stored assignment after a re-pend. `durable` is ignored.
   every worker, deploy producers that write durable overrides, then apply the
   post phase. See the [01.00.61 migration notes](migrations.md#durable-queue-overrides-and-retirement-fence-010061).
 
+### Actor queue moves serialize, recover abandoned targets, and fail closed
+
+`move_actor_queue` and the `taskq actor-config move-queue` / `taskq queue
+migrate` commands now share one bounded, serialized move contract. These
+changes are silent for operators who never move actors; they are observable in
+the CLI, library connection requirements, and move recovery.
+
+- **CLI connection and exit codes:** the move commands dial the direct
+  Postgres DSN because the move lock is session-scoped outside a caller
+  transaction, so a pooled-only pod exits `1` before connecting. Lock
+  contention on the per-actor move lock or the target queue's move slot raises
+  `ActorMoveLockTimeoutError` with nothing written and exits `2`; invalid or
+  unchanged targets, a retiring target, a concurrent assignment change,
+  stranded rows on an abandoned target, and drain deadlines also exit `2`.
+- **Abandoned-target recovery and stranded-row refusal:** an aborted move
+  leaves committed batches on its target; a re-run or a move to another target
+  drains the actor's non-override pending and scheduled rows from every
+  abandoned non-target queue the bounded drain observed. Before flipping the
+  assignment, the move holds the exclusive queue lifecycle lock on the source
+  queue and on each observed abandoned target, and refuses completion while
+  stranded rows remain on an abandoned target.
+- **Snapshot-relative visibility:** inside a caller transaction with a fixed
+  snapshot (`REPEATABLE READ` or `SERIALIZABLE`), the move sees, drains, and
+  guards only rows visible in that snapshot; rows committed after it began
+  need a fresh `READ COMMITTED` transaction or an out-of-transaction
+  connection. The CLI runs in `READ COMMITTED`.
+- **Producer quiescence:** a producer placement still in flight into an
+  observed abandoned target either commits before the flip lock and is refused
+  by the guard or waits until the flip completes. A producer that places onto
+  a queue outside the observed set, or keeps placing on an old or abandoned
+  queue after the flip, is producer-side residual outside the guarantee; quiesce
+  stale producers targeting old or abandoned queues before moving.
+- **Library connection contract:** outside a caller transaction the session
+  move lock requires a connection with stable backend affinity for the whole
+  call: a direct `asyncpg.Connection` or a pool connection held for the whole
+  call (`async with pool.acquire()`). A `get_server_pid()` value that disagrees
+  with `SELECT pg_backend_pid()`, as through a transaction-mode pooler, still
+  fails closed with `ValueError` before any lock or write. Inside a caller
+  transaction both a direct connection and a transaction-pinned pool connection
+  work. Pooled fallback through `TASKQ_PG_DSN_POOLED` remains CLI-direct only.
+- **Fail-closed unlock:** an ambiguous or failed release of a held session move
+  lock deliberately closes the caller-supplied connection so PostgreSQL drops
+  any surviving session lock. A pool connection proxy recovers on its next
+  acquire; a caller reusing a direct connection must handle its being closed.
+
 ### Retention sweeps park on followers and catch up within the failover window
 
 No configuration or API change; observable for log alerts and dashboards that

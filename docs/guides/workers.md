@@ -966,7 +966,15 @@ rows of any status pinned to the source queue). Retarget or clear them with
 `taskq queues retirement-status`. A retiring target queue refuses the move. Cron
 fires follow the moved assignment from the flip on. Deploy the matching
 `@actor(queue=...)` literal before, during, or after the move, and keep workers on the
-old queue until every producer runs the new literal. See [Durable queue
+old queue until every producer runs the new literal. The CLI command dials the
+direct Postgres DSN because the move lock is session-scoped outside a caller
+transaction, so a pooled-only pod exits `1` before connecting. Lock contention
+on either move lock raises `ActorMoveLockTimeoutError` with nothing written and
+exits `2`; a re-run after an abort continues from committed progress and drains
+rows left on an abandoned target, and the flip refuses completion while
+stranded rows remain there. See the [Actor configuration CLI
+contract](cli.md#actor-configuration) for the full connection, locking,
+recovery, and exit-code details, and [Durable queue
 overrides](jobs-clients.md#durable-queue-overrides) in the jobs clients guide.
 
 **Retiring a queue:** decommissioning a queue is an operator lifecycle over the

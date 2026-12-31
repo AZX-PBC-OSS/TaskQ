@@ -41,9 +41,10 @@ Every Postgres-backed command reads:
 
 Commands that need session-scoped connections or DDL use the direct DSN:
 `worker` direct roles, `migrate up`, `migrate disable-hypertables`, `ui serve`,
-`doctor`, and the workflow write verbs. Commands that only need short
-transactions can use the pooled DSN: `taskq job cancel/retry/cancel-where`,
-`taskq dlq *`, and the read-only commands.
+`doctor`, `taskq actor-config move-queue`, `taskq queue migrate`, and the
+workflow write verbs. Commands that only need short transactions can use the
+pooled DSN: `taskq job cancel/retry/cancel-where`, `taskq dlq *`, and the
+read-only commands.
 
 Every Postgres-backed command accepts `--pg-credential-provider
 <module:attr>` and falls back to `TASKQ_PG_CREDENTIAL_PROVIDER`. Use it for
@@ -361,8 +362,9 @@ taskq actor-config deregister my_actor --force --purge-queue
 pending and scheduled jobs and disables cron schedules while still refusing
 active workflow-owned rows and running jobs. `--purge-queue` also removes the
 queue definition only when no actor assignment remains, no hot row has a
-`queue_override` pointing at it (any status), and no pending, scheduled, or
-running non-override row is effectively routed to it.
+`queue_override` pointing at it (any status), no pending, scheduled, or
+running non-override row is effectively routed to it, and no actor queue move
+onto it is in flight.
 
 ```sh
 taskq actor-config move-queue my_actor new_queue
@@ -370,13 +372,47 @@ taskq actor-config move-queue my_actor new_queue
 
 `move-queue` copies the old queue's mode, `max_concurrent`,
 `max_concurrent_per_key`, and pause state to the target when the target has no
-row, moves non-override pending and scheduled rows in bounded batches, and then
-flips the assignment. Durable override rows stay pinned to the source queue and
-are reported as `override_jobs_on_old_queue`; retarget or clear them before
-retiring that queue. A retiring target queue refuses the move. Re-running after
-an abort continues where it stopped.
+row, moves non-override pending and scheduled rows from the source and any
+abandoned target queue in bounded batches, and then flips the assignment while
+holding a per-actor move lock bounded by `lock_timeout_ms` (default 30 seconds
+in the library and CLI). The move also holds the target queue's move slot,
+shared, from the carry to the flip, so a concurrent `deregister` with
+`--purge-queue` cannot delete the carried configuration mid-move: that purge
+piece refuses and reports `queue_purged=false`. After the move, the moved
+actor's assignment keeps the queue from being purged. Durable override rows
+stay pinned to the source queue and are reported as
+`override_jobs_on_old_queue`; retarget or clear them
+before retiring that queue. A retiring target queue refuses the move. Re-running after an abort
+continues where it stopped and drains rows already committed to an abandoned
+target. Completion and abandoned-target recovery are guaranteed for the source
+queue and every abandoned target the bounded drain observed. Before flipping
+the assignment, the move takes the exclusive queue lifecycle lock on the source
+queue and on each of those abandoned targets, then refuses completion while
+stranded rows remain on an abandoned target. A producer placement still in
+flight into an observed abandoned target either commits before that lock and
+is refused by the guard, or waits until the flip completes. A source placement
+still in flight at that lock is included in `pending_jobs_on_old_queue` when
+it commits first. A producer that concurrently places a row on a queue absent
+from the observed set, or keeps placing rows on
+an old or abandoned queue after the flip commits, is producer-side residual
+outside that guarantee and is served by that queue's consumers. Quiesce stale
+producers targeting old or abandoned queues before moving.
+Inside a caller transaction with a fixed snapshot (`REPEATABLE READ` or
+`SERIALIZABLE`), the move can only see, drain, and guard rows visible in that
+transaction's snapshot, so rows committed after the snapshot began remain
+invisible and need a fresh `READ COMMITTED` transaction or an
+out-of-transaction direct connection to recover. The CLI runs in `READ
+COMMITTED` and gets this guard.
 
-`taskq queue migrate` is the older single-actor move verb.
+The move lock is session-scoped outside a caller transaction, so the command
+dials `TASKQ_PG_DSN_DIRECT` and a pooled-only pod exits `1` before connecting.
+Lock contention on either of the move's locks raises
+`ActorMoveLockTimeoutError` with nothing written and
+exits `2` with an actionable message. A move that cannot verify direct-session
+affinity also exits `2`.
+
+`taskq queue migrate` is the older single-actor move verb and has the same
+connection, locking, recovery, and exit-code contract.
 
 ## Dead letters
 
@@ -531,7 +567,9 @@ taskq ui serve --migrate
 | `--redis-credential-provider` | rotating Redis credential |
 
 A pooled-only configuration without a direct DSN exits `1` before connecting,
-because the admin's `LISTEN` streams need a direct session.
+because the admin's `LISTEN` streams need a direct session. The move commands
+follow the same direct-DSN rule because their per-actor move lock is
+session-scoped outside a caller transaction.
 
 See [Admin UI](admin-ui.md).
 

@@ -162,6 +162,7 @@ from taskq.constants import (
 from taskq.exceptions import (
     ActorConfigDriftList,
     ActorDeregistrationError,
+    ActorMoveLockTimeoutError,
     ActorNotFoundError,
     DependencyCycle,
     DIError,
@@ -1617,8 +1618,8 @@ def actor_config_deregister(
         bool,
         typer.Option(
             "--purge-queue",
-            help="Also delete the orphaned queues row if no actor assignment or hot job"
-            " references the same queue.",
+            help="Also delete the orphaned queues row if no actor assignment, hot job,"
+            " or in-flight actor queue move references the same queue.",
         ),
     ] = False,
     pg_credential_provider: PgCredentialProviderOption = None,
@@ -1628,8 +1629,10 @@ def actor_config_deregister(
     By default refuses if non-terminal jobs or enabled cron schedules
     reference the actor. Use --force to cancel pending/scheduled jobs and
     disable schedules. Running jobs always block (force or not). Use
-    --purge-queue to also delete the queues row if no actor assignment or hot
-    job still references it.
+    --purge-queue to also delete the queues row if no actor assignment, hot
+    job, or in-flight actor queue move still references it; when a move onto
+    the queue is mid-flight the deregistration completes and reports
+    queue_purged=false instead.
 
     Exit codes: 0 success, 2 refusal (active jobs/schedules or invalid
     schema), 3 not found.
@@ -1710,8 +1713,9 @@ def actor_config_move_queue(
     pause state to the target when the target has no row of its own, moves
     the actor's non-override pending/scheduled backlog onto the target
     (bounded batches, then one final transaction for the flip), and rewrites
-    the stored queue assignment, so old-queue strays drain through the
-    target's consumers. Running jobs finish on the workers that claimed them;
+    the stored queue assignment, so the moved backlog and re-pended running
+    rows drain through the target's consumers. Running jobs finish on the
+    workers that claimed them;
     any non-override row that re-pends instead (failure retry, crash reclaim,
     operator retry) keeps its old queue label as an audit trail but is ROUTED
     at dispatch by the actor's current assignment, so the tail drains through
@@ -1727,9 +1731,15 @@ def actor_config_move_queue(
     a stale `@actor(queue=...)` literal logs `actor-config-queue-override`
     and adopts the stored assignment instead of refusing boot.
 
-    Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, the target is retiring, or the assignment changed
-    concurrently), 3 no stored row.
+    The command dials the direct Postgres DSN only: a session-scoped move
+    lock cannot follow a connection through a transaction-mode pooler, so a
+    pooled-only configuration is refused before connecting.
+
+    Exit codes: 0 moved, 1 direct Postgres DSN unavailable, 2 refusal (invalid
+    queue name, the actor is already on that queue, the target is retiring,
+    the assignment changed concurrently, move-lock contention timed out,
+    stranded rows remain on an abandoned target, or a drain batch timed out),
+    3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
@@ -1748,7 +1758,7 @@ async def _actor_config_move_queue(
         settings,
         pg_provider_ref=pg_provider_ref,
         close_label="actor-config-move-queue",
-        allow_pooled_fallback=True,
+        allow_pooled_fallback=False,
     ) as conn:
         try:
             result = await move_actor_queue(
@@ -1757,6 +1767,16 @@ async def _actor_config_move_queue(
                 new_queue,
                 schema=settings.schema_name,
             )
+        except ActorMoveLockTimeoutError as exc:
+            typer.echo(
+                f"move-queue of actor {actor!r} onto {new_queue!r} could not acquire "
+                f"the {exc.lock} lock within {exc.timeout_ms:g} ms: another "
+                "operator action holds it or the holder is wedged. Nothing was "
+                "written; wait for the holder to finish or release the lock, "
+                "then retry.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
         except ActorNotFoundError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=3) from None
@@ -1843,15 +1863,19 @@ def queue_migrate(
     pressure, with the consequence that the backlog drains onto a queue
     that was never the target.
 
-    Reports how many pending jobs still carry the source queue label.
+    Reports how many pending and scheduled jobs still carry the source queue label.
     Producers still running the old literal keep placing jobs there, and
     those stay served by the source queue's consumers, so that count is
     what tells the operator when the retired queue can stop being consumed.
 
-    Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, the target is retiring, the assignment changed
-    concurrently, or a drain batch timed out and the move is re-runnable),
-    3 no stored row.
+    The command dials the direct Postgres DSN only, because the per-actor
+    move lock is session-scoped outside a caller transaction.
+
+    Exit codes: 0 moved, 1 direct Postgres DSN unavailable, 2 refusal (invalid
+    queue name, the actor is already on that queue, the target is retiring,
+    the assignment changed concurrently, move-lock contention timed out,
+    stranded rows remain on an abandoned target, or a drain batch timed out
+    and the move is re-runnable), 3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(

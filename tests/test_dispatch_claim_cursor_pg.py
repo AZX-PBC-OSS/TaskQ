@@ -37,6 +37,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 import uuid_utils
 
@@ -231,8 +232,12 @@ async def test_cursor_claim_projects_the_assignment_queue_for_a_repended_row(
     claimed = await app.backend.dispatch_batch(source_worker, [source], 1, _LEASE)
     assert [row.id for row in claimed] == [moved.id]
     schema = app.deps.settings.schema_name
-    async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+    conn = await asyncpg.connect(str(app.deps.settings.pg_dsn))
+    try:
         await move_actor_queue(conn, actor, target, schema=schema)
+    finally:
+        if not conn.is_closed():
+            await conn.close()
     assert (
         await app.backend.mark_retry_after(
             moved.id,

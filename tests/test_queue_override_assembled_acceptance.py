@@ -412,8 +412,12 @@ async def test_persisted_override_survives_dispatch_retry_wake_and_actor_move(
             _OVERRIDE_QUEUE,
         )
 
-        async with pod.deps.worker_pool.acquire() as conn:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
             moved = await move_actor_queue(conn, _DISPATCH_ACTOR, _MOVED_HOME_QUEUE, schema=schema)
+        finally:
+            if not conn.is_closed():
+                await conn.close()
         assert moved.jobs_moved == 0, "the actor move rewrote a durable override row"
         assert moved.pending_jobs_on_old_queue == 0
         assert moved.override_jobs_on_old_queue == 1, (

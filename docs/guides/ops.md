@@ -197,12 +197,41 @@ server-side fires. Defaults-only drift never fails the diff's gate.
 Move an actor with `taskq actor-config move-queue ACTOR NEW_QUEUE`. The target
 inherits the old queue's mode, `max_concurrent`, `max_concurrent_per_key`, and
 pause state, the non-override backlog moves in bounded batches, and a final
-transaction flips the assignment. Durable override rows stay pinned to the source queue and are
-reported as `override_jobs_on_old_queue`; retarget or clear them before
+transaction flips the assignment while holding a per-actor move lock bounded
+by `lock_timeout_ms` (default 30 seconds). The move also holds the target
+queue's move slot, shared, from the carry to the flip, so a concurrent
+deregistration with queue purging cannot delete the carried configuration
+mid-move: its purge piece reports `queue_purged=false`. After the move, the
+moved actor's assignment keeps the queue from being purged. Durable override
+rows stay pinned to the source queue and are reported as
+`override_jobs_on_old_queue`; retarget or clear them before
 retiring that queue, and note that a retiring target refuses the move.
-Re-running an aborted move continues where it stopped. A changed `metadata`
-refuses boot with `ActorConfigDriftList`; use `TASKQ_FORCE_UPDATE_ACTOR_CONFIG`
-for exactly one boot and never leave it set.
+Re-running an aborted move continues where it stopped and also drains rows
+already committed to an abandoned target. Completion and abandoned-target
+recovery are guaranteed for the source queue and every abandoned target the
+bounded drain observed. Before flipping the assignment, the move takes the
+exclusive queue lifecycle lock on the source queue and on each of those
+abandoned targets, and refuses completion while stranded rows remain on an
+abandoned target. A producer placement still in flight into an observed
+abandoned target either commits before that lock and is refused by the guard,
+or waits until the flip completes. A source placement still in flight at that
+lock is included in `pending_jobs_on_old_queue` when it commits first. A
+producer that concurrently places a row on a queue absent from the observed
+set, or keeps placing rows on an old or
+abandoned queue after the flip commits, is producer-side residual outside that
+guarantee and is served by that queue's consumers. Quiesce stale producers
+targeting old or abandoned queues before moving. Inside a caller transaction
+with a fixed snapshot (`REPEATABLE READ` or `SERIALIZABLE`), the move can only
+see, drain, and guard
+rows visible in that transaction's snapshot, so rows committed after the
+snapshot began remain invisible and need a fresh `READ COMMITTED` transaction
+or an out-of-transaction direct connection to recover. The CLI runs in `READ
+COMMITTED` and gets this guard. Lock contention raises
+`ActorMoveLockTimeoutError` with nothing written. The command requires
+the direct Postgres DSN because the move lock is session-scoped outside a
+caller transaction, so a pooled-only pod exits `1` before connecting. A changed
+`metadata` refuses boot with `ActorConfigDriftList`; use
+`TASKQ_FORCE_UPDATE_ACTOR_CONFIG` for exactly one boot and never leave it set.
 
 ### Pausing a queue
 

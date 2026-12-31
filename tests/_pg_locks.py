@@ -8,7 +8,8 @@ same-database sessions on timeout.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 
 import asyncpg
 
@@ -82,3 +83,22 @@ async def wait_for_lock_waiter(
         f"timed out after {timeout_s:g}s waiting for lock waiter matching "
         f"{fragments!r}; active sessions: {snapshot!r}"
     )
+
+
+@asynccontextmanager
+async def held_row_lock(dsn: str, sql: str, *args: object) -> AsyncGenerator[None]:
+    """Hold one row's ``FOR UPDATE`` lock on its own connection for the block.
+
+    The interlock every mid-drain abort needs: a statement that reaches the
+    locked row blocks until its ``statement_timeout`` cancels it.
+    """
+    blocker = await asyncpg.connect(dsn)
+    try:
+        await blocker.execute("BEGIN")
+        await blocker.execute(sql, *args)
+        yield
+    finally:
+        try:
+            await blocker.execute("ROLLBACK")
+        finally:
+            await blocker.close()

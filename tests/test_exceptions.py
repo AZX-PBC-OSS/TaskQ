@@ -12,6 +12,7 @@ from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 from taskq.exceptions import (
     ActorConfigDriftError,
     ActorConfigDriftList,
+    ActorMoveLockTimeoutError,
     BackpressureError,
     DependencyCycle,
     DIError,
@@ -115,6 +116,19 @@ def test_exceptions_importable_from_taskq() -> None:
     assert taskq.ReservationUnavailable is ReservationUnavailable
     assert taskq.BackpressureError is BackpressureError
     assert taskq.SingletonCollisionError is SingletonCollisionError
+    assert taskq.ActorMoveLockTimeoutError is ActorMoveLockTimeoutError
+
+
+def test_actor_move_lock_timeout_error_carries_actor_budget_and_no_write_claim() -> None:
+    exc = ActorMoveLockTimeoutError("mailer", 250)
+
+    assert exc.actor == "mailer"
+    assert exc.timeout_ms == 250
+    assert isinstance(exc, TaskQError)
+    message = str(exc)
+    assert "mailer" in message
+    assert "250" in message
+    assert "Nothing was written" in message
 
 
 # ── ActorConfigDriftError construction and message shape ─────────────────────

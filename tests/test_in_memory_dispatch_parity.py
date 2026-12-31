@@ -1386,8 +1386,12 @@ async def test_claim_routing_queue_projection_matches_pg(
 
     # The move: PostgreSQL through the operator seam, the twin through the
     # registry row that is its stored actor_config assignment.
-    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
         await move_actor_queue(conn, actor, target_queue, schema=schema)
+    finally:
+        if not conn.is_closed():
+            await conn.close()
     mem_backend.register_actor_config(actor=actor, queue=target_queue)
 
     await _hand_back(pg_backend, pg_running, worker_id=pg_worker, label_queue=label_queue)
@@ -1559,8 +1563,12 @@ async def test_saturated_routing_queue_cap_damps_repended_claims_identically(
     # The move lands while the holder's rows run, then both populations are
     # handed back: every row routes through the target from here on while
     # still carrying the retired label.
-    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
         await move_actor_queue(conn, holder, target_queue, schema=schema)
+    finally:
+        if not conn.is_closed():
+            await conn.close()
     mem_backend.register_actor_config(actor=holder, queue=target_queue)
     await _hand_back(pg_backend, pg_holder_running, worker_id=pg_worker, label_queue=label_queue)
     await _hand_back(mem_backend, mem_holder_running, worker_id=mem_worker, label_queue=label_queue)
@@ -1641,8 +1649,12 @@ async def test_partial_routing_queue_headroom_bounds_repended_claims_identically
     args_list = [_args(job_id=new_job_id(), actor=actor, queue=label_queue) for _ in range(5)]
     pg_running = await _claim_rows(pg_backend, args_list, queue=label_queue, worker_id=pg_worker)
     mem_running = await _claim_rows(mem_backend, args_list, queue=label_queue, worker_id=mem_worker)
-    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
         await move_actor_queue(conn, actor, target_queue, schema=schema)
+    finally:
+        if not conn.is_closed():
+            await conn.close()
     mem_backend.register_actor_config(actor=actor, queue=target_queue)
     await _hand_back(pg_backend, pg_running, worker_id=pg_worker, label_queue=label_queue)
     await _hand_back(mem_backend, mem_running, worker_id=mem_worker, label_queue=label_queue)

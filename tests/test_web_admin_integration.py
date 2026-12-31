@@ -3,6 +3,7 @@
 Runs against real Postgres (testcontainers) with seeded data.
 """
 
+import asyncio
 import re
 import signal
 import socket
@@ -18,6 +19,7 @@ from typing import Any
 import asyncpg
 import httpx
 import pytest
+from asyncpg.exceptions import QueryCanceledError
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 import pytest_asyncio
@@ -27,6 +29,7 @@ from taskq._fire_policy import project_actor_fire_policy
 from taskq._ids import new_base62, new_job_id, new_uuid
 from taskq._json import dumps_str, loads
 from taskq.actor import actor
+from taskq.actor_config_ops import ActorQueueMoveResult, move_actor_queue
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
@@ -43,6 +46,7 @@ from taskq.web.admin import (
     create_router,
     setup_admin_state,
 )
+from tests._pg_locks import held_row_lock
 from tests.web_admin import queue_overview_row
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
@@ -211,6 +215,7 @@ async def _seed_jobs(
     *,
     queue: str,
     count: int,
+    actor: str = "test_actor",
     status: str = "pending",
     payload: str = '{"key": "value"}',
     scheduled_at_base: datetime | None = None,
@@ -237,7 +242,7 @@ async def _seed_jobs(
                 status, priority, scheduled_at, schedule_to_close
             ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, 0, $8, $9)""",
             jid,
-            "test_actor",
+            actor,
             queue,
             payload,
             3,
@@ -274,14 +279,16 @@ async def _seed_running_job(
     return jid
 
 
-async def _seed_worker(conn: asyncpg.Connection, *, hostname: str = "worker-host-1") -> uuid.UUID:
+async def _seed_worker(
+    conn: asyncpg.Connection, *, hostname: str = "worker-host-1", queues: list[str] | None = None
+) -> uuid.UUID:
     wid = new_uuid()
     await conn.execute(
         f"INSERT INTO {_SCHEMA_LABEL}.workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)",
         wid,
         hostname,
         12345,
-        ["default"],
+        queues if queues is not None else ["default"],
     )
     return wid
 
@@ -2467,3 +2474,152 @@ async def test_orphan_queue_liveness_window_is_configurable(
     resp = await _get(_make_app(pool), "/admin/queues")
     assert resp.status_code == 200
     assert banner not in resp.text, "45 s-old worker counted as dead inside a 120 s window"
+
+
+# ── Assembled actor queue moves and the queues overview ─────────────
+#
+# The operator workflow the two fixes must deliver together: move_actor_queue
+# runs through its real production entry point against the migrated schema
+# (including a mid-drain abort and two concurrent moves), then /admin/queues
+# renders the resulting state through the real FastAPI admin router and the
+# rewritten overview SQL, so the page an operator opens after the move tells
+# the truth about where the backlog sits.
+
+
+_MOVE_ACTOR = "overview_move_actor"
+# The orphan banner's one invariant phrase (the live-worker column's empty
+# state deliberately capitalizes differently, so this string only matches the
+# banner).
+_ORPHAN_BANNER = "has pending or scheduled jobs but no alive worker"
+
+
+async def _pending_rows_by_queue(conn: asyncpg.Connection) -> dict[str, int]:
+    """The actor's pending rows, keyed by the queue whose label they carry."""
+    rows = await conn.fetch(
+        f"SELECT queue, count(*) AS n FROM {_SCHEMA_LABEL}.jobs "
+        "WHERE actor = $1 AND status = 'pending' GROUP BY queue",
+        _MOVE_ACTOR,
+    )
+    return {str(row["queue"]): int(row["n"]) for row in rows}
+
+
+@pytest.mark.asyncio
+async def test_aborted_move_then_retarget_overview_shows_only_the_served_target(
+    pool: asyncpg.Pool, conn: asyncpg.Connection, pg_dsn: str
+) -> None:
+    """A move aborted mid-drain (one batch already committed onto the
+    abandoned target), followed by a move to another target with a live
+    worker subscribed: the follow-up move drains the abandoned target's
+    committed rows along with the source backlog, and the rendered overview
+    agrees - every pending job on the served target, zero stranded, no
+    orphan banner, and no trace of the abandoned queue anywhere on the page.
+    """
+    await _seed_actor_config(conn, actor=_MOVE_ACTOR, queue="source_q")
+    await _seed_jobs(conn, queue="source_q", count=12, actor=_MOVE_ACTOR)
+    by_id = await conn.fetch(
+        f"SELECT id FROM {_SCHEMA_LABEL}.jobs WHERE actor = $1 ORDER BY id", _MOVE_ACTOR
+    )
+
+    move_conn = await asyncpg.connect(pg_dsn)
+    try:
+        async with held_row_lock(
+            pg_dsn,
+            f"SELECT id FROM {_SCHEMA_LABEL}.jobs WHERE id = $1 FOR UPDATE",
+            by_id[6]["id"],
+        ):
+            # The blocker holds the drain's second batch until its own
+            # statement timeout cancels it; the first batch has already
+            # committed onto the abandoned target.
+            with pytest.raises(QueryCanceledError):
+                await move_actor_queue(
+                    move_conn,
+                    _MOVE_ACTOR,
+                    "abandoned_q",
+                    schema=_SCHEMA_LABEL,
+                    batch_size=5,
+                    statement_timeout_ms=1000,
+                )
+        assert await _pending_rows_by_queue(conn) == {
+            "source_q": 7,
+            "abandoned_q": 5,
+        }, "the abort must leave its first committed batch on the abandoned target"
+
+        result = await move_actor_queue(move_conn, _MOVE_ACTOR, "target_q", schema=_SCHEMA_LABEL)
+    finally:
+        await move_conn.close()
+
+    assert result.to_queue == "target_q"
+    assert result.jobs_moved == 12, "the follow-up move drains the source and the abandoned target"
+    assert result.pending_jobs_on_old_queue == 0
+    assert await _pending_rows_by_queue(conn) == {"target_q": 12}
+
+    await _seed_worker(conn, queues=["target_q"])
+    html = (await _get(_make_app(pool), "/admin/queues")).text
+    assert _ORPHAN_BANNER not in html, "a served target queue must not raise the orphan banner"
+    row = queue_overview_row(html, "target_q")
+    assert row["Pending"] == "12"
+    assert row["Stranded"] == "0"
+    assert row["Live Workers"] == "1"
+    assert "abandoned_q" not in html, "the drained abandoned queue must not render or warn"
+    assert "source_q" not in html, "the drained source queue must not render or warn"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_move_loser_leaves_the_backlog_on_the_winning_target_only(
+    pool: asyncpg.Pool, conn: asyncpg.Connection, pg_dsn: str
+) -> None:
+    """Two concurrent moves to different targets serialize under the
+    per-actor move lock: the loser wakes to a changed assignment and refuses
+    before writing, so every pending row lives on the winning target. While
+    only the losing target has a live worker, the overview names the winning
+    target in the orphan banner and strands its whole backlog; once a worker
+    heartbeats on the winning target, both clear and the backlog stays.
+    """
+    await _seed_actor_config(conn, actor=_MOVE_ACTOR, queue="source_q")
+    await _seed_jobs(conn, queue="source_q", count=30, actor=_MOVE_ACTOR)
+
+    conn_a = await asyncpg.connect(pg_dsn)
+    conn_b = await asyncpg.connect(pg_dsn)
+    try:
+        outcomes = await asyncio.gather(
+            move_actor_queue(conn_a, _MOVE_ACTOR, "target_a", schema=_SCHEMA_LABEL),
+            move_actor_queue(conn_b, _MOVE_ACTOR, "target_b", schema=_SCHEMA_LABEL),
+            return_exceptions=True,
+        )
+    finally:
+        await conn_a.close()
+        await conn_b.close()
+
+    winners = [outcome for outcome in outcomes if isinstance(outcome, ActorQueueMoveResult)]
+    losers = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    assert len(winners) == 1
+    loser = losers[0]
+    assert len(losers) == 1 and isinstance(loser, ValueError)
+    assert "changed" in str(loser), (
+        "the loser must refuse because the assignment changed while it waited, "
+        "the refusal that proves it wrote nothing"
+    )
+    winner_q = winners[0].to_queue
+    loser_q = "target_b" if winner_q == "target_a" else "target_a"
+    assert await _pending_rows_by_queue(conn) == {winner_q: 30}, (
+        "every pending row must live on the winning target; the loser holds none"
+    )
+
+    await _seed_worker(conn, queues=[loser_q])
+    app = _make_app(pool)
+    html = (await _get(app, "/admin/queues")).text
+    assert _ORPHAN_BANNER in html, "an unserved winning target must raise the orphan banner"
+    assert f"<em>{winner_q}</em>" in html, "the banner must name the winning target"
+    winner_row = queue_overview_row(html, winner_q)
+    assert winner_row["Pending"] == "30"
+    assert winner_row["Stranded"] == "30", "the unserved winner's whole backlog is stranded"
+    assert winner_row["Live Workers"] == "0"
+    assert f"/queues/{loser_q}" not in html, "the losing target holds no rows and renders nowhere"
+
+    await _seed_worker(conn, queues=[winner_q])
+    html = (await _get(app, "/admin/queues")).text
+    assert _ORPHAN_BANNER not in html, "a served winning target must clear the orphan banner"
+    winner_row = queue_overview_row(html, winner_q)
+    assert winner_row["Pending"] == "30"
+    assert winner_row["Stranded"] == "0"
+    assert winner_row["Live Workers"] == "1"

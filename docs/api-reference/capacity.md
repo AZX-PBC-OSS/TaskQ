@@ -50,6 +50,50 @@ clear). `InMemoryBackend` mirrors `set_queue_retiring`, `queue_retirement_status
         - validate_capacity_owner
         - normalize_retention_days
 
+**Actor queue move contract.** `move_actor_queue` serializes moves of one
+actor under a dedicated advisory lock bounded by `lock_timeout_ms` (default
+`30_000` ms, positive integer). Inside a caller transaction it uses a
+transaction-scoped lock and accepts either an `asyncpg.Connection` or an
+`asyncpg.pool.PoolConnectionProxy`. Outside a caller transaction the lock is
+session-scoped, so the caller must pass a connection with stable backend
+affinity for the whole call: either a direct `asyncpg.Connection` or a pool
+connection held for the whole call (`async with pool.acquire()`). A
+`get_server_pid()` value that disagrees with `SELECT pg_backend_pid()`, as
+through a transaction-mode pooler, still fails closed with `ValueError`
+before any lock or write. Pooled fallback through `TASKQ_PG_DSN_POOLED`
+remains CLI-direct only: the move commands require the direct DSN and a
+pooled-only pod exits `1` before connecting. Lock contention on either of the move's locks
+raises `ActorMoveLockTimeoutError`
+with nothing written: the per-actor move lock, and the target queue's move
+slot, held shared from the carry to the flip so a concurrent queue purge
+cannot delete the carried configuration mid-move (the purge piece refuses
+with `queue_purged=false` instead). The drain rewrites non-override pending and scheduled
+rows from the source queue and from any abandoned non-target queue in bounded
+`(actor, queue, id)` batches. Completion and abandoned-target recovery are
+guaranteed for the source queue and every abandoned target the bounded drain
+observed. Before flipping the assignment, the move takes the exclusive queue
+lifecycle lock on the source queue and on each of those abandoned targets, and
+the flip guard prevents the result from reporting completion while stranded
+rows remain on an abandoned target. A producer placement still in flight into
+an observed abandoned target either commits before that lock and is refused by
+the guard, or waits until the flip completes. A source placement still in
+flight at that lock is included in `pending_jobs_on_old_queue` when it commits
+first. A producer that concurrently places a row on a queue absent from the
+observed set, or keeps placing rows on an old
+or abandoned queue after the flip commits, is producer-side residual outside
+that guarantee and is served by that queue's consumers. Quiesce stale
+producers targeting old or abandoned queues before moving.
+Inside a caller transaction with a fixed snapshot (`REPEATABLE READ` or
+`SERIALIZABLE`), the move can only see, drain, and guard rows visible in that
+transaction's snapshot, so rows committed after the snapshot began remain
+invisible and need a fresh `READ COMMITTED` transaction or an out-of-transaction
+connection to recover. A fresh `READ COMMITTED` caller, including the
+CLI, gets this guard.
+An ambiguous or failed unlock of a held session move lock deliberately closes
+the caller-supplied connection so PostgreSQL drops any surviving session
+locks. A pool connection proxy recovers on its next acquire; a caller reusing
+a direct connection must handle its being closed.
+
 ::: taskq.actor_config_ops
     options:
       members:

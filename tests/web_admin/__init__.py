@@ -415,9 +415,11 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "AS free_count": [],
     # the pages' queue-filter dropdown: the distinct live-queue probe
     "SELECT DISTINCT j.queue FROM": [],
-    # the queues page's orphan census (effective routing target)
+    # the queues page's orphan census (materialized live queue set, effective
+    # routing target, bound liveness window)
     "SELECT DISTINCT COALESCE(j.queue_override": [],
-    # the queues page's stranded-queue census (the unserved-queue warning)
+    # the queues page's stranded-queue census (materialized live queue set,
+    # bound liveness window, unserved-queue warning)
     "SELECT r.routing_queue AS queue, count(*) AS stranded_count": [],
     # the queues page's queues-table reads: the population census and the
     # stored-state read for the rows that render
@@ -455,7 +457,8 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT id, queue, status, expected_size": [],
     # actors page: the actor census
     "SELECT ac.actor, ac.max_concurrent": [],
-    # the workers EXISTS probe (the polling badge's live-worker check)
+    # the workers EXISTS probe (the polling badge's live-worker check, queue
+    # bound as $1 and liveness window as $2)
     "SELECT EXISTS (": False,
     # the jobs page's capped filtered count (the header's "of N" and the
     # /jobs/count route read the same statement)
