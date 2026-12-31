@@ -14,9 +14,13 @@
 -- the migration roles' database CREATE grant. A non-superuser CREATEROLE
 -- session additionally grants itself INHERIT TRUE, SET TRUE membership on
 -- the shared owner role and every migration role it still lacks it on (see
--- the step below); superuser sessions are left untouched. New login roles
--- are created without passwords; set credentials through your cluster's
--- managed identity, IAM, certificate, or DBA-managed password method.
+-- the step below); superuser sessions are left untouched. On PostgreSQL 16
+-- and newer the session also needs ADMIN OPTION on every PRE-EXISTING role
+-- it touches — directly or through inheritable membership in a role that
+-- holds it — or the read-only preflight below refuses before any mutation.
+-- New login roles are created without passwords; set credentials through
+-- your cluster's managed identity, IAM, certificate, or DBA-managed
+-- password method.
 \set ON_ERROR_STOP on
 
 \getenv schema_name TASKQ_SCHEMA_NAME
@@ -42,6 +46,65 @@
 \else
 \set runtime_roles taskq_runtime
 \endif
+
+-- Read-only preflight: a non-superuser CREATEROLE session needs the admin
+-- rights the later batches exercise. Without them PostgreSQL 16+ aborts
+-- partway through, after earlier \gexec batches have already committed, so
+-- refuse up front instead. Superuser sessions already hold every right and
+-- skip the checks. Each refusal is emitted as a single-quoted DO block whose
+-- message is a parameterized RAISE argument, so role names containing %,
+-- quotes, backslashes, or dollar signs cannot break the formatting or the
+-- quoting.
+WITH preflight_role(role_name) AS (
+    SELECT :'owner_role'
+    UNION ALL
+    SELECT unnest(regexp_split_to_array(:'migration_roles', '[[:space:]]+'))
+    UNION ALL
+    SELECT unnest(regexp_split_to_array(:'runtime_roles', '[[:space:]]+'))
+),
+refusal(message) AS (
+    SELECT format(
+        'taskq bootstrap requires the CREATEROLE attribute, which %s lacks; run as a CREATEROLE or superuser role',
+        current_user
+    )
+      WHERE NOT (SELECT rolcreaterole FROM pg_catalog.pg_roles WHERE rolname = current_user)
+    UNION ALL
+    SELECT format(
+        'taskq bootstrap cannot manage pre-existing superuser role %s from a non-superuser session',
+        r.role_name
+    )
+      FROM preflight_role AS r
+      JOIN pg_catalog.pg_roles AS g ON g.rolname = r.role_name
+     WHERE r.role_name <> ''
+       AND r.role_name <> current_user
+       AND g.rolsuper
+    UNION ALL
+    SELECT format(
+        'taskq bootstrap requires ADMIN OPTION on pre-existing role %s, which %s lacks; grant it (for example as the platform administrator) and re-run',
+        r.role_name,
+        current_user
+    )
+      FROM preflight_role AS r
+      JOIN pg_catalog.pg_roles AS g ON g.rolname = r.role_name
+     WHERE r.role_name <> ''
+       AND r.role_name <> current_user
+       AND NOT EXISTS (
+           SELECT 1
+             FROM pg_catalog.pg_auth_members AS am
+            WHERE am.roleid = g.oid
+              AND am.admin_option
+              AND pg_catalog.pg_has_role(
+                  current_user, pg_catalog.pg_get_userbyid(am.member), 'USAGE'
+              )
+       )
+)
+SELECT format(
+           'DO %L;',
+           format('BEGIN RAISE EXCEPTION ''%%'', %L; END', refusal.message)
+       )
+  FROM refusal
+ WHERE NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)
+\gexec
 
 SELECT format('CREATE ROLE %I NOLOGIN', :'owner_role')
  WHERE NOT EXISTS (

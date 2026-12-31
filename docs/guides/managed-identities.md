@@ -46,12 +46,27 @@ grant it to every lease user inside Vault's PostgreSQL `creation_statements`:
 GRANT "taskq_runtime" TO "{{name}}" WITH INHERIT TRUE;
 ```
 
+On PostgreSQL 16 and newer, Vault's PostgreSQL connection role needs `ADMIN
+OPTION` on every stable role its `creation_statements` grant —
+`taskq_runtime`, and `taskq_owner` when migration leases grant it — or
+superuser; `CREATEROLE` alone no longer confers that right.
+
 For migration credentials, prefer a stable migration identity. If migrations
 must run under Vault leases, grant the shared owner role in the creation
-statements (`GRANT "taskq_owner" TO "{{name}}" WITH INHERIT TRUE, SET TRUE;`),
-run the migration with `SET ROLE "taskq_owner"`, and re-run `taskq roles
-apply` before the lease expires so objects created during the lease converge
-on the shared owner instead of being revoked with the lease user.
+statements (`GRANT "taskq_owner" TO "{{name}}" WITH INHERIT TRUE, SET TRUE;`)
+and make the lease session assume it, so migrations create objects owned by
+`taskq_owner` directly: either `ALTER ROLE "{{name}}" SET role =
+'taskq_owner';` in the same `creation_statements`, or
+`options=-c%20role%3Dtaskq_owner` in the direct migration DSN's query string.
+Both make the session start as `taskq_owner`; a `PGOPTIONS` environment
+variable does not reach TaskQ's asyncpg driver, so use the DSN parameter
+rather than it. Re-run `taskq
+roles apply` before the lease expires to normalize the objects the lease
+created. `taskq roles apply` normalizes privileges on objects already owned
+by `taskq_owner`; it can take over objects created owned by the ephemeral
+lease user itself only when it runs as superuser or as a role with membership
+in that lease user, so grant the owner role to the lease rather than counting
+on a later transfer.
 
 When several services run migrations under their own managed identities, give
 each identity its own migration role and pass every one of them with the
@@ -65,13 +80,21 @@ role and in every migration role `WITH INHERIT TRUE, SET TRUE` (the bootstrap
 SQL grants these to a non-superuser `CREATEROLE` session automatically), and
 the privileges to create the schema or transfer existing ownership. It also
 needs `ADMIN OPTION` on a migration role when apply must revoke an existing
-runtime role from that migration role. On managed cloud services, use the
+runtime role from that migration role; on PostgreSQL 16 and newer, revoking a
+direct membership that another role granted additionally requires superuser
+or inheritable membership in that grantor, and apply fails loudly naming the
+blocking grantor when it cannot revoke. On managed cloud services, use the
 platform administrator login or grant the deployment role those memberships
 and admin options.
 
 Stable managed identity logins usually already exist as database roles, so the
-bootstrap SQL only creates the roles that are missing. `taskq roles apply` and
-`taskq roles verify` take the same `--pg-credential-provider` and
+bootstrap SQL only creates the roles that are missing. On PostgreSQL 16 and
+newer, a non-superuser `CREATEROLE` session running the bootstrap additionally
+needs `ADMIN OPTION` on each of those pre-existing roles — directly or through
+an inherited membership — and its preflight refuses, naming the role, before
+changing anything when that is missing; run it as the platform administrator
+in that case. `taskq roles apply` and `taskq roles verify` take the same
+`--pg-credential-provider` and
 `TASKQ_PG_CREDENTIAL_PROVIDER` wiring as the other Postgres-backed commands,
 and both use the direct DSN. `taskq roles sql` renders the SQL without
 connecting. See [Database roles](database-roles.md) for the privilege matrix,

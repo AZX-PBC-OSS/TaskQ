@@ -13,7 +13,7 @@
 -- Returns one row per finding with columns code, role_name, object_name,
 -- privilege, message. An empty result means every check passed.
 
-WITH settings AS (
+WITH RECURSIVE settings AS (
     SELECT
         NULLIF(pg_catalog.current_setting('taskq_roles.schema', true), '') AS schema_name,
         NULLIF(pg_catalog.current_setting('taskq_roles.owner_role', true), '') AS owner_role,
@@ -78,17 +78,47 @@ runtime_role AS (
 ),
 -- Required privileges must be usable without SET ROLE. Forbidden privileges
 -- and delegation rights also matter on roles the runtime identity can assume.
-runtime_access_role AS (
+-- PostgreSQL's usable reachability from a runtime role is every role it may
+-- SET ROLE to (set_option edges, evaluated from SESSION_USER) followed by
+-- every role whose privileges it then inherits (inherit_option edges from
+-- the assumed role). Neither pg_has_role 'USAGE' nor 'SET' composes that
+-- SET* -> INHERIT* chain, so the closure is computed directly over
+-- pg_auth_members: SET* first, then INHERIT* from each reachable role.
+-- Inert memberships (both options false) and INHERIT -> SET chains (SET ROLE
+-- evaluates reachability from SESSION_USER, not CURRENT_USER) are never
+-- traversed, and UNION deduplication keeps each closure cycle-safe.
+runtime_set_role AS (
     SELECT
         rt.role_name,
         rt.role_oid,
-        accessible.oid AS access_role_oid
+        rt.role_oid AS set_role_oid
       FROM runtime_role AS rt
-      JOIN pg_catalog.pg_roles AS accessible
-        ON accessible.oid = rt.role_oid
-        OR pg_catalog.pg_has_role(rt.role_oid, accessible.oid, 'USAGE')
-        OR pg_catalog.pg_has_role(rt.role_oid, accessible.oid, 'SET')
      WHERE rt.role_oid IS NOT NULL
+    UNION
+    SELECT
+        rs.role_name,
+        rs.role_oid,
+        am.roleid
+      FROM runtime_set_role AS rs
+      JOIN pg_catalog.pg_auth_members AS am
+        ON am.member = rs.set_role_oid
+       AND am.set_option
+),
+runtime_access_role AS (
+    SELECT
+        rs.role_name,
+        rs.role_oid,
+        rs.set_role_oid AS access_role_oid
+      FROM runtime_set_role AS rs
+    UNION
+    SELECT
+        ra.role_name,
+        ra.role_oid,
+        am.roleid
+      FROM runtime_access_role AS ra
+      JOIN pg_catalog.pg_auth_members AS am
+        ON am.member = ra.access_role_oid
+       AND am.inherit_option
 ),
 grantor_role AS (
     SELECT o.role_name, o.role_oid
@@ -528,6 +558,9 @@ findings AS (
 
     UNION ALL
 
+    -- Direct membership rows name their grantors so an operator can run the
+    -- matching `REVOKE ... GRANTED BY <grantor>`; on PostgreSQL 16+ a row
+    -- granted by another role survives an unqualified REVOKE.
     SELECT
         'forbidden_owner_membership',
         rt.role_name,
@@ -537,17 +570,23 @@ findings AS (
             'runtime role %s must not be a member of owner role %s%s',
             rt.role_name,
             o.role_name,
-            CASE WHEN EXISTS (
-                SELECT 1
-                  FROM pg_catalog.pg_auth_members AS am
-                 WHERE am.roleid = o.role_oid
-                   AND am.member = rt.role_oid
-            ) THEN ''
+            CASE WHEN direct.grantors IS NOT NULL
+                THEN format(' (granted directly by %s)', direct.grantors)
                 ELSE ' (granted through an intermediate role; revoke that membership manually)'
             END
         )
       FROM runtime_role AS rt
      CROSS JOIN owner_role AS o
+     CROSS JOIN LATERAL (
+         SELECT string_agg(
+                    pg_catalog.pg_get_userbyid(am.grantor)::text,
+                    ', '
+                    ORDER BY pg_catalog.pg_get_userbyid(am.grantor)::text
+                ) AS grantors
+           FROM pg_catalog.pg_auth_members AS am
+          WHERE am.roleid = o.role_oid
+            AND am.member = rt.role_oid
+     ) AS direct
      WHERE rt.role_oid IS NOT NULL
        AND o.role_oid IS NOT NULL
        AND pg_catalog.pg_has_role(rt.role_oid, o.role_oid, 'MEMBER')
@@ -563,24 +602,33 @@ findings AS (
             'runtime role %s must not be a member of migration role %s%s',
             rt.role_name,
             m.role_name,
-            CASE WHEN EXISTS (
-                SELECT 1
-                  FROM pg_catalog.pg_auth_members AS am
-                 WHERE am.roleid = m.role_oid
-                   AND am.member = rt.role_oid
-            ) THEN ''
+            CASE WHEN direct.grantors IS NOT NULL
+                THEN format(' (granted directly by %s)', direct.grantors)
                 ELSE ' (granted through an intermediate role; revoke that membership manually)'
             END
         )
       FROM runtime_role AS rt
      CROSS JOIN migration_role AS m
+     CROSS JOIN LATERAL (
+         SELECT string_agg(
+                    pg_catalog.pg_get_userbyid(am.grantor)::text,
+                    ', '
+                    ORDER BY pg_catalog.pg_get_userbyid(am.grantor)::text
+                ) AS grantors
+           FROM pg_catalog.pg_auth_members AS am
+          WHERE am.roleid = m.role_oid
+            AND am.member = rt.role_oid
+     ) AS direct
      WHERE rt.role_oid IS NOT NULL
        AND m.role_oid IS NOT NULL
        AND pg_catalog.pg_has_role(rt.role_oid, m.role_oid, 'MEMBER')
 
     UNION ALL
 
-    SELECT
+    -- DISTINCT collapses one finding per (runtime role, granted role): the
+    -- closure can reach the same ADMIN OPTION holder through several assumed
+    -- or inherited roles, and PostgreSQL records one row per grantor.
+    SELECT DISTINCT
         'forbidden_role_admin_option',
         rt.role_name,
         granted.rolname,

@@ -1029,9 +1029,15 @@ def test_example_scripts_preserve_dotenv_schema_and_direct_dsn(tmp_path: Path) -
         "deploy_narrowed_roles.sh",
     )
     for script_name in scripts:
+        env = dict(base_env)
+        if script_name in ("apply_roles_sql_with_psql.sh", "verify_roles_sql_with_psql.sh"):
+            # The psql wrappers fail closed without an exported connection
+            # target; an exported PGSERVICE satisfies that guard without a
+            # DSN, so the stub pipeline still runs end to end.
+            env["PGSERVICE"] = "taskq-examples"
         completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
             ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / script_name)],
-            env=base_env,
+            env=env,
             capture_output=True,
             text=True,
             timeout=30,
@@ -1050,6 +1056,130 @@ def test_example_scripts_preserve_dotenv_schema_and_direct_dsn(tmp_path: Path) -
         assert "--schema" not in call["argv"], call
         assert not call["has_schema"], call
         assert not call["has_direct_dsn"], call
+
+
+_PSQL_WRAPPER_SCRIPTS = (
+    "apply_roles_sql_with_psql.sh",
+    "verify_roles_sql_with_psql.sh",
+)
+
+
+@pytest.mark.parametrize("script_name", _PSQL_WRAPPER_SCRIPTS)
+def test_psql_wrapper_resolves_connection_only_from_exported_shell_environment(
+    script_name: str,
+    tmp_path: Path,
+) -> None:
+    dotenv_dir = tmp_path / "dotenv"
+    dotenv_dir.mkdir()
+    secret = "dummy-secret-password"
+    schema = "tq_psql_guard"
+    (dotenv_dir / ".env").write_text(
+        f"TASKQ_SCHEMA_NAME={schema}\n"
+        f"TASKQ_PG_DSN_DIRECT=postgresql://taskq:{secret}@localhost:5432/taskq\n",
+        encoding="utf-8",
+    )
+    psql_log = tmp_path / "psql-calls.jsonl"
+    psql_stub = tmp_path / "psql"
+    psql_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "call = {'argv': sys.argv[1:], 'sql': sys.stdin.read()}\n"
+        "with Path(sys.argv[0]).parent.joinpath('psql-calls.jsonl').open("
+        "'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(call) + '\\n')\n",
+        encoding="utf-8",
+    )
+    psql_stub.chmod(0o755)
+    venv_bin = str(Path(sys.executable).parent)
+    child_env = {
+        "PATH": f"{tmp_path}{os.pathsep}{venv_bin}",
+        "DOTENV_DIR": str(dotenv_dir),
+    }
+
+    def run_wrapper(
+        overrides: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+            ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / script_name)],
+            env={**child_env, **overrides},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def psql_calls() -> list[dict[str, Any]]:
+        return [
+            json.loads(line)
+            for line in psql_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    # Fail-closed: .env holds the schema and a DSN, but the wrapper reads the
+    # psql connection only from the exported shell environment, so with no
+    # connection target it refuses before invoking taskq or psql and never
+    # leaks the .env secret.
+    fail_closed = run_wrapper({})
+    assert fail_closed.returncode != 0, fail_closed.stdout
+    assert "no connection target is exported" in fail_closed.stderr
+    assert secret not in fail_closed.stdout + fail_closed.stderr
+    assert not psql_log.exists()
+
+    # Exported PGSERVICE: the pipeline runs, taskq still resolves the schema
+    # from .env, and psql receives no -d, keeping .env credentials off argv.
+    via_service = run_wrapper({"PGSERVICE": "taskq-guard"})
+    assert via_service.returncode == 0, via_service.stdout + via_service.stderr
+    service_calls = psql_calls()
+    assert len(service_calls) == 1, service_calls
+    assert service_calls[0]["argv"] == ["-X", "-v", "ON_ERROR_STOP=1"]
+    assert schema in str(service_calls[0]["sql"])
+    assert secret not in via_service.stdout + via_service.stderr
+
+    # Exported password-free DSN: psql is pointed at it explicitly.
+    psql_log.unlink()
+    dsn = "postgresql://taskq@localhost:5432/taskq"
+    via_dsn = run_wrapper({"TASKQ_PG_DSN_DIRECT": dsn})
+    assert via_dsn.returncode == 0, via_dsn.stdout + via_dsn.stderr
+    dsn_calls = psql_calls()
+    assert len(dsn_calls) == 1, dsn_calls
+    assert "-d" in dsn_calls[0]["argv"]
+    assert dsn in dsn_calls[0]["argv"]
+    assert schema in str(dsn_calls[0]["sql"])
+
+
+@pytest.mark.parametrize("script_name", _PSQL_WRAPPER_SCRIPTS)
+def test_psql_wrapper_pipeline_propagates_taskq_failure(
+    script_name: str,
+    tmp_path: Path,
+) -> None:
+    sentinel = "taskq-sentinel-render-failure"
+    taskq_stub = tmp_path / "taskq"
+    taskq_stub.write_text(
+        f"#!/bin/sh\necho '{sentinel}' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    taskq_stub.chmod(0o755)
+    psql_stub = tmp_path / "psql"
+    psql_stub.write_text("#!/bin/sh\ncat > /dev/null\nexit 0\n", encoding="utf-8")
+    psql_stub.chmod(0o755)
+
+    completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+        ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / script_name)],
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PGSERVICE": "taskq-pipefail",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    # The producer's failure and its message must surface: without pipefail
+    # the pipeline would report psql's exit status and lose the taskq error.
+    assert completed.returncode != 0, completed.stdout
+    assert sentinel in completed.stderr
 
 
 @pytest.mark.integration

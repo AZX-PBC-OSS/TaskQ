@@ -14,7 +14,7 @@ import asyncio
 import shutil
 import subprocess
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from taskq.roles import (
     render_verify_baseline_sql,
     verify_role_baseline,
 )
-from taskq.roles._render import packaged_sql
+from taskq.roles._render import packaged_sql, settings_pairs
 from tests._role_test_helpers import (
     _ROLE_PASSWORD,
     _create_minimal_schema,
@@ -1405,6 +1405,46 @@ async def test_nested_apply_restores_enclosing_transaction_lock_timeout(
             await transaction.rollback()
 
 
+async def test_nested_api_restores_preexisting_role_settings(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        previous_values = {
+            "taskq_roles.schema": "previous_schema",
+            "taskq_roles.owner_role": "previous_owner",
+            "taskq_roles.migration_roles": '["previous_migration"]',
+            "taskq_roles.runtime_roles": '["previous_runtime"]',
+            "taskq_roles.exclude_workflows": "true",
+            "taskq_roles.exclude_leader": "true",
+        }
+        assert set(previous_values) == {name for name, _ in settings_pairs(config)}
+        for name, value in previous_values.items():
+            await env.admin.fetchval(
+                "SELECT pg_catalog.set_config($1, $2, false)",
+                name,
+                value,
+            )
+
+        transaction = env.admin.transaction()
+        await transaction.start()
+        try:
+            await apply_role_baseline(env.admin, config)
+            for name, expected in previous_values.items():
+                assert (
+                    await env.admin.fetchval("SELECT pg_catalog.current_setting($1, true)", name)
+                    == expected
+                )
+
+            await verify_role_baseline(env.admin, config)
+            for name, expected in previous_values.items():
+                assert (
+                    await env.admin.fetchval("SELECT pg_catalog.current_setting($1, true)", name)
+                    == expected
+                )
+        finally:
+            await transaction.rollback()
+
+
 async def test_verify_rejects_forbidden_global_default_from_unlisted_grantor(
     role_admin_dsn: str,
 ) -> None:
@@ -1876,5 +1916,436 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
                 "SELECT pg_catalog.format('DROP DATABASE IF EXISTS %I', $1::text)", database
             )
             await admin.execute(str(drop_database))
+        await _drop_schemas_and_roles(admin, [], [owner, boot_admin, migration, runtime])
+        await admin.close()
+
+
+async def test_verify_rejects_delegation_and_defaults_via_set_then_inherit_chain(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+
+        suffix = new_base62(6).lower()
+        mid = f"tq-mid-{suffix}"
+        holder = f"tq-holder-{suffix}"
+        target = f"tq-target-{suffix}"
+        extra_roles = [mid, holder, target]
+        try:
+            await _create_role(env.admin, mid)
+            await _create_role(env.admin, holder, login=True)
+            await _create_role(env.admin, target)
+
+            # runtime --SET--> mid --INHERIT--> holder --(ADMIN OPTION)--> target
+            await env.admin.execute(
+                f"GRANT {_q(mid)} TO {_q(env.runtime_role)} WITH INHERIT FALSE, SET TRUE"
+            )
+            await env.admin.execute(f"GRANT {_q(holder)} TO {_q(mid)} WITH INHERIT TRUE, SET FALSE")
+            await env.admin.execute(
+                f"GRANT {_q(target)} TO {_q(holder)} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+
+            # Confirm the escalation path works on live PostgreSQL, then clean
+            # up the granted membership so verification inspects the chain itself.
+            runtime_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, env.runtime_role, env.password)
+            )
+            try:
+                await runtime_conn.execute(f"SET ROLE {_q(mid)}")
+                await runtime_conn.execute(f"GRANT {_q(target)} TO {_q(env.runtime_role)}")
+            finally:
+                await runtime_conn.close()
+            assert await env.admin.fetchval(
+                "SELECT 1 FROM pg_catalog.pg_auth_members AS am "
+                "JOIN pg_catalog.pg_roles AS g ON g.oid = am.roleid "
+                "JOIN pg_catalog.pg_roles AS m ON m.oid = am.member "
+                "WHERE g.rolname = $1 AND m.rolname = $2",
+                target,
+                env.runtime_role,
+            )
+            await env.admin.execute(
+                f"REVOKE {_q(target)} FROM {_q(env.runtime_role)} GRANTED BY {_q(holder)}"
+            )
+
+            await env.admin.execute(
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(env.owner_role)} "
+                f"IN SCHEMA {_q(env.schema)} GRANT TRUNCATE ON TABLES TO {_q(holder)}"
+            )
+            await env.admin.execute(
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(env.owner_role)} "
+                f"IN SCHEMA {_q(env.schema)} GRANT SELECT ON TABLES TO {_q(holder)} "
+                "WITH GRANT OPTION"
+            )
+
+            report = await verify_role_baseline(env.admin, config)
+            assert any(
+                finding.code == "forbidden_role_admin_option"
+                and finding.role == env.runtime_role
+                and finding.object_name == target
+                for finding in report.findings
+            ), str(report)
+            assert any(
+                finding.code == "forbidden_default_privilege"
+                and finding.role == env.runtime_role
+                and finding.privilege == "TRUNCATE"
+                for finding in report.findings
+            ), str(report)
+            assert any(
+                finding.code == "forbidden_default_grant_option"
+                and finding.role == env.runtime_role
+                and finding.privilege == "SELECT"
+                for finding in report.findings
+            ), str(report)
+        finally:
+            with suppress(asyncpg.PostgresError):
+                await env.admin.execute(
+                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(env.owner_role)} "
+                    f"IN SCHEMA {_q(env.schema)} REVOKE ALL ON TABLES FROM {_q(holder)}"
+                )
+            for statement in (
+                f"REVOKE {_q(target)} FROM {_q(env.runtime_role)} GRANTED BY {_q(holder)}",
+                f"REVOKE {_q(target)} FROM {_q(holder)}",
+                f"REVOKE {_q(holder)} FROM {_q(mid)}",
+                f"REVOKE {_q(mid)} FROM {_q(env.runtime_role)}",
+            ):
+                with suppress(asyncpg.PostgresError):
+                    await env.admin.execute(statement)
+            await _drop_schemas_and_roles(env.admin, [], extra_roles)
+
+
+async def test_apply_revokes_direct_memberships_from_alternate_grantor_and_verify_names_grantor(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+
+        grantor = env.second_migration_role
+        try:
+            await env.admin.execute(
+                f"GRANT {_q(env.owner_role)} TO {_q(grantor)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.migration_role)} TO {_q(grantor)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            grantor_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, grantor, env.password)
+            )
+            try:
+                await grantor_conn.execute(
+                    f"GRANT {_q(env.owner_role)} TO {_q(env.runtime_role)} "
+                    "WITH INHERIT TRUE, SET TRUE"
+                )
+                await grantor_conn.execute(
+                    f"GRANT {_q(env.migration_role)} TO {_q(env.runtime_role)} "
+                    "WITH INHERIT TRUE, SET TRUE"
+                )
+            finally:
+                await grantor_conn.close()
+
+            before = await verify_role_baseline(env.admin, config)
+            assert any(
+                finding.code == "forbidden_owner_membership"
+                and finding.role == env.runtime_role
+                and finding.object_name == env.owner_role
+                and grantor in finding.message
+                for finding in before.findings
+            ), str(before)
+            assert any(
+                finding.code == "forbidden_migration_membership"
+                and finding.role == env.runtime_role
+                and finding.object_name == env.migration_role
+                and grantor in finding.message
+                for finding in before.findings
+            ), str(before)
+
+            await apply_role_baseline(env.admin, config)
+
+            after = await verify_role_baseline(env.admin, config)
+            assert after.ok, str(after)
+        finally:
+            for statement in (
+                f"REVOKE {_q(env.owner_role)} FROM {_q(env.runtime_role)} GRANTED BY {_q(grantor)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(env.runtime_role)} "
+                f"GRANTED BY {_q(grantor)}",
+                f"REVOKE {_q(env.owner_role)} FROM {_q(grantor)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(grantor)}",
+            ):
+                with suppress(asyncpg.PostgresError):
+                    await env.admin.execute(statement)
+
+
+async def test_apply_refuses_unrevocable_foreign_grantor_membership(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+
+        grantor = env.second_migration_role
+        role_admin = f"tq-role-admin-{new_base62(6).lower()}"
+        try:
+            await _create_role(env.admin, role_admin, login=True)
+            await env.admin.execute(
+                f"GRANT {_q(env.owner_role)} TO {_q(role_admin)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.migration_role)} TO {_q(role_admin)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.owner_role)} TO {_q(grantor)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.migration_role)} TO {_q(grantor)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            grantor_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, grantor, env.password)
+            )
+            try:
+                await grantor_conn.execute(
+                    f"GRANT {_q(env.owner_role)} TO {_q(env.runtime_role)} "
+                    "WITH INHERIT TRUE, SET TRUE"
+                )
+            finally:
+                await grantor_conn.close()
+
+            role_admin_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, role_admin, env.password)
+            )
+            try:
+                with pytest.raises(asyncpg.PostgresError) as owner_exc:
+                    await apply_role_baseline(role_admin_conn, config)
+                assert grantor in str(owner_exc.value), str(owner_exc.value)
+
+                await env.admin.execute(
+                    f"REVOKE {_q(env.owner_role)} FROM {_q(env.runtime_role)} "
+                    f"GRANTED BY {_q(grantor)}"
+                )
+                grantor_conn = await asyncpg.connect(
+                    _dsn_for_role(env.admin_dsn, grantor, env.password)
+                )
+                try:
+                    await grantor_conn.execute(
+                        f"GRANT {_q(env.migration_role)} TO {_q(env.runtime_role)} "
+                        "WITH INHERIT TRUE, SET TRUE"
+                    )
+                finally:
+                    await grantor_conn.close()
+
+                with pytest.raises(asyncpg.PostgresError) as migration_exc:
+                    await apply_role_baseline(role_admin_conn, config)
+                assert grantor in str(migration_exc.value), str(migration_exc.value)
+            finally:
+                await role_admin_conn.close()
+        finally:
+            for statement in (
+                f"REVOKE {_q(env.owner_role)} FROM {_q(env.runtime_role)} GRANTED BY {_q(grantor)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(env.runtime_role)} "
+                f"GRANTED BY {_q(grantor)}",
+                f"REVOKE {_q(env.owner_role)} FROM {_q(grantor)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(grantor)}",
+                f"REVOKE {_q(env.owner_role)} FROM {_q(role_admin)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(role_admin)}",
+            ):
+                with suppress(asyncpg.PostgresError):
+                    await env.admin.execute(statement)
+            await _drop_schemas_and_roles(env.admin, [], [role_admin])
+
+
+async def test_apply_converges_foreign_granted_membership_when_admin_inherits_grantor(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+
+        grantor = env.second_migration_role
+        role_admin = f"tq-role-admin-{new_base62(6).lower()}"
+        try:
+            await _create_role(env.admin, role_admin, login=True)
+            # ADMIN OPTION on the target roles plus inheritable membership in
+            # the foreign grantor: the exact rights PostgreSQL 16+ requires to
+            # revoke a membership that grantor issued.
+            await env.admin.execute(
+                f"GRANT {_q(env.owner_role)} TO {_q(role_admin)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.migration_role)} TO {_q(role_admin)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(grantor)} TO {_q(role_admin)} WITH INHERIT TRUE, SET FALSE"
+            )
+            await env.admin.execute(
+                f"GRANT {_q(env.owner_role)} TO {_q(grantor)} "
+                "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+            grantor_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, grantor, env.password)
+            )
+            try:
+                await grantor_conn.execute(
+                    f"GRANT {_q(env.owner_role)} TO {_q(env.runtime_role)} "
+                    "WITH INHERIT TRUE, SET TRUE"
+                )
+            finally:
+                await grantor_conn.close()
+
+            before = await verify_role_baseline(env.admin, config)
+            assert not before.ok, str(before)
+
+            role_admin_conn = await asyncpg.connect(
+                _dsn_for_role(env.admin_dsn, role_admin, env.password)
+            )
+            try:
+                await apply_role_baseline(role_admin_conn, config)
+            finally:
+                await role_admin_conn.close()
+
+            after = await verify_role_baseline(env.admin, config)
+            assert after.ok, str(after)
+        finally:
+            for statement in (
+                f"REVOKE {_q(env.owner_role)} FROM {_q(env.runtime_role)} GRANTED BY {_q(grantor)}",
+                f"REVOKE {_q(env.owner_role)} FROM {_q(grantor)}",
+                f"REVOKE {_q(grantor)} FROM {_q(role_admin)}",
+                f"REVOKE {_q(env.owner_role)} FROM {_q(role_admin)}",
+                f"REVOKE {_q(env.migration_role)} FROM {_q(role_admin)}",
+            ):
+                with suppress(asyncpg.PostgresError):
+                    await env.admin.execute(statement)
+            await _drop_schemas_and_roles(env.admin, [], [role_admin])
+
+
+async def test_verify_allows_inherit_then_set_chain_as_unreachable(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+
+        suffix = new_base62(6).lower()
+        mid = f"tq-mid-{suffix}"
+        hold = f"tq-hold-{suffix}"
+        target = f"tq-target-{suffix}"
+        extra_roles = [mid, hold, target]
+        try:
+            await _create_role(env.admin, mid)
+            await _create_role(env.admin, hold)
+            await _create_role(env.admin, target)
+
+            # runtime --(INHERIT only)--> mid --(SET only)--> hold. The
+            # runtime role cannot even assume mid (no SET edge from it), and
+            # SET ROLE evaluates from SESSION_USER anyway, so `hold` is
+            # unreachable and its ADMIN OPTION on `target` must not be
+            # reported.
+            await env.admin.execute(
+                f"GRANT {_q(mid)} TO {_q(env.runtime_role)} WITH INHERIT TRUE, SET FALSE"
+            )
+            await env.admin.execute(f"GRANT {_q(hold)} TO {_q(mid)} WITH INHERIT FALSE, SET TRUE")
+            await env.admin.execute(
+                f"GRANT {_q(target)} TO {_q(hold)} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+            )
+
+            report = await verify_role_baseline(env.admin, config)
+            assert report.ok, str(report)
+        finally:
+            for statement in (
+                f"REVOKE {_q(target)} FROM {_q(hold)}",
+                f"REVOKE {_q(hold)} FROM {_q(mid)}",
+                f"REVOKE {_q(mid)} FROM {_q(env.runtime_role)}",
+            ):
+                with suppress(asyncpg.PostgresError):
+                    await env.admin.execute(statement)
+            await _drop_schemas_and_roles(env.admin, [], extra_roles)
+
+
+async def test_bootstrap_refuses_preexisting_role_without_admin_option(
+    role_admin_dsn: str,
+    role_container: Any,
+) -> None:
+    admin = await asyncpg.connect(role_admin_dsn)
+    suffix = new_base62(10).lower()
+    schema = f"tq_pf_{suffix}"
+    boot_admin = f"boot-admin-{suffix}"
+    owner = f"tq-pf-owner-{suffix}"
+    migration = f"Svc.PFMigrate@corp-{suffix}"
+    runtime = f"Runtime.PF@corp-{suffix}"
+    try:
+        boot_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format("
+            "'CREATE ROLE %I LOGIN PASSWORD %L CREATEROLE', $1::text, $2::text)",
+            boot_admin,
+            _ROLE_PASSWORD,
+        )
+        await admin.execute(str(boot_stmt))
+        # A pre-existing shared owner role the CREATEROLE boot admin holds no
+        # ADMIN OPTION on: the managed-identity starting point the preflight
+        # guards. The migration and runtime roles are left missing.
+        owner_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format('CREATE ROLE %I NOLOGIN', $1::text)", owner
+        )
+        await admin.execute(str(owner_stmt))
+
+        docker = shutil.which("docker")
+        assert docker is not None
+        bootstrap_sql = await asyncio.to_thread(
+            (_EXAMPLES_DIR / "bootstrap_roles_and_search_path.sql").read_text,
+            encoding="utf-8",
+        )
+        bootstrap = await asyncio.to_thread(
+            subprocess.run,
+            [
+                docker,
+                "exec",
+                "-i",
+                "-e",
+                f"TASKQ_SCHEMA_NAME={schema}",
+                "-e",
+                f"TASKQ_OWNER_ROLE={owner}",
+                "-e",
+                f"TASKQ_MIGRATION_ROLES={migration}",
+                "-e",
+                f"TASKQ_RUNTIME_ROLES={runtime}",
+                role_container.get_container_id(),
+                "psql",
+                "-U",
+                boot_admin,
+                "-d",
+                "taskq",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ],
+            input=bootstrap_sql,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+        assert bootstrap.returncode != 0, bootstrap.stdout
+        assert owner in bootstrap.stderr, bootstrap.stderr
+        # The refusal fired before any mutation: the missing migration and
+        # runtime roles were not created (without the preflight the run
+        # aborts only later, after creating them).
+        for role in (migration, runtime):
+            assert (
+                await admin.fetchval("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1", role)
+                is None
+            ), role
+    finally:
         await _drop_schemas_and_roles(admin, [], [owner, boot_admin, migration, runtime])
         await admin.close()

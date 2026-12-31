@@ -66,29 +66,46 @@ async def _set_local_settings(conn: asyncpg.Connection, pairs: tuple[tuple[str, 
         )
 
 
-async def _clear_local_settings(
+async def _read_local_settings(
     conn: asyncpg.Connection, pairs: tuple[tuple[str, str], ...]
-) -> None:
+) -> tuple[str | None, ...]:
+    values: list[str | None] = []
     for name, _ in pairs:
-        await conn.fetchval(
-            "SELECT pg_catalog.set_config($1, '', true)",
+        value = await conn.fetchval(
+            "SELECT pg_catalog.current_setting($1, true)",
             name,
+        )
+        values.append(None if value is None else str(value))
+    return tuple(values)
+
+
+async def _restore_local_settings(
+    conn: asyncpg.Connection,
+    pairs: tuple[tuple[str, str], ...],
+    values: tuple[str | None, ...],
+) -> None:
+    for (name, _), value in zip(pairs, values, strict=True):
+        await conn.fetchval(
+            "SELECT pg_catalog.set_config($1, $2, true)",
+            name,
+            value,
         )
 
 
 async def apply_role_baseline(conn: asyncpg.Connection, config: RoleBaselineConfig) -> None:
     """Apply the packaged role baseline to *conn* atomically.
 
-    The connection is caller-owned and stays open. Settings are transaction
-    local and cleared before return, so the caller's session is left as it
-    was found.
+    The connection is caller-owned and stays open. Any pre-existing
+    ``taskq_roles.*`` values are restored before return, including inside an
+    enclosing transaction.
     """
     pairs = settings_pairs(config)
     sql = packaged_sql("apply_baseline.sql")
     async with conn.transaction():
+        previous = await _read_local_settings(conn, pairs)
         await _set_local_settings(conn, pairs)
         await conn.execute(sql)
-        await _clear_local_settings(conn, pairs)
+        await _restore_local_settings(conn, pairs, previous)
 
 
 async def verify_role_baseline(
@@ -100,9 +117,10 @@ async def verify_role_baseline(
     if query.endswith(";"):
         query = query[:-1].rstrip()
     async with conn.transaction():
+        previous = await _read_local_settings(conn, pairs)
         await _set_local_settings(conn, pairs)
         rows = await conn.fetch(query)
-        await _clear_local_settings(conn, pairs)
+        await _restore_local_settings(conn, pairs, previous)
         findings = tuple(
             sorted(
                 (

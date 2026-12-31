@@ -165,8 +165,13 @@ The administrative role that runs `taskq roles apply` needs:
   `INHERIT FALSE`, `SET FALSE`) instead, so the bootstrap SQL grants itself
   `INHERIT TRUE, SET TRUE` on the shared owner role and every migration role
   when it runs as a non-superuser;
-- `ADMIN OPTION` on a migration role when an existing runtime role is a member
-  and apply must revoke that membership;
+- `ADMIN OPTION` on a migration role (or the shared owner role) when an
+  existing runtime role is a member and apply must revoke that membership. On
+  PostgreSQL 16 and newer, revoking a direct membership that another role
+  granted also requires superuser or inheritable membership in that grantor:
+  apply revokes each recorded grantor's row with `REVOKE ... GRANTED BY` and
+  fails loudly naming the blocking grantor when it may not, while `taskq
+  roles verify` names the direct grantors so you can revoke them yourself;
 - privileges to create the schema if it is missing and to transfer ownership of
   existing objects to the shared owner, or superuser.
 
@@ -247,10 +252,17 @@ The bootstrap example creates the roles if they are missing, grants database
 `CREATE` to the migration roles, sets every role's `search_path`, and — when
 run by a non-superuser `CREATEROLE` admin — grants that admin `INHERIT TRUE,
 SET TRUE` membership on the shared owner role and every migration role, so
-`taskq roles apply` can act through them. It creates login roles without
-passwords, so authenticate them through your cluster's managed identity, IAM,
-certificate, or DBA-managed password method. Run it with the administrative
-role before `taskq roles apply`.
+`taskq roles apply` can act through them. On PostgreSQL 16 and newer, such an
+admin also needs `ADMIN OPTION` on every pre-existing role in the three lists
+— directly or through inheritable membership in a role that holds it —
+because `CREATEROLE` alone no longer grants or alters those roles. The
+bootstrap's read-only preflight refuses up front, naming the role, when that
+right is missing, instead of aborting partway through after earlier batches
+committed; run it as the platform administrator or superuser to sidestep the
+requirement. It creates login roles without passwords, so authenticate them
+through your cluster's managed identity, IAM, certificate, or DBA-managed
+password method. Run it with the administrative role before `taskq roles
+apply`.
 
 ### Bootstrap roles and search_path
 
@@ -307,7 +319,13 @@ without a per-deployment ownership transfer script:
   including stripping legacy `GRANT ALL` privileges and write grants on
   `schema_migrations` and views;
 - it revokes direct shared owner and listed migration role memberships from
-  runtime roles. Memberships granted through an intermediate role are
+  runtime roles, across every grantor PostgreSQL recorded for them
+  (`REVOKE ... GRANTED BY`). When the session may not revoke a row another
+  role granted — on PostgreSQL 16 and newer that takes superuser or
+  inheritable membership in the grantor, alongside `ADMIN OPTION` on the
+  granted role — apply fails loudly naming the blocking grantor instead of
+  reporting success, and `taskq roles verify` names the direct grantors in
+  its findings. Memberships granted through an intermediate role are
   deliberately left alone — an intermediate role may be a cluster-wide group
   outside TaskQ's remit — and `taskq roles verify` reports them with the
   intermediate-role note so a DBA can break the chain manually;
@@ -391,9 +409,17 @@ different DSN from the migration identity; it defaults to the migration DSN.
 Set `TASKQ_ROLES_PG_CREDENTIAL_PROVIDER` when the administrator uses a
 different credential provider; it defaults to `TASKQ_PG_CREDENTIAL_PROVIDER`.
 Provider-issued usernames can override DSN users, so set both role-specific
-values when the identities differ. The psql examples pass the direct DSN to
-`psql -d`; on a shared host, prefer a `.pgpass` or `PGSERVICE` file so the
-password stays out of the process list.
+values when the identities differ. The psql examples take the connection only
+from the exported shell environment: `TASKQ_PG_DSN_DIRECT` or `TASKQ_PG_DSN`
+selects `psql -d`, and with neither exported psql uses its own libpq settings
+(`PGSERVICE`, `PGHOST`, `PGDATABASE`, `.pgpass`) — on a shared host, prefer a
+`.pgpass` or `PGSERVICE` file so the password stays out of the process list.
+They never read DSNs from TaskQ's `.env` cascade: with no exported connection
+target they exit non-zero before rendering or running anything, instead of
+letting psql fall back to a default local database. Rely on `.env` DSNs or
+`--pg-credential-provider` authentication? Run `apply_roles_baseline.sh` and
+`verify_roles_baseline.sh`, which resolve the connection exactly like
+`taskq roles apply`.
 
 ## Packaged baseline SQL
 

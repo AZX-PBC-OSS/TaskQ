@@ -187,33 +187,44 @@ BEGIN
     END LOOP;
 
     FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
-        -- REVOKE of a membership the grantee does not hold emits a server
-        -- WARNING on every clean run, so both revokes are guarded by the
-        -- existence of the membership row.
-        IF EXISTS (
-            SELECT 1
+        -- PostgreSQL 16+ stores one membership row per grantor, and an
+        -- unqualified REVOKE defaults to GRANTED BY CURRENT_USER: a direct
+        -- membership granted by another role survives it as a WARNING and a
+        -- silent no-op. Revoke each recorded grantor's row explicitly. The
+        -- server raises InsufficientPrivilege naming the grantor when this
+        -- session may not revoke it, so apply never reports success while a
+        -- forbidden membership remains.
+        FOR v_rec IN
+            SELECT
+                granted.rolname AS granted_role,
+                grantor.rolname AS grantor_name,
+                am.grantor AS grantor_oid
               FROM pg_catalog.pg_auth_members AS am
               JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid
               JOIN pg_catalog.pg_roles AS member ON member.oid = am.member
-             WHERE granted.rolname = v_owner
-               AND member.rolname = v_runtime
-        ) THEN
-            EXECUTE format('REVOKE %I FROM %I', v_owner, v_runtime);
-        END IF;
-        FOREACH v_migration IN ARRAY v_migration_roles LOOP
-            -- Membership alone authorizes ALTER DEFAULT PRIVILEGES FOR ROLE.
-            -- Require ADMIN OPTION on a migration role only when there is a
-            -- runtime membership to revoke.
-            IF EXISTS (
-                SELECT 1
-                  FROM pg_catalog.pg_auth_members AS am
-                  JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid
-                  JOIN pg_catalog.pg_roles AS member ON member.oid = am.member
-                 WHERE granted.rolname = v_migration
-                   AND member.rolname = v_runtime
-            ) THEN
-                EXECUTE format('REVOKE %I FROM %I', v_migration, v_runtime);
+              LEFT JOIN pg_catalog.pg_roles AS grantor ON grantor.oid = am.grantor
+             WHERE member.rolname = v_runtime
+               AND (
+                   granted.rolname = v_owner
+                   OR granted.rolname = ANY(v_migration_roles)
+               )
+             ORDER BY granted.rolname <> v_owner, granted.rolname, grantor.rolname
+        LOOP
+            -- A dropped grantor leaves no resolvable name; fail loudly rather
+            -- than silently skipping its catalog row.
+            IF v_rec.grantor_name IS NULL THEN
+                RAISE EXCEPTION
+                    'cannot revoke role % granted to % by unresolvable grantor OID %',
+                    format('%I', v_rec.granted_role),
+                    format('%I', v_runtime),
+                    v_rec.grantor_oid;
             END IF;
+            EXECUTE format(
+                'REVOKE %I FROM %I GRANTED BY %I',
+                v_rec.granted_role,
+                v_runtime,
+                v_rec.grantor_name
+            );
         END LOOP;
     END LOOP;
 
