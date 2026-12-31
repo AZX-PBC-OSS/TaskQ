@@ -1774,12 +1774,12 @@ async def test_two_waits_one_signal_each_sees_its_own_timeout_face(
     rounds: list[tuple[str, str, str]] = []
 
     async def two_waits_body(ctx: StepContext, params: Ingest) -> Any:
-        first = await ctx.wait_signal(Approval, timeout_s=0.3)
+        first = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(first, Expired):
             # the deliberate continue: the first site's expiry is not
             # fatal — the body moves on to its second wait.
             rounds.append((str(ctx.attempt), "first", first.hold_id))
-        second = await ctx.wait_signal(Approval, timeout_s=0.3)
+        second = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(second, Expired):
             rounds.append((str(ctx.attempt), "second", second.hold_id))
             return {"fail_closed_on": second.abandoned_by}
@@ -1788,6 +1788,12 @@ async def test_two_waits_one_signal_each_sees_its_own_timeout_face(
     flow_id, runner, _node = await _held_flow(
         wf_conn, wf_schema, wf_pool, wait_body=two_waits_body, name="two_waits_timeout_flow"
     )
+    await expire_holds(wf_conn, wf_schema, flow_id, timer_only=False)
+    assert await sweep_expired_signals(wf_pool, schema=wf_schema) == 1
+    # attempt 2: the first site replays its Expired face and the second
+    # site mints its own hold, which the injected expiry then abandons.
+    verdict = await runner.drive(flow_id, until="held", max_ticks=60)
+    assert verdict == "held", verdict
     await expire_holds(wf_conn, wf_schema, flow_id, timer_only=False)
     assert await sweep_expired_signals(wf_pool, schema=wf_schema) == 1
     out = await runner.drive(flow_id, max_ticks=60)
@@ -1830,7 +1836,7 @@ async def test_two_waits_one_signal_the_operator_abandon_fails_closed_at_its_own
     rounds: list[tuple[str, str, str]] = []
 
     async def two_waits_body(ctx: StepContext, params: Ingest) -> Any:
-        first = await ctx.wait_signal(Approval, timeout_s=0.3)
+        first = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(first, Expired):
             rounds.append((str(ctx.attempt), "first", first.hold_id))
         second = await ctx.wait_signal(Approval, timeout_s=120.0)
@@ -1842,7 +1848,7 @@ async def test_two_waits_one_signal_the_operator_abandon_fails_closed_at_its_own
     flow_id, runner, node_id = await _held_flow(
         wf_conn, wf_schema, wf_pool, wait_body=two_waits_body, name="two_waits_operator_flow"
     )
-    # attempt 1: the first call's hold (0.3 s); the sweep abandons it.
+    # attempt 1: the first call's hold; the sweep abandons it.
     await expire_holds(wf_conn, wf_schema, flow_id, timer_only=False)
     assert await sweep_expired_signals(wf_pool, schema=wf_schema) == 1
     # attempt 2: the first call surfaces its own Expired (timeout); the
@@ -1911,7 +1917,7 @@ async def test_the_deliberate_rewait_after_a_timeout_mints_a_new_hold(
     from taskq.workflows import Expired
 
     async def rewait_body(ctx: StepContext, params: Ingest) -> Any:
-        outcome = await ctx.wait_signal(Approval, timeout_s=0.3)
+        outcome = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(outcome, Expired):
             # the deliberate re-wait: a NEW body decision.
             return await ctx.wait_signal(Approval, timeout_s=120.0)
@@ -1959,7 +1965,7 @@ async def test_the_mixed_attempt_retry_replays_each_site_its_own_row(
     rounds: list[tuple[str, str, object]] = []
 
     async def mixed_body(ctx: StepContext, params: Ingest) -> Any:
-        first = await ctx.wait_signal(Approval, timeout_s=0.3)
+        first = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(first, Expired):
             rounds.append((str(ctx.attempt), "first-expired", first.hold_id))
             second = await ctx.wait_signal(Approval, timeout_s=120.0)
@@ -1975,7 +1981,7 @@ async def test_the_mixed_attempt_retry_replays_each_site_its_own_row(
     flow_id, runner, _node = await _held_flow(
         wf_conn, wf_schema, wf_pool, wait_body=mixed_body, name="mixed_retry_flow"
     )
-    # attempt 1: the first call's hold (0.3 s); the sweep abandons it.
+    # attempt 1: the first call's hold; the sweep abandons it.
     await expire_holds(wf_conn, wf_schema, flow_id, timer_only=False)
     assert await sweep_expired_signals(wf_pool, schema=wf_schema) == 1
     # attempt 2: the first call replays its Expired face; the second
@@ -2130,7 +2136,7 @@ async def test_a_standing_hold_is_never_mistaken_for_an_earlier_sites_own(
     rounds: list[tuple[str, str, str]] = []
 
     async def earlier_site_body(ctx: StepContext, params: Ingest) -> Any:
-        first = await ctx.wait_signal(Approval, timeout_s=0.3)
+        first = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(first, Expired):
             rounds.append((str(ctx.attempt), "first-expired", first.hold_id))
             second = await ctx.wait_signal(Approval, timeout_s=120.0)
@@ -2205,7 +2211,7 @@ async def test_the_abandoned_site_expired_replay_is_deterministic_no_face_marker
     rounds: list[tuple[str, str, str]] = []
 
     async def timeout_failure_body(ctx: StepContext, params: Ingest) -> Any:
-        outcome = await ctx.wait_signal(Approval, timeout_s=0.3)
+        outcome = await ctx.wait_signal(Approval, timeout_s=120.0)
         match outcome:
             case Approval() as approval:
                 return approval
@@ -2273,7 +2279,7 @@ async def test_the_symmetric_order_first_delivered_second_expired(
         first = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(first, Expired):
             return {"fail_closed_on": "first"}
-        second = await ctx.wait_signal(Approval, timeout_s=0.3)
+        second = await ctx.wait_signal(Approval, timeout_s=120.0)
         if isinstance(second, Expired):
             return {"first": first.verdict, "second": "expired"}
         return {"first": first.verdict, "second": second.verdict}
@@ -2300,7 +2306,7 @@ async def test_the_symmetric_order_first_delivered_second_expired(
     )
     assert delivered.status == "delivered", delivered
     # attempt 2: the first site consumes its own answer; the second site
-    # mints (the short deadline); the sweep abandons it.
+    # mints, and the injected expiry sweep abandons it.
     verdict = await runner.drive(flow_id, until="held", max_ticks=60)
     assert verdict == "held", verdict
     await expire_holds(wf_conn, wf_schema, flow_id, timer_only=False)
