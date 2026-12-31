@@ -3150,10 +3150,12 @@ class JobsClient:
         (``len(page) < limit``); an exact multiple costs one trailing empty
         probe, and a cursor-only call returns the unbounded suffix.
 
-        Arguments are validated eagerly before any storage is touched: wrong
-        types raise :class:`TypeError`; a NUL in *actor*, an unknown
-        *disabled_by*, an out-of-range *limit*, or a malformed or non-canonical
-        *cursor* (``InvalidQueryError``) raise :class:`ValueError`.
+        Arguments are validated eagerly before any storage is touched:
+        wrong-typed *actor*, *enabled*, *disabled_by*, or *cursor* raise
+        :class:`TypeError`; a NUL in *actor*, an unknown *disabled_by*, an
+        invalid *limit* (``bool``, non-``int``, below ``1``, or above
+        ``10_000``), or a malformed or non-canonical *cursor*
+        (``InvalidQueryError``) raise :class:`ValueError`.
         """
         actor_name = None if actor is None else _resolve_actor_name(actor)
         validated = validate_schedule_list_args(

@@ -7,6 +7,16 @@ the recent additions.
 
 ## Unreleased
 
+### `list_schedules` orders deterministically and accepts pagination keywords
+
+`list_schedules` now returns schedules in deterministic `id ASC` order and
+accepts optional keyword-only `disabled_by`, `limit`, and `cursor` arguments,
+with filters composed using AND and an exclusive `id > cursor` keyset bound.
+The client forwards these three keywords unconditionally, so a third-party
+backend written against the earlier signature now raises `TypeError` on its
+first listing instead of silently returning unordered rows. `BACKEND_PROTOCOL_VERSION`
+is `5` with this and the other protocol changes listed below.
+
 ### Terminal hooks receive the row their own write produced; the three success/cancel terminal writes return it
 
 `mark_succeeded`, `mark_succeeded_with_conn`, and `mark_cancelled` now return

@@ -189,6 +189,7 @@ _NON_CANONICAL_CURSORS = [
     pytest.param(" 123e4567-e89b-12d3-a456-426614174000", id="leading_whitespace"),
     pytest.param("123e4567-e89b-12d3-a456-426614174000 ", id="trailing_whitespace"),
     pytest.param("not-a-uuid", id="garbage"),
+    pytest.param("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", id="malformed_uuid_36"),
     pytest.param("", id="empty"),
 ]
 

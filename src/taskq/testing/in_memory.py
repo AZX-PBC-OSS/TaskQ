@@ -62,6 +62,7 @@ production behavior named here:
 """
 
 import asyncio
+import heapq
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
@@ -1939,20 +1940,22 @@ class InMemoryBackend:
             limit=limit,
             cursor=cursor,
         )
-        results: list[ScheduleRecord] = []
-        for rec in sorted(self._schedules.values(), key=lambda r: r.id):
+
+        def _matches(rec: ScheduleRecord) -> bool:
             if validated.actor is not None and rec.actor != validated.actor:
-                continue
+                return False
             if validated.enabled is not None and rec.enabled != validated.enabled:
-                continue
+                return False
             if validated.disabled_by is not None and rec.disabled_by != validated.disabled_by:
-                continue
-            if validated.cursor is not None and rec.id <= validated.cursor:
-                continue
-            results.append(_schedule_read_copy(rec))
-            if validated.limit is not None and len(results) == validated.limit:
-                break
-        return results
+                return False
+            return not (validated.cursor is not None and rec.id <= validated.cursor)
+
+        candidates = (rec for rec in self._schedules.values() if _matches(rec))
+        if validated.limit is not None:
+            selected = heapq.nsmallest(validated.limit, candidates, key=lambda r: r.id)
+        else:
+            selected = sorted(candidates, key=lambda r: r.id)
+        return [_schedule_read_copy(rec) for rec in selected]
 
     async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
         actor, name = validate_schedule_key(actor, name)

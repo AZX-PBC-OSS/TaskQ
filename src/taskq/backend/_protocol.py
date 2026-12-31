@@ -199,6 +199,13 @@ __all__ = [
 #     implementation lacks both methods, and a caller gating placements on a
 #     queue's retirement raises AttributeError (loud) rather than silently
 #     placing work into a deliberately closed queue.
+#     list_schedules gained keyword-only `disabled_by`, `limit`, and `cursor`
+#     and a deterministic `ORDER BY id ASC` keyset contract (exclusive
+#     `id > cursor`, `LIMIT`, filters composed with AND). The client forwards
+#     the three new keywords unconditionally, so a pre-v5 custom backend fails
+#     loudly with TypeError on its first listing instead of silently returning
+#     unordered or unfiltered rows (the same no-bump precedent as v3's
+#     `enqueue_batch_atomic`).
 # v4: ScheduleCreateArgs, ScheduleUpdateArgs, and
 #     ScheduleRecord gained `overlap`; create_schedule, converge_schedule,
 #     and update_schedule persist and return it, with update's `overlap`
@@ -4663,10 +4670,12 @@ class Backend(Protocol):
         (``len(page) < limit``); an exact multiple produces one trailing empty
         page, and a cursor-only call returns the unbounded suffix.
 
-        Arguments are validated eagerly before storage is touched: wrong
-        types raise :class:`TypeError`; a NUL in *actor*, an unknown
-        *disabled_by*, an out-of-range *limit*, or a malformed/non-canonical
-        *cursor* (``InvalidQueryError``) raise :class:`ValueError`.
+        Arguments are validated eagerly before storage is touched: wrong-typed
+        *actor*, *enabled*, *disabled_by*, or *cursor* raise
+        :class:`TypeError`; a NUL in *actor*, an unknown *disabled_by*, an
+        invalid *limit* (``bool``, non-``int``, below ``1``, or above
+        ``MAX_SCHEDULE_LIST_LIMIT``), or a malformed/non-canonical *cursor*
+        (``InvalidQueryError``) raise :class:`ValueError`.
         """
         ...
 

@@ -615,10 +615,12 @@ not a cross-page snapshot: concurrent inserts below the cursor are not revisited
 deleting the cursor row does not break the walk because the query never looks up the
 cursor row.
 
-Arguments are validated before any storage is touched: wrong types raise `TypeError`;
-a NUL in `actor`, an unknown `disabled_by`, an invalid `limit`, or a malformed or
-non-canonical `cursor` (`InvalidQueryError`, a `ValueError`) raise `ValueError`. The
-same contract applies through `TaskQ`, `JobsClient`, and `TaskQClient`.
+Arguments are validated before any storage is touched: wrong-typed `actor`,
+`enabled`, `disabled_by`, or `cursor` raise `TypeError`; a NUL in `actor`, an unknown
+`disabled_by`, an invalid `limit` (`bool`, non-`int`, below `1`, or above `10_000`), or
+a malformed or non-canonical `cursor` (`InvalidQueryError`, a `ValueError`) raise
+`ValueError`. The same contract applies through `TaskQ`, `JobsClient`, and
+`TaskQClient`.
 
 The recovery listing filters auto-disabled rows and pages through them in bounded
 batches:
