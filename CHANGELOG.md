@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.14.0...v0.15.0) (2026-12-31)
+
+
+### Features
+
+* **roles:** add least-privilege role baseline and shared-owner guidance ([7d546a6](https://github.com/AZX-PBC-OSS/TaskQ/commit/7d546a6f469e6b48a7f5d2ed4c97c414e207e45a)), refs [#1220](https://github.com/AZX-PBC-OSS/TaskQ/issues/1220)
+
+
+### Bug Fixes
+
+* **actor-config:** serialize actor queue moves and recover abandoned targets ([bfc4bfa](https://github.com/AZX-PBC-OSS/TaskQ/commit/bfc4bfa8d65e12141350681f6298d59d28e1cbb2))
+* **workflows:** fence child spawns and retry arms against cancellation ([45274d2](https://github.com/AZX-PBC-OSS/TaskQ/commit/45274d21701a613dcee7afd4ef68024a97269201))
+
 ## [0.14.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.13.1...v0.14.0) (2026-12-31)
 
 
