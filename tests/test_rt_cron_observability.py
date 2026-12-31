@@ -41,6 +41,7 @@ from taskq.worker.cron_loop import tick_cron
 
 from .test_rt_cron_harness import (
     _HOURLY,
+    FrozenClockConn,
     JobIdCollisionBackend,
     cron_settings,
     make_backend,
@@ -1746,7 +1747,7 @@ class TestOverlapSuppressionObservability:
             with structlog.testing.capture_logs() as captured:
                 async with clean_pg_conn.transaction():
                     fired = await tick_cron(
-                        _EditOnSuppressionUpdateConn(clean_pg_conn),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
+                        _EditOnSuppressionUpdateConn(FrozenClockConn(clean_pg_conn, now)),  # type: ignore[arg-type]  # Why: wrapper delegates the awaited connection surface through __getattr__.
                         settings,
                         make_backend(settings),
                         schema,
