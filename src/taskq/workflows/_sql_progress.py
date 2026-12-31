@@ -93,12 +93,12 @@ WITH ins AS (
 SELECT (SELECT seq FROM ins) AS seq, (SELECT count(*) FROM trim)::int AS dropped
 """
 
-# 3. the retention sweep arm (the ring's backstop — "prunes on
-# schedule"): every over-bound node's ring trimmed to the bound in one
-# set-based pass, rank-based per node. Bounded twice: the owners set is
-# LIMITed ($2) and each owner's trim is the append-trim's own rank shape —
-# a leak (the red world's unpruned rings) drains over passes, never
-# unbounded in one. Each node's pruned count lands on its stream counter
+# 3. the retention sweep arm (the ring's backstop, "prunes on schedule"):
+# every over-bound node's ring trimmed to the bound in one set-based pass,
+# rank-based per node. The owners set is LIMITed ($2), and for each
+# selected owner every row past the bound is deleted in the same
+# statement, so only the owner count is batch-limited, not the rows
+# removed per owner. Each node's pruned count lands on its stream counter
 # row in the same statement (creating the row when absent, accumulating
 # when present, matching the append-trim's accounting), so a sweep-pruned
 # ring is as visible to the run-scoped partial check as an append-trimmed
@@ -245,23 +245,44 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 # ``item_detail_incomplete`` flag says a succeeded item row has no result
 # (swept, or not representable in the item-row read), so the returned item
 # rows cannot cover the full collect even when some survive; the reader then
-# uses the join's full collect or fails closed — never a partial aggregate.
-# Ordinary item rows (including route arms) never ship result-less and never
-# ship their metadata across the wire.
+# uses one succeeded join's full collect or fails closed, never a partial
+# aggregate. When no qualifying child row survives, the query still returns
+# one evidence row carrying ``item_detail_incomplete`` so a zero-row read
+# cannot hide incomplete item detail. Ordinary item rows (including route
+# arms) never ship result-less and never ship their metadata across the wire.
 PROGRESS_CHILD_RESULTS_SQL = """\
-SELECT id, step_key, status::text AS status, result,
-       COALESCE(jsonb_typeof(metadata->'wf_fork_seed') = 'object', FALSE) AS fork_seeded,
-       EXISTS (
-           SELECT 1 FROM {schema}.jobs c
-           WHERE c.parent_id = $1::uuid
-             AND c.status = 'succeeded'
-             AND c.result IS NULL
-             AND (c.step_key LIKE '%.item:%' OR c.step_key NOT LIKE '%.join')
-       ) AS item_detail_incomplete
-FROM {schema}.jobs
-WHERE parent_id = $1::uuid AND status = 'succeeded'
-  AND (result IS NOT NULL
-       OR metadata ? 'wf_fork_seed'
-       OR (step_key LIKE '%.join' AND step_key NOT LIKE '%.item:%'))
+WITH detail AS (
+    SELECT EXISTS (
+        SELECT 1 FROM {schema}.jobs c
+        WHERE c.parent_id = $1::uuid
+          AND c.status = 'succeeded'
+          AND c.result IS NULL
+          AND (c.step_key LIKE '%.item:%' OR c.step_key NOT LIKE '%.join')
+    ) AS incomplete
+), children AS (
+    SELECT j.id, j.step_key, j.status::text AS status, j.result,
+           COALESCE(jsonb_typeof(j.metadata->'wf_fork_seed') = 'object', FALSE) AS fork_seeded,
+           detail.incomplete AS item_detail_incomplete
+    FROM {schema}.jobs j
+    CROSS JOIN detail
+    WHERE j.parent_id = $1::uuid AND j.status = 'succeeded'
+      AND (j.result IS NOT NULL
+           OR j.metadata ? 'wf_fork_seed'
+           OR (j.step_key LIKE '%.join' AND j.step_key NOT LIKE '%.item:%'))
+)
+SELECT id, step_key, status, result, fork_seeded, item_detail_incomplete
+FROM children
+UNION ALL
+SELECT $1::uuid AS id,
+       COALESCE(
+           (SELECT p.step_key FROM {schema}.jobs p WHERE p.id = $1::uuid),
+           'map'
+       ) || '.item' AS step_key,
+       NULL::text AS status,
+       NULL::jsonb AS result,
+       FALSE AS fork_seeded,
+       TRUE AS item_detail_incomplete
+WHERE (SELECT incomplete FROM detail)
+  AND NOT EXISTS (SELECT 1 FROM children)
 ORDER BY id
 """

@@ -742,7 +742,10 @@ and schema migration, which this version does not provide. A reconnecting stream
 re-reads full replay pages immediately until caught up, and only
 idles on its poll interval (or listener knock) once the tail is drained. A map or
 typed route that declared an `aggregate=` function reads results with
-`taskq.workflows.read_map_aggregate` instead.
+`taskq.workflows.read_map_aggregate` instead. When its item detail rows are
+incomplete, the read uses one succeeded join row's full collected result or
+raises `WorkflowResultDetailUnavailableError`, never a partial or empty
+aggregate.
 
 Progress is advisory: a node's status always comes from the run's ledger. A node that
 reported 99% and then failed renders as failed, with `pct=99` inside.

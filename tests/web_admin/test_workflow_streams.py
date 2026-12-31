@@ -769,7 +769,7 @@ async def test_the_progress_stream_drains_full_replay_pages_without_idling(
         "a full page did not re-read immediately at the advanced cursor"
     )
     assert slept == [poll_s], "the idle sleep must run only once the replay is caught up"
-    assert resolve_calls == 3, "the pool was not re-resolved between full pages"
+    assert resolve_calls == 3, "the pool was re-resolved between full pages"
 
 
 async def test_the_progress_stream_drains_full_replay_pages_past_a_listener_without_waiting() -> (

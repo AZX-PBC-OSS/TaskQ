@@ -324,14 +324,17 @@ async def read_map_aggregate(
     id) without writing any workflow state. Child results are ordered
     deterministically by ``id`` (matching the map join's ordered collect) and
     decoded through the canonical result-envelope decoder. When the item rows
-    cannot supply the full collect — a fork materializing only its seeded
+    cannot supply the full collect (a fork materializing only its seeded
     auto-join, or per-row result retention sweeping all or part of the item
-    rows before the later-finishing join — the succeeded ``.join`` row's full
-    collected result supplies the same input. A join row whose result is
-    missing, truncated, or not a list fails closed with
+    rows before the later-finishing join), one succeeded ``.join`` row's full
+    collected result supplies the same input. Whenever item detail is
+    incomplete and exactly one succeeded join does not supply a valid full
+    list, including when the join is still pending, failed, or more than one
+    join row survives, the read fails closed with
     :class:`~taskq.workflows.api._runner_errors.WorkflowResultDetailUnavailableError`
     (never a plausible partial or empty aggregate), because its item detail
-    rows do not cover the full collect.
+    rows do not cover the full collect. A join row whose result is missing,
+    truncated, or not a list fails closed the same way.
 
     Whole-list memory contract: this function fetches and decodes all
     succeeded child results into a single Python list in memory before calling
@@ -357,33 +360,55 @@ async def read_map_aggregate(
 
     t_read = time.perf_counter()
     async with pool.acquire() as conn:
-        rows = await conn.fetch(wsql.progress_child_results, parent_id)
+        fetched_rows = await conn.fetch(wsql.progress_child_results, parent_id)
         if fn is None:
             fn = await _resolve_declared_aggregate(conn, wsql, flow_id, parent_id)
 
     # The query flags a succeeded item row with no result (swept, or not
     # representable in the item-row read) so even surviving item rows cannot
     # masquerade as the whole map. Read through ``.get`` so a caller's row
-    # double omitting the column is simply complete.
-    item_detail_incomplete = any(bool(r.get("item_detail_incomplete", False)) for r in rows)
+    # double omitting the column is simply complete. When no child row
+    # qualifies, the query returns an evidence row carrying the flag.
+    item_detail_incomplete = any(bool(r.get("item_detail_incomplete", False)) for r in fetched_rows)
     # Keep all item rows (including route arms <parent>.item:<type-tag>, even
     # if a route type is named join). A fork may instead materialize only the
     # auto-join; its full result is the same aggregate input. A swept item
-    # row (result NULL) never hydrates: the join row — seeded or not — is the
+    # row (result NULL) never hydrates: the join row, seeded or not, is the
     # only row retained result-less so its expiry can fail closed below.
     join_rows = [
         r
-        for r in rows
+        for r in fetched_rows
         if ".item:" not in str(r["step_key"]) and str(r["step_key"]).endswith(".join")
     ]
-    rows = [
+    item_rows = [
         r
-        for r in rows
+        for r in fetched_rows
         if r["result"] is not None
         and (".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join"))
     ]
     results: list[Any] = []
-    if len(join_rows) == 1 and (not rows or item_detail_incomplete):
+    if item_detail_incomplete and len(join_rows) != 1:
+        # Incomplete item detail is only safe when one succeeded join supplies
+        # the full collect. With no join row (for example the join is pending
+        # or failed) or more than one join row, fail closed rather than return
+        # the surviving subset or an empty aggregate.
+        locator = join_rows[0] if join_rows else fetched_rows[0]
+        if join_rows:
+            reason = (
+                "its item detail rows are incomplete and multiple succeeded joins "
+                "do not supply one full collect"
+            )
+        else:
+            reason = (
+                "its item detail rows are incomplete and no succeeded join supplies the full "
+                "collect"
+            )
+        raise WorkflowResultDetailUnavailableError(
+            node_id=locator.get("id"),
+            step_key=str(locator.get("step_key")),
+            reason=reason,
+        )
+    if len(join_rows) == 1 and (not item_rows or item_detail_incomplete):
         join_row = join_rows[0]
         # A succeeded join proves the item set finished; when the item rows
         # are absent or incomplete, its full collect is the aggregate input
@@ -396,7 +421,7 @@ async def read_map_aggregate(
         join_label = (
             "the seeded map join" if bool(join_row.get("fork_seeded", False)) else "the map join"
         )
-        detail_state = "are absent" if not rows else "are incomplete"
+        detail_state = "are absent" if not item_rows else "are incomplete"
         raw_result = join_row["result"]
         if raw_result is None:
             raise WorkflowResultDetailUnavailableError(
@@ -426,7 +451,7 @@ async def read_map_aggregate(
     else:
         results = [
             decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"]))
-            for r in rows
+            for r in item_rows
         ]
     read_ms = (time.perf_counter() - t_read) * 1000
     value: object = results

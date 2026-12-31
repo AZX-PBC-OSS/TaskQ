@@ -155,10 +155,6 @@ def _decode_jsonb(value: Any) -> Any:
             return _json_loads(value)
         except ValueError:
             return value
-    if isinstance(value, (bytes, bytearray)):
-        return _json_loads(value)
-    if isinstance(value, memoryview):
-        return _json_loads(value.tobytes())
     return value
 
 
