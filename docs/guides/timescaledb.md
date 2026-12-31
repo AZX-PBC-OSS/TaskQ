@@ -192,8 +192,9 @@ policy's `drop_after`. Two consequences:
   parent sweep to the unguarded range. The automatic orphan-attempt cleanup is
   stricter: it preserves probe ambiguity (including an unavailable
   `pg_extension` check) and skips its automatic orphan deletes with an
-  incomplete-day retry when the answer cannot be established, rather than
-  scanning policy-owned chunks.
+  unchanged cursor when the answer cannot be established, rather than scanning
+  policy-owned chunks. That ambiguity no longer blocks the archive-expiry day
+  latch.
 
 A policy registered under TSL survives a later downgrade to Apache, and then
 fails on every background run. Rows older than the dead policy's horizon are
@@ -358,21 +359,35 @@ schema explicitly:
   instead of becoming an orphan.
 - **Bounded automatic orphan-backlog cleanup.** After parent expiry on a no-FK
   schema, the sweep keyset-scans `job_attempts_archive` along its existing
-  unique key — `(job_id, attempt)` on plain tables, `(job_id, attempt,
-  started_at)` on hypertables — probes `jobs_archive` per bounded slice, and
+  unique key (`(job_id, attempt)` on plain tables, `(job_id, attempt,
+  started_at)` on hypertables), probes `jobs_archive` per bounded slice, and
   deletes pre-existing parentless attempts under the batch timeout, breaker,
-  drain gate, and an attempt cap. The DELETE re-checks parent absence itself
-  so a parent re-archived between the slice probe and the write is spared. An armed TSL retention policy bounds this
-  automatic scan to `started_at >= floor` so aged chunks stay the chunk policy's
-  work; a clean no-policy answer runs full-range; an ambiguous policy probe
-  skips the automatic orphan phase with zero orphan deletes and reports the run
-  as incomplete so the loop retries. The standalone
+  drain gate, and a per-run attempt cap. Each slice fetches at most
+  `batch_size + 1` rows, processes only the first `batch_size`, and uses the
+  extra row to prove more keys exist, so an exact boundary reaches end of range
+  without an extra empty slice. The cursor advances only past committed slice
+  rows and resets on pass completion, FK-present shape, key-shape change, and
+  policy floor activation, removal, or widening; an active floor horizon that
+  moves forward keeps the cursor. The DELETE re-checks parent absence itself so
+  a parent re-archived between the slice probe and the write is spared. An
+  armed TSL retention policy bounds this automatic scan to `started_at >= floor`
+  so aged chunks stay the chunk policy's work; a clean no-policy answer runs
+  full-range; an ambiguous policy probe skips the automatic orphan phase with
+  zero orphan deletes and an unchanged cursor. The leader archive-expiry loop
+  owns one in-process cursor for its process lifetime, so a capped automatic
+  pass resumes from the last committed key on the next run and advances across
+  days while the parent-expiry day latch stays independent: only the
+  expired-parent cap or a drain-gate stop (including during the orphan phase)
+  leaves the day incomplete. A new leader process or loop starts from the
+  initial cursor; durable cross-failover cursor state would need a migration,
+  so the reset is best effort. Automatic cap, ambiguity, incomplete, and
+  cleanup summaries are logged under the orphan event names. The standalone
   `taskq.worker.leader.cleanup_orphan_archive_attempts(conn, schema=...)` helper
-  targets the same keyset cleanup full-range, ignoring any policy floor, for
-  targeted pre-disable backlog remediation. Every automatic or standalone run
-  is capped and restarts from the beginning because no cursor is persisted. A
-  capped run logs `archive-orphan-cleanup-capped`; the automatic run also reports
-  the day incomplete, while the standalone helper returns the count it deleted.
+  targets the same keyset cleanup full-range, ignoring any policy floor and
+  draining resumed bounded slices until the archive is scanned or `drain_gate`
+  stops, summing deletes across slices; each call starts from the beginning
+  because it persists no cursor across invocations. Logs report completion or
+  incomplete state, and the helper returns the total count it deleted.
 - **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
   `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
   (partitioned on `started_at`) derive the same chunk interval and retention

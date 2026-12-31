@@ -1258,11 +1258,12 @@ def _delete_expired_parent_attempts_sql(schema: str) -> str:
 def _orphan_attempts_slice_sql(schema: str, *, triple_key: bool, with_floor: bool = False) -> str:
     """Render one bounded keyset slice of ``job_attempts_archive``.
 
-    The slice seeks along the table's existing leading unique key —
-    ``(job_id, attempt)`` on plain tables, ``(job_id, attempt, started_at)``
-    on converted hypertables — and returns at most the limit's rows in index
-    order. The caller probes ``jobs_archive`` for the slice's distinct job ids
-    and advances the cursor to the slice's last key.
+    The slice seeks along the table's existing leading unique key
+    (``(job_id, attempt)`` on plain tables, ``(job_id, attempt, started_at)``
+    on converted hypertables) and returns at most the limit's rows in index
+    order. The caller binds one row beyond its processed slice size as
+    lookahead, probes ``jobs_archive`` for the processed slice's distinct job
+    ids, and advances the cursor only to the processed slice's last key.
     """
     require_schema(schema)
     if triple_key:
@@ -1336,7 +1337,13 @@ state by one execution, so the drain retries while an existence probe still
 sees expired rows; the cap keeps a persistent zero-row state from hot-looping.
 """
 _ORPHAN_DRAIN_MAX_ATTEMPTS: int = 1000
-"""Bounded keyset slices one orphan-backlog cleanup may scan."""
+"""Bounded keyset slices one automatic orphan scan pass may run.
+
+The automatic phase keeps an in-process cursor across runs, so a capped pass
+resumes on the next run instead of rescanning the same prefix. The standalone
+helper drains the full range in bounded slices until the archive is scanned or
+its drain gate stops.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1363,10 +1370,72 @@ async def _archive_attempt_shape(conn: ConnLike, *, schema: str) -> _ArchiveAtte
     )
 
 
+_ORPHAN_SCAN_INITIAL_JOB_ID = UUID(int=0)
+_ORPHAN_SCAN_INITIAL_ATTEMPT = -32768
+_ORPHAN_SCAN_INITIAL_STARTED_AT = datetime.min.replace(tzinfo=UTC)
+
+
+@dataclass(slots=True)
+class _OrphanScanProgress:
+    """In-process keyset cursor state for the automatic no-FK orphan scan.
+
+    Owned by ``_archive_expiry_loop`` for the process lifetime so each bounded
+    automatic pass continues after the last committed slice. A new process or
+    loop starts from the initial cursor (best-effort failover reset; durable
+    cross-failover state would need a migration).
+
+    Cursor advances only past a committed slice and resets on pass completion,
+    FK-present shape, key-shape change, and policy floor activation, removal,
+    or widening. An active floor horizon that moves forward preserves the
+    cursor because the newly excluded prefix is still behind it.
+    """
+
+    cursor_job_id: UUID = _ORPHAN_SCAN_INITIAL_JOB_ID
+    cursor_attempt: int = _ORPHAN_SCAN_INITIAL_ATTEMPT
+    cursor_started_at: datetime = _ORPHAN_SCAN_INITIAL_STARTED_AT
+    has_triple_key: bool | None = None
+    floor_horizon: datetime | None = None
+
+    def reset_cursor(self) -> None:
+        self.cursor_job_id = _ORPHAN_SCAN_INITIAL_JOB_ID
+        self.cursor_attempt = _ORPHAN_SCAN_INITIAL_ATTEMPT
+        self.cursor_started_at = _ORPHAN_SCAN_INITIAL_STARTED_AT
+
+    def reset(self) -> None:
+        self.reset_cursor()
+        self.has_triple_key = None
+        self.floor_horizon = None
+
+
+def _orphan_scan_needs_cursor_reset(
+    progress: _OrphanScanProgress,
+    *,
+    triple_key: bool,
+    floor_horizon: datetime | None,
+) -> bool:
+    """Whether the observed shape/floor invalidates the saved cursor.
+
+    A key-shape change, floor activation, floor removal, or floor widening
+    (an older horizon that admits keys the cursor already passed) requires a
+    restart from the initial key. An active floor whose horizon is unchanged
+    or moves forward keeps the cursor.
+    """
+    if progress.has_triple_key is not None and progress.has_triple_key != triple_key:
+        return True
+    previous = progress.floor_horizon
+    if previous is None:
+        return floor_horizon is not None
+    if floor_horizon is None:
+        return True
+    return floor_horizon < previous
+
+
 @dataclass(frozen=True, slots=True)
 class _OrphanSliceOutcome:
     slice_rows: int
     deleted_rows: int
+    has_more: bool = False
+    has_parent_fk: bool = False
     last_job_id: UUID | None = None
     last_attempt: int | None = None
     last_started_at: datetime | None = None
@@ -1378,17 +1447,41 @@ class _OrphanSliceOutcome:
 @dataclass(frozen=True, slots=True)
 class _OrphanDrainOutcome:
     deleted: int
-    exhausted: bool
+    reached_end: bool
+    attempts: int
+    capped: bool = False
+    gate_stopped: bool = False
     policy_ambiguous: bool = False
+    has_parent_fk: bool = False
+
+
+def _record_orphan_slice(progress: _OrphanScanProgress, outcome: _OrphanSliceOutcome) -> None:
+    """Apply a committed slice outcome to the in-process scan cursor."""
+    if outcome.has_parent_fk:
+        progress.reset()
+        return
+    if outcome.policy_ambiguous:
+        return
+    progress.has_triple_key = outcome.has_triple_key
+    progress.floor_horizon = outcome.attempts_floor
+    if not outcome.has_more:
+        progress.reset_cursor()
+        return
+    assert outcome.last_job_id is not None and outcome.last_attempt is not None
+    progress.cursor_job_id = outcome.last_job_id
+    progress.cursor_attempt = outcome.last_attempt
+    if outcome.has_triple_key:
+        assert outcome.last_started_at is not None
+        progress.cursor_started_at = outcome.last_started_at
+    else:
+        progress.cursor_started_at = _ORPHAN_SCAN_INITIAL_STARTED_AT
 
 
 async def _run_orphan_attempts_slice(
     conn: ConnLike,
     *,
     schema: str,
-    cursor_job_id: UUID,
-    cursor_attempt: int,
-    cursor_started_at: datetime,
+    progress: _OrphanScanProgress,
     attempts_floor: datetime | None,
     limit: int,
     statement_timeout_ms: int,
@@ -1404,7 +1497,7 @@ async def _run_orphan_attempts_slice(
         await conn.execute(f'LOCK TABLE "{schema}".job_attempts_archive IN ACCESS SHARE MODE')
         shape = await _archive_attempt_shape(conn, schema=schema)
         if shape.has_parent_fk:
-            return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0)
+            return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0, has_parent_fk=True)
         if policy_probe is not None:
             probe = await policy_probe()
             if probe.ambiguous:
@@ -1419,27 +1512,44 @@ async def _run_orphan_attempts_slice(
             # followed by a write under a different schema shape.
             shape = await _archive_attempt_shape(conn, schema=schema)
             if shape.has_parent_fk:
-                return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0)
+                return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0, has_parent_fk=True)
 
         triple_key = shape.has_triple_key
+        if _orphan_scan_needs_cursor_reset(
+            progress, triple_key=triple_key, floor_horizon=attempts_floor
+        ):
+            cursor_job_id = _ORPHAN_SCAN_INITIAL_JOB_ID
+            cursor_attempt = _ORPHAN_SCAN_INITIAL_ATTEMPT
+            cursor_started_at = _ORPHAN_SCAN_INITIAL_STARTED_AT
+        else:
+            cursor_job_id = progress.cursor_job_id
+            cursor_attempt = progress.cursor_attempt
+            cursor_started_at = progress.cursor_started_at
         with_floor = attempts_floor is not None
         slice_sql = _orphan_attempts_slice_sql(schema, triple_key=triple_key, with_floor=with_floor)
         parent_probe_sql = _orphan_attempts_parent_probe_sql(schema, with_floor=with_floor)
         delete_sql = _orphan_attempts_delete_sql(
             schema, triple_key=triple_key, with_floor=with_floor
         )
+        # One-row bounded lookahead: the extra row proves more keys exist, so
+        # an exact multiple of the slice size does not force an empty extra
+        # slice to discover the end of the range.
+        fetch_limit = limit + 1
         if triple_key:
             args: tuple[object, ...] = (cursor_job_id, cursor_attempt, cursor_started_at)
             if with_floor:
                 args += (attempts_floor,)
-            args += (limit,)
+            args += (fetch_limit,)
         else:
-            args = (cursor_job_id, cursor_attempt, limit)
-        rows = await conn.fetch(slice_sql, *args)
+            args = (cursor_job_id, cursor_attempt, fetch_limit)
+        fetched = await conn.fetch(slice_sql, *args)
+        has_more = len(fetched) > limit
+        rows = list(fetched[:limit])
         if not rows:
             return _OrphanSliceOutcome(
                 slice_rows=0,
                 deleted_rows=0,
+                has_more=False,
                 has_triple_key=triple_key,
                 attempts_floor=attempts_floor,
             )
@@ -1474,6 +1584,7 @@ async def _run_orphan_attempts_slice(
         return _OrphanSliceOutcome(
             slice_rows=len(rows),
             deleted_rows=deleted,
+            has_more=has_more,
             last_job_id=last["job_id"],
             last_attempt=int(last["attempt"]),
             last_started_at=last["started_at"] if triple_key else None,
@@ -1499,6 +1610,8 @@ async def _drain_orphan_archive_attempts(
     *,
     schema: str,
     batch_size: int,
+    progress: _OrphanScanProgress,
+    max_attempts: int | None,
     drain_gate: Callable[[], bool] | None,
     statement_timeout_ms: int,
     sizer: SweepBatchSizer | None,
@@ -1509,23 +1622,23 @@ async def _drain_orphan_archive_attempts(
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
         validate_positive("batch_size", batch_size)
-    cursor_job_id = UUID(int=0)
-    cursor_attempt = -32768
-    cursor_started_at = datetime.min.replace(tzinfo=UTC)
     deleted = 0
     attempts = 0
     while True:
         if drain_gate is not None and not drain_gate():
-            return _OrphanDrainOutcome(deleted=deleted, exhausted=False)
+            return _OrphanDrainOutcome(
+                deleted=deleted,
+                reached_end=False,
+                attempts=attempts,
+                gate_stopped=True,
+            )
         size = _effective_prune_batch_size(batch_size, sizer)
         _record_prune_batch_size("archive_expiry", size, sizer)
         attempts += 1
         outcome = await _run_orphan_attempts_slice(
             conn,
             schema=schema,
-            cursor_job_id=cursor_job_id,
-            cursor_attempt=cursor_attempt,
-            cursor_started_at=cursor_started_at,
+            progress=progress,
             attempts_floor=attempts_floor,
             limit=size,
             statement_timeout_ms=statement_timeout_ms,
@@ -1535,30 +1648,36 @@ async def _drain_orphan_archive_attempts(
         if outcome.policy_ambiguous:
             return _OrphanDrainOutcome(
                 deleted=deleted,
-                exhausted=False,
+                reached_end=False,
+                attempts=attempts,
                 policy_ambiguous=True,
+            )
+        if outcome.has_parent_fk:
+            progress.reset()
+            return _OrphanDrainOutcome(
+                deleted=deleted,
+                reached_end=True,
+                attempts=attempts,
+                has_parent_fk=True,
             )
         if policy_probe is not None:
             attempts_floor = outcome.attempts_floor
             policy_probe = None
+        _record_orphan_slice(progress, outcome)
         deleted += outcome.deleted_rows
-        if outcome.slice_rows < size:
-            return _OrphanDrainOutcome(deleted=deleted, exhausted=True)
-        assert outcome.last_job_id is not None and outcome.last_attempt is not None
-        cursor_job_id = outcome.last_job_id
-        cursor_attempt = outcome.last_attempt
-        if outcome.has_triple_key:
-            assert outcome.last_started_at is not None
-            cursor_started_at = outcome.last_started_at
-        if attempts >= _ORPHAN_DRAIN_MAX_ATTEMPTS:
-            log.warning(
-                "archive-orphan-cleanup-capped",
-                kind="archive_expiry",
-                schema=schema,
+        if not outcome.has_more:
+            return _OrphanDrainOutcome(
+                deleted=deleted,
+                reached_end=True,
                 attempts=attempts,
-                deleted_attempts=deleted,
             )
-            return _OrphanDrainOutcome(deleted=deleted, exhausted=False)
+        if max_attempts is not None and attempts >= max_attempts:
+            return _OrphanDrainOutcome(
+                deleted=deleted,
+                reached_end=False,
+                attempts=attempts,
+                capped=True,
+            )
 
 
 async def cleanup_orphan_archive_attempts(
@@ -1573,33 +1692,47 @@ async def cleanup_orphan_archive_attempts(
     """Delete pre-existing orphaned ``job_attempts_archive`` rows in bounded slices.
 
     A direct remediation entry point: it ignores any active retention-policy
-    floor (full-range), keyset-scanning the table's existing unique key under
-    the shared batch timeout/breaker machinery, and returns the number of
-    attempt rows deleted. A run capped at the bounded attempt limit logs
-    ``archive-orphan-cleanup-capped`` and stops with the remainder left. Every
-    invocation starts at the beginning because no cursor is persisted. The
-    automatic orphan phase inside :func:`archive_expiry_sweep` respects the
-    policy floor and surfaces that cap on ``ArchiveExpiryResult.exhausted``.
+    floor (full-range) and drains resumed keyset slices until the archive is
+    scanned or *drain_gate* stops the run, summing deletes. Every slice runs
+    under the shared batch timeout/breaker machinery, so per-slice work stays
+    bounded while a large backlog converges. Each invocation starts at the
+    beginning because no cursor is persisted across calls. The automatic
+    orphan phase inside :func:`archive_expiry_sweep` respects the policy floor,
+    caps each run, and keeps its cursor in process memory; its cap or a probe
+    ambiguity does not mark the archive-expiry day incomplete.
     """
     require_schema(schema)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
         validate_positive("batch_size", batch_size)
+    progress = _OrphanScanProgress()
     outcome = await _drain_orphan_archive_attempts(
         conn,
         schema=schema,
         batch_size=batch_size,
+        progress=progress,
+        max_attempts=None,
         drain_gate=drain_gate,
         statement_timeout_ms=statement_timeout_ms,
         sizer=sizer,
     )
-    if outcome.deleted:
+    if outcome.gate_stopped:
+        log.info(
+            "archive-orphan-cleanup-incomplete",
+            kind="archive_orphan_cleanup",
+            schema=schema,
+            deleted_attempts=outcome.deleted,
+            attempts=outcome.attempts,
+            reason="drain_gate",
+        )
+    else:
         log.info(
             "archive-orphans-cleaned",
             kind="archive_orphan_cleanup",
             schema=schema,
             deleted_attempts=outcome.deleted,
-            exhausted=outcome.exhausted,
+            attempts=outcome.attempts,
+            reached_end=outcome.reached_end,
         )
     return outcome.deleted
 
@@ -2259,8 +2392,13 @@ async def archive_expiry_sweep(
     expiry: an ambiguity-preserving ``job_attempts_archive`` policy probe
     restricts the keyset cleanup to ``started_at >= floor`` when an armed
     policy horizon exists, runs full-range when the answer is a clean
-    no-policy, and skips the phase with zero orphan deletes and
-    ``exhausted=False`` when the probe is ambiguous.
+    no-policy, and skips the phase with zero orphan deletes when the probe is
+    ambiguous. This public entry point performs one stateless bounded pass
+    with a fresh cursor. The leader loop owns a process-lifetime cursor
+    instead, so capped automatic passes resume after the last committed key.
+    Orphan cap and policy ambiguity do not affect ``exhausted`` or the
+    archive-expiry day latch; only the expired-parent cap or a drain-gate stop
+    (including during the automatic orphan phase) reports non-exhaustion.
 
     The POLICY FLOOR (hypertable deployments only): when the connected
     server has a ``policy_retention`` job registered against
@@ -2273,6 +2411,28 @@ async def archive_expiry_sweep(
     None and this sweep runs full-range, byte-identical to the no-floor
     behavior.
     """
+    return await _archive_expiry_sweep_with_progress(
+        conn,
+        batch_size=batch_size,
+        schema=schema,
+        drain_gate=drain_gate,
+        statement_timeout_ms=statement_timeout_ms,
+        sizer=sizer,
+        orphan_progress=_OrphanScanProgress(),
+    )
+
+
+async def _archive_expiry_sweep_with_progress(
+    conn: ConnLike,
+    *,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    schema: str = "taskq",
+    drain_gate: Callable[[], bool] | None = None,
+    statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    sizer: SweepBatchSizer | None = None,
+    orphan_progress: _OrphanScanProgress,
+) -> ArchiveExpiryResult:
+    """Run one bounded archive-expiry sweep with a caller-owned orphan cursor."""
     require_schema(schema)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
@@ -2385,6 +2545,8 @@ async def archive_expiry_sweep(
                 conn,
                 schema=schema,
                 batch_size=batch_size,
+                progress=orphan_progress,
+                max_attempts=_ORPHAN_DRAIN_MAX_ATTEMPTS,
                 drain_gate=drain_gate,
                 statement_timeout_ms=statement_timeout_ms,
                 sizer=sizer,
@@ -2396,6 +2558,18 @@ async def archive_expiry_sweep(
                     now=expire_before,
                 ),
             )
+            if orphan_outcome.gate_stopped:
+                # A stop during the automatic orphan phase is still an
+                # interrupted attempt; committed slices keep their cursor.
+                exhausted = False
+                log.info(
+                    "archive-orphan-cleanup-incomplete",
+                    kind="archive_expiry",
+                    schema=schema,
+                    attempts=orphan_outcome.attempts,
+                    deleted_attempts=orphan_outcome.deleted,
+                    reason="drain_gate",
+                )
             if orphan_outcome.policy_ambiguous:
                 log.warning(
                     "archive-orphan-policy-probe-ambiguous",
@@ -2407,7 +2581,6 @@ async def archive_expiry_sweep(
                         "this run"
                     ),
                 )
-                exhausted = False
             else:
                 if orphan_outcome.deleted:
                     log.info(
@@ -2415,10 +2588,17 @@ async def archive_expiry_sweep(
                         kind="archive_expiry",
                         schema=schema,
                         deleted_attempts=orphan_outcome.deleted,
-                        exhausted=orphan_outcome.exhausted,
+                        attempts=orphan_outcome.attempts,
+                        reached_end=orphan_outcome.reached_end,
                     )
-                if not orphan_outcome.exhausted:
-                    exhausted = False
+                if orphan_outcome.capped:
+                    log.warning(
+                        "archive-orphan-cleanup-capped",
+                        kind="archive_expiry",
+                        schema=schema,
+                        attempts=orphan_outcome.attempts,
+                        deleted_attempts=orphan_outcome.deleted,
+                    )
 
         duration_ms = int((time.monotonic() - start) * 1000)
         return ArchiveExpiryResult(

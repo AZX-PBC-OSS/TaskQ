@@ -36,6 +36,9 @@ from taskq.backend._retention_floor import RetentionPolicyProbe
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.worker._leader_shared import (
+    _archive_expiry_sweep_with_progress,  # pyright: ignore[reportPrivateUsage]
+    _drain_orphan_archive_attempts,  # pyright: ignore[reportPrivateUsage]
+    _OrphanScanProgress,  # pyright: ignore[reportPrivateUsage]
     _run_prune_archive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the unit under test is the batch machinery; its callers are pinned end-to-end in tests/test_leader.py
     _run_prune_batch,  # pyright: ignore[reportPrivateUsage]
     archive_expiry_sweep,
@@ -1211,6 +1214,7 @@ async def test_archive_expiry_automatic_orphan_phase_advances_its_keyset_cursor(
             [
                 _FakeRecord({"job_id": first_job, "attempt": 1}),
                 _FakeRecord({"job_id": second_job, "attempt": 2}),
+                _FakeRecord({"job_id": kept_job, "attempt": 1}),
             ],
             [_FakeRecord({"job_id": kept_job, "attempt": 1})],
         ],
@@ -1226,8 +1230,9 @@ async def test_archive_expiry_automatic_orphan_phase_advances_its_keyset_cursor(
     ]
     assert len(slice_calls) == 2
     assert list(slice_calls[0][1][:2]) == [UUID(int=0), -32768]
+    assert slice_calls[0][1][2] == 3
     assert list(slice_calls[1][1][:2]) == [second_job, 2]
-    assert slice_calls[1][1][2] == 2
+    assert slice_calls[1][1][2] == 3
     orphan_deletes = [args for sql, args in conn.fetch_calls if "USING unnest(" in sql]
     assert len(orphan_deletes) == 1
     assert list(orphan_deletes[0][0]) == [first_job, second_job]  # type: ignore[arg-type]
@@ -1375,7 +1380,7 @@ async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An ambiguous policy probe fails closed: zero automatic orphan DELETEs
-    are issued and the result reports non-exhaustion so the loop retries."""
+    are issued and the archive-expiry day latch is not blocked."""
 
     async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
         del args, kwargs
@@ -1391,7 +1396,7 @@ async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
     with structlog.testing.capture_logs() as captured:
         result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
 
-    assert result.exhausted is False
+    assert result.exhausted is True
     assert not any("ORDER BY job_id" in sql for sql, _ in conn.fetch_calls)
     assert not any("USING unnest(" in sql for sql, _ in conn.fetch_calls)
     assert not any(
@@ -1401,20 +1406,25 @@ async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
     assert any(event.get("event") == "archive-orphan-policy-probe-ambiguous" for event in captured)
 
 
-async def test_archive_expiry_orphan_phase_cap_reports_non_exhaustion(
+async def test_archive_expiry_orphan_phase_cap_does_not_block_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
     conn = _FakeConnForPrune(
         batch_rows=[[]],
         archive_attempts_fk=False,
-        orphan_slices=[[_FakeRecord({"job_id": new_uuid(), "attempt": 1})]],
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": new_uuid(), "attempt": 1}),
+                _FakeRecord({"job_id": new_uuid(), "attempt": 1}),
+            ]
+        ],
     )
 
     with structlog.testing.capture_logs() as captured:
         result = await archive_expiry_sweep(conn, batch_size=1, schema="taskq")  # type: ignore[arg-type]
 
-    assert result.exhausted is False
+    assert result.exhausted is True
     assert any(event.get("event") == "archive-orphan-cleanup-capped" for event in captured)
 
 
@@ -1439,3 +1449,391 @@ async def test_cleanup_orphan_archive_attempts_runs_full_range_standalone() -> N
     ]
     assert len(slice_calls) == 1
     assert "started_at >=" not in slice_calls[0][0]
+
+
+async def test_archive_expiry_orphan_cap_advances_cursor_and_next_run_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A zero-orphan full-cap prefix keeps the day exhausted, advances the
+    cursor, and the next run resumes strictly after the last processed key."""
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        present_parent_ids={key_one, key_two, key_three},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+                _FakeRecord({"job_id": key_three, "attempt": 1}),
+            ],
+            [_FakeRecord({"job_id": key_three, "attempt": 1})],
+        ],
+    )
+    progress = _OrphanScanProgress()
+
+    with structlog.testing.capture_logs() as captured:
+        first = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+            conn, batch_size=2, schema="taskq", orphan_progress=progress
+        )
+
+    assert first.exhausted is True
+    assert progress.cursor_job_id == key_two
+    assert progress.cursor_attempt == 1
+    assert any(event.get("event") == "archive-orphan-cleanup-capped" for event in captured)
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert list(slice_calls[0][1][:2]) == [UUID(int=0), -32768]
+    assert slice_calls[0][1][2] == 3
+
+    second = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+        conn, batch_size=2, schema="taskq", orphan_progress=progress
+    )
+
+    assert second.exhausted is True
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 2
+    assert list(slice_calls[1][1][:2]) == [key_two, 1]
+    assert slice_calls[1][1][2] == 3
+    assert progress.cursor_job_id == UUID(int=0)
+    assert progress.cursor_attempt == -32768
+
+
+async def test_archive_expiry_ambiguous_orphan_probe_preserves_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        del args, kwargs
+        return RetentionPolicyProbe(ambiguous=True)
+
+    monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _probe)
+    progress = _OrphanScanProgress(
+        cursor_job_id=UUID(int=5),
+        cursor_attempt=3,
+        has_triple_key=False,
+    )
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        orphan_slices=[[_FakeRecord({"job_id": new_uuid(), "attempt": 1})]],
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+            conn, batch_size=10, schema="taskq", orphan_progress=progress
+        )
+
+    assert result.exhausted is True
+    assert progress.cursor_job_id == UUID(int=5)
+    assert progress.cursor_attempt == 3
+    assert not any("ORDER BY job_id" in sql for sql, _ in conn.fetch_calls)
+    assert not any("USING unnest(" in sql for sql, _ in conn.fetch_calls)
+    assert any(event.get("event") == "archive-orphan-policy-probe-ambiguous" for event in captured)
+
+
+async def test_archive_expiry_orphan_lookahead_exact_boundary_resets_on_end() -> None:
+    progress = _OrphanScanProgress(
+        cursor_job_id=UUID(int=7),
+        cursor_attempt=2,
+        has_triple_key=False,
+    )
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        present_parent_ids={UUID(int=1), UUID(int=2)},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": UUID(int=1), "attempt": 1}),
+                _FakeRecord({"job_id": UUID(int=2), "attempt": 1}),
+            ]
+        ],
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+            conn, batch_size=2, schema="taskq", orphan_progress=progress
+        )
+
+    assert result.exhausted is True
+    assert progress.cursor_job_id == UUID(int=0)
+    assert progress.cursor_attempt == -32768
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert "archive-orphan-cleanup-capped" not in [event.get("event") for event in captured]
+
+
+async def test_orphan_scan_progress_resets_on_fk_present_shape() -> None:
+    progress = _OrphanScanProgress(
+        cursor_job_id=UUID(int=7),
+        cursor_attempt=2,
+        has_triple_key=False,
+    )
+    conn = _FakeConnForPrune(batch_rows=[[]], archive_attempts_fk=True)
+
+    result = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+        conn, batch_size=10, schema="taskq", orphan_progress=progress
+    )
+
+    assert result.exhausted is True
+    assert progress.cursor_job_id == UUID(int=0)
+    assert progress.cursor_attempt == -32768
+    assert progress.has_triple_key is None
+    assert progress.floor_horizon is None
+    assert not any("ORDER BY job_id" in sql for sql, _ in conn.fetch_calls)
+
+
+async def test_orphan_scan_progress_resets_on_key_shape_change() -> None:
+    started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    progress = _OrphanScanProgress(
+        cursor_job_id=UUID(int=7),
+        cursor_attempt=2,
+        has_triple_key=False,
+    )
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        archive_attempts_triple_key=True,
+        orphan_slices=[
+            [_FakeRecord({"job_id": UUID(int=9), "attempt": 1, "started_at": started_at})]
+        ],
+    )
+
+    await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+        conn, batch_size=10, schema="taskq", orphan_progress=progress
+    )
+
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert list(slice_calls[0][1][:2]) == [UUID(int=0), -32768]
+    assert slice_calls[0][1][2] == datetime.min.replace(tzinfo=UTC)
+    assert progress.has_triple_key is True
+
+
+async def test_orphan_scan_progress_resets_on_short_slice() -> None:
+    progress = _OrphanScanProgress(
+        cursor_job_id=UUID(int=7),
+        cursor_attempt=2,
+        has_triple_key=False,
+    )
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        present_parent_ids={UUID(int=9)},
+        orphan_slices=[[_FakeRecord({"job_id": UUID(int=9), "attempt": 1})]],
+    )
+
+    await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+        conn, batch_size=10, schema="taskq", orphan_progress=progress
+    )
+
+    assert progress.cursor_job_id == UUID(int=0)
+    assert progress.cursor_attempt == -32768
+
+
+async def test_orphan_scan_progress_floor_changes_reset_and_advance_preserves() -> None:
+    floor_old = datetime(2025, 1, 1, tzinfo=UTC)
+    floor_new = datetime(2025, 2, 1, tzinfo=UTC)
+    floor_wider = datetime(2024, 12, 1, tzinfo=UTC)
+
+    def rows_for(base: int, started_at: datetime) -> list[_FakeRecord]:
+        return [
+            _FakeRecord({"job_id": UUID(int=base + offset), "attempt": 1, "started_at": started_at})
+            for offset in range(3)
+        ]
+
+    progress = _OrphanScanProgress()
+    conn = _FakeConnForPrune(
+        archive_attempts_fk=False,
+        archive_attempts_triple_key=True,
+        orphan_slices=[
+            rows_for(10, floor_old),
+            rows_for(20, floor_old),
+            rows_for(30, floor_new),
+            rows_for(40, floor_wider),
+            rows_for(50, floor_wider),
+        ],
+    )
+
+    async def run_with(horizon: datetime | None) -> tuple[object, ...]:
+        before = len(conn.fetch_calls)
+        outcome = await _drain_orphan_archive_attempts(  # type: ignore[arg-type]
+            conn,
+            schema="taskq",
+            batch_size=2,
+            progress=progress,
+            max_attempts=1,
+            drain_gate=None,
+            statement_timeout_ms=1000,
+            sizer=None,
+            policy_probe=lambda horizon=horizon: _resolved_probe(horizon),
+        )
+        assert outcome.capped is True
+        slices = [
+            args
+            for sql, args in conn.fetch_calls[before:]
+            if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+        ]
+        assert len(slices) == 1
+        return slices[0]
+
+    async def _resolved_probe(horizon: datetime | None) -> RetentionPolicyProbe:
+        return RetentionPolicyProbe(horizon=horizon, ambiguous=False)
+
+    # Clean no-policy run starts at the initial cursor and advances it.
+    first_args = await run_with(None)
+    assert list(first_args[:2]) == [UUID(int=0), -32768]
+    assert first_args[3] == 3
+    assert progress.cursor_job_id == UUID(int=11)
+
+    # Floor activation resets the cursor before reading.
+    activation_args = await run_with(floor_old)
+    assert list(activation_args[:2]) == [UUID(int=0), -32768]
+    assert activation_args[3] == floor_old
+    assert activation_args[4] == 3
+    assert progress.cursor_job_id == UUID(int=21)
+
+    # Advancing the active floor horizon preserves the cursor.
+    advance_args = await run_with(floor_new)
+    assert list(advance_args[:2]) == [UUID(int=21), 1]
+    assert advance_args[2] == floor_old
+    assert advance_args[3] == floor_new
+    assert progress.cursor_job_id == UUID(int=31)
+
+    # Widening the floor resets the cursor.
+    widening_args = await run_with(floor_wider)
+    assert list(widening_args[:2]) == [UUID(int=0), -32768]
+    assert widening_args[3] == floor_wider
+    assert progress.cursor_job_id == UUID(int=41)
+
+    # Removing the floor resets the cursor and drops the floor predicate args.
+    removal_args = await run_with(None)
+    assert list(removal_args[:2]) == [UUID(int=0), -32768]
+    assert removal_args[3] == 3
+    assert progress.floor_horizon is None
+    assert progress.cursor_job_id == UUID(int=51)
+
+
+async def test_archive_expiry_orphan_gate_stop_preserves_cursor_and_non_exhaustion() -> None:
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+    conn = _FakeConnForPrune(
+        batch_rows=[[]],
+        archive_attempts_fk=False,
+        present_parent_ids={key_one, key_two, key_three},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+                _FakeRecord({"job_id": key_three, "attempt": 1}),
+            ]
+        ],
+    )
+    progress = _OrphanScanProgress()
+
+    def gate() -> bool:
+        return not any(
+            "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+            for sql, _ in conn.fetch_calls
+        )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await _archive_expiry_sweep_with_progress(  # type: ignore[arg-type]
+            conn, batch_size=2, schema="taskq", drain_gate=gate, orphan_progress=progress
+        )
+
+    assert result.exhausted is False
+    assert progress.cursor_job_id == key_two
+    assert progress.cursor_attempt == 1
+    assert any(event.get("event") == "archive-orphan-cleanup-incomplete" for event in captured)
+
+
+async def test_cleanup_orphan_archive_attempts_drains_past_orphan_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+    conn = _FakeConnForPrune(
+        archive_attempts_fk=False,
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+            ],
+            [
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+                _FakeRecord({"job_id": key_three, "attempt": 1}),
+            ],
+            [_FakeRecord({"job_id": key_three, "attempt": 1})],
+        ],
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        deleted = await cleanup_orphan_archive_attempts(conn, batch_size=1, schema="taskq")  # type: ignore[arg-type]
+
+    assert deleted == 3
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 3
+    assert any(
+        event.get("event") == "archive-orphans-cleaned" and event.get("deleted_attempts") == 3
+        for event in captured
+    )
+
+
+async def test_cleanup_orphan_archive_attempts_stops_on_gate_stop() -> None:
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    conn = _FakeConnForPrune(
+        archive_attempts_fk=False,
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+            ],
+            [_FakeRecord({"job_id": key_two, "attempt": 1})],
+        ],
+    )
+    gate_answers = iter([True, False])
+
+    with structlog.testing.capture_logs() as captured:
+        deleted = await cleanup_orphan_archive_attempts(  # type: ignore[arg-type]
+            conn, batch_size=1, schema="taskq", drain_gate=lambda: next(gate_answers)
+        )
+
+    assert deleted == 1
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert any(
+        event.get("event") == "archive-orphan-cleanup-incomplete"
+        and event.get("deleted_attempts") == 1
+        for event in captured
+    )

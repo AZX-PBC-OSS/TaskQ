@@ -112,16 +112,17 @@ from taskq.worker._leader_shared import (
     _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE,
     _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE,
     SweepContext,
+    _archive_expiry_sweep_with_progress,
     _build_retention_per_status,
     _dbg,
     _err,
     _load_actor_retention_overrides,
     _metric_duration,
     _metric_rows,
+    _OrphanScanProgress,
     _park_while_not_leading,
     _schedule_utc_to_cron,
     _wait_for_any,
-    archive_expiry_sweep,
     cleanup_stale_workers,
     complete_stale_batches,
     prune_terminal_jobs,
@@ -2859,10 +2860,17 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
     is caught up on promotion and recorded as ``archive-expiry-fire-catchup``;
     the originating scheduled fire's UTC date carries through day-latch
     checks and stamps.
+
+    The loop owns one in-process orphan scan cursor for its lifetime, so a
+    capped automatic orphan pass resumes on the next run and advances across
+    days without blocking the day latch. A new process or loop starts from the
+    initial cursor (best-effort failover reset; durable state would need a
+    migration).
     """
     loop_name = "leader.archive_expiry"
     guard = UnexpectedLoopErrorGuard(loop_name)
     state = _ScheduledSweepState()
+    orphan_progress = _OrphanScanProgress()
     lock_name = schema_lock_name("archive_expiry", ctx.deps.settings.schema_name)
     # Same loop-invariant policy as _prune_loop: the latch outlives any
     # single attempt, and the batch bound derives from the dispatcher
@@ -2957,12 +2965,13 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                     return ctx.deps.is_leader.demotion_count == demotion_count and drain_gate()
 
                 try:
-                    result = await archive_expiry_sweep(
+                    result = await _archive_expiry_sweep_with_progress(
                         conn,
                         schema=ctx.deps.settings.schema_name,
                         drain_gate=attempt_drain_gate,
                         statement_timeout_ms=statement_timeout_ms,
                         sizer=expiry_sizer,
+                        orphan_progress=orphan_progress,
                     )
                     if (
                         ctx.deps.is_leader.demotion_count != demotion_count
@@ -2991,10 +3000,9 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                             )
                         continue
                     if not result.exhausted:
-                        # The expired-parent drain hit its bounded attempt cap,
-                        # or the automatic no-FK orphan phase was skipped/capped.
-                        # Not a done day: leave the latch unstamped and let the
-                        # intra-day retry ladder land the remainder.
+                        # Only the expired-parent cap or a drain-gate stop
+                        # (including during the automatic no-FK orphan phase)
+                        # leaves the day unstamped and arms the retry ladder.
                         retry_in_secs = state.arm_retry(turn.fire_date)
                         log.warning(
                             "archive-expiry-drain-capped",

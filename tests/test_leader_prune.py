@@ -25,8 +25,10 @@ from taskq.constants import schema_lock_name
 from taskq.settings import TaskQSettings
 from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]  # Why: the rendered expiry statement is the unit under test; re-deriving it here would let the pin drift from the SQL the sweep actually runs.
     _EXPIRY_CTE_SQL,
+    _archive_expiry_sweep_with_progress,
     _compose_expiry_sql,
     _orphan_attempts_delete_sql,
+    _OrphanScanProgress,
 )
 from taskq.worker.leader import (
     PruneResult,
@@ -1245,6 +1247,155 @@ async def test_no_fk_orphan_delete_guard_spares_a_row_whose_parent_exists(
         await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
         == 0
     )
+
+
+async def test_no_fk_orphan_scan_resumes_past_capped_prefix(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capped automatic orphan pass advances an in-process cursor, the next
+    run resumes strictly after the last committed key, and pass completion
+    resets the cursor."""
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    parent_one = uuid.UUID(int=1)
+    parent_two = uuid.UUID(int=2)
+    orphan = uuid.UUID(int=3)
+    for parent in (parent_one, parent_two):
+        await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1), job_id=parent)
+        await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+    progress = _OrphanScanProgress()
+
+    first = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert first.exhausted is True
+    assert progress.cursor_job_id == parent_one
+    assert progress.cursor_attempt == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 3
+
+    second = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert second.exhausted is True
+    assert progress.cursor_job_id == parent_two
+    assert progress.cursor_attempt == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 3
+
+    third = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert third.exhausted is True
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert progress.cursor_attempt == -32768
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 2
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    )
+
+
+async def test_no_fk_orphan_lookahead_exact_boundary_extra_row_vs_end(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    progress = _OrphanScanProgress()
+
+    for offset in (31, 32):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+
+    for offset in (41, 42, 43):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+    assert progress.cursor_job_id == uuid.UUID(int=42)
+    assert progress.cursor_attempt == 1
+
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert progress.cursor_attempt == -32768
+
+
+async def test_no_fk_standalone_orphan_cleanup_drains_full_range_and_stops_on_gate(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    for offset in (11, 12, 13):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+
+    with structlog.testing.capture_logs() as captured:
+        deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert deleted == 3
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+    assert any(
+        event.get("event") == "archive-orphans-cleaned" and event.get("deleted_attempts") == 3
+        for event in captured
+    )
+
+    for offset in (21, 22, 23):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    gate_answers = iter([True, False])
+    with structlog.testing.capture_logs() as gate_captured:
+        stopped = await cleanup_orphan_archive_attempts(
+            pg_conn,
+            schema=schema,
+            batch_size=1,
+            drain_gate=lambda: next(gate_answers),
+        )
+    assert stopped == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 2
+    assert any(
+        event.get("event") == "archive-orphan-cleanup-incomplete"
+        and event.get("deleted_attempts") == 1
+        for event in gate_captured
+    )
+
+    resumed = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert resumed == 2
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
 
 
 # ── Non-terminal untouched ────────────────────────────────────────

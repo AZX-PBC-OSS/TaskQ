@@ -1763,6 +1763,133 @@ async def test_capped_archive_expiry_drain_arms_retry_without_stamping_the_day(
     assert observer.sleep_calls[-1][1] is None
 
 
+async def test_orphan_cap_does_not_block_archive_expiry_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capped automatic orphan pass leaves the parent-expiry day complete:
+    no drain-capped retry warning, the day latches, and the next wake targets
+    tomorrow's fire with no retry debt."""
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    class _AdvancePastFireConn(_FakeConnForPrune):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            result = await super().fetchval(sql, *args)
+            if "pg_try_advisory_lock" in sql:
+                clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return result
+
+    conn = _AdvancePastFireConn(
+        batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+        archive_attempts_fk=False,
+        present_parent_ids={key_one, key_two, key_three},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+                _FakeRecord({"job_id": key_three, "attempt": 1}),
+            ]
+        ],
+        fetchval_result=True,
+        actor_config_rows=[],
+    )
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 2
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="a capped orphan pass must still complete the archive-expiry day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(2)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    assert "archive-expiry-drain-capped" not in events
+    assert any(event.get("event") == "archive-orphan-cleanup-capped" for event in captured)
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None
+
+
+async def test_new_archive_expiry_loop_starts_orphan_cursor_at_beginning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new leader loop starts its orphan cursor from the initial key even
+    after an earlier loop advanced through capped slices (best-effort failover
+    reset)."""
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    def make_conn() -> _FakeConnForPrune:
+        return _FakeConnForPrune(
+            batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+            archive_attempts_fk=False,
+            present_parent_ids={key_one, key_two, key_three},
+            orphan_slices=[
+                [
+                    _FakeRecord({"job_id": key_one, "attempt": 1}),
+                    _FakeRecord({"job_id": key_two, "attempt": 1}),
+                    _FakeRecord({"job_id": key_three, "attempt": 1}),
+                ]
+            ],
+            fetchval_result=True,
+            actor_config_rows=[],
+        )
+
+    async def run_loop(conn: _FakeConnForPrune, expected_sleep_calls: int) -> list[Any]:
+        leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+            "archive_expiry", is_leader=True, conn=conn
+        )
+        deps.settings.prune_batch_size = 2
+        shutdown = asyncio.Event()
+        with structlog.testing.capture_logs() as captured:
+            task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: any(
+                        event.get("event") == "archive-expiry-completed" for event in captured
+                    ),
+                    description="the archive-expiry attempt must complete",
+                    timeout=2.0,
+                )
+                await observer.wait_sleep_calls(expected_sleep_calls)
+            finally:
+                await _stop_retention_tasks(shutdown, task)
+        return [
+            args
+            for sql, args in conn.fetch_calls
+            if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+        ]
+
+    first_conn = make_conn()
+    first_slices = await run_loop(first_conn, expected_sleep_calls=1)
+    assert first_slices
+    assert list(first_slices[0][:2]) == [UUID(int=0), -32768]
+
+    clock.set(datetime(2026, 1, 3, 2, 59, 59, 990_000, tzinfo=UTC))
+    second_conn = make_conn()
+    second_slices = await run_loop(second_conn, expected_sleep_calls=2)
+    assert second_slices
+    assert list(second_slices[0][:2]) == [UUID(int=0), -32768]
+
+
 @pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
 async def test_uninterrupted_retry_completes_the_day_and_resets_the_streak(
     monkeypatch: pytest.MonkeyPatch, kind: str
