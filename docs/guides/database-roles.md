@@ -52,7 +52,7 @@ the runtime queries.
 | `wf_*` tables | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | The `wf_*` tables are `wf_edge`, `wf_emit_capacity`, `wf_emit_intent_rotation`, `wf_join_fire`, `wf_node_progress`, `wf_node_stream`, `wf_outbox`, `wf_rootless_sweep_state`, `wf_signals`, `wf_step_cache`, and `wf_step_ledger`. Withhold with `--exclude-workflows` when `TASKQ_WORKFLOWS_ENABLED=false`. |
 | views and materialized views | `SELECT` | TaskQ ships no views today. After the standard post-migration apply, a future view receives `SELECT` only; writes are forbidden. |
 | sequences | `USAGE`, `SELECT` | The bundled migrations create `job_events_id_seq`, `admin_audit_id_seq`, and `wf_node_stream_seq_seq` with `bigserial`. Never `UPDATE`, which would permit `setval()`. |
-| functions, procedures, aggregates | `EXECUTE` | Includes trigger functions and the invoker-rights fence functions such as `notify_job_insert`, `notify_queue_control`, `guard_jobs_queue_not_retiring`, and `fence_not_draining_parked`. |
+| functions, procedures, aggregates | `EXECUTE` | Includes trigger functions and the invoker-rights fence functions such as `notify_job_insert`, `notify_queue_control`, `guard_jobs_queue_not_retiring`, and `fence_not_draining_parked`. Existing `SECURITY DEFINER` routines are refused. |
 | types | `USAGE` | Includes the `job_status` enum. |
 | `LISTEN`/`NOTIFY` | no separate grant | Any role may listen or notify. TaskQ's notify triggers run with invoker rights, so the runtime role needs `EXECUTE` on the trigger functions and the table write privileges that fire them. |
 
@@ -72,7 +72,9 @@ below.
 
 Apply normalizes the direct object grants, ownership, memberships, and
 schema-scoped default privileges it owns. Verify then enforces the complete
-normalized runtime state. A runtime role must not hold:
+normalized runtime state. Forbidden privileges and delegation rights are
+checked through inherited and settable roles as well as directly on the
+runtime role. A runtime role must not hold:
 
 - `CREATE` on the TaskQ schema;
 - `TRUNCATE`, `REFERENCES`, `TRIGGER`, or `MAINTAIN` on any table;
@@ -83,6 +85,11 @@ normalized runtime state. A runtime role must not hold:
   schema;
 - membership in the shared owner role or in a migration role;
 - superuser;
+- `SECURITY DEFINER` routines in the TaskQ schema, which could execute with
+  their owner's privileges rather than the runtime role's privileges;
+- `GRANT OPTION` on any required existing-object or default privilege, or
+  `ADMIN OPTION` on any role, either of which would let the runtime role
+  delegate TaskQ access to another role;
 - any privilege on `wf_*` tables or sequences when `--exclude-workflows` is
   set, or on `maintenance_leader` when `--exclude-leader` is set.
 
@@ -243,9 +250,12 @@ without a per-deployment ownership transfer script:
 - it creates the schema under the shared owner if it is missing, or changes the
   schema owner to the shared owner;
 - it transfers ownership of existing relations (tables, partitioned tables,
-  foreign tables, views, materialized views, and sequences), functions,
-  procedures, aggregates, types, and domains that are not already owned by the
-  shared owner, skipping extension-owned objects;
+  foreign tables, views, materialized views, and sequences), invoker-rights
+  functions, procedures, aggregates, types, and domains that are not already
+  owned by the shared owner, skipping extension-owned objects;
+- it refuses existing `SECURITY DEFINER` routines before changing ownership,
+  so a legacy runtime function cannot become shared-owner privileged code;
+  remove the routine or convert it to `SECURITY INVOKER` before applying;
 - it skips `ALTER ... OWNER TO` for objects already owned by the shared owner,
   so a re-run does not take unnecessary `ACCESS EXCLUSIVE` locks;
 - it revokes each runtime role's direct grants and re-grants the minimal set,
@@ -256,10 +266,12 @@ without a per-deployment ownership transfer script:
 - it normalizes schema-scoped default privileges and revokes forbidden
   class-wide defaults.
 
-Re-running `taskq roles apply` and `taskq roles verify` is safe. A legacy
-runtime role may keep its login and `CONNECT`, but it loses `CREATE`,
-ownership, and every forbidden object and default privilege in the normalized
-state.
+Re-running `taskq roles apply` and `taskq roles verify` is safe. Apply bounds
+DDL lock waits to 30 seconds when the connection has no finite `lock_timeout`,
+and preserves a finite bound already set on the session. If a lock holder
+causes a timeout, address that holder and re-run the idempotent apply. A legacy
+runtime role may keep its login and `CONNECT`, but it loses `CREATE`, ownership,
+and every forbidden object and default privilege in the normalized state.
 
 ## Apply and verify
 

@@ -76,6 +76,20 @@ runtime_role AS (
       LEFT JOIN pg_catalog.pg_roles AS r
         ON r.rolname = rr.role_name
 ),
+-- Required privileges must be usable without SET ROLE. Forbidden privileges
+-- and delegation rights also matter on roles the runtime identity can assume.
+runtime_access_role AS (
+    SELECT
+        rt.role_name,
+        rt.role_oid,
+        accessible.oid AS access_role_oid
+      FROM runtime_role AS rt
+      JOIN pg_catalog.pg_roles AS accessible
+        ON accessible.oid = rt.role_oid
+        OR pg_catalog.pg_has_role(rt.role_oid, accessible.oid, 'USAGE')
+        OR pg_catalog.pg_has_role(rt.role_oid, accessible.oid, 'SET')
+     WHERE rt.role_oid IS NOT NULL
+),
 grantor_role AS (
     SELECT o.role_name, o.role_oid
       FROM owner_role AS o
@@ -111,6 +125,7 @@ function_obj AS (
         p.oid,
         p.proname,
         p.proowner,
+        p.prosecdef,
         pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
       FROM pg_catalog.pg_proc AS p
       JOIN context AS ctx
@@ -175,7 +190,8 @@ default_acl_entry AS (
         d.defaclrole AS grantor_oid,
         d.defaclobjtype::text AS objtype,
         exploded.grantee AS grantee_oid,
-        exploded.privilege_type AS privilege
+        exploded.privilege_type AS privilege,
+        exploded.is_grantable
       FROM pg_catalog.pg_default_acl AS d
       JOIN context AS ctx
         ON d.defaclnamespace = 0
@@ -325,6 +341,36 @@ forbidden_default_acl AS (
            )
        )
 ),
+forbidden_default_grant_option AS (
+    SELECT DISTINCT
+        dr.schema_name,
+        dr.role_name,
+        dr.grantor_name,
+        dr.objtype,
+        dr.privilege,
+        e.defaclnamespace
+      FROM default_rule AS dr
+      JOIN default_acl_entry AS e
+        ON e.grantor_oid = dr.grantor_oid
+       AND e.objtype = dr.objtype
+       AND e.privilege = dr.privilege
+     WHERE dr.is_required
+       AND e.is_grantable
+       AND (
+           e.grantee_oid = dr.role_oid
+           OR e.grantee_oid = 0
+           OR EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_roles AS member_role
+                WHERE member_role.oid = e.grantee_oid
+                  AND pg_catalog.pg_has_role(
+                      dr.role_oid,
+                      member_role.oid,
+                      'MEMBER'
+                  )
+           )
+       )
+),
 findings AS (
     SELECT
         'missing_schema'::text AS code,
@@ -447,6 +493,25 @@ findings AS (
      WHERE rt.role_oid IS NOT NULL
        AND o.role_oid IS NOT NULL
        AND pg_catalog.pg_has_role(rt.role_oid, o.role_oid, 'MEMBER')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_role_admin_option',
+        rt.role_name,
+        granted.rolname,
+        'ADMIN OPTION',
+        format(
+            'runtime role %s must not have ADMIN OPTION on role %s',
+            rt.role_name,
+            granted.rolname
+        )
+      FROM runtime_access_role AS rt
+      JOIN pg_catalog.pg_auth_members AS am
+        ON am.member = rt.access_role_oid
+      JOIN pg_catalog.pg_roles AS granted
+        ON granted.oid = am.roleid
+     WHERE am.admin_option
 
     UNION ALL
 
@@ -615,7 +680,39 @@ findings AS (
      CROSS JOIN context AS c
      WHERE rt.role_oid IS NOT NULL
        AND c.schema_oid IS NOT NULL
-       AND pg_catalog.has_schema_privilege(rt.role_oid, c.schema_oid, 'CREATE')
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rt.role_oid
+              AND pg_catalog.has_schema_privilege(ar.access_role_oid, c.schema_oid, 'CREATE')
+       )
+
+    UNION ALL
+
+    SELECT
+        'forbidden_grant_option',
+        rt.role_name,
+        c.schema_name,
+        'USAGE',
+        format(
+            'runtime role %s must not have GRANT OPTION for USAGE on schema %s',
+            rt.role_name,
+            c.schema_name
+        )
+      FROM runtime_role AS rt
+     CROSS JOIN context AS c
+     WHERE rt.role_oid IS NOT NULL
+       AND c.schema_oid IS NOT NULL
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rt.role_oid
+              AND pg_catalog.has_schema_privilege(
+                  ar.access_role_oid,
+                  c.schema_oid,
+                  'USAGE WITH GRANT OPTION'
+              )
+       )
 
     UNION ALL
 
@@ -653,11 +750,56 @@ findings AS (
         )
       FROM relation_rule AS rr
      WHERE rr.is_forbidden
-       AND CASE
-           WHEN rr.privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
-               THEN pg_catalog.has_any_column_privilege(rr.role_oid, rr.rel_oid, rr.privilege)
-           ELSE pg_catalog.has_table_privilege(rr.role_oid, rr.rel_oid, rr.privilege)
-       END
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rr.role_oid
+              AND CASE
+                  WHEN rr.privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+                      THEN pg_catalog.has_any_column_privilege(
+                          ar.access_role_oid, rr.rel_oid, rr.privilege
+                      )
+                  ELSE pg_catalog.has_table_privilege(
+                      ar.access_role_oid, rr.rel_oid, rr.privilege
+                  )
+              END
+       )
+
+    UNION ALL
+
+    SELECT
+        'forbidden_grant_option',
+        rr.role_name,
+        format('%s.%s', rr.schema_name, rr.relname),
+        rr.privilege,
+        format(
+            'runtime role %s must not have GRANT OPTION for %s on %s %s.%s',
+            rr.role_name,
+            rr.privilege,
+            CASE WHEN rr.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END,
+            rr.schema_name,
+            rr.relname
+        )
+      FROM relation_rule AS rr
+     WHERE rr.is_required
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rr.role_oid
+              AND CASE
+                  WHEN rr.privilege IN ('SELECT', 'INSERT', 'UPDATE')
+                      THEN pg_catalog.has_any_column_privilege(
+                          ar.access_role_oid,
+                          rr.rel_oid,
+                          rr.privilege || ' WITH GRANT OPTION'
+                      )
+                  ELSE pg_catalog.has_table_privilege(
+                      ar.access_role_oid,
+                      rr.rel_oid,
+                      rr.privilege || ' WITH GRANT OPTION'
+                  )
+              END
+       )
 
     UNION ALL
 
@@ -693,7 +835,56 @@ findings AS (
         )
       FROM sequence_rule AS sr
      WHERE sr.is_forbidden
-       AND pg_catalog.has_sequence_privilege(sr.role_oid, sr.rel_oid, sr.privilege)
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = sr.role_oid
+              AND pg_catalog.has_sequence_privilege(ar.access_role_oid, sr.rel_oid, sr.privilege)
+       )
+
+    UNION ALL
+
+    SELECT
+        'forbidden_grant_option',
+        sr.role_name,
+        format('%s.%s', sr.schema_name, sr.relname),
+        sr.privilege,
+        format(
+            'runtime role %s must not have GRANT OPTION for %s on sequence %s.%s',
+            sr.role_name,
+            sr.privilege,
+            sr.schema_name,
+            sr.relname
+        )
+      FROM sequence_rule AS sr
+     WHERE sr.is_required
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = sr.role_oid
+              AND pg_catalog.has_sequence_privilege(
+                  ar.access_role_oid,
+                  sr.rel_oid,
+                  sr.privilege || ' WITH GRANT OPTION'
+              )
+       )
+
+    UNION ALL
+
+    SELECT
+        'forbidden_security_definer',
+        pg_catalog.pg_get_userbyid(f.proowner)::text,
+        format('%s.%s(%s)', c.schema_name, f.proname, f.identity_args),
+        'EXECUTE',
+        format(
+            'routine %s.%s(%s) is SECURITY DEFINER; remove it or convert it to SECURITY INVOKER',
+            c.schema_name,
+            f.proname,
+            f.identity_args
+        )
+      FROM function_obj AS f
+     CROSS JOIN context AS c
+     WHERE f.prosecdef
 
     UNION ALL
 
@@ -718,6 +909,35 @@ findings AS (
     UNION ALL
 
     SELECT
+        'forbidden_grant_option',
+        rt.role_name,
+        format('%s.%s(%s)', c.schema_name, f.proname, f.identity_args),
+        'EXECUTE',
+        format(
+            'runtime role %s must not have GRANT OPTION for EXECUTE on function %s.%s(%s)',
+            rt.role_name,
+            c.schema_name,
+            f.proname,
+            f.identity_args
+        )
+      FROM function_obj AS f
+     CROSS JOIN runtime_role AS rt
+     CROSS JOIN context AS c
+     WHERE rt.role_oid IS NOT NULL
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rt.role_oid
+              AND pg_catalog.has_function_privilege(
+                  ar.access_role_oid,
+                  f.oid,
+                  'EXECUTE WITH GRANT OPTION'
+              )
+       )
+
+    UNION ALL
+
+    SELECT
         'missing_privilege',
         rt.role_name,
         format('%s.%s', c.schema_name, t.typname),
@@ -733,6 +953,34 @@ findings AS (
      CROSS JOIN context AS c
      WHERE rt.role_oid IS NOT NULL
        AND NOT pg_catalog.has_type_privilege(rt.role_oid, t.oid, 'USAGE')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_grant_option',
+        rt.role_name,
+        format('%s.%s', c.schema_name, t.typname),
+        'USAGE',
+        format(
+            'runtime role %s must not have GRANT OPTION for USAGE on type %s.%s',
+            rt.role_name,
+            c.schema_name,
+            t.typname
+        )
+      FROM type_obj AS t
+     CROSS JOIN runtime_role AS rt
+     CROSS JOIN context AS c
+     WHERE rt.role_oid IS NOT NULL
+       AND EXISTS (
+           SELECT 1
+             FROM runtime_access_role AS ar
+            WHERE ar.role_oid = rt.role_oid
+              AND pg_catalog.has_type_privilege(
+                  ar.access_role_oid,
+                  t.oid,
+                  'USAGE WITH GRANT OPTION'
+              )
+       )
 
     UNION ALL
 
@@ -772,6 +1020,36 @@ findings AS (
               AND e.grantee_oid = dr.role_oid
               AND e.privilege = dr.privilege
        )
+
+    UNION ALL
+
+    SELECT
+        'forbidden_default_grant_option',
+        dr.role_name,
+        format('%s defaults (%s)', dr.grantor_name, CASE dr.objtype
+            WHEN 'r' THEN 'TABLES'
+            WHEN 'S' THEN 'SEQUENCES'
+            WHEN 'f' THEN 'FUNCTIONS'
+            WHEN 'T' THEN 'TYPES'
+            ELSE dr.objtype
+        END),
+        dr.privilege,
+        format(
+            'runtime role %s must not have GRANT OPTION for default %s on %s in schema %s for grantor role %s%s',
+            dr.role_name,
+            dr.privilege,
+            CASE dr.objtype
+                WHEN 'r' THEN 'TABLES'
+                WHEN 'S' THEN 'SEQUENCES'
+                WHEN 'f' THEN 'FUNCTIONS'
+                WHEN 'T' THEN 'TYPES'
+                ELSE dr.objtype
+            END,
+            dr.schema_name,
+            dr.grantor_name,
+            CASE WHEN dr.defaclnamespace = 0 THEN ' (global default privileges)' ELSE '' END
+        )
+      FROM forbidden_default_grant_option AS dr
 
     UNION ALL
 

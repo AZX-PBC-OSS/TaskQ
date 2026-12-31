@@ -561,6 +561,42 @@ def test_narrowed_deployment_script_rejects_invalid_exclusion_boolean(
     assert f"{variable} must be true or false" in completed.stderr
 
 
+def test_narrowed_deployment_script_keeps_dsn_out_of_process_arguments(
+    tmp_path: Path,
+) -> None:
+    argv_log = tmp_path / "process-argv"
+    secret = "deployment-password"
+    env = tmp_path / "env"
+    env.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$@" >> "$PROCESS_ARGV_LOG"\n',
+        encoding="utf-8",
+    )
+    env.chmod(0o755)
+    taskq = tmp_path / "taskq"
+    taskq.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$@" >> "$PROCESS_ARGV_LOG"\n',
+        encoding="utf-8",
+    )
+    taskq.chmod(0o755)
+
+    completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+        ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / "deploy_narrowed_roles.sh")],
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PROCESS_ARGV_LOG": str(argv_log),
+            "TASKQ_PG_DSN_DIRECT": f"postgresql://svc:{secret}@db.internal/taskq",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    process_arguments = argv_log.read_text(encoding="utf-8") if argv_log.exists() else ""
+    assert secret not in process_arguments
+
+
 def test_narrowed_deployment_script_allows_both_exclusions_disabled(tmp_path: Path) -> None:
     taskq = tmp_path / "taskq"
     taskq.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

@@ -31,6 +31,12 @@ DECLARE
     v_grantor text;
     v_rec record;
 BEGIN
+    -- Ownership changes take ACCESS EXCLUSIVE. Match the migration runner's
+    -- bounded DDL wait unless the caller already chose a finite bound.
+    IF pg_catalog.current_setting('lock_timeout') = '0' THEN
+        SET LOCAL lock_timeout = '30s';
+    END IF;
+
     IF v_schema IS NULL THEN
         RAISE EXCEPTION
             'taskq_roles.schema must be set before applying the TaskQ role baseline';
@@ -129,6 +135,30 @@ BEGIN
           INTO v_schema_oid, v_schema_owner
           FROM pg_catalog.pg_namespace AS n
          WHERE n.nspname = left(v_schema, 63);
+    END IF;
+
+    SELECT
+        p.proname,
+        pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
+      INTO v_rec
+      FROM pg_catalog.pg_proc AS p
+     WHERE p.pronamespace = v_schema_oid
+       AND p.prosecdef
+       AND NOT EXISTS (
+           SELECT 1
+             FROM pg_catalog.pg_depend AS d
+            WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+              AND d.objid = p.oid
+              AND d.deptype = 'e'
+       )
+     ORDER BY p.proname, identity_args
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION
+            'SECURITY DEFINER routine %.%(%) must be removed or converted to SECURITY INVOKER before applying the TaskQ role baseline',
+            format('%I', v_schema),
+            format('%I', v_rec.proname),
+            v_rec.identity_args;
     END IF;
 
     IF v_schema_owner <> v_owner_oid THEN
@@ -446,6 +476,13 @@ BEGIN
         LOOP
             IF v_rec.prokind = 'p' THEN
                 EXECUTE format(
+                    'REVOKE ALL ON PROCEDURE %I.%I(%s) FROM %I',
+                    v_schema,
+                    v_rec.proname,
+                    v_rec.identity_args,
+                    v_runtime
+                );
+                EXECUTE format(
                     'GRANT EXECUTE ON PROCEDURE %I.%I(%s) TO %I',
                     v_schema,
                     v_rec.proname,
@@ -453,6 +490,13 @@ BEGIN
                     v_runtime
                 );
             ELSE
+                EXECUTE format(
+                    'REVOKE ALL ON FUNCTION %I.%I(%s) FROM %I',
+                    v_schema,
+                    v_rec.proname,
+                    v_rec.identity_args,
+                    v_runtime
+                );
                 EXECUTE format(
                     'GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
                     v_schema,
@@ -488,6 +532,12 @@ BEGIN
                )
              ORDER BY t.typname
         LOOP
+            EXECUTE format(
+                'REVOKE ALL ON TYPE %I.%I FROM %I',
+                v_schema,
+                v_rec.typname,
+                v_runtime
+            );
             EXECUTE format(
                 'GRANT USAGE ON TYPE %I.%I TO %I',
                 v_schema,

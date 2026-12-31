@@ -283,6 +283,62 @@ async def test_fresh_schema_apply_and_rerun_are_idempotent(role_admin_dsn: str) 
         assert report_after_rerun.ok, str(report_after_rerun)
 
 
+@pytest.mark.parametrize("use_rendered_sql", [False, True], ids=["api", "rendered-sql"])
+async def test_apply_bounds_ddl_lock_wait_and_preserves_session_override(
+    role_admin_dsn: str,
+    use_rendered_sql: bool,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+
+        async def apply() -> None:
+            if use_rendered_sql:
+                await env.admin.execute(render_role_baseline_sql(config))
+            else:
+                await apply_role_baseline(env.admin, config)
+
+        transaction = env.admin.transaction()
+        await transaction.start()
+        try:
+            await apply()
+            assert (
+                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
+                == "30s"
+            )
+        finally:
+            await transaction.rollback()
+
+        transaction = env.admin.transaction()
+        await transaction.start()
+        try:
+            await env.admin.execute("SET LOCAL lock_timeout = '250ms'")
+            await apply()
+            assert (
+                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
+                == "250ms"
+            )
+        finally:
+            await transaction.rollback()
+
+        holder = await asyncpg.connect(env.admin_dsn)
+        try:
+            holder_transaction = holder.transaction()
+            await holder_transaction.start()
+            await holder.execute(f"LOCK TABLE {_q(env.schema)}.jobs IN ACCESS SHARE MODE")
+            transaction = env.admin.transaction()
+            await transaction.start()
+            try:
+                await env.admin.execute("SET LOCAL lock_timeout = '50ms'")
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await apply()
+            finally:
+                await transaction.rollback()
+                await holder_transaction.rollback()
+        finally:
+            await holder.close()
+
+
 async def test_role_admin_applies_baseline_with_membership_only_on_migration_roles(
     role_admin_dsn: str,
 ) -> None:
@@ -521,6 +577,184 @@ async def test_column_level_schema_migrations_writes_are_revoked_and_rejected(
             f"{q}.schema_migrations",
         )
         assert (await verify_role_baseline(env.admin, config)).ok
+
+
+@pytest.mark.parametrize(
+    ("mutation", "object_name", "privilege"),
+    [
+        (
+            "GRANT USAGE ON SCHEMA {schema_q} TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}",
+            "USAGE",
+        ),
+        (
+            "GRANT SELECT ON TABLE {schema_q}.jobs TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}.jobs",
+            "SELECT",
+        ),
+        (
+            "GRANT SELECT (id) ON TABLE {schema_q}.jobs TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}.jobs",
+            "SELECT",
+        ),
+        (
+            "GRANT USAGE ON SEQUENCE {schema_q}.jobs_id_seq TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}.jobs_id_seq",
+            "USAGE",
+        ),
+        (
+            "GRANT EXECUTE ON FUNCTION {schema_q}.runtime_constant() "
+            "TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}.runtime_constant()",
+            "EXECUTE",
+        ),
+        (
+            "GRANT USAGE ON TYPE {schema_q}.job_status TO {runtime_q} WITH GRANT OPTION;",
+            "{schema}.job_status",
+            "USAGE",
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA {schema_q} "
+            "GRANT SELECT ON TABLES TO {runtime_q} WITH GRANT OPTION;",
+            "{owner} defaults (TABLES)",
+            "SELECT",
+        ),
+    ],
+    ids=["schema", "table", "column", "sequence", "function", "type", "default-table"],
+)
+async def test_verify_rejects_delegable_runtime_grants(
+    role_admin_dsn: str,
+    mutation: str,
+    object_name: str,
+    privilege: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        assert (await verify_role_baseline(env.admin, config)).ok
+        substitutions = {
+            "schema_q": _q(env.schema),
+            "owner_q": _q(env.owner_role),
+            "runtime_q": _q(env.runtime_role),
+            "schema": env.schema,
+            "owner": env.owner_role,
+        }
+        await env.admin.execute(mutation.format(**substitutions))
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok, "a runtime role must not be able to delegate TaskQ access"
+        assert any(
+            finding.role == env.runtime_role
+            and finding.object_name == object_name.format(**substitutions)
+            and finding.privilege == privilege
+            and "grant option" in finding.message.lower()
+            for finding in report.findings
+        ), str(report)
+        with pytest.raises(asyncpg.PostgresError, match="GRANT OPTION"):
+            await env.admin.execute(render_verify_baseline_sql(config))
+
+        await apply_role_baseline(env.admin, config)
+        assert (await verify_role_baseline(env.admin, config)).ok
+
+
+async def test_verify_rejects_runtime_role_admin_option(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        group_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        await env.admin.execute(f"GRANT SELECT ON TABLE {_q(env.schema)}.jobs TO {group_q}")
+        await env.admin.execute(
+            f"GRANT {group_q} TO {runtime_q} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_role_admin_option"
+            and finding.role == env.runtime_role
+            and finding.object_name == env.second_migration_role
+            for finding in report.findings
+        ), str(report)
+        with pytest.raises(asyncpg.PostgresError, match="ADMIN OPTION"):
+            await env.admin.execute(render_verify_baseline_sql(config))
+
+
+async def test_verify_rejects_settable_role_with_forbidden_privileges(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        group_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        await env.admin.execute(f"GRANT USAGE ON SCHEMA {_q(env.schema)} TO {group_q}")
+        await env.admin.execute(
+            f"GRANT INSERT ON TABLE {_q(env.schema)}.schema_migrations TO {group_q}"
+        )
+        await env.admin.execute(f"GRANT {group_q} TO {runtime_q} WITH INHERIT FALSE, SET TRUE")
+        runtime = await asyncpg.connect(
+            _dsn_for_role(env.admin_dsn, env.runtime_role, env.password)
+        )
+        try:
+            await runtime.execute(f"SET ROLE {group_q}")
+            await runtime.execute(
+                f"INSERT INTO {_q(env.schema)}.schema_migrations(version) VALUES ('set-role-write')"  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+            )
+        finally:
+            await runtime.close()
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_privilege"
+            and finding.role == env.runtime_role
+            and finding.object_name == f"{env.schema}.schema_migrations"
+            and finding.privilege == "INSERT"
+            for finding in report.findings
+        ), str(report)
+
+
+async def test_apply_refuses_legacy_security_definer_functions(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        q = _q(env.schema)
+        runtime_q = _q(env.runtime_role)
+        await _create_minimal_schema(env.admin, env.schema)
+        await env.admin.execute(f"GRANT USAGE, CREATE ON SCHEMA {q} TO {runtime_q}")
+        runtime = await asyncpg.connect(
+            _dsn_for_role(env.admin_dsn, env.runtime_role, env.password)
+        )
+        try:
+            await runtime.execute(
+                f"CREATE FUNCTION {q}.legacy_ledger_write() RETURNS void "  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+                "SECURITY DEFINER LANGUAGE sql AS "
+                f"$$ INSERT INTO {q}.schema_migrations(version) VALUES ('escalated') $$"
+            )
+            try:
+                await apply_role_baseline(env.admin, config)
+            except asyncpg.PostgresError as exc:
+                assert "SECURITY DEFINER" in str(exc)
+            else:
+                await runtime.execute(f"SELECT {q}.legacy_ledger_write()")
+                raise AssertionError("apply made a runtime function shared-owner privileged")
+        finally:
+            await runtime.close()
+
+        report = await verify_role_baseline(env.admin, config)
+        assert any(
+            finding.code == "forbidden_security_definer"
+            and finding.object_name == f"{env.schema}.legacy_ledger_write()"
+            for finding in report.findings
+        ), str(report)
 
 
 async def test_existing_schema_adoption_grants_execute_on_custom_aggregate(

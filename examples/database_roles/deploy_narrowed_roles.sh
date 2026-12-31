@@ -61,14 +61,19 @@ case "$exclude_leader" in
     ;;
 esac
 
-role_environment=("TASKQ_PG_DSN_DIRECT=$roles_dsn")
-if [[ -n "${TASKQ_ROLES_PG_CREDENTIAL_PROVIDER:-}" ]]; then
-  role_environment+=("TASKQ_PG_CREDENTIAL_PROVIDER=$TASKQ_ROLES_PG_CREDENTIAL_PROVIDER")
-fi
+run_roles_command() {
+  if [[ -n "${TASKQ_ROLES_PG_CREDENTIAL_PROVIDER:-}" ]]; then
+    TASKQ_PG_DSN_DIRECT="$roles_dsn" \
+      TASKQ_PG_CREDENTIAL_PROVIDER="$TASKQ_ROLES_PG_CREDENTIAL_PROVIDER" \
+      taskq "$@"
+  else
+    TASKQ_PG_DSN_DIRECT="$roles_dsn" taskq "$@"
+  fi
+}
 
 # The first apply creates a missing shared-owner schema and installs defaults
 # before a least-privilege migration identity runs its first migration.
-env "${role_environment[@]}" taskq roles apply "${role_args[@]}"
+run_roles_command roles apply "${role_args[@]}"
 TASKQ_SCHEMA_NAME="$schema" taskq migrate up
-env "${role_environment[@]}" taskq roles apply "${role_args[@]}"
-env "${role_environment[@]}" taskq roles verify "${role_args[@]}"
+run_roles_command roles apply "${role_args[@]}"
+run_roles_command roles verify "${role_args[@]}"
