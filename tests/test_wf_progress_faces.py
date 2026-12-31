@@ -26,6 +26,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
+from taskq.backend._sweeps import sweep_expired_results
 from taskq.workflows import (
     AggregateRead,
     FlowRunner,
@@ -451,6 +452,222 @@ async def test_empty_map_aggregate_excludes_the_auto_join_result(
     assert read.value == 0
 
 
+async def _expire_child_results(
+    wf_conn: asyncpg.Connection, wf_schema: str, parent_id: JobId, *, include_join: bool
+) -> None:
+    """Stamp the map's succeeded child results' TTL into the past (the join
+    row too when ``include_join``) so the next sweep expires them — the
+    per-row retention ordering where item rows go before the later-finishing
+    join."""
+
+    predicate = "parent_id = $1::uuid AND status = 'succeeded' AND result IS NOT NULL"
+    if not include_join:
+        predicate += " AND step_key LIKE '%.item%'"
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        f"WHERE {predicate}",
+        parent_id,
+    )
+
+
+async def test_map_aggregate_decodes_the_late_join_after_item_results_expire(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Per-row result retention sweeps a map's item rows before its
+    later-finishing join: the join's full collected list is then the only
+    aggregate input, and the read decodes it through the REAL child-results
+    query — never a plausible empty map."""
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_full_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=False)
+    expired = await sweep_expired_results(wf_conn, schema=wf_schema)
+    assert expired >= n, "the item results expired"
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is not None, "the join result is retained"
+
+    read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert read.children == n
+    assert read.value == [{"risk": i} for i in range(n)]
+
+
+async def test_map_aggregate_fails_closed_when_the_late_join_is_truncated(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Item rows expired, the late join's result a bounded summary: the read
+    fails closed with the typed error naming the join — its item detail rows
+    are gone, so the prefix is never handed back as the collect."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=3, name="progress_join_ttl_truncated_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=False)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 3
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = $2::jsonb '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+        json.dumps({"value": [{"risk": 0}], "__truncated__": 3, "detail_home": "parent_rows"}),
+    )
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key.endswith(".join")
+    assert "truncated" in exc_info.value.reason
+
+
+async def test_map_aggregate_fails_closed_when_every_result_expires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Item rows AND the non-seeded join swept to result NULL: the
+    child-results query still surfaces the join row (resultless ordinary
+    item rows never hydrate), so the read fails closed with the typed error
+    instead of reporting a plausible empty map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=2, name="progress_join_ttl_all_expired_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=True)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 3
+    remaining = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND result IS NOT NULL",
+        source,
+    )
+    assert remaining == 0, "every child result expired to NULL"
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key == "fetch.join"
+    assert "seeded" not in exc_info.value.reason
+
+
+async def _expire_first_item_result(
+    wf_conn: asyncpg.Connection, wf_schema: str, parent_id: JobId
+) -> None:
+    """Stamp ONE item row's result TTL into the past (the partial-expiry
+    window where retention has swept part of the item set)."""
+
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        f'WHERE id = (SELECT id FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND status = 'succeeded' AND step_key LIKE '%.item%' "
+        "ORDER BY id LIMIT 1)",
+        parent_id,
+    )
+
+
+async def test_map_aggregate_never_reports_a_partial_collect_when_one_item_result_expires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Per-row retention swept ONE of the map's item results while the
+    succeeded join still holds the full collect: the read must never hand
+    back the surviving subset as if it were the whole map — it either
+    decodes the full collect or fails closed. A succeeded join row proves
+    every item once finished, so a short item list here is retention loss,
+    not an in-flight map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_partial_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_first_item_result(wf_conn, wf_schema, source)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 1
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is not None, "the join result is retained"
+
+    try:
+        read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+    except WorkflowResultDetailUnavailableError:
+        return  # fail-closed is honest: the item detail rows are incomplete
+    assert read.children == n, "a partial collect is never reported as the whole map"
+    assert read.value == [{"risk": i} for i in range(n)]
+
+
+async def test_map_aggregate_fails_closed_when_partial_item_and_join_results_expire(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """One item result expired while other item results and the succeeded
+    join row survive, and the join's result has also expired to NULL: the
+    surviving subset is incomplete and the join cannot supply the collect,
+    so the read fails closed instead of reporting the surviving items as the
+    whole map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_partial_join_gone_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_first_item_result(wf_conn, wf_schema, source)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        "WHERE parent_id = $1::uuid AND status = 'succeeded' AND step_key LIKE '%.join'",
+        source,
+    )
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 2
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is None, "the join result expired"
+    surviving = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.item%' AND result IS NOT NULL",
+        source,
+    )
+    assert surviving == n - 1, "the surviving item results are a partial collect"
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key == "fetch.join"
+    assert "expired" in exc_info.value.reason
+    assert "incomplete" in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
+
+
 class _FakeConn:
     """A connection double serving one canned result-row list.
 
@@ -613,6 +830,174 @@ async def test_read_map_aggregate_refuses_non_object_result_with_typed_error(
 
     assert exc_info.value.node_id == "bad-row-id"
     assert exc_info.value.step_key == "fetch.item"
+
+
+def _join_row(result: object, *, fork_seeded: bool | None = False) -> dict[str, Any]:
+    """One canned join row for the lone-join regressions.
+
+    ``fork_seeded=None`` omits the column entirely: a unit double without
+    the marker must read as a NON-seeded join, never a KeyError.
+    """
+
+    row: dict[str, Any] = {
+        "id": "join-row-id",
+        "step_key": "fetch.join",
+        "status": "succeeded",
+        "result": result,
+    }
+    if fork_seeded is not None:
+        row["fork_seeded"] = fork_seeded
+    return row
+
+
+@pytest.mark.parametrize(
+    ("join_result", "expected"),
+    [
+        (json.dumps({"value": [{"risk": 0}, {"risk": 1}]}), [{"risk": 0}, {"risk": 1}]),
+        # the empty list IS the genuinely empty map's shape — still decoded
+        (json.dumps({"value": []}), []),
+        # an already-decoded codec face (a connection jsonb codec's dict)
+        ({"value": [{"risk": 7}]}, [{"risk": 7}]),
+    ],
+)
+async def test_lone_non_seeded_join_row_decodes_its_full_collect(
+    join_result: object, expected: list[object]
+) -> None:
+    """A lone NON-seeded join row is the aggregate input when item rows are
+    absent (per-row retention swept them before the later-finishing join):
+    its full collected list decodes and ``children`` counts the list. Never
+    a plausible empty map unless the list itself is empty."""
+
+    read = await read_map_aggregate(
+        _FakePool([_join_row(join_result)]), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID
+    )
+
+    assert read.children == len(expected)
+    assert read.value == expected
+    assert read.fn_ms == 0.0
+
+
+@pytest.mark.parametrize(
+    ("join_result", "reason_fragment"),
+    [
+        (None, "expired"),
+        (
+            json.dumps({"value": [{"risk": 0}], "__truncated__": 2, "detail_home": "parent_rows"}),
+            "truncated",
+        ),
+        (json.dumps({"value": {"risk": 0}}), "not a list"),
+    ],
+)
+async def test_lone_non_seeded_join_row_fails_closed(
+    join_result: object, reason_fragment: str
+) -> None:
+    """A lone NON-seeded join row whose result is missing, truncated, or not
+    a list fails closed with the typed error — never a plausible empty map.
+    The reason describes the join honestly (it is not a seeded fork join)."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(join_result)]), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID
+        )
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+    assert reason_fragment in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
+
+
+async def test_lone_join_row_without_the_seeded_column_fails_closed_not_key_error() -> None:
+    """A row double omitting the ``fork_seeded`` column reads as a NON-seeded
+    join: the missing result fails closed with the typed error, never a
+    KeyError on the absent column."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(None, fork_seeded=None)]),
+            _FAKE_SQL,
+            _FAKE_FLOW_ID,
+            _FAKE_SOURCE_ID,
+        )
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+
+
+async def test_lone_seeded_join_row_failure_reason_stays_seeded() -> None:
+    """The seeded join's fail-closed contract is unchanged: a missing result
+    still names the join as SEEDED in the reason."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(None, fork_seeded=True)]),
+            _FAKE_SQL,
+            _FAKE_FLOW_ID,
+            _FAKE_SOURCE_ID,
+        )
+
+    assert "seeded map join" in exc_info.value.reason
+
+
+async def test_partial_item_detail_uses_the_complete_join_collect() -> None:
+    """When the child-results query flags a succeeded item result missing,
+    the surviving item rows are not the whole map: the succeeded join's full
+    collect is the aggregate input."""
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        },
+        _join_row(json.dumps({"value": [{"risk": 0}, {"risk": 1}, {"risk": 2}]}))
+        | {"item_detail_incomplete": True},
+    ]
+
+    read = await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert read.children == 3
+    assert read.value == [{"risk": 0}, {"risk": 1}, {"risk": 2}]
+
+
+@pytest.mark.parametrize(
+    ("join_result", "reason_fragment"),
+    [
+        (None, "expired"),
+        (
+            json.dumps({"value": [{"risk": 0}], "__truncated__": 2, "detail_home": "parent_rows"}),
+            "truncated",
+        ),
+    ],
+)
+async def test_partial_item_detail_fails_closed_when_the_join_cannot_supply_the_collect(
+    join_result: object, reason_fragment: str
+) -> None:
+    """A partial item set plus an unavailable join (expired or truncated)
+    fails closed with the typed error naming the join — never the surviving
+    subset as if it were the whole map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        },
+        _join_row(join_result) | {"item_detail_incomplete": True},
+    ]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+    assert reason_fragment in exc_info.value.reason
+    assert "incomplete" in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
 
 
 async def test_read_map_aggregate_orders_child_results_deterministically_by_id(

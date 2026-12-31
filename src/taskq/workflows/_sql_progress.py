@@ -176,15 +176,32 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 # ``id`` to match the join's ordered parent read and use the ``(parent_id, id)``
 # index. A boolean seeded-join marker (not the full metadata blob) lets a
 # seeded fork's auto-join supply the same full collect when the fork has no
-# item rows; a seeded join whose result has since been swept to NULL is
-# still returned (fail-closed at the reader) instead of silently
-# masquerading as an empty map. Ordinary item rows never ship their
-# metadata across the wire.
+# item rows. A join row (the reader's ``.join`` / non-``.item:``
+# classification) whose result has since been swept to NULL is STILL
+# returned — seeded or not — so the reader can fail closed instead of
+# silently masquerading as an empty map: per-row result retention lets the
+# item rows expire before a later-finishing join, and a resultless
+# non-seeded join would otherwise vanish from this read entirely. The
+# ``item_detail_incomplete`` flag says a succeeded item row has no result
+# (swept, or not representable in the item-row read), so the returned item
+# rows cannot cover the full collect even when some survive; the reader then
+# uses the join's full collect or fails closed — never a partial aggregate.
+# Ordinary item rows (including route arms) never ship result-less and never
+# ship their metadata across the wire.
 PROGRESS_CHILD_RESULTS_SQL = """\
 SELECT id, step_key, status::text AS status, result,
-       COALESCE(jsonb_typeof(metadata->'wf_fork_seed') = 'object', FALSE) AS fork_seeded
+       COALESCE(jsonb_typeof(metadata->'wf_fork_seed') = 'object', FALSE) AS fork_seeded,
+       EXISTS (
+           SELECT 1 FROM {schema}.jobs c
+           WHERE c.parent_id = $1::uuid
+             AND c.status = 'succeeded'
+             AND c.result IS NULL
+             AND (c.step_key LIKE '%.item:%' OR c.step_key NOT LIKE '%.join')
+       ) AS item_detail_incomplete
 FROM {schema}.jobs
 WHERE parent_id = $1::uuid AND status = 'succeeded'
-  AND (result IS NOT NULL OR metadata ? 'wf_fork_seed')
+  AND (result IS NOT NULL
+       OR metadata ? 'wf_fork_seed'
+       OR (step_key LIKE '%.join' AND step_key NOT LIKE '%.item:%'))
 ORDER BY id
 """

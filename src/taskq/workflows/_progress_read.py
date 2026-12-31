@@ -300,10 +300,15 @@ async def read_map_aggregate(
     Reads succeeded child rows for *parent_id* (the map or route source row's
     id) without writing any workflow state. Child results are ordered
     deterministically by ``id`` (matching the map join's ordered collect) and
-    decoded through the canonical result-envelope decoder. When a fork
-    materializes only the seeded auto-join, its full collected result supplies
-    the same input; a truncated seeded join fails closed because its detail
-    rows are absent.
+    decoded through the canonical result-envelope decoder. When the item rows
+    cannot supply the full collect — a fork materializing only its seeded
+    auto-join, or per-row result retention sweeping all or part of the item
+    rows before the later-finishing join — the succeeded ``.join`` row's full
+    collected result supplies the same input. A join row whose result is
+    missing, truncated, or not a list fails closed with
+    :class:`~taskq.workflows.api._runner_errors.WorkflowResultDetailUnavailableError`
+    (never a plausible partial or empty aggregate), because its item detail
+    rows do not cover the full collect.
 
     Whole-list memory contract: this function fetches and decodes all
     succeeded child results into a single Python list in memory before calling
@@ -333,11 +338,16 @@ async def read_map_aggregate(
         if fn is None:
             fn = await _resolve_declared_aggregate(conn, wsql, flow_id, parent_id)
 
+    # The query flags a succeeded item row with no result (swept, or not
+    # representable in the item-row read) so even surviving item rows cannot
+    # masquerade as the whole map. Read through ``.get`` so a caller's row
+    # double omitting the column is simply complete.
+    item_detail_incomplete = any(bool(r.get("item_detail_incomplete", False)) for r in rows)
     # Keep all item rows (including route arms <parent>.item:<type-tag>, even
     # if a route type is named join). A fork may instead materialize only the
-    # seeded auto-join; its full result is the same aggregate input. A swept
-    # item row (result NULL) never hydrates: only the seeded auto-join is
-    # retained result-less so its expiry can fail closed below.
+    # auto-join; its full result is the same aggregate input. A swept item
+    # row (result NULL) never hydrates: the join row — seeded or not — is the
+    # only row retained result-less so its expiry can fail closed below.
     join_rows = [
         r
         for r in rows
@@ -350,39 +360,46 @@ async def read_map_aggregate(
         and (".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join"))
     ]
     results: list[Any] = []
-    if not rows and len(join_rows) == 1:
+    if len(join_rows) == 1 and (not rows or item_detail_incomplete):
         join_row = join_rows[0]
-        if bool(join_row["fork_seeded"]):
-            raw_result = join_row["result"]
-            if raw_result is None:
-                # The fork copied only the seeded auto-join and retention has
-                # since swept its result: the collected aggregate is gone and
-                # no item detail rows exist to rebuild it, so the read fails
-                # closed instead of reporting a plausible empty map.
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join's result expired and its item detail rows are absent",
-                )
-            carries_marker, _marker = truncation_marker(raw_result)
-            if carries_marker:
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join is truncated and its item detail rows are absent",
-                )
-            joined: object = decode_result(
-                raw_result,
+        # A succeeded join proves the item set finished; when the item rows
+        # are absent or incomplete, its full collect is the aggregate input
+        # (seeded fork or per-row retention), never a partial item list. A
+        # missing, truncated, or non-list result fails closed: the item detail
+        # rows do not cover the full collect, so a partial would be a
+        # plausible lie. ``fork_seeded`` is read through ``.get`` so a
+        # caller's row double omitting the column is a non-seeded join, not a
+        # KeyError.
+        join_label = (
+            "the seeded map join" if bool(join_row.get("fork_seeded", False)) else "the map join"
+        )
+        detail_state = "are absent" if not rows else "are incomplete"
+        raw_result = join_row["result"]
+        if raw_result is None:
+            raise WorkflowResultDetailUnavailableError(
                 node_id=join_row["id"],
                 step_key=str(join_row["step_key"]),
+                reason=(f"{join_label}'s result expired and its item detail rows {detail_state}"),
             )
-            if not isinstance(joined, list):
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join's result is not a list",
-                )
-            results = list(cast("list[Any]", joined))
+        carries_marker, _marker = truncation_marker(raw_result)
+        if carries_marker:
+            raise WorkflowResultDetailUnavailableError(
+                node_id=join_row["id"],
+                step_key=str(join_row["step_key"]),
+                reason=f"{join_label} is truncated and its item detail rows {detail_state}",
+            )
+        joined: object = decode_result(
+            raw_result,
+            node_id=join_row["id"],
+            step_key=str(join_row["step_key"]),
+        )
+        if not isinstance(joined, list):
+            raise WorkflowResultDetailUnavailableError(
+                node_id=join_row["id"],
+                step_key=str(join_row["step_key"]),
+                reason=f"{join_label}'s result is not a list",
+            )
+        results = list(cast("list[Any]", joined))
     else:
         results = [
             decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"]))
