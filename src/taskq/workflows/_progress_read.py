@@ -76,15 +76,21 @@ class ReplayFace:
     * ``mode='full'`` — the cursor has not fallen behind any ring's
       retained history; an unrotated node whose first event is later is
       not a gap. The replay tail reconstructs the display.
-    * ``mode='partial'`` — NAMED: the cursor's successor was pruned out of
-      a retained window. A run-scoped read also names partial when any
-      node's ring has rotated past the cursor's successor — its retained
-      window no longer includes the next event — even while another node
-      still retains older events. The partial tail is served and the
-      state channel's latest-wins rows ride along as the re-sync
-      payload — never a silent empty-success (the silent-gap shape — full
-      + zero events over a pruned window — is structurally impossible: a
-      pruned-past cursor NAMES the mode).
+    * ``mode='partial'``: NAMED conservative loss evidence from a rotated
+      node's retained window starts past the cursor's successor over the
+      shared ``seq`` space, so the read cannot prove that no post-cursor
+      event was pruned. A run-scoped read also names partial when any
+      node's ring has rotated that far, even while another node still
+      retains older events. Because ``wf_node_stream.seq`` is shared by
+      all nodes and flows, a complete replay at a ring boundary can
+      conservatively report partial and resync; the resync is safe and
+      reconciling, never a loss. A late-starting unrotated node stays
+      full. The partial tail is served and the state channel's
+      latest-wins rows ride along as the re-sync payload. The silent-gap
+      shape is structurally impossible: a pruned-past cursor always NAMES
+      the mode instead of returning full with zero events. Exact
+      per-node drop evidence via a persisted watermark is a future
+      migration, not part of this branch's read contract.
     """
 
     mode: str
@@ -109,8 +115,15 @@ async def progress_sse_face(
     The run scope's oldest-retained check takes the newest per-node
     retained bound among nodes whose ring has dropped rows, so a node
     rotated past the cursor's successor is named partial even when another
-    node still retains older events (and a late-starting unrotated node
-    never marks a complete run partial)."""
+    node still retains older events. This check is conservative evidence
+    over the shared schema-global ``seq`` space: unrelated flows consume
+    sequence numbers between one node's events, so a rotated ring that
+    dropped only pre-cursor events can still report partial and resync. A
+    complete run at a ring boundary may therefore report partial; the
+    resync payload is safe and reconciling, and there is no silent gap. A
+    late-starting unrotated node never marks a complete run partial. Exact
+    per-node drop evidence via a persisted watermark is a future migration,
+    not part of this branch."""
     assert (flow_id is None) != (node_id is None), "scope: exactly one of flow/node"
     async with pool.acquire() as conn:
         if node_id is not None:

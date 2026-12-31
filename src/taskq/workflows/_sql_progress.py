@@ -157,8 +157,15 @@ LIMIT $3::int
 
 # 6-7. the ring-oldest checks — the named-partial mode's predicate input:
 # the oldest seq the node's / the run's rings still retain. When that
-# oldest exceeds the cursor's next seq, the event after the cursor was
-# pruned away (the honest degraded mode). The
+# oldest exceeds the cursor's next seq, the read reports conservative loss
+# evidence: the rotated node's retained window starts past the cursor's
+# successor over the shared schema-global seq space. Because seq is shared
+# across all nodes and flows, a rotated ring that dropped only pre-cursor
+# events can also trip this predicate, so a complete replay at a ring
+# boundary may conservatively report partial and resync; the resync is
+# safe and reconciling, and the mode is never full over a pruned-past
+# cursor. Exact per-node drop evidence via a persisted watermark is a
+# future migration, not part of this read. The
 # run-scoped read also takes the newest per-node retained bound among
 # nodes whose stream ring has dropped rows: a shared seq space lets one
 # unrotated node's older event mask another node's rotated ring, while

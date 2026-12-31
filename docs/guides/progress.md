@@ -727,11 +727,17 @@ covers where emissions live and how to read them.
 
 Both read faces are views over these rows: the admin UI's
 `GET /api/flow/{flow_id}/progress/stream` SSE endpoint (the seq-cursor replay, with a
-named partial mode when the cursor has fallen behind any node's retained ring — one
-that rotated past the cursor through append-trim or the retention sweep, even while
-another node still holds older events) and `taskq.workflows.run_display` for your own
-UI. A reconnecting stream re-reads full replay pages immediately until caught up, and
-only idles on its poll interval (or listener knock) once the tail is drained. A map or
+named partial mode when the cursor has fallen behind any node's retained ring, one
+that rotated past the cursor's successor through append-trim or the retention sweep,
+even while another node still holds older events) and `taskq.workflows.run_display`
+for your own UI. Partial reports conservative loss evidence over the shared `seq`
+space: because `seq` is shared by every node and flow, a ring that rotated away only
+pre-cursor events can also report partial, so a complete run at a ring boundary may
+resync. The resync payload is safe and reconciling, a late-starting unrotated node
+stays in full mode, and a pruned-past cursor never reports full with an empty tail.
+Exact per-node drop evidence via a persisted watermark is a future migration. A
+reconnecting stream re-reads full replay pages immediately until caught up, and only
+idles on its poll interval (or listener knock) once the tail is drained. A map or
 typed route that declared an `aggregate=` function reads results with
 `taskq.workflows.read_map_aggregate` instead.
 

@@ -86,8 +86,9 @@ Each scenario rides machinery with its own guide page:
   and [Maintenance sweeps](maintenance-sweeps.md). The prune record's progress count folds
   the stream channel's rows in: each pass retires eligible `wf_node_progress` and
   `wf_node_stream` rows, coordinating their order. An unrotated ring retires before its
-  counter; a rotated ring is held until its counter retires, preserving flow-scoped loss
-  evidence. Rows held by that ordering retire on a later pass; the count covers both tables.
+  counter; a rotated ring is held until its counter retires, preserving conservative
+  flow-scoped loss evidence. Rows held by that ordering retire on a later pass; the count
+  covers both tables.
 - the ladder: [Retries](retries.md) and [Workflows](workflows.md) (the ladder's backoff
   curve)
 - the degraded faces: [Troubleshooting](troubleshooting.md) and [Upgrading](upgrading.md)

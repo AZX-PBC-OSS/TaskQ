@@ -727,6 +727,40 @@ async def test_run_ring_oldest_read_stays_on_the_stream_flow_index(
     assert "Seq Scan on wf_node_progress" not in plan, plan
 
 
+async def test_run_replay_conservatively_marks_partial_when_only_pre_cursor_events_rotated(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Conservative interim contract over the shared schema-global seq space.
+
+    Unrelated flows can consume sequence numbers between one node's events.
+    Dropping an event the client already consumed is not a replay gap, but the
+    rotated node's retained window now starts past the cursor's successor and
+    the dropped counter cannot locate the dropped sequence, so the run replay
+    conservatively names partial and carries the resync payload while replaying
+    the retained tail. The exact per-node persisted watermark follow-up
+    (GitHub issue #1277) will tighten this expectation to full.
+    """
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    other_flow = await seed_flow(wf_conn, wf_schema)
+    other_node = await seed_running_node(wf_conn, wf_schema, other_flow, step_key="other")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1, ring_bound=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_b))[0]
+    await _flush_progress_events(wf_pool, wf_sql, other_flow, other_node, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1, ring_bound=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1, "the unrelated flow did not create a sequence gap"
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+    assert [int(event["seq"]) for event in face.events] == retained_b
+
+
 async def test_run_replay_stays_full_when_the_cursor_is_inside_every_rotated_ring(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
