@@ -1750,10 +1750,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     async def _drive_descendants(self, flow_id: JobId, *, execute: bool) -> bool:
         """The descendant flows' one claim pass (the dev-loop driver's
-        face): the receipts' recursive walk (the UNION's dedup
-        terminates it), each descendant's claimable nodes run through
-        ITS own runner (the child's compiled graph resolves its bodies
-        and args — never the parent's)."""
+        face): the recursive walk over receipts and child-root parent links
+        (the UNION's dedup terminates it), each descendant's claimable nodes
+        run through ITS own runner (the child's compiled graph resolves its
+        bodies and args, never the parent's)."""
         from taskq.workflows.api._childflow import DESCENDANT_FLOWS_SQL_TEMPLATE
 
         async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
@@ -3029,12 +3029,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             if machinery_timeout is not None:
                 raise machinery_timeout from machinery_timeout.__cause__
-            # A direct or TaskGroup-grouped spawn fence is control flow, never
-            # an author failure for the retry classifier. An explicit __cause__
-            # stays author code; a deterministic refusal in the same group keeps
-            # its established precedence.
+            # A direct spawn fence, or a group made only of spawn fences, is
+            # control flow rather than an author failure for the retry
+            # classifier. A mixed group keeps its ordinary failure routing;
+            # an explicit __cause__ or deterministic refusal keeps precedence.
             fenced = find_embedded_exception(exc, (SpawnClaimFencedError,), follow_cause=False)
-            if fenced is not None and not is_deterministic_authoring_failure(exc):
+            fence_only = isinstance(exc, SpawnClaimFencedError) or (
+                isinstance(exc, BaseExceptionGroup) and exc.split(SpawnClaimFencedError)[1] is None
+            )
+            if fence_only and fenced is not None and not is_deterministic_authoring_failure(exc):
                 logger.info(
                     "node.spawn-claim-fenced",
                     run_id=str(flow_id),

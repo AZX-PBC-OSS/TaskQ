@@ -839,15 +839,23 @@ class LoopOps(_LoopHost):
                     )
                     if machinery_timeout is not None:
                         raise machinery_timeout from machinery_timeout.__cause__
-                    # A direct or TaskGroup-grouped spawn fence mirrors the
-                    # hold-mint fence: nothing was written, so fence BOTH of
-                    # this claim's ledger rows and unwind without touching the
-                    # live claim. An explicit __cause__ stays author code; a
-                    # deterministic refusal in the same group keeps precedence.
+                    # A direct spawn fence, or a group made only of spawn
+                    # fences, mirrors the hold-mint fence: fence BOTH of this
+                    # claim's ledger rows without touching the live claim. A
+                    # mixed group keeps its ordinary failure routing; an
+                    # explicit __cause__ or deterministic refusal keeps precedence.
                     fenced = find_embedded_exception(
                         exc, (SpawnClaimFencedError,), follow_cause=False
                     )
-                    if fenced is not None and not is_deterministic_authoring_failure(exc):
+                    fence_only = isinstance(exc, SpawnClaimFencedError) or (
+                        isinstance(exc, BaseExceptionGroup)
+                        and exc.split(SpawnClaimFencedError)[1] is None
+                    )
+                    if (
+                        fence_only
+                        and fenced is not None
+                        and not is_deterministic_authoring_failure(exc)
+                    ):
                         logger.info(
                             "loop.spawn-claim-fenced",
                             run_id=str(flow_id),

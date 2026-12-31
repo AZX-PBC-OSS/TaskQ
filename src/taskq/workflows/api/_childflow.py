@@ -1568,21 +1568,34 @@ SELECT DISTINCT cid FROM (
 """
 
 #: The descendants' drive (the dev-loop driver's face — the child is a
-#: real flow and its rows need a claimer): the recursive CTE walks the
-#: receipts; the union's dedup terminates it; the seed itself is
-#: EXCLUDED (``fid <> $1`` — the parent's own claim pass is tick's
-#: first half, never the descendants' walk; re-including it would
-#: re-claim the parent's rows and the fork's fresh children in the
-#: same pass — the mid-flight world the progress pins stage).
+#: real flow and its rows need a claimer): the recursive CTE walks BOTH
+#: lineage directions, like the cancellation walk. Receipts accelerate the
+#: common case; the child root's ``parent_flow_id`` is the crash-safe law
+#: when a create committed but its receipt was skipped or lost. The union's
+#: dedup terminates the walk; the seed itself is EXCLUDED (``fid <> $1``;
+#: the parent's own claim pass is tick's first half, never the descendants'
+#: walk; re-including it would re-claim the parent's rows and the fork's
+#: fresh children in the same pass; the mid-flight world the progress pins
+#: stage).
 DESCENDANT_FLOWS_SQL_TEMPLATE = """
 WITH RECURSIVE tree AS (
     SELECT $1::uuid AS fid
     UNION
-    SELECT (e.val)::uuid AS fid
+    SELECT child.cid
     FROM tree t
-    JOIN {schema}.jobs j ON (j.metadata->>'flow_id')::uuid = t.fid
-    CROSS JOIN LATERAL jsonb_array_elements_text(j.metadata->'child_flows') AS e(val)
-    WHERE j.metadata ? 'child_flows'
+    JOIN LATERAL (
+        SELECT (e.val)::uuid AS cid
+        FROM {schema}.jobs j
+        CROSS JOIN LATERAL jsonb_array_elements_text(j.metadata->'child_flows') AS e(val)
+        WHERE (j.metadata->>'flow_id')::uuid = t.fid
+          AND j.metadata ? 'child_flows'
+        UNION
+        SELECT (j.metadata->>'flow_id')::uuid AS cid
+        FROM {schema}.jobs j
+        WHERE j.step_key = '__flow__'
+          AND j.metadata @> jsonb_build_object('parent_flow_id', t.fid)
+          AND j.metadata ? 'flow_id'
+    ) child ON true
 )
 SELECT fid FROM tree WHERE fid <> $1
 """

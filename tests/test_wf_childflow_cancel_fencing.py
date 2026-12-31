@@ -643,6 +643,65 @@ async def test_a_late_receipt_does_not_touch_a_newer_claim(
     assert [row["id"] for row in children] == [handle.flow_id]
 
 
+async def test_an_unreceipted_child_still_runs_through_the_dev_descendant_drive(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A receipt skipped after a reclaim must not hide the child from the
+    development driver's descendant walk: the child root's parent link is the
+    durable lineage when the parent's receipt cannot be written."""
+    suffix = new_uuid().hex[:12]
+    child_name = f"cff_unreceipted_drive_child_{suffix}"
+    parent_name = f"cff_unreceipted_drive_parent_{suffix}"
+    _register_child(child_name)
+
+    async def wrap(ctx: StepContext) -> int:
+        return 0
+
+    parent_c = _compile_parent(parent_name, wrap)
+    runner = FlowRunner(parent_c, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    node = await _node_row(wf_conn, wf_schema, flow_id, "wrap")
+    node_id = JobId(node["id"])
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $$running$$, claim_epoch = 1 WHERE id = $1',
+        node_id,
+    )
+    ctx = build_step_context(
+        flow_id=flow_id,
+        job_id=node_id,
+        node_key="wrap",
+        attempt=1,
+        claim_epoch=1,
+        pool=wf_pool,
+        wsql=render_workflow_sql(wf_schema),
+        input=None,
+    )
+
+    original_create = FlowRunner.create_flow
+
+    async def create_then_reclaim(self: FlowRunner, *args: Any, **kwargs: Any) -> Any:
+        claim = await original_create(self, *args, **kwargs)
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET claim_epoch = 2 WHERE id = $1', node_id
+        )
+        return claim
+
+    monkeypatch.setattr(FlowRunner, "create_flow", create_then_reclaim)
+    handle = await ctx.spawn_flow(child_name, result=_Leaf)
+    assert "child_flows" not in (await _node_row(wf_conn, wf_schema, flow_id, "wrap"))["metadata"]
+
+    drove = await runner._drive_descendants(flow_id, execute=True)
+
+    assert drove is True, "the descendant walk found no child without a parent receipt"
+    children = await _child_rows(wf_conn, wf_schema, flow_id)
+    assert [row["id"] for row in children] == [handle.flow_id]
+    child_leaf = await _node_row(wf_conn, wf_schema, handle.flow_id, "leaf")
+    assert child_leaf["status"] == "succeeded"
+
+
 @pytest.mark.parametrize("kind", ["step", "loop"])
 @pytest.mark.parametrize("key", [None, "site"], ids=["unkeyed", "keyed"])
 @pytest.mark.parametrize("grouped", [False, True], ids=["direct", "task-group"])
@@ -831,3 +890,125 @@ async def test_a_stale_spawn_claim_unwinds_as_fenced_in_step_and_loop(
         await asyncio.gather(
             *(task for task in (t1, t2) if task is not None), return_exceptions=True
         )
+
+
+async def test_a_mixed_exception_group_still_reaches_the_retry_classifier(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A stale spawn fences only its own control-flow leaf. If another task in
+    the same group fails, that ordinary body failure must still reach the
+    declared classifier rather than being hidden by the spawn fence."""
+    suffix = new_uuid().hex[:12]
+    child_name = f"cff_mixed_child_{suffix}"
+    parent_name = f"cff_mixed_parent_{suffix}"
+    _register_child(child_name)
+    classifier_calls: list[BaseException] = []
+
+    def classifier(exc: BaseException, _attempt: int) -> None:
+        classifier_calls.append(exc)
+        return None
+
+    async def wrap_source(ctx: StepContext) -> None:
+        await wf_pool.execute(
+            f'UPDATE "{wf_schema}".jobs SET claim_epoch = claim_epoch + 1 WHERE id = $1',
+            ctx.job_id,
+        )
+
+        try:
+            await ctx.spawn_flow(child_name, result=_Leaf)
+        except SpawnClaimFencedError as fenced:
+            raise ExceptionGroup(
+                "spawn and sibling failed",
+                [fenced, RuntimeError("sibling body failure")],
+            ) from None
+
+    async def chain_work(ctx: StepContext, item: object) -> _Leaf:
+        return _Leaf()
+
+    chain = Chain(
+        name=f"cff_mixed_chain_{suffix}",
+        start="work",
+        steps={"work": Step(body=chain_work, outcomes=_Leaf)},
+    )
+    app = WorkflowApp()
+
+    @app.workflow(parent_name)
+    def parent_flow() -> Promise[object]:
+        return build(
+            chain_source(
+                chain,
+                wrap_source,
+                key="wrap",
+                max_attempts=3,
+                policy=ExecutionPolicy(
+                    retry=RetrySpec(classifier=classifier, non_consuming_limit=1)
+                ),
+            )
+        )
+
+    runner = FlowRunner(app.get(parent_name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    rows = await runner._claimable(flow_id)
+    assert len(rows) == 1
+
+    await runner._run_node(flow_id, rows[0], run_priority=None)
+
+    assert len(classifier_calls) == 1, (
+        "the spawn fence hid an ordinary sibling body failure from the declared classifier"
+    )
+    grouped = classifier_calls[0]
+    assert isinstance(grouped, ExceptionGroup)
+    assert any(isinstance(leaf, RuntimeError) for leaf in grouped.exceptions)
+    assert await _child_rows(wf_conn, wf_schema, flow_id) == []
+
+
+async def test_a_loop_mixed_exception_group_preserves_the_sibling_failure(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The loop boundary must also route a mixed group as a body failure,
+    rather than letting its spawn-fence leaf erase the sibling outcome."""
+    suffix = new_uuid().hex[:12]
+    child_name = f"cff_loop_mixed_child_{suffix}"
+    parent_name = f"cff_loop_mixed_parent_{suffix}"
+    _register_child(child_name)
+    failure_messages: list[str] = []
+
+    def record_failure(text: str) -> str:
+        failure_messages.append(text)
+        return text
+
+    async def wrap(ctx: StepContext, carry: object) -> object:
+        await wf_pool.execute(
+            f'UPDATE "{wf_schema}".jobs SET claim_epoch = claim_epoch + 1 WHERE id = $1',
+            ctx.job_id,
+        )
+        try:
+            await ctx.spawn_flow(child_name, result=_Leaf)
+        except SpawnClaimFencedError as fenced:
+            raise ExceptionGroup(
+                "mixed loop body outcome",
+                [fenced, RuntimeError("sibling body failure")],
+            ) from None
+        return Done({"unreachable": True})
+
+    app = WorkflowApp()
+
+    @app.workflow(parent_name, redact=record_failure)
+    def parent_flow() -> Promise[object]:
+        return build(loop("wrap", wrap, max_iterations=2, on_exhausted="fail"))
+
+    runner = FlowRunner(app.get(parent_name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    rows = await runner._claimable(flow_id)
+    assert len(rows) == 1
+
+    await runner._run_node(flow_id, rows[0], run_priority=None)
+
+    assert any("mixed loop body outcome" in message for message in failure_messages), (
+        "the loop's spawn fence hid the mixed body-failure group from its failure pipeline"
+    )
+    assert await _child_rows(wf_conn, wf_schema, flow_id) == []
