@@ -27,10 +27,11 @@ from typing import Any
 import asyncpg
 import pytest
 
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import ErrorInfo, JobId
 from taskq.backend._sweeps import sweep_expired_locks
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.exceptions import WorkerOwnershipMismatch
 from taskq.testing.settings import make_integration_settings
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.heartbeat import _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE
@@ -422,3 +423,356 @@ async def test_a_metadata_carried_cancel_survives_the_shutdown_release(
         f"cancelled-claim arm passes {arm_passes} — the operator's verdict is "
         "silently dropped and no owner will settle the row"
     )
+
+
+# ── The generic retry arms' dual-carrier fence ──────────────────────────
+#
+# The three generic retry writers (``mark_retry`` via
+# ``mark_failed_or_retry``, ``mark_retry_after`` with either budget flag)
+# reset ``cancel_phase``/``cancel_requested_at`` on their reschedule arms
+# and stamp failure markers on their terminal arms, so a row carrying the
+# pre-column metadata cancel carrier must be fenced out of every arm the
+# same way ``mark_snoozed`` / ``mark_interrupted`` fence it: the carrier
+# shape is the workflow engine's to terminalise, and laundering it strands
+# the node outside both recovery owners.
+
+
+_RETRY_ERROR_INFO = ErrorInfo(
+    error_class="BoomError",
+    error_message="boom",
+    error_traceback=None,
+)
+
+
+async def _seed_metadata_cancelled_node(
+    conn: asyncpg.Connection,
+    schema: str,
+    pool: asyncpg.Pool,
+    pg_dsn: str,
+) -> tuple[PostgresBackend, JobId, JobId, int, int]:
+    """The claimed node carrying the previous writer's legacy cancel: the
+    metadata page stamped, the column untouched. Returns ``(backend, node,
+    holder, attempt, claim_epoch)``."""
+    flow_id, node_id, holder, attempt, claim_epoch = await _seed_claimed_node(conn, schema)
+    await _operator_cancel_legacy_shape(conn, schema, flow_id, node_id)
+    # A real claim stamps started_at; the retry arms' attempt-row inserts read
+    # it (the seed leaves it NULL, which would mask laundering behind a
+    # NOT NULL violation instead of the observable reschedule).
+    await conn.execute(
+        f'UPDATE "{schema}".jobs SET started_at = clock_timestamp() WHERE id = $1',
+        node_id,
+    )
+    seeded = await _row(conn, schema, node_id)
+    assert seeded["cancel_phase"] == 0 and seeded["cancel_requested_at"] is None
+    assert _decode(seeded["metadata"])["cancel_phase"] == "cooperative"
+    return _backend(pool, pg_dsn, schema), node_id, holder, attempt, claim_epoch
+
+
+async def _assert_carrier_left_running(
+    conn: asyncpg.Connection, schema: str, node_id: JobId, context: str
+) -> None:
+    """The fenced outcome's row contract: still ``running`` (the only status
+    either recovery owner reads), the column carrier untouched, the metadata
+    carrier intact, and no attempt row recorded (a fenced-out write matches
+    no arm, so it records nothing)."""
+    row = await _row(conn, schema, node_id)
+    assert row["status"] == "running", (
+        f"{context}: the retry laundered the metadata carrier's cancel "
+        f"instead of no-oping (row status {row['status']!r})"
+    )
+    assert row["cancel_phase"] == 0, f"{context}: the column carrier moved"
+    assert _decode(row["metadata"])["cancel_phase"] == "cooperative", (
+        f"{context}: the metadata carrier was rewritten"
+    )
+    attempts = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1', node_id
+    )
+    assert int(attempts) == 0, f"{context}: the fenced-out write recorded an attempt row"
+
+
+class TestMarkRetryRefusesAMetadataCarriedCancel:
+    """``mark_failed_or_retry``'s two arms (``mark_retry``'s ``retried`` and
+    ``deadline_failed``) against the legacy carrier."""
+
+    async def test_the_retried_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+
+        with pytest.raises(WorkerOwnershipMismatch):
+            await backend.mark_failed_or_retry(
+                node_id,
+                holder,
+                _RETRY_ERROR_INFO,
+                timedelta(seconds=30),
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+            )
+
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the retried arm")
+
+    async def test_the_deadline_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET schedule_to_close = clock_timestamp() - '
+            "interval '1 hour' WHERE id = $1",
+            node_id,
+        )
+
+        with pytest.raises(WorkerOwnershipMismatch):
+            await backend.mark_failed_or_retry(
+                node_id,
+                holder,
+                _RETRY_ERROR_INFO,
+                timedelta(seconds=30),
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+            )
+
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the deadline arm")
+        error_class = await wf_conn.fetchval(
+            f'SELECT error_class FROM "{wf_schema}".jobs WHERE id = $1', node_id
+        )
+        assert error_class is None, (
+            "the deadline arm stamped DeadlineExceeded on a metadata-carried "
+            "cancel: the deadline hooks would fire on a cancel in flight"
+        )
+
+
+class TestMarkRetryAfterConsumeTrueRefusesAMetadataCarriedCancel:
+    """``mark_retry_after(consume_budget=True)``'s three arms (``snoozed``,
+    ``max_attempts_failed``, ``deadline_failed``) against the legacy carrier."""
+
+    async def test_the_snoozed_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+
+        verdict = await backend.mark_retry_after(
+            node_id,
+            holder,
+            timedelta(seconds=10),
+            consume_budget=True,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+
+        assert verdict == "noop", verdict
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the snoozed arm")
+
+    async def test_the_max_attempts_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, _attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+        # Exhaust the budget: the max_attempts arm is the clean row's exit here.
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET attempt = max_attempts WHERE id = $1', node_id
+        )
+        exhausted = await _row(wf_conn, wf_schema, node_id)
+
+        verdict = await backend.mark_retry_after(
+            node_id,
+            holder,
+            timedelta(seconds=10),
+            consume_budget=True,
+            attempt=int(exhausted["attempt"]),
+            claim_epoch=claim_epoch,
+        )
+
+        assert verdict == "noop", verdict
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the max_attempts arm")
+
+    async def test_the_deadline_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET schedule_to_close = clock_timestamp() - '
+            "interval '1 hour' WHERE id = $1",
+            node_id,
+        )
+
+        verdict = await backend.mark_retry_after(
+            node_id,
+            holder,
+            timedelta(seconds=10),
+            consume_budget=True,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+
+        assert verdict == "noop", verdict
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the deadline arm")
+        error_class = await wf_conn.fetchval(
+            f'SELECT error_class FROM "{wf_schema}".jobs WHERE id = $1', node_id
+        )
+        assert error_class is None, (
+            "the deadline arm stamped DeadlineExceeded on a metadata-carried "
+            "cancel: the deadline hooks would fire on a cancel in flight"
+        )
+
+
+class TestMarkRetryAfterConsumeFalseRefusesAMetadataCarriedCancel:
+    """``mark_retry_after(consume_budget=False)``'s two arms (``snoozed``,
+    ``deadline_failed``) against the legacy carrier."""
+
+    async def test_the_snoozed_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+
+        verdict = await backend.mark_retry_after(
+            node_id,
+            holder,
+            timedelta(seconds=10),
+            consume_budget=False,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+
+        assert verdict == "noop", verdict
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the snoozed arm")
+
+    async def test_the_deadline_arm_leaves_the_carrier_running(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+    ) -> None:
+        backend, node_id, holder, attempt, claim_epoch = await _seed_metadata_cancelled_node(
+            wf_conn, wf_schema, wf_pool, module_pg_schema.pg_dsn
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET schedule_to_close = clock_timestamp() - '
+            "interval '1 hour' WHERE id = $1",
+            node_id,
+        )
+
+        verdict = await backend.mark_retry_after(
+            node_id,
+            holder,
+            timedelta(seconds=10),
+            consume_budget=False,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+
+        assert verdict == "noop", verdict
+        await _assert_carrier_left_running(wf_conn, wf_schema, node_id, "the deadline arm")
+        error_class = await wf_conn.fetchval(
+            f'SELECT error_class FROM "{wf_schema}".jobs WHERE id = $1', node_id
+        )
+        assert error_class is None, (
+            "the deadline arm stamped DeadlineExceeded on a metadata-carried "
+            "cancel: the deadline hooks would fire on a cancel in flight"
+        )
+
+
+class TestTheRetryArmsStillRouteCleanRows:
+    """The fence narrows nothing for the rows the templates always owned: a
+    vanilla row with a coincidental flow link and cancel_phase metadata (no
+    ``step_key``, so not a workflow NODE) and an uncancelled workflow node
+    defer normally through all three writers."""
+
+    @pytest.mark.parametrize(
+        "write_name",
+        ["mark_retry", "mark_retry_after_consume_true", "mark_retry_after_consume_false"],
+    )
+    async def test_vanilla_and_uncancelled_rows_defer_normally(
+        self,
+        wf_conn: asyncpg.Connection,
+        wf_schema: str,
+        wf_pool: asyncpg.Pool,
+        module_pg_schema: Any,
+        write_name: str,
+    ) -> None:
+        flow_id = await seed_flow(wf_conn, wf_schema)
+        backend = _backend(wf_pool, module_pg_schema.pg_dsn, wf_schema)
+        for shape in ("vanilla", "live_node"):
+            node_id = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="run")
+            if shape == "vanilla":
+                # The coincidental public shape the fence must spare: a
+                # free-form flow link and cancel_phase key on a row with no
+                # step_key, so WORKFLOW_NODE_ROW_SQL does not claim it.
+                await wf_conn.execute(
+                    f'UPDATE "{wf_schema}".jobs SET step_key = NULL, '
+                    "metadata = metadata || $2::jsonb WHERE id = $1",
+                    node_id,
+                    json.dumps({"cancel_phase": "cooperative"}),
+                )
+            row = await _row(wf_conn, wf_schema, node_id)
+            holder, attempt, claim_epoch = (
+                JobId(row["locked_by_worker"]),
+                int(row["attempt"]),
+                int(row["claim_epoch"]),
+            )
+            # A real claim stamps started_at; the retried arm's attempt-row
+            # insert reads it, and the seed leaves it NULL.
+            await wf_conn.execute(
+                f'UPDATE "{wf_schema}".jobs SET started_at = clock_timestamp() WHERE id = $1',
+                node_id,
+            )
+
+            if write_name == "mark_retry":
+                landed = await backend.mark_failed_or_retry(
+                    node_id,
+                    holder,
+                    _RETRY_ERROR_INFO,
+                    timedelta(seconds=30),
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                )
+                outcome = landed.status
+            else:
+                outcome = await backend.mark_retry_after(
+                    node_id,
+                    holder,
+                    timedelta(seconds=10),
+                    consume_budget=write_name == "mark_retry_after_consume_true",
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                )
+
+            assert outcome == "scheduled", (
+                f"{write_name} fenced a clean {shape} row (outcome {outcome!r}): "
+                "the carrier guard must only refuse the metadata-cancelled node shape"
+            )

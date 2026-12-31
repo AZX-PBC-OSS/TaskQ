@@ -817,9 +817,14 @@ SELECT * FROM upd""",
             # therefore matches no arm: the write no-ops, the caller's
             # WorkerOwnershipMismatch reads back as the handler's no-op, and the
             # row stays 'running' carrying its phase for the cancel ladder to
-            # terminalise - the same routing every fenced-out deferral takes. On a
-            # clean row both conjuncts are trivially true and the retry semantics
-            # are unchanged. Two consequences of that no-op routing, stated once: -
+            # terminalise - the same routing every fenced-out deferral takes.
+            # Both arms also carry the workflow NODE's metadata cancel-carrier
+            # conjunct (see the mark_snoozed carrier comment): the rolling
+            # deploy's legacy shape stamps the mark on the metadata page alone
+            # (the column still 0), and laundering it strands the node outside
+            # both recovery owners exactly as a column-carried phase would. On
+            # a clean row both conjuncts are trivially true and the retry
+            # semantics are unchanged. Two consequences of that no-op routing, stated once: -
             # Evidence: the fenced-out retryable failure is recorded nowhere on the
             # row - no job_attempts insert, no error_class stamp - the same gap the
             # sibling deferral fences' noop carries. While fenced, the failure
@@ -872,6 +877,9 @@ retried AS (
       -- without it the cancel_phase / cancel_requested_at resets below
       -- launder an operator cancel in flight and the job runs again.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier rides the same
+      -- fence (see the mark_retry header comment above).
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT effective_delay FROM params) <= j.schedule_to_close)
     -- OLD is the row as the locked UPDATE found it, so OLD.scheduled_at
@@ -902,6 +910,9 @@ deadline_failed AS (
       -- without it the DeadlineExceeded stamp below fires on a cancel
       -- in flight.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier rides the same
+      -- fence (see the mark_retry header comment above).
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM retried)
@@ -1354,10 +1365,13 @@ deadline_failed AS (
         {PROGRESS_MERGE_SQL}
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
-      -- The cancelled arm above owns every phase-carrying row (the
-      -- cancel-first ordering); this arm is the clean row's exit. Both
-      -- conjuncts are no-ops given the arm order, kept as
-      -- defence-in-depth against direct-SQL shapes.
+      -- The cancelled arm above excludes workflow NODES outright, and a
+      -- metadata-carried cancel keeps the column at 0, so neither fence
+      -- below is a no-op: the column check keeps a column-marked node
+      -- out of the DeadlineExceeded stamp, and the carrier check (the
+      -- snoozed arm's carrier comment) keeps a legacy metadata-marked
+      -- node out. A fenced-out node stays 'running' for the workflow
+      -- terminal.
       AND j.cancel_phase = 0
       AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
@@ -1476,6 +1490,10 @@ WITH params AS (
       -- clean row the conjunct is trivially true and the budget
       -- semantics below are unchanged.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier rides the same
+      -- fence (the mark_snoozed carrier comment): a legacy
+      -- metadata-cancelled node is the workflow engine's to terminalise.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT delay FROM params) <= j.schedule_to_close)
       AND (j.retry_kind = 'indefinite'
@@ -1546,11 +1564,15 @@ max_attempts_failed AS (
       -- the statement fell through to a silent reschedule.
       AND j.retry_kind <> 'indefinite'
       AND j.attempt >= j.max_attempts
-      -- The cancelled arm above owns every phase-carrying row (the
-      -- cancel-first ordering); this arm is the clean row's exit. Both
-      -- conjuncts are no-ops given the arm order, kept as
-      -- defence-in-depth against direct-SQL shapes.
+      -- The cancelled arm above owns only the column-carried phases
+      -- whose deadline has LAPSED; a cancel in flight on an in-window
+      -- (or deadline-less) exhausted row reaches this arm, so the
+      -- cancel_phase = 0 fence below is load-bearing, not redundancy.
+      -- The metadata carrier gets its own conjunct (the mark_retry
+      -- header comment): a legacy metadata-cancelled node is the
+      -- workflow engine's to terminalise.
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT delay FROM params) <= j.schedule_to_close)
@@ -1574,11 +1596,14 @@ deadline_failed AS (
       {JOB_FENCE_SQL}
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT delay FROM params) > j.schedule_to_close
-      -- The cancelled arm owns every phase-carrying row (the
-      -- cancel-first ordering); this arm is the clean row's exit. Both
-      -- conjuncts are no-ops given the arm order, kept as
-      -- defence-in-depth against direct-SQL shapes.
+      -- The cancelled arm owns every column-carried phase this arm could
+      -- see (the same lapsed-deadline predicate, cancel-first), so the
+      -- column check is redundant given the arm order, kept as
+      -- defence-in-depth against direct-SQL shapes. The metadata-carrier
+      -- conjunct (the mark_retry header comment) is NOT redundant: that
+      -- shape's column stays 0 and only this conjunct fences it.
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND NOT EXISTS (SELECT 1 FROM snoozed)
       AND NOT EXISTS (SELECT 1 FROM max_attempts_failed)
@@ -1753,6 +1778,10 @@ snoozed AS (
       -- clean row the conjunct is trivially true and the deferral
       -- semantics are unchanged.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier rides the same
+      -- fence (the mark_snoozed carrier comment): a legacy
+      -- metadata-cancelled node is the workflow engine's to terminalise.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT effective_delay FROM params) <= j.schedule_to_close)
     RETURNING j.*, 'snoozed'::text AS outcome_branch, clock_timestamp() AS now_ts
@@ -1806,11 +1835,14 @@ deadline_failed AS (
       {JOB_FENCE_SQL}
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
-      -- The cancelled arm above owns every phase-carrying row (the
-      -- cancel-first ordering); this arm is the clean row's exit. Both
-      -- conjuncts are no-ops given the arm order, kept as
-      -- defence-in-depth against direct-SQL shapes.
+      -- The cancelled arm above owns every column-carried phase this arm
+      -- could see (the same lapsed-deadline predicate, cancel-first), so
+      -- the column check is redundant given the arm order, kept as
+      -- defence-in-depth against direct-SQL shapes. The metadata-carrier
+      -- conjunct (the mark_retry header comment) is NOT redundant: that
+      -- shape's column stays 0 and only this conjunct fences it.
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND NOT EXISTS (SELECT 1 FROM snoozed)
     RETURNING j.*, 'deadline_failed'::text AS outcome_branch, clock_timestamp() AS now_ts

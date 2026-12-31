@@ -280,6 +280,67 @@ async def test_mark_retry_after_consume_budget_true_max_attempts_failed(
     assert detail["error_class"] == "MaxAttemptsExceeded"
 
 
+async def test_mark_retry_after_consume_budget_true_noop_for_cancel_at_budget_in_window(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An in-flight cancel on a budget-exhausted job whose deadline has NOT
+    lapsed no-ops the consuming deferral: the cancelled arm only owns
+    lapsed-deadline rows, so the max_attempts arm's own cancel_phase = 0
+    conjunct is what keeps the row 'running' for the cancel ladder instead
+    of stamping MaxAttemptsExceeded on a cancel in flight."""
+    deps = clean_jobs_app.deps
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = new_uuid()
+
+    async with deps.worker_pool.acquire() as conn:
+        await create_worker(conn, schema, worker_id)
+        job_id = await create_running_job(
+            conn,
+            schema,
+            worker_id,
+            max_attempts=3,
+            retry_kind="transient",
+            attempt=3,
+            schedule_to_close=datetime.now(UTC) + timedelta(hours=1),
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET cancel_phase = 1, '
+            "cancel_requested_at = clock_timestamp() WHERE id = $1",
+            job_id,
+        )
+
+    result = await backend.mark_retry_after(
+        JobId(job_id),
+        worker_id,
+        timedelta(seconds=5),
+        consume_budget=True,
+        attempt=3,
+        claim_epoch=3,
+    )
+    assert result == "noop", (
+        "a budget-exhausted in-window cancel was terminalised by the "
+        "max_attempts arm instead of left for the cancel ladder"
+    )
+
+    async with deps.worker_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT status::text AS status, cancel_phase::int AS cancel_phase, "
+            f'error_class FROM "{schema}".jobs WHERE id = $1',
+            job_id,
+        )
+        attempt_rows = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1', job_id
+        )
+
+    assert row is not None
+    assert row["status"] == "running"
+    assert row["cancel_phase"] == 1
+    assert row["error_class"] is None
+    assert int(attempt_rows) == 0
+
+
 async def test_mark_retry_after_consume_budget_true_deadline_failed(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
