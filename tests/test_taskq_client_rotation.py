@@ -1912,7 +1912,12 @@ async def test_a_redis_only_reload_interval_rotates_and_close_stops_it() -> None
             reload_interval=0.05,
         ) as tq:
             await wait_for_condition(
-                lambda: len(built) >= 2, description="a scheduled Redis rotation"
+                lambda: (
+                    len(built) >= 2
+                    and tq.redis_client is built[-1]
+                    and all(client.close_calls == 1 for client in built[:-1])
+                ),
+                description="a scheduled Redis rotation and its retired client drain",
             )
             assert tq.redis_client is built[-1]
             assert built[0].close_calls == 1

@@ -540,30 +540,10 @@ class TestNoSdk:
 class TestSpanExceptionSafety:
     """Span creation exceptions caught; enqueue still succeeds."""
 
-    async def test_enqueue_succeeds_when_tracer_raises(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        setup_tracer(monkeypatch)
-        otel_mod.set_otel_enabled(True)
-
-        def _raising_start(*args: object, **kwargs: object) -> object:
-            raise RuntimeError("simulated OTel misconfiguration")
-
-        monkeypatch.setattr(
-            otel_mod.get_tracer(),
-            "start_as_current_span",
-            _raising_start,
-        )
-
-        _, client = _make_client()
-
-        handle = await client.enqueue(_otel_test_actor, _Payload())
-        assert handle.job_id is not None
-
     async def test_enqueue_succeeds_and_no_span_when_tracer_raises(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        setup_tracer(monkeypatch)
+        _, exporter = setup_tracer(monkeypatch)
         otel_mod.set_otel_enabled(True)
 
         def _raising_start(*args: object, **kwargs: object) -> object:
@@ -579,6 +559,7 @@ class TestSpanExceptionSafety:
 
         handle = await client.enqueue(_otel_test_actor, _Payload())
         assert handle.job_id is not None
+        assert len(exporter.spans) == 0
 
 
 # ── Property test - every enqueue produces exactly one producer span ──
