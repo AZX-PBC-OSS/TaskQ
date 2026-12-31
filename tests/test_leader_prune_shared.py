@@ -1275,6 +1275,102 @@ async def test_archive_expiry_automatic_orphan_phase_honors_a_policy_floor(
     assert delete_args[3] == floor
 
 
+async def test_archive_expiry_reprobes_foreign_key_before_orphan_phase() -> None:
+    """A foreign key removed after the last parent batch must not suppress cleanup."""
+
+    class _DropForeignKeyAfterParentDrain(_FakeConnForPrune):
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if "AS remaining" in sql:
+                self.archive_attempts_fk = False
+                self.archive_attempts_triple_key = True
+            return await super().fetch(sql, *args)
+
+    orphan_job = new_uuid()
+    conn = _DropForeignKeyAfterParentDrain(
+        batch_rows=[[]],
+        archive_attempts_fk=True,
+        orphan_slices=[
+            [
+                _FakeRecord(
+                    {
+                        "job_id": orphan_job,
+                        "attempt": 1,
+                        "started_at": datetime.now(UTC),
+                    }
+                )
+            ]
+        ],
+    )
+
+    result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is True
+    slice_calls = [
+        sql
+        for sql, _ in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1, "the current no-FK shape must start the orphan phase"
+
+
+async def test_archive_expiry_reprobes_attempt_key_before_policy_bounded_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conversion can add the hypertable key while the policy read is in flight.
+
+    The parent batch's no-FK shape is then stale: the automatic cleanup must
+    use the key that exists when it starts, not pair-key pagination with a
+    policy floor (which is valid only on the triple-key shape).
+    """
+    floor = datetime(2025, 1, 1, tzinfo=UTC)
+
+    class _ConversionTrackingConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            super().__init__(
+                batch_rows=[[]],
+                archive_attempts_fk=False,
+                archive_attempts_triple_key=False,
+                orphan_slices=[[]],
+            )
+            self.parent_drain_finished = False
+            self.shape_lock_acquired = False
+
+        async def execute(self, sql: str, *args: object) -> str:
+            if sql.lstrip().upper().startswith("LOCK TABLE"):
+                self.shape_lock_acquired = True
+            return await super().execute(sql, *args)
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if "AS remaining" in sql:
+                self.parent_drain_finished = True
+                self.shape_lock_acquired = False
+            if "pg_catalog.pg_constraint" in sql and self.parent_drain_finished:
+                assert self.shape_lock_acquired, "the orphan shape read escaped its table lock"
+            return await super().fetch(sql, *args)
+
+    conn = _ConversionTrackingConn()
+
+    async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
+        del args, kwargs
+        assert conn.shape_lock_acquired, "the orphan policy read escaped its table lock"
+        conn.archive_attempts_triple_key = True
+        return RetentionPolicyProbe(horizon=floor, ambiguous=False)
+
+    monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _probe)
+
+    result = await archive_expiry_sweep(conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    assert result.exhausted is True
+    slice_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 1
+    assert "ORDER BY job_id, attempt, started_at" in slice_calls[0][0]
+    assert slice_calls[0][1][3] == floor
+
+
 async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1298,7 +1394,10 @@ async def test_archive_expiry_ambiguous_orphan_policy_executes_no_orphan_delete(
     assert result.exhausted is False
     assert not any("ORDER BY job_id" in sql for sql, _ in conn.fetch_calls)
     assert not any("USING unnest(" in sql for sql, _ in conn.fetch_calls)
-    assert not any("job_attempts_archive" in sql for sql, _ in conn.execute_calls)
+    assert not any(
+        "job_attempts_archive" in sql and sql.lstrip().upper().startswith("DELETE")
+        for sql, _ in conn.execute_calls
+    )
     assert any(event.get("event") == "archive-orphan-policy-probe-ambiguous" for event in captured)
 
 

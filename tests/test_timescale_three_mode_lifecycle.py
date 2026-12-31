@@ -80,7 +80,7 @@ from taskq.testing._shared_containers import (
     skip_test_without_docker,
     with_ephemeral_data,
 )
-from taskq.testing.assertions import plain_cli_output
+from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.pg import create_running_job
 from taskq.timescale import StorageMode, detect_storage_mode
 from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
@@ -363,6 +363,277 @@ async def test_full_lifecycle_on_each_of_the_three_modes(mode: StorageMode, mode
         await conn.close()
 
 
+@pytest.mark.asyncio
+async def test_prune_contention_expiry_attempt_cleanup_and_disable_lifecycle(
+    mode: StorageMode, mode_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prune under row-lock contention → archive expiry → disable, one
+    assembled pass per storage mode.
+
+    The prune drains a short ``FOR UPDATE SKIP LOCKED`` window past a held
+    row lock. The expired archive rows then include a cross-floor attempt
+    (``attempt.started_at < TSL policy floor <= parent.finished_at``), a
+    pre-existing orphan attempt on the no-FK shapes, and — on the TSL mode —
+    a live compressed chunk. The expiry sweep removes every expired parent
+    with its attempts, so ``taskq migrate disable-hypertables`` converges to
+    vanilla tables with the validated archive foreign key and no orphan
+    refusal on all three modes.
+    """
+    detected = await _detect(mode_dsn)
+    assert detected is mode, (
+        f"the {mode.value} container must detect as {mode.value}, got {detected.value}"
+    )
+    flag_on = mode is not StorageMode.VANILLA
+    schema = "tslce_" + new_uuid().hex[:12]
+
+    up = _run(mode_dsn, schema, ["migrate", "up"], flag=flag_on)
+    assert up.returncode == 0, f"migrate up failed on {mode.value}: {up.stderr}"
+
+    conn = await asyncpg.connect(mode_dsn)
+    try:
+        if mode is StorageMode.TIMESCALE_TSL:
+            await _defer_retention_policies(conn, schema)
+            await _defer_compression_policies(conn, schema)
+
+        now = datetime.now(UTC)
+        tsl_floor = now - _TEST_ARCHIVE_RETENTION
+        cross_floor_finished = now - timedelta(days=1, hours=12)
+        cross_floor_attempt_started = tsl_floor - timedelta(hours=6)
+
+        # Three terminal jobs past the fold retention; the newest is held by
+        # a concurrent row lock. The first full window commits the two unlocked
+        # rows, then the locked window must write short before the lock releases.
+        cross_floor_job = await _seed_terminal_job_with_attempt(
+            conn,
+            schema,
+            status="succeeded",
+            finished_at=cross_floor_finished,
+            attempt_started_at=cross_floor_attempt_started,
+        )
+        sooner_job = await _seed_terminal_job_with_attempt(
+            conn, schema, status="succeeded", finished_at=now - timedelta(hours=2)
+        )
+        locked_job = await _seed_terminal_job_with_attempt(
+            conn, schema, status="succeeded", finished_at=now - timedelta(hours=1)
+        )
+        pruned_ids = [cross_floor_job, sooner_job, locked_job]
+
+        import taskq.worker._leader_shared as leader_shared_mod
+
+        real_run_prune_archive_batch = leader_shared_mod._run_prune_archive_batch  # pyright: ignore[reportPrivateUsage]  # Why: hold the lock until the real committed batch proves a short write.
+        short_write_seen = asyncio.Event()
+        resume_prune = asyncio.Event()
+
+        async def _pause_after_short_write(*args: Any, **kwargs: Any) -> Any:
+            result = await real_run_prune_archive_batch(*args, **kwargs)
+            written = sum(int(row["cnt"]) for row in result.rows)
+            if written < result.candidate_count and not short_write_seen.is_set():
+                short_write_seen.set()
+                await resume_prune.wait()
+            return result
+
+        monkeypatch.setattr(leader_shared_mod, "_run_prune_archive_batch", _pause_after_short_write)
+        lock_conn = await asyncpg.connect(mode_dsn)
+        watcher_conn = await asyncpg.connect(mode_dsn)
+        lock_tx = lock_conn.transaction()
+        await lock_tx.start()
+        prune_task: asyncio.Task[Any] | None = None
+        try:
+            await lock_conn.fetchrow(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', locked_job
+            )
+            prune_task = asyncio.create_task(
+                prune_terminal_jobs(
+                    conn,
+                    retention_per_status={"succeeded": timedelta(hours=1)},
+                    archive_retention=_FOLD_ARCHIVE_RETENTION,
+                    batch_size=2,
+                    schema=schema,
+                )
+            )
+
+            async def _short_write_observed() -> bool:
+                if prune_task.done():
+                    # Surface an early prune failure instead of polling to timeout.
+                    prune_task.result()
+                return short_write_seen.is_set()
+
+            await wait_for_condition(
+                _short_write_observed,
+                description="prune committed a short write while the newest candidate was locked",
+                poll_interval=0.01,
+                timeout=10.0,
+            )
+            assert (
+                await watcher_conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = ANY($1::uuid[])',
+                    pruned_ids,
+                )
+                == 2
+            ), "the first full batch must commit both unlocked candidates before the short write"
+            await lock_tx.rollback()
+            resume_prune.set()
+            prune = await asyncio.wait_for(prune_task, timeout=10.0)
+        finally:
+            resume_prune.set()
+            if prune_task is not None and not prune_task.done():
+                prune_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await prune_task
+            if lock_conn.is_in_transaction():
+                await lock_tx.rollback()
+            await lock_conn.close()
+            await watcher_conn.close()
+
+        assert prune.total_deleted == 3
+        assert prune.exhausted is True
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                cross_floor_job,
+            )
+            == 1
+        ), "the cross-floor attempt must travel with its parent through the prune"
+
+        expired_at = now - timedelta(minutes=1)
+        await conn.execute(
+            f'UPDATE "{schema}".jobs_archive SET expire_at = $1 WHERE id = ANY($2::uuid[])',
+            expired_at,
+            pruned_ids,
+        )
+
+        compressed_finished = now - timedelta(days=1, hours=2)
+        expired_ids = list(pruned_ids)
+        for index in range(20):
+            attempt_started = cross_floor_attempt_started if index == 0 else compressed_finished
+            expired_ids.append(
+                await _seed_archive_parent_with_attempt(
+                    conn,
+                    schema,
+                    finished_at=compressed_finished,
+                    expire_at=expired_at,
+                    attempt_started_at=attempt_started,
+                )
+            )
+        kept_id = await _seed_archive_parent_with_attempt(
+            conn,
+            schema,
+            finished_at=now - timedelta(hours=1),
+            expire_at=now + timedelta(days=365),
+            attempt_started_at=now - timedelta(hours=1),
+        )
+        orphan_id: uuid.UUID | None = None
+        if mode is not StorageMode.VANILLA:
+            # Vanilla's restored foreign key makes a parentless attempt
+            # unrepresentable; the converted no-FK shapes can carry one.
+            orphan_id = await _seed_archive_orphan_attempt(
+                conn, schema, started_at=now - timedelta(hours=1)
+            )
+
+        if mode is StorageMode.TIMESCALE_TSL:
+            chunk = await conn.fetchrow(
+                "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
+                "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+                "AND range_start <= $2 AND range_end > $2",
+                schema,
+                compressed_finished,
+            )
+            assert chunk is not None, "the seeded archive rows must live in a chunk"
+            await conn.execute(
+                "SELECT compress_chunk($1)",
+                f'"{chunk["chunk_schema"]}"."{chunk["chunk_name"]}"',
+            )
+            is_compressed = await conn.fetchval(
+                "SELECT COALESCE(is_compressed, false) FROM timescaledb_information.chunks "
+                "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+                "AND chunk_name = $2",
+                schema,
+                chunk["chunk_name"],
+            )
+            assert is_compressed is True
+
+        sweep = await archive_expiry_sweep(conn, schema=schema, batch_size=6)
+        assert sweep.exhausted is True
+        assert sweep.total_deleted == len(expired_ids), (
+            f"the expiry sweep must drain every expired parent on {mode.value}: "
+            f"deleted {sweep.total_deleted}, expected {len(expired_ids)}"
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = ANY($1::uuid[])',
+                expired_ids,
+            )
+            == 0
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive '
+                "WHERE job_id = ANY($1::uuid[])",
+                expired_ids,
+            )
+            == 0
+        ), "expired parents must take their attempts, including cross-floor rows"
+        if orphan_id is not None:
+            assert (
+                await conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                    orphan_id,
+                )
+                == 0
+            ), "the automatic orphan phase must clean a pre-existing orphan attempt"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', kept_id
+            )
+            == 1
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                kept_id,
+            )
+            == 1
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',
+                pruned_ids,
+            )
+            == 0
+        )
+
+        down = _invoke_migrate_disable_hypertables(mode_dsn, schema)
+        assert down.returncode == 0, f"disable-hypertables failed on {mode.value}: {down.stderr}"
+        if flag_on:
+            assert await _hypertables(conn, schema) == set(), (
+                "the disable round-trip must leave zero hypertables"
+            )
+        for table in ("jobs", "job_events", "jobs_archive", "job_attempts_archive"):
+            assert await _table_exists(conn, schema, table), (
+                f"{table} must survive the round-trip on {mode.value}"
+            )
+        assert await _archive_attempts_fk_validated(conn, schema), (
+            "the disable must restore a validated job_attempts_archive -> jobs_archive "
+            f"foreign key on {mode.value}"
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', kept_id
+            )
+            == 1
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                kept_id,
+            )
+            == 1
+        )
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
 async def _detect(dsn: str) -> StorageMode:
     """The mode the container actually presents — asserted before the
     lifecycle runs: a drift in the images or the license mechanics is a
@@ -469,6 +740,107 @@ async def _seed_expired_archive_row(conn: asyncpg.Connection, schema: str) -> uu
         now - timedelta(hours=2) + timedelta(minutes=1),
     )
     return jid
+
+
+async def _seed_terminal_job_with_attempt(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    status: str,
+    finished_at: datetime,
+    attempt_started_at: datetime | None = None,
+) -> uuid.UUID:
+    """One terminal hot job with its first attempt, ready for the prune fold."""
+    jid = new_uuid()
+    now = datetime.now(UTC)
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs (id, actor, queue, payload, max_attempts,
+            retry_kind, status, scheduled_at, schedule_to_close, finished_at)
+        VALUES ($1, 'lifecycle_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            $2, $3, $4, $5)""",
+        jid,
+        status,
+        now,
+        now + timedelta(hours=1),
+        finished_at,
+    )
+    started = attempt_started_at or finished_at
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts
+            (job_id, attempt, started_at, finished_at, outcome, duration_ms, metadata)
+        VALUES ($1, 1, $2, $3, 'succeeded', 500, '{{}}'::jsonb)""",
+        jid,
+        started,
+        started + timedelta(minutes=1),
+    )
+    return jid
+
+
+async def _seed_archive_parent_with_attempt(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    finished_at: datetime,
+    expire_at: datetime,
+    attempt_started_at: datetime | None = None,
+) -> uuid.UUID:
+    """One archived parent and its first attempt, the converted-shape family."""
+    jid = new_uuid()
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at
+        ) VALUES ($1, 'lifecycle_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            'succeeded', $2, $3, $4, $2, $5)""",
+        jid,
+        finished_at,
+        finished_at + timedelta(hours=1),
+        finished_at,
+        expire_at,
+    )
+    started = attempt_started_at or finished_at
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'succeeded')""",
+        jid,
+        started,
+        started + timedelta(minutes=1),
+    )
+    return jid
+
+
+async def _seed_archive_orphan_attempt(
+    conn: asyncpg.Connection, schema: str, *, started_at: datetime
+) -> uuid.UUID:
+    """One parentless archived attempt on a no-foreign-key shape."""
+    jid = new_uuid()
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'failed')""",
+        jid,
+        started_at,
+        started_at + timedelta(minutes=1),
+    )
+    return jid
+
+
+async def _archive_attempts_fk_validated(conn: asyncpg.Connection, schema: str) -> bool:
+    """Whether the restored archive foreign key exists and is validated."""
+    return bool(
+        await conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_attempts_archive_job_id_fkey'
+              AND n.nspname = $1 AND t.relname = 'job_attempts_archive'
+            """,
+            schema,
+        )
+    )
 
 
 async def _assert_phase_three_drain(

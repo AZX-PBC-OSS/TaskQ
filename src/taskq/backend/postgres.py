@@ -22,11 +22,14 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 from uuid import UUID
 
 import asyncpg
 import structlog
+
+if TYPE_CHECKING:
+    from taskq.worker.deps import WorkerDeps
 
 from taskq._json import sanitize_nul_str, sanitize_surrogates
 from taskq.backend._batch_sql import (
@@ -2010,11 +2013,37 @@ class PostgresBackend:
             self._sweep_sizers[sweep_name] = sizer
         return sizer
 
+    def _leader_sweep_gauge_demotion_count(self) -> int | None:
+        """Capture the leader generation before a sweep's pool checkout.
+
+        Backend-only test and embedder deps without a leader flag keep the
+        historical direct-call gauge behavior; real worker deps always carry
+        the flag and its generation ledger.
+        """
+        flag = getattr(self._deps, "is_leader", None)
+        if flag is None:
+            return None
+        return cast("WorkerDeps", self._deps).is_leader.demotion_count
+
+    def _can_publish_leader_sweep_gauges(self, demotion_count: int | None) -> bool:
+        """Whether a sweep still owns gauge publication after its checkout."""
+        if demotion_count is None:
+            return True
+        deps = cast("WorkerDeps", self._deps)
+        return (
+            deps.leading()
+            and not deps.shutdown_start_event.is_set()
+            and not deps.producer_stop_event.is_set()
+            and deps.is_leader.demotion_count == demotion_count
+        )
+
     async def _run_bounded_sweep(
         self,
         sweep_name: str,
         batch_size: int | None,
         run: Callable[[int, int], Awaitable[int]],
+        *,
+        leader_demotion_count: int | None = None,
     ) -> int:
         """Run one sweep call at a bounded batch size, breaker-wrapped.
 
@@ -2030,10 +2059,16 @@ class PostgresBackend:
         """
         sizer = self._sweep_sizer(sweep_name)
         size = batch_size if batch_size is not None else sizer.effective_size()
-        record_sweep_batch_size(sweep_name, size)
-        # Emitted at the same call site so the used and configured gauges
-        # stay label-matched for the gauge-to-gauge sweep-degraded alert.
-        record_sweep_batch_size_configured(sweep_name, self._deps.settings.event_writer_batch_size)
+        # The checkout can outlive the leadership term that started the sweep.
+        # Demotion clears these caches synchronously, so publish only when the
+        # captured generation still owns them, with no await before the writes.
+        if self._can_publish_leader_sweep_gauges(leader_demotion_count):
+            record_sweep_batch_size(sweep_name, size)
+            # Emitted at the same call site so the used and configured gauges
+            # stay label-matched for the gauge-to-gauge sweep-degraded alert.
+            record_sweep_batch_size_configured(
+                sweep_name, self._deps.settings.event_writer_batch_size
+            )
         # Declared BackendSettings field (float ms); int() is the numeric
         # conversion for SET LOCAL statement_timeout's integer parameter,
         # not a defensive coercion.
@@ -2049,6 +2084,7 @@ class PostgresBackend:
         return count
 
     async def scheduled_to_pending(self, *, batch_size: int | None = None) -> int:
+        leader_demotion_count = self._leader_sweep_gauge_demotion_count()
         # Bounded acquire (the sweep twin's contract,
         # tests/test_rt_locks_sweep_notify_pool_unbounded.py): _notify_pool
         # delegates to the dispatcher pool, which a prune drain holds for
@@ -2071,9 +2107,11 @@ class PostgresBackend:
                     batch_size=size,
                     statement_timeout_ms=timeout_ms,
                 ),
+                leader_demotion_count=leader_demotion_count,
             )
 
     async def deadline_sweep(self, *, batch_size: int | None = None) -> int:
+        leader_demotion_count = self._leader_sweep_gauge_demotion_count()
         # Bounded acquire, same contract and rationale as
         # scheduled_to_pending above.
         async with _bounded_checkout(
@@ -2090,6 +2128,7 @@ class PostgresBackend:
                     batch_size=size,
                     statement_timeout_ms=timeout_ms,
                 ),
+                leader_demotion_count=leader_demotion_count,
             )
 
     async def reclaim_expired_locks(
@@ -2099,6 +2138,7 @@ class PostgresBackend:
         *,
         batch_size: int | None = None,
     ) -> int:
+        leader_demotion_count = self._leader_sweep_gauge_demotion_count()
         # Bounded acquire, same contract and rationale as
         # scheduled_to_pending above.
         async with _bounded_checkout(
@@ -2137,6 +2177,7 @@ class PostgresBackend:
                         )
                     ),
                 ),
+                leader_demotion_count=leader_demotion_count,
             )
 
     @staticmethod

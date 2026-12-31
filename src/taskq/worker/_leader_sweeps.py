@@ -1063,6 +1063,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
     async def event_retention_call() -> int:
         nonlocal event_retention_sizer
+        demotion_count = _demotion_count(ctx.deps)
         async with ctx.deps.dispatcher_pool.acquire(
             timeout=ctx.deps.settings.dispatcher_command_timeout
         ) as conn:
@@ -1074,10 +1075,14 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     window_secs=ctx.deps.settings.sweep_breaker_window_secs,
                 )
             size = event_retention_sizer.effective_size()
-            record_sweep_batch_size("job_events_retention", size)
-            record_sweep_batch_size_configured(
-                "job_events_retention", event_retention_sizer.default_size
-            )
+            # The pool checkout can outlive this tick's leadership term. The
+            # demotion path clears these caches, so re-check with no await
+            # before either write instead of refilling them from the old term.
+            if _can_publish(ctx, demotion_count, shutdown=shutdown):
+                record_sweep_batch_size("job_events_retention", size)
+                record_sweep_batch_size_configured(
+                    "job_events_retention", event_retention_sizer.default_size
+                )
             try:
                 count = cast(
                     "int",

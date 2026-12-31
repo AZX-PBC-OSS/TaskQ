@@ -10,6 +10,7 @@ intervals (10.0 s) would make each test wait ~12 s.
 
 import asyncio
 import logging
+import time
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -62,23 +63,29 @@ def _scoped_application_dsn(pg_dsn: str, app_name: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(params)))
 
 
-def _build_short_settings(pg_dsn: str, schema: str) -> WorkerSettings:
+def _build_short_settings(
+    pg_dsn: str,
+    schema: str,
+    *,
+    env_overrides: dict[str, str] | None = None,
+) -> WorkerSettings:
     schema_lower = schema.lower()
-    return WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": _scoped_application_dsn(pg_dsn, schema_lower),
-            "TASKQ_SCHEMA_NAME": schema_lower,
-            "TASKQ_HEARTBEAT_INTERVAL": str(_HEARTBEAT_INTERVAL),
-            "TASKQ_LOCK_LEASE": str(_LOCK_LEASE),
-            "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
-            "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
-            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
-            "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
-            "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
-            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-            "TASKQ_MAX_HEARTBEAT_FAILURES": "999",
-        }
-    )
+    env = {
+        "TASKQ_PG_DSN": _scoped_application_dsn(pg_dsn, schema_lower),
+        "TASKQ_SCHEMA_NAME": schema_lower,
+        "TASKQ_HEARTBEAT_INTERVAL": str(_HEARTBEAT_INTERVAL),
+        "TASKQ_LOCK_LEASE": str(_LOCK_LEASE),
+        "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
+        "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
+        "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
+        "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
+        "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
+        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
+        "TASKQ_MAX_HEARTBEAT_FAILURES": "999",
+    }
+    if env_overrides:
+        env.update(env_overrides)
+    return WorkerSettings.load_from_dict(env)
 
 
 async def _open_single(
@@ -86,10 +93,11 @@ async def _open_single(
     schema: str,
     *,
     connections: WorkerConnections | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[str, AsyncExitStack, WorkerDeps, PostgresBackend, UUID]:
     from taskq.migrate import apply_pending
 
-    settings = _build_short_settings(pg_dsn, schema)
+    settings = _build_short_settings(pg_dsn, schema, env_overrides=env_overrides)
 
     conn = await asyncpg.connect(str(settings.pg_dsn))
     try:
@@ -1815,6 +1823,372 @@ async def test_leader_whose_row_was_taken_over_steps_down_on_the_next_renewal(
         finally:
             shutdown.set()
             task.cancel()
+            with suppress(asyncio.CancelledError, ExceptionGroup):
+                await task
+    finally:
+        await stack.aclose()
+
+
+# ── Assembled live-leader demotion and stop-handover ─────────────
+
+
+@pytest.mark.asyncio
+async def test_live_leader_mid_tick_demotion_halts_sweeps_and_clears_gauges(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A live ``MaintenanceLeader`` on real Postgres stops mid-tick on a
+    lease takeover.
+
+    The first sweep tick publishes gauges and sweep-health, then a table lock
+    parks the next tick's first spec. While that in-flight read is blocked a
+    successor takes the lease row; when the lock releases the first spec
+    completes, every remaining leader-only spec is skipped, the overdue
+    ``deadline_exceeded`` candidate is left untouched, and every leader-only
+    gauge and sweep-health stamp stays absent after the demotion.
+    """
+    from tests.test_leader_demotion_gauges import (
+        _LEADER_ONLY_GAUGES,
+        _isolated_leader_gauges,
+        _points,
+    )
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        f"test_leader_{new_base62()}",
+        env_overrides={
+            "TASKQ_SWEEP_INTERVAL": "2.0",
+            "TASKQ_STRANDED_JOBS_INTERVAL": "1.0",
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "1.0",
+            "TASKQ_RESERVATION_SLOTS_INTERVAL": "1.0",
+        },
+    )
+    admin_conn: asyncpg.Connection | None = None
+    try:
+        settings = deps.settings
+        # The real settings load validated both leader.sweep and
+        # leader.stranded_jobs against the watchdog staleness budget.
+        assert settings.sweep_interval == 2.0
+        assert settings.stranded_jobs_interval == 1.0
+        assert settings.dispatcher_command_timeout + settings.sweep_interval < max(
+            settings.sweep_interval * settings.watchdog_tick_grace_factor,
+            settings.watchdog_stale_floor,
+        )
+        assert settings.dispatcher_command_timeout + settings.stranded_jobs_interval < max(
+            settings.stranded_jobs_interval * settings.watchdog_tick_grace_factor,
+            settings.watchdog_stale_floor,
+        )
+
+        now = datetime.now(UTC)
+        stranded_job = new_uuid()
+        first_expired_job = new_uuid()
+        blocked_expired_job = new_uuid()
+        deadline_job = new_uuid()
+        # A dedicated control connection: while the jobs table lock parks the
+        # leader's loops, the dispatcher pool can be fully occupied by blocked
+        # readers, so control traffic must not ride it.
+        admin_conn = await asyncpg.connect(str(settings.pg_dsn))
+
+        async def _insert_pending_job(job_id: UUID, *, schedule_to_close: datetime) -> None:
+            await admin_conn.execute(
+                f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+                "retry_kind, status, priority, attempt, scheduled_at, schedule_to_close, cancel_phase) "
+                "VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'pending', 0, 0, $7, $8, 0)",
+                job_id,
+                "test_actor",
+                "default",
+                "{}",
+                3,
+                "transient",
+                now - timedelta(minutes=2),
+                schedule_to_close,
+            )
+
+        async def _insert_expired_lock_job(job_id: UUID) -> None:
+            await admin_conn.execute(
+                f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+                "retry_kind, status, priority, attempt, scheduled_at, locked_by_worker, "
+                "lock_expires_at, started_at, last_heartbeat_at, cancel_phase) "
+                "VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'running', 0, 1, $7, $8, $9, $10, $11, 0)",
+                job_id,
+                "test_actor",
+                "default",
+                "{}",
+                3,
+                "transient",
+                now - timedelta(minutes=5),
+                worker_id,
+                now - timedelta(minutes=1),
+                now - timedelta(minutes=2),
+                now - timedelta(minutes=2),
+            )
+
+        await _insert_pending_job(stranded_job, schedule_to_close=now + timedelta(hours=1))
+        await _insert_expired_lock_job(first_expired_job)
+
+        _route_logs_to_stdlib()
+        shutdown = asyncio.Event()
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            with caplog.at_level(logging.DEBUG):
+                await asyncio.wait_for(deps.is_leader.wait(), timeout=5 * _HEARTBEAT_INTERVAL + 3)
+
+                def _gauges_published() -> bool:
+                    return (
+                        bool(_points(reader, "taskq.queue.depth"))
+                        and bool(_points(reader, "taskq.jobs.stranded"))
+                        and bool(
+                            _points(
+                                reader,
+                                "taskq.maintenance_leader.sweep_last_success_seconds",
+                            )
+                        )
+                    )
+
+                await wait_for_condition(
+                    _gauges_published,
+                    description="the live leader published leader-only gauges and sweep-health",
+                    poll_interval=0.05,
+                    timeout=8.0,
+                )
+                # The first tick's last executed spec is the cadence-gated step
+                # cache arm; its debug line marks the tick's end, before the
+                # sweep interval sleep.
+                await wait_for_condition(
+                    lambda: bool(_events(caplog, "wf_step_cache_retention_tick")),
+                    description="the first live leader sweep tick completed",
+                    poll_interval=0.01,
+                    timeout=8.0,
+                )
+
+                # Seed work for the next tick's later deadline spec and for the
+                # first spec that will park behind the table lock.
+                await _insert_pending_job(
+                    deadline_job, schedule_to_close=now - timedelta(minutes=1)
+                )
+                await _insert_expired_lock_job(blocked_expired_job)
+
+                lock_conn = await asyncpg.connect(str(settings.pg_dsn))
+                lock_tx = lock_conn.transaction()
+                await lock_tx.start()
+                try:
+                    await lock_conn.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+                    async def _first_sweep_spec_blocked() -> bool:
+                        count = await admin_conn.fetchval(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE application_name = $1 AND state = 'active' "
+                            "AND wait_event_type = 'Lock' "
+                            "AND query ILIKE '%lease_arm%'",
+                            schema.lower(),
+                        )
+                        return bool(count)
+
+                    await wait_for_condition(
+                        _first_sweep_spec_blocked,
+                        description="the next sweep tick is blocked inside its first spec",
+                        poll_interval=0.01,
+                        timeout=6.0,
+                    )
+
+                    # A successor's row appears under the incumbent: the live
+                    # leader's next fenced renewal observes term_lost and demotes.
+                    successor = new_uuid()
+                    await create_worker(admin_conn, schema, successor)
+                    await admin_conn.execute(
+                        f'UPDATE "{schema}".maintenance_leader SET '
+                        "worker_id = $1, elected_at = clock_timestamp(), "
+                        "last_seen_at = clock_timestamp(), "
+                        "expires_at = clock_timestamp() + interval '1 hour' "
+                        "WHERE singleton = true",
+                        successor,
+                    )
+                    await wait_for_condition(
+                        lambda: not deps.is_leader.is_set() and deps.leader_term is None,
+                        description="the live leader demoted on the term-lost renewal",
+                        poll_interval=0.02,
+                        timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                    )
+                    assert deps.is_leader.demotion_count >= 1
+
+                    # Release the lock: the blocked reads resume after demotion.
+                    unlocked_at = time.monotonic()
+                    await lock_tx.rollback()
+                finally:
+                    if not lock_conn.is_closed():
+                        if lock_conn.is_in_transaction():
+                            await lock_tx.rollback()
+                        await lock_conn.close()
+
+                # The in-flight first spec must have completed (second tick's
+                # debug stamp), while every later spec was skipped.
+                await wait_for_condition(
+                    lambda: len(_events(caplog, "sweep_expired_locks_tick")) >= 2,
+                    description="the in-flight first sweep spec completed after demotion",
+                    poll_interval=0.01,
+                    timeout=5.0,
+                )
+                sampled_loops = (
+                    "leader.sweep",
+                    "leader.queue_depth",
+                    "leader.reservation_slots",
+                    "leader.stranded_jobs",
+                    "leader.ratelimit_buckets",
+                    "leader.queue_partitions",
+                    "leader.queue_caps",
+                )
+
+                def _demoted_loops_settled() -> bool:
+                    ages = deps.liveness.ages()
+                    elapsed = time.monotonic() - unlocked_at
+                    return all(
+                        name in ages and ages[name] <= elapsed + 0.001 for name in sampled_loops
+                    )
+
+                await wait_for_condition(
+                    _demoted_loops_settled,
+                    description="every demoted leader loop completed a post-unlock iteration",
+                    poll_interval=0.02,
+                    timeout=8.0,
+                )
+
+            reclaimed_status = await admin_conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',
+                blocked_expired_job,
+            )
+            deadline_state = await admin_conn.fetchrow(
+                f'SELECT status::text, error_class FROM "{schema}".jobs WHERE id = $1',
+                deadline_job,
+            )
+            assert reclaimed_status in ("pending", "crashed"), (
+                "the first spec already in flight when demotion landed still completed its "
+                f"own batch after the lock released; got {reclaimed_status!r}"
+            )
+            assert deadline_state is not None
+            assert deadline_state["status"] == "pending", (
+                "the upcoming deadline spec must not run after mid-tick demotion; "
+                f"got {deadline_state['status']!r}"
+            )
+            assert deadline_state["error_class"] is None
+            for gauge in _LEADER_ONLY_GAUGES:
+                assert _points(reader, gauge) == [], (
+                    f"{gauge} republished after the mid-tick demotion"
+                )
+        finally:
+            shutdown.set()
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, ExceptionGroup):
+                await task
+    finally:
+        if admin_conn is not None and not admin_conn.is_closed():
+            await admin_conn.close()
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stopping_leader_with_replaced_lease_parks_after_one_delete_attempt(
+    pg_dsn: str,
+) -> None:
+    """A stopping pod whose lease row was already replaced issues its fenced
+    DELETE exactly once.
+
+    The fenced ``DELETE 0`` is the database confirming nothing of ours is
+    left, so the stop handover clears the resign fence and parks write-free.
+    A statement-level trigger counts every DELETE statement against the live
+    ``maintenance_leader`` table; a fence left set never reaches the parked
+    state and keeps issuing heartbeat-cadence deletes instead.
+    """
+    schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn, f"test_leader_{new_base62()}"
+    )
+    try:
+        async with deps.dispatcher_pool.acquire() as conn:
+            await conn.execute(
+                f'CREATE TABLE "{schema}".resign_delete_attempts (attempts integer NOT NULL)'
+            )
+            await conn.execute(f'INSERT INTO "{schema}".resign_delete_attempts VALUES (0)')
+            await conn.execute(
+                f'CREATE FUNCTION "{schema}".count_resign_attempts() RETURNS trigger '
+                "LANGUAGE plpgsql AS $fn$ BEGIN "
+                f'UPDATE "{schema}".resign_delete_attempts SET attempts = attempts + 1; '
+                "RETURN NULL; END; $fn$"
+            )
+            await conn.execute(
+                f"CREATE TRIGGER count_resign_attempts AFTER DELETE ON "
+                f'"{schema}".maintenance_leader FOR EACH STATEMENT '
+                f'EXECUTE FUNCTION "{schema}".count_resign_attempts()'
+            )
+
+        async def _delete_attempts() -> int:
+            async with deps.dispatcher_pool.acquire() as conn:
+                return int(
+                    await conn.fetchval(f'SELECT attempts FROM "{schema}".resign_delete_attempts')
+                )
+
+        shutdown = asyncio.Event()
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await asyncio.wait_for(deps.is_leader.wait(), timeout=5 * _HEARTBEAT_INTERVAL + 3)
+
+            # A successor's row replaces the incumbent's lease; no await lands
+            # between the replacement commit and the stop signal.
+            successor = new_uuid()
+            async with deps.dispatcher_pool.acquire() as conn:
+                await create_worker(conn, schema, successor)
+                await conn.execute(
+                    f'UPDATE "{schema}".maintenance_leader SET '
+                    "worker_id = $1, elected_at = clock_timestamp(), "
+                    "last_seen_at = clock_timestamp(), "
+                    "expires_at = clock_timestamp() + interval '1 hour' "
+                    "WHERE singleton = true",
+                    successor,
+                )
+            deps.shutdown_start_event.set()
+
+            async def _at_least_one_delete() -> bool:
+                return await _delete_attempts() >= 1
+
+            await wait_for_condition(
+                _at_least_one_delete,
+                description="the stopping leader issued its fenced DELETE",
+                poll_interval=0.02,
+                timeout=5 * _HEARTBEAT_INTERVAL + 3,
+            )
+            # Settle at the write-free park rather than sleeping through an
+            # absence window: the old retry behaviour never clears this fence.
+            await wait_for_condition(
+                lambda: leader._resign_fence is None,  # pyright: ignore[reportPrivateUsage]  # Why: observe the election loop's settled park, while the trigger asserts the external write count.
+                description="the confirmed no-op cleared the resign fence and parked the leader",
+                poll_interval=0.01,
+                timeout=5 * _HEARTBEAT_INTERVAL + 3,
+            )
+            assert "leader.election" not in deps.liveness.ages()
+            assert await _delete_attempts() == 1, (
+                "a confirmed DELETE 0 no-op must clear the resign fence so the stopping "
+                "leader parks write-free instead of repeating fenced deletes"
+            )
+            async with deps.dispatcher_pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    f'SELECT worker_id FROM "{schema}".maintenance_leader WHERE singleton = true'
+                )
+            assert row is not None and UUID(str(row["worker_id"])) == successor, (
+                "the confirmed no-op must leave the successor's row untouched"
+            )
+            shutdown.set()
+            with suppress(asyncio.CancelledError, ExceptionGroup):
+                await asyncio.wait_for(task, timeout=5.0)
+            assert await _delete_attempts() == 1, (
+                "the final teardown resign must not re-issue a DELETE after the fence cleared"
+            )
+        finally:
+            shutdown.set()
+            if not task.done():
+                task.cancel()
             with suppress(asyncio.CancelledError, ExceptionGroup):
                 await task
     finally:

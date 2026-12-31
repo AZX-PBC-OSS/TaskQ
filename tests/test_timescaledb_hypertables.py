@@ -978,6 +978,92 @@ async def test_archive_expiry_sweep_still_honors_expire_at(
     assert n == 0
 
 
+async def test_archive_expiry_tracks_foreign_key_removal_during_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    timescale_dsn: str,
+    ts_schema: str,
+) -> None:
+    """A concurrent deploy must not turn a vanilla expiry batch into an orphan.
+
+    Conversion deliberately runs while workers are active. A sweep whose
+    early batch used the foreign-key cascade must discover its removal and
+    use the explicit attempt deleter on the next parent DELETE.
+    """
+    schema = ts_schema
+    sweep_conn = await asyncpg.connect(timescale_dsn)
+    convert_conn = await asyncpg.connect(timescale_dsn)
+    first_batch_committed = asyncio.Event()
+    resume_sweep = asyncio.Event()
+    sweep_task: asyncio.Task[Any] | None = None
+    try:
+        await _migrate(sweep_conn, schema)
+        now = datetime.now(UTC)
+        for _ in range(2):
+            await _seed_archived_parent_with_attempt(
+                sweep_conn,
+                schema,
+                finished_at=now,
+                expire_at=now - timedelta(hours=1),
+            )
+
+        real_run_expiry_batch = leader_shared_mod._run_expiry_batch  # pyright: ignore[reportPrivateUsage]  # Why: hold the real committed parent-batch boundary while the real conversion runs.
+        batch_calls = 0
+
+        async def _pause_after_first_batch(*args: Any, **kwargs: Any) -> Any:
+            nonlocal batch_calls
+            result = await real_run_expiry_batch(*args, **kwargs)
+            batch_calls += 1
+            if batch_calls == 1:
+                first_batch_committed.set()
+                await resume_sweep.wait()
+            if batch_calls == 2:
+                assert (
+                    await convert_conn.fetchval(
+                        f'SELECT count(*) FROM "{schema}".job_attempts_archive'
+                    )
+                    == 0
+                ), "the post-conversion parent batch must delete its attempts before orphan cleanup"
+            return result
+
+        monkeypatch.setattr(leader_shared_mod, "_run_expiry_batch", _pause_after_first_batch)
+        sweep_task = asyncio.create_task(
+            archive_expiry_sweep(sweep_conn, schema=schema, batch_size=1)
+        )
+        await asyncio.wait_for(first_batch_committed.wait(), timeout=10.0)
+        assert await convert_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 1, (
+            "the pause must follow the first parent batch with the second parent still pending"
+        )
+
+        await enable_hypertables(
+            convert_conn,
+            schema=schema,
+            settings=_ts_settings(timescale_dsn, schema),
+        )
+        await _schedule_policies(
+            convert_conn,
+            schema,
+            next_start=datetime.now(UTC) + timedelta(days=3650),
+        )
+        resume_sweep.set()
+        result = await asyncio.wait_for(sweep_task, timeout=30.0)
+
+        assert result.total_deleted == 2
+        assert result.exhausted is True
+        assert await sweep_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 0
+        assert (
+            await sweep_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive') == 0
+        ), "the batch spanning foreign-key removal must not leave a parentless attempt"
+    finally:
+        resume_sweep.set()
+        if sweep_task is not None and not sweep_task.done():
+            sweep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweep_task
+        await sweep_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await sweep_conn.close()
+        await convert_conn.close()
+
+
 async def test_archive_expiry_deletes_cross_floor_attempt_and_disable_succeeds(
     ts_conn: asyncpg.Connection, ts_schema: str, timescale_dsn: str
 ) -> None:

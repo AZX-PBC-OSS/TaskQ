@@ -80,6 +80,8 @@ _LEADER_ONLY_GAUGES: tuple[str, ...] = (
     "taskq.wf_progress_nodes_total",
     "taskq.ratelimit.bucket_tokens",
     "taskq.maintenance_leader.sweep_last_success_seconds",
+    "taskq.maintenance_leader.sweep_batch_size",
+    "taskq.maintenance_leader.sweep_batch_size_configured",
 )
 
 
@@ -2514,6 +2516,146 @@ async def test_queue_depth_loop_read_failures_clear_affected_gauges(
         assert [p.value for p in _points(reader, "taskq.queue.depth")] == [2]
         assert recorded_timeouts == ["cancel_pending"]
         assert any(e.get("event") == "cancel-pending-sampling-failed" for e in captured)
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ["scheduled_to_pending", "deadline_sweep", "reclaim_expired_locks"],
+)
+async def test_backend_sweep_batch_gauges_do_not_republish_after_a_checkout_term_change(
+    monkeypatch: pytest.MonkeyPatch,
+    method_name: str,
+) -> None:
+    """A backend sweep whose checkout outlives its term cannot refill batch gauges."""
+    from datetime import timedelta
+
+    import taskq.backend.postgres as postgres_mod
+    from taskq.backend.postgres import PostgresBackend
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+        },
+        validate=False,
+    )
+    leader: MaintenanceLeader
+
+    class _TermChangingPool(_SingleConnPool):
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire.
+        ) -> AsyncGenerator[object]:
+            del timeout
+            leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise the production demotion and cache clear while checkout is in flight.
+            is_leader.set()
+            yield self._conn
+
+    pool = _TermChangingPool(object())
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,  # type: ignore[arg-type]  # Why: test double standing in for asyncpg.Pool.
+        heartbeat_pool=pool,  # type: ignore[arg-type]  # Why: same pool double.
+        worker_pool=pool,  # type: ignore[arg-type]  # Why: same pool double.
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,
+    )
+    backend = PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
+    leader = MaintenanceLeader(deps, new_uuid(), backend, clock=SystemClock())
+
+    async def _empty_batch(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    sql_entrypoint = {
+        "scheduled_to_pending": "sweep_scheduled_to_pending",
+        "deadline_sweep": "sweep_deadline_exceeded",
+        "reclaim_expired_locks": "sweep_expired_locks",
+    }[method_name]
+    monkeypatch.setattr(postgres_mod, sql_entrypoint, _empty_batch)
+    args = (timedelta(0), timedelta(0)) if method_name == "reclaim_expired_locks" else ()
+
+    await getattr(backend, method_name)(*args)
+
+    assert is_leader.is_set() and is_leader.demotion_count == 1
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size") == []
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size_configured") == []
+
+
+async def test_event_retention_batch_gauges_do_not_republish_after_a_checkout_term_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Event retention's own batch gauges obey the same checkout term fence."""
+    from dataclasses import replace
+
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.worker import _leader_sweeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_SWEEP_INTERVAL": "1.0",
+        },
+        validate=False,
+    )
+    real_spec = _leader_sweeps._SweepSpec  # pyright: ignore[reportPrivateUsage]  # Why: reduce the production table to its event-retention row.
+
+    def _only_event_retention(*args: object, **kwargs: object) -> object:
+        spec = real_spec(*args, **kwargs)  # pyright: ignore[reportCallIssue]  # Why: forwards the production dataclass signature.
+        if spec.name != "job_events_retention":  # pyright: ignore[reportAttributeAccessIssue]  # Why: real_spec constructs the production spec.
+            return replace(spec, gated_on=("_not_the_event_retention_sweep",))
+        return spec
+
+    monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _only_event_retention)
+    leaders: list[MaintenanceLeader] = []
+
+    class _TermChangingPool(_SingleConnPool):
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire.
+        ) -> AsyncGenerator[object]:
+            del timeout
+            leaders[0]._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise the production demotion and cache clear while checkout is in flight.
+            is_leader.set()
+            yield self._conn
+
+    class _EventBackend:
+        async def sweep_leaked_reservation_slots(self, *_args: object, **_kwargs: object) -> int:
+            return 0
+
+        async def sweep_expired_events(self, *_args: object, **_kwargs: object) -> int:
+            asyncio.get_running_loop().call_soon(shutdown.set)
+            return 0
+
+    leader, ctx = _leader_sampler_context(
+        settings,
+        is_leader,
+        dispatcher_pool=_TermChangingPool(object()),
+        backend=_EventBackend(),
+        rate_limit_registry=RateLimitRegistry(),
+    )
+    leaders.append(leader)
+
+    await asyncio.wait_for(_leader_sweeps._sweep_loop(ctx, shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real leader loop and its event-retention closure.
+
+    assert is_leader.is_set() and is_leader.demotion_count == 1
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size") == []
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size_configured") == []
 
 
 def _leader_with_factory(

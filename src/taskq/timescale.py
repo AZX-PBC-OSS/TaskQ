@@ -930,9 +930,10 @@ async def _convert_archive_tables(
     ``started_at``.
 
     The FK from ``job_attempts_archive`` to ``jobs_archive(id)`` drops
-    first (no table may reference a hypertable); chunk retention replaces
-    the cascade, see the module docstring. ``jobs_archive``'s PK on ``id``
-    widens to ``UNIQUE (id, finished_at)``; the re-archive guarantee the
+    first (no table may reference a hypertable). The expiry sweep's explicit
+    parent-linked attempt deleter replaces the cascade; TSL chunk retention
+    additionally owns the aged end below its policy floor. ``jobs_archive``'s
+    PK on ``id`` widens to ``UNIQUE (id, finished_at)``; the re-archive guarantee the
     bare PK enforced is re-implemented as the archive write's explicit
     ``not EXISTS`` guard, so the prune's ghost semantics do not change.
 
