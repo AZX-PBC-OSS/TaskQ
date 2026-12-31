@@ -152,6 +152,20 @@ _TIMESCALE_IMAGE = (
     os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
 
+# The worker liveness window every admin app in this module pins: the seeded
+# and planted workers must stay live for the whole module run, or a verdict
+# (the queue-detail no-alive-worker banner, a worker's Liveness badge, the
+# leader's watchdog verdict) can flip between the two engines' sequential
+# requests when module execution crosses the default 30 s window. Staleness
+# tests plant timestamps well outside this window.
+_WORKER_LIVENESS_SECONDS = "3600"
+
+
+def _admin_settings() -> dict[str, str]:
+    """Admin router settings override with the module-long worker liveness window."""
+    return {"admin_worker_liveness_seconds": _WORKER_LIVENESS_SECONDS}
+
+
 # Every seeded timestamp derives from this one instant, computed once at
 # module import: the differential requires both engines to seed
 # byte-identical rows, and the absolute expectations (orders, counts,
@@ -634,6 +648,7 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
                 base_path="/admin",
                 backend=_make_backend(pool, schema),
                 auth_dependency=_fixed_auth(),
+                settings=_admin_settings(),
             )
 
         van_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=8)
@@ -647,11 +662,21 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
             f"{redis_broker.get_exposed_port(6379)}/0",
             socket_connect_timeout=TEST_REDIS_CONNECT_TIMEOUT_SECS,
         )
-        vanilla_app = admin_app(van_pool, van_schema, base_path="/admin")
+        vanilla_app = admin_app(
+            van_pool, van_schema, base_path="/admin", settings=_admin_settings()
+        )
         apps.append(vanilla_app)
-        hypertable_app = admin_app(ht_pool, ht_schema, base_path="/admin")
+        hypertable_app = admin_app(
+            ht_pool, ht_schema, base_path="/admin", settings=_admin_settings()
+        )
         apps.append(hypertable_app)
-        ht_redis_app = admin_app(ht_pool, ht_schema, base_path="/admin", redis_client=redis_client)
+        ht_redis_app = admin_app(
+            ht_pool,
+            ht_schema,
+            base_path="/admin",
+            redis_client=redis_client,
+            settings=_admin_settings(),
+        )
         apps.append(ht_redis_app)
         vanilla_actions = _mount_actions(van_pool, van_schema)
         apps.append(vanilla_actions)
@@ -1795,9 +1820,9 @@ async def test_queue_overview_queries_on_converted_schema(lab: _Lab) -> None:
     van = await _html(lab.vanilla.app, "/admin/queues")
     ht = await _html(lab.ht.app, "/admin/queues")
     _diff("queues page", _stable_html(van), _stable_html(ht))
-    # The census pending row has no actor_config row and (once the seeded
-    # heartbeats age out of the liveness window) no live worker: the
-    # stranded detector must surface queue "default" on both engines.
+    # The census pending row has no actor_config row: the stranded
+    # detector's no-config leg must surface queue "default" on both engines
+    # while the seeded worker stays live across the pinned module window.
     assert ">default<" in ht
     assert "bulk" in ht
 
@@ -1815,6 +1840,56 @@ async def test_queue_detail_paged_query_on_converted_schema(lab: _Lab) -> None:
     _diff("queue detail bulk", _stable_html(van), _stable_html(ht))
     assert _ordered_job_ids(van) == _ordered_job_ids(ht)
     assert len(_ordered_job_ids(ht)) > 0
+
+
+async def test_queue_detail_no_alive_worker_banner_parity(lab: _Lab) -> None:
+    """The queue detail warning banner is the server's liveness verdict over
+    the pinned module window: it renders identically on both engines for a
+    stale subscriber and is identically absent once an alive worker subscribes
+    to the queue, with no wall-clock aging between the two renders."""
+    queue = "liveness_parity_q"
+    banner = "No alive worker subscribed. Jobs may be stuck."
+    worker_ids = await _plant_workers(
+        lab,
+        [
+            {
+                "hostname": "liveness-stale",
+                "pid": 231,
+                "queues": [queue],
+                "last_seen_at": _BASE,
+            }
+        ],
+    )
+    try:
+        van_stale = await _html(lab.vanilla.app, f"/admin/queues/{queue}")
+        ht_stale = await _html(lab.ht.app, f"/admin/queues/{queue}")
+        _diff("stale-worker queue detail", _stable_html(van_stale), _stable_html(ht_stale))
+        assert banner in van_stale and banner in ht_stale
+
+        # Two minutes ago is well inside the pinned 3600 s window but older
+        # than the default 30 s one, so the absent banner also proves the
+        # module's pinned window is wired into both admin apps.
+        alive_seen = datetime.now(UTC) - timedelta(minutes=2)
+        alive_ids = await _plant_workers(
+            lab,
+            [
+                {
+                    "hostname": "liveness-alive",
+                    "pid": 232,
+                    "queues": [queue],
+                    "last_seen_at": alive_seen,
+                }
+            ],
+        )
+        worker_ids.extend(alive_ids)
+
+        van_alive = await _html(lab.vanilla.app, f"/admin/queues/{queue}")
+        ht_alive = await _html(lab.ht.app, f"/admin/queues/{queue}")
+        _diff("alive-worker queue detail", _stable_html(van_alive), _stable_html(ht_alive))
+        assert banner not in van_alive
+        assert banner not in ht_alive
+    finally:
+        await _cleanup_workers(lab, worker_ids)
 
 
 async def test_workers_leader_pages_on_converted_schema(lab: _Lab) -> None:
@@ -2638,8 +2713,20 @@ async def test_disabled_admin_actions_refuse_identically(
     same on a hypertable-mounted router as on a vanilla one?"""
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
 
-    van_app = admin_app(lab.vanilla.pool, lab.vanilla.schema, base_path="/admin", redis_client=None)
-    ht_app = admin_app(lab.ht.pool, lab.ht.schema, base_path="/admin", redis_client=None)
+    van_app = admin_app(
+        lab.vanilla.pool,
+        lab.vanilla.schema,
+        base_path="/admin",
+        redis_client=None,
+        settings=_admin_settings(),
+    )
+    ht_app = admin_app(
+        lab.ht.pool,
+        lab.ht.schema,
+        base_path="/admin",
+        redis_client=None,
+        settings=_admin_settings(),
+    )
 
     ids = await _plant_live_jobs(lab, _planted_job_specs()["cancellable"])
     jid = ids[0]
@@ -3495,11 +3582,6 @@ _PARITY_TREND_BUCKETS = ((1, 1, 1), (17, 1, 0), (19, 0, 1))
 _PARITY_SLOW_P95_S = 79.0
 _PARITY_OLDEST_DEAD_LETTER_AGE_S = 7_200.0
 
-# The worker liveness window these apps are configured with: the seeded worker
-# has to stay live for the whole module run, or a verdict that reads a live
-# subscriber would flip between two tests that read one unchanged fleet.
-_PARITY_WORKER_LIVENESS_SECONDS = "3600"
-
 
 async def _seed_fleet_population(conn: asyncpg.Connection, schema: str, base: datetime) -> None:
     """Insert the Fleet console's population identically into one schema.
@@ -3682,14 +3764,17 @@ async def fleet_lab(ts_dsn: str) -> AsyncIterator[_FleetEngines]:
         finally:
             await setup_conn.close()
 
-        fleet_settings = {"admin_worker_liveness_seconds": _PARITY_WORKER_LIVENESS_SECONDS}
         van_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=2)
         pools.append(van_pool)
         ht_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=2)
         pools.append(ht_pool)
-        vanilla_app = admin_app(van_pool, van_schema, base_path="/admin", settings=fleet_settings)
+        vanilla_app = admin_app(
+            van_pool, van_schema, base_path="/admin", settings=_admin_settings()
+        )
         apps.append(vanilla_app)
-        hypertable_app = admin_app(ht_pool, ht_schema, base_path="/admin", settings=fleet_settings)
+        hypertable_app = admin_app(
+            ht_pool, ht_schema, base_path="/admin", settings=_admin_settings()
+        )
         apps.append(hypertable_app)
         yield _FleetEngines(vanilla=vanilla_app, hypertable=hypertable_app)
     finally:
