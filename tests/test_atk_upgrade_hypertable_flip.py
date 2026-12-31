@@ -91,6 +91,28 @@ def _settings(dsn: str, schema: str, *, hypertables: bool) -> WorkerSettings:
     )
 
 
+async def _defer_policy_jobs(conn: asyncpg.Connection, schema: str) -> None:
+    """Push every TimescaleDB policy job's next run to the far future.
+
+    ``enable_hypertables`` registers retention and compression policies with a
+    ~now ``next_start``, so a background policy run can collide with migration
+    DDL such as ``CREATE INDEX CONCURRENTLY`` and deadlock. Deferring the
+    whole ``policy%`` family keeps the scheduler off the test's clock.
+    """
+    next_start = datetime.now(UTC) + timedelta(days=3650)
+    rows = await conn.fetch(
+        "SELECT job_id FROM timescaledb_information.jobs "
+        "WHERE hypertable_schema = $1 AND proc_name LIKE 'policy%'",
+        schema,
+    )
+    for row in rows:
+        await conn.execute(
+            "SELECT alter_job($1, next_start => $2::timestamptz)",
+            row["job_id"],
+            next_start,
+        )
+
+
 async def _seed_terminal_job(
     conn: asyncpg.Connection, schema: str, *, with_attempt: bool = True
 ) -> object:
@@ -126,6 +148,7 @@ async def test_flag_flip_cycle_with_work_in_the_middle(
     on = await enable_hypertables(
         conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
     )
+    await _defer_policy_jobs(conn, schema)
     assert set(on.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
     for _ in range(4):
         await _seed_terminal_job(conn, schema)
@@ -212,6 +235,7 @@ async def test_flag_flip_cycle_with_work_in_the_middle(
     again = await enable_hypertables(
         conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
     )
+    await _defer_policy_jobs(conn, schema)
     assert again.converted == (), "a converted schema must not re-convert"
     n_policies = await conn.fetchval(
         "SELECT count(*) FROM timescaledb_information.jobs "
@@ -251,6 +275,7 @@ async def test_preconverted_job_events_receives_storage_tuning_on_parent_and_chu
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         job_id = await create_pending_job(conn, schema)
         await conn.execute(
             f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
@@ -338,6 +363,7 @@ async def test_converted_chunks_inherit_the_tuning_applied_before_conversion(
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         chunks = await conn.fetchval(
             "SELECT count(*) FROM timescaledb_information.chunks "
             "WHERE hypertable_schema = $1 AND hypertable_name = 'job_events'",
@@ -392,6 +418,7 @@ async def test_preconverted_hypertables_take_the_pg18_tuning_lz4_and_index_drop(
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         # One chunk per hypertable so the chunk-walking files have work to do.
         job_id = await create_pending_job(conn, schema)
         await conn.execute(
@@ -632,6 +659,7 @@ async def test_preconverted_jobs_archive_takes_the_error_class_triage_index(
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         # One chunk, so the triage build has a chunk copy to propagate to.
         job_id = await create_pending_job(conn, schema)
         await conn.execute(
@@ -772,13 +800,16 @@ async def test_flip_cycle_checksum_ledger_survives_a_fresh_cycle(flip_dsn: str) 
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         # Off phase: the deploy step issues zero SQL; the ledger is untouched.
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=False)
         )
+        await _defer_policy_jobs(conn, schema)
         await enable_hypertables(
             conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
         )
+        await _defer_policy_jobs(conn, schema)
         assert await checksum_drifts(conn, schema=schema) == {}
         applied = await apply_pending(conn, schema=schema)
         assert applied == [], "a cycled schema must have no pending migrations"
