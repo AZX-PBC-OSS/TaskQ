@@ -696,8 +696,9 @@ def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
 ) -> None:
-    """Every ``actor-config`` verb falls back to TASKQ_PG_DSN_POOLED with
-    pooler-safe statement cache kwargs when direct/base DSNs are unset."""
+    """The pooled-safe ``actor-config`` verbs tested here fall back to
+    TASKQ_PG_DSN_POOLED with pooler-safe statement cache kwargs when direct/base
+    DSNs are unset."""
     from types import SimpleNamespace
 
     calls: list[dict[str, Any]] = []
@@ -740,15 +741,11 @@ def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
             queue_purged=False,
         )
 
-    async def _fake_move(*_args: Any, **_kwargs: Any) -> ActorQueueMoveResult:
-        return _MOVE_RESULT
-
     monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
     monkeypatch.setattr("taskq.cli.list_actor_configs", _fake_list)
     monkeypatch.setattr("taskq.cli.get_actor_config", _fake_get)
     monkeypatch.setattr("taskq.cli.set_actor_config_capacity", _fake_set)
     monkeypatch.setattr("taskq.cli.deregister_actor", _fake_deregister)
-    monkeypatch.setattr("taskq.cli.move_actor_queue", _fake_move)
 
     pooled_dsn = "postgresql://u:p@pooler:6432/taskq"
     monkeypatch.delenv("TASKQ_PG_DSN", raising=False)

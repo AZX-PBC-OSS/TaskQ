@@ -55,10 +55,14 @@ actor under a dedicated advisory lock bounded by `lock_timeout_ms` (default
 `30_000` ms, positive integer). Inside a caller transaction it uses a
 transaction-scoped lock and accepts either an `asyncpg.Connection` or an
 `asyncpg.pool.PoolConnectionProxy`. Outside a caller transaction the lock is
-session-scoped, so the caller must pass a dedicated direct
-`asyncpg.Connection`; a `PoolConnectionProxy` or a `get_server_pid()` value
-that disagrees with `SELECT pg_backend_pid()` fails closed with `ValueError`
-before any lock or write. Lock contention on either of the move's locks
+session-scoped, so the caller must pass a connection with stable backend
+affinity for the whole call: either a direct `asyncpg.Connection` or a pool
+connection held for the whole call (`async with pool.acquire()`). A
+`get_server_pid()` value that disagrees with `SELECT pg_backend_pid()`, as
+through a transaction-mode pooler, still fails closed with `ValueError`
+before any lock or write. Pooled fallback through `TASKQ_PG_DSN_POOLED`
+remains CLI-direct only: the move commands require the direct DSN and a
+pooled-only pod exits `1` before connecting. Lock contention on either of the move's locks
 raises `ActorMoveLockTimeoutError`
 with nothing written: the per-actor move lock, and the target queue's move
 slot, held shared from the carry to the flip so a concurrent queue purge
@@ -83,8 +87,12 @@ Inside a caller transaction with a fixed snapshot (`REPEATABLE READ` or
 `SERIALIZABLE`), the move can only see, drain, and guard rows visible in that
 transaction's snapshot, so rows committed after the snapshot began remain
 invisible and need a fresh `READ COMMITTED` transaction or an out-of-transaction
-direct connection to recover. A fresh `READ COMMITTED` caller, including the
+connection to recover. A fresh `READ COMMITTED` caller, including the
 CLI, gets this guard.
+An ambiguous or failed unlock of a held session move lock deliberately closes
+the caller-supplied connection so PostgreSQL drops any surviving session
+locks. A pool connection proxy recovers on its next acquire; a caller reusing
+a direct connection must handle its being closed.
 
 ::: taskq.actor_config_ops
     options:

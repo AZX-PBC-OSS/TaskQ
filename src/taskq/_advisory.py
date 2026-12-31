@@ -316,7 +316,7 @@ def _conn_server_pid(conn: object) -> int | None:
 async def _compensate_abandoned_session_acquire(
     conn: ConnLike, lock_key: str, *, shared: bool = False
 ) -> None:
-    """Release a possibly granted session lock after a timed-out or canceled acquire.
+    """Release a possibly granted session lock after a failed acquire.
 
     A session advisory lock is not tied to a transaction, so rolling back the
     short acquire transaction does not undo a grant the server may have issued
@@ -379,14 +379,14 @@ async def acquire_session_advisory_lock_bounded(
     including the cancellation compensation below, must use the shared
     release statement.
 
-    A ``TimeoutError`` or cancellation while an acquire statement may have been
-    granted compensates with the bounded verdict-reading release, because a
+    Both acquire statements are treated as possibly granted before they are
+    awaited: any acquire failure other than a definitive ``LockNotAvailableError``
+    denial compensates with the bounded verdict-reading release, because a
     session lock survives the transaction rollback that unwinds the acquire.
     When compensation cannot confirm zero holds, the connection is closed so
     the backend session drops the lock. Returns False on lock_timeout expiry
-    (``LockNotAvailableError`` or the client backstop), re-raises
-    ``CancelledError`` after compensation, and propagates every other error
-    unchanged.
+    (``LockNotAvailableError`` or the client backstop) and re-raises
+    ``CancelledError`` or any other error after compensation.
     """
     from asyncpg.exceptions import LockNotAvailableError
 
@@ -415,18 +415,17 @@ async def acquire_session_advisory_lock_bounded(
     except asyncio.CancelledError:
         await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
+    except BaseException:
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
+        raise
     if acquired:
         return True
 
-    lock_granted = False
-
     async def _contended_blocking_acquire() -> None:
-        nonlocal lock_granted
         async with conn.transaction():
             prior = await conn.fetchval(_LOCK_TIMEOUT_READ_SQL)
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(timeout_ms)}ms")
             await conn.execute(blocking_sql, lock_key)
-            lock_granted = True
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, str(prior))
 
     try:
@@ -440,8 +439,7 @@ async def acquire_session_advisory_lock_bounded(
         await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
     except BaseException:
-        if lock_granted:
-            await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
     return True
 

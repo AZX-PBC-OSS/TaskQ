@@ -740,6 +740,27 @@ async def test_queue_overview_served_routing_queue_raises_no_orphan_or_stranded(
     assert "/queues/stale_label" not in html, "the stale placement label must not render"
 
 
+async def test_queue_overview_no_config_job_on_served_queue_is_stranded_not_orphan(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A job whose actor has no actor_config row is stranded even when its
+    queue has a live worker, and that served queue raises no orphan banner."""
+    schema = module_pg_schema.schema_name
+    queue = "served_no_config"
+    await _seed_pending_job(clean_pg_conn, schema, queue=queue, actor="no_config_actor")
+    await _seed_live_worker(clean_pg_conn, schema, [queue])
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "no alive worker" not in html, "a served queue must not raise the orphan banner"
+    row = queue_overview_row(html, queue)
+    assert row["Pending"] == "1"
+    assert row["Live Workers"] == "1"
+    assert row["Stranded"] == "1"
+
+
 async def test_queue_overview_unserved_routing_queue_is_orphan_and_stranded(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,

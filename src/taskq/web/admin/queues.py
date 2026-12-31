@@ -188,11 +188,12 @@ _QUEUE_LIVE_WORKERS_SQL = (
 # own label) and the mutual exclusion of the two strand shapes are the
 # detector's own: a row whose actor has no actor_config row counts once in the
 # no-config shape and is never tested against the live queue set. The
-# pending/scheduled predicate is served by jobs_dispatch_idx and
-# jobs_scheduled_wake_idx (the partial indexes the dispatch CTE uses); the
-# live queue set is materialized once from workers_last_seen_idx and joined by
-# routing queue, and actor_config is probed once per row. No terminal row
-# enters the read.
+# pending/scheduled predicate can use jobs_dispatch_idx and
+# jobs_scheduled_wake_idx (the partial indexes the dispatch CTE uses) when it
+# is selective; the planner may still choose a sequential scan when
+# overwhelmingly many rows match it. The live queue set is materialized once
+# from workers_last_seen_idx and joined by routing queue, and actor_config is
+# probed once per row. No terminal row enters the read.
 _QUEUE_STRANDED_SQL = f"""\
 WITH live_queues AS MATERIALIZED (
     SELECT DISTINCT served.queue

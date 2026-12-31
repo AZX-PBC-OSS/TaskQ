@@ -54,6 +54,7 @@ from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import ActorQueueMoveResult, move_actor_queue
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
+from taskq.backend._fence_probes import AssignmentCurrencyUnattributableError
 from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobId
 from taskq.backend._sweeps import sweep_expired_locks, sweep_scheduled_to_pending
 from taskq.exceptions import ActorMoveLockTimeoutError
@@ -611,6 +612,84 @@ class TestConcurrentMoves:
             == 0
         )
 
+    async def test_snapshot_isolated_revalidation_refuses_unattributable_exotic_assignment(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """A raw-SQL assignment to an exotic queue name committed under a fixed
+        snapshot must surface as the typed stale-assignment ValueError."""
+        schema = module_pg_schema.schema_name
+        exotic = "exotic queue!"
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        writer = await asyncpg.connect(module_pg_schema.pg_dsn)
+        loser = await asyncpg.connect(module_pg_schema.pg_dsn)
+        loser_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        loser_tx = loser.transaction(isolation="repeatable_read")
+        move_key = actor_queue_move_lock_key(schema, _ACTOR)
+        try:
+            await loser_tx.start()
+            await loser.fetchval("SELECT 1")
+            await writer.execute("BEGIN")
+            await writer.fetchval("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", move_key)
+            loser_pid = int(await loser.fetchval("SELECT pg_backend_pid()"))
+            loser_task = asyncio.create_task(
+                move_actor_queue(loser, _ACTOR, _NEW_QUEUE, schema=schema)
+            )
+            await wait_for_lock_waiter(
+                clean_pg_conn,
+                query_fragment="pg_advisory_xact_lock",
+                pid=loser_pid,
+                timeout_s=5.0,
+            )
+            await writer.execute(
+                f'UPDATE "{schema}".actor_config SET queue = $1 WHERE actor = $2',
+                exotic,
+                _ACTOR,
+            )
+            await writer.execute("COMMIT")
+
+            with pytest.raises(ValueError, match="changed") as exc_info:
+                await asyncio.wait_for(loser_task, timeout=10.0)
+            assert isinstance(exc_info.value.__cause__, AssignmentCurrencyUnattributableError)
+            assert await loser.fetchval("SELECT 1") == 1
+            await loser_tx.rollback()
+        finally:
+            if writer.is_in_transaction():
+                await writer.execute("ROLLBACK")
+            if loser_task is not None and not loser_task.done():
+                loser_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await loser_task
+            if loser.is_in_transaction():
+                await loser_tx.rollback()
+            if not writer.is_closed():
+                await writer.close()
+            if not loser.is_closed():
+                await loser.close()
+
+        assert (
+            await clean_pg_conn.fetchval(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1', _ACTOR
+            )
+            == exotic
+        )
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending"
+            )
+            == 2
+        )
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending"
+            )
+            == 0
+        )
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # The queue-row carry's unconfigured-to-unconfigured variant.
@@ -1048,6 +1127,27 @@ class _GrantThenFailRestoreConn(_GrantThenHangConn):
         return await self._conn.execute(query, *args)
 
 
+class _GrantThenQueryCanceledConn(_GrantThenHangConn):
+    """Raise a server error after a real blocking shared session lock grant."""
+
+    async def execute(self, query: str, *args: object) -> str:
+        if "pg_advisory_lock_shared(" in query:
+            await self._conn.execute(query, *args)
+            raise QueryCanceledError("canceling statement due to statement timeout")
+        return await super().execute(query, *args)
+
+
+class _TryGrantThenQueryCanceledConn(_GrantThenHangConn):
+    """Raise a server error after the try-tier session lock grant lands."""
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in query:
+            granted = await self._conn.fetchval(query, *args)
+            assert granted is True
+            raise QueryCanceledError("canceling statement due to statement timeout")
+        return await self._conn.fetchval(query, *args)
+
+
 class TestMoveSerializationLock:
     """The per-actor move lock is bounded, cancellable, and compensated."""
 
@@ -1362,6 +1462,57 @@ class TestMoveSerializationLock:
                 )
             if not monitor.is_closed():
                 await monitor.close()
+
+    async def test_post_grant_query_cancel_does_not_leak_session_lock(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """A contended acquire that grants the shared session lock then raises a
+        non-timeout server error must compensate in shared mode."""
+        conn = clean_pg_conn
+        key = actor_queue_move_target_lock_key(module_pg_schema.schema_name, _NEW_QUEUE)
+        wrapper = _GrantThenQueryCanceledConn(conn)
+        monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+        monitor_holds = False
+        try:
+            with pytest.raises(QueryCanceledError):
+                await acquire_session_advisory_lock_bounded(
+                    wrapper, key, timeout_ms=30_000, shared=True
+                )
+
+            monitor_holds = bool(
+                await monitor.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key)
+            )
+            assert monitor_holds, "post-grant QueryCanceledError leaked the shared session lock"
+        finally:
+            if monitor_holds:
+                await monitor.fetchval("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
+            if not monitor.is_closed():
+                await monitor.close()
+        assert await conn.fetchval("SELECT 1") == 1
+
+    async def test_try_acquire_post_grant_error_compensates(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """A try-tier acquire that grants then raises must still compensate."""
+        conn = clean_pg_conn
+        key = actor_queue_move_lock_key(module_pg_schema.schema_name, _ACTOR)
+        wrapper = _TryGrantThenQueryCanceledConn(conn)
+        monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+        monitor_holds = False
+        try:
+            with pytest.raises(QueryCanceledError):
+                await acquire_session_advisory_lock_bounded(wrapper, key, timeout_ms=30_000)
+
+            monitor_holds = bool(
+                await monitor.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key)
+            )
+            assert monitor_holds, "post-grant try-acquire error leaked the session lock"
+        finally:
+            if monitor_holds:
+                await monitor.fetchval("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
+            if not monitor.is_closed():
+                await monitor.close()
+        assert await conn.fetchval("SELECT 1") == 1
 
     async def test_cancellation_mid_drain_releases_lock_and_keeps_committed_batches(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema

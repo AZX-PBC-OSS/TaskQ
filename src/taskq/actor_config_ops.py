@@ -71,8 +71,8 @@ That
 visibility is snapshot-relative inside a caller transaction: a fixed snapshot
 (``REPEATABLE READ`` or ``SERIALIZABLE``) sees, drains, and guards only rows
 visible in its snapshot, so rows committed after the snapshot began need a
-fresh ``READ COMMITTED`` transaction or an out-of-transaction direct
-connection to recover. A mid-drain abort re-raises after the
+fresh ``READ COMMITTED`` transaction or an out-of-transaction connection to
+recover. A mid-drain abort re-raises after the
 ``actor-queue-move-aborted`` event names the committed-so-far count. See
 :class:`ActorQueueMoveResult` for the return contract.
 """
@@ -95,6 +95,7 @@ from taskq._json import loads
 from taskq._shield import shield_until_complete
 from taskq.actor_config import UNSET, Unset
 from taskq.backend._fence_probes import (
+    AssignmentCurrencyUnattributableError,
     committed_current_assignment,
     committed_retiring_queue,
     snapshot_isolated,
@@ -577,56 +578,49 @@ def _conn_backend_pid(conn: object) -> int | None:
     return _declared_server_pid(conn)[1]
 
 
-def _is_pool_connection_proxy(conn: object) -> bool:
-    """True for an ``asyncpg.pool.PoolConnectionProxy`` without a top-level driver import."""
-    # Why lazy: importing taskq.testing transitively imports this module and
-    # must stay importable without asyncpg installed.
-    import asyncpg
-
-    return isinstance(conn, asyncpg.pool.PoolConnectionProxy)
+# Bound for the out-of-transaction backend-affinity probe. Fixed and
+# independent of the caller's lock_timeout_ms so a small lock budget cannot
+# turn a slow but healthy connection round trip into an affinity refusal.
+_AFFINITY_PROBE_TIMEOUT_S: float = 2.0
 
 
-async def _ensure_direct_out_of_transaction_connection(
-    conn: ConnLike, *, lock_timeout_ms: int
-) -> int | None:
-    """Fail closed unless an out-of-transaction caller is on a direct session.
+async def _ensure_stable_backend_affinity(conn: ConnLike) -> int | None:
+    """Fail closed unless an out-of-transaction caller's backend is stable.
 
     A session advisory lock only protects the backend it was acquired on. A
-    pooled checkout can switch backends between statements, and a bare driver
-    connection dialed through a transaction-mode pooler reports a synthetic
-    ``get_server_pid()`` that disagrees with ``SELECT pg_backend_pid()``.
-    Rejecting both before acquiring any lock keeps session affinity guaranteed.
+    direct ``asyncpg.Connection`` or a pool connection held for the whole call
+    (``async with pool.acquire()``) pins one backend for the call. A bare
+    driver connection dialed through a transaction-mode pooler reports a
+    synthetic ``get_server_pid()`` that disagrees with
+    ``SELECT pg_backend_pid()``; refusing that mismatch before acquiring any
+    lock keeps session affinity guaranteed.
     """
-    if _is_pool_connection_proxy(conn):
-        raise ValueError(
-            "move_actor_queue outside a caller transaction requires a dedicated "
-            "direct asyncpg.Connection; an asyncpg PoolConnectionProxy can switch "
-            "backends between statements and cannot hold a session advisory lock. "
-            "Run inside an open caller transaction or pass a direct connection."
-        )
     exposes_pid, declared_pid = _declared_server_pid(conn)
     if not exposes_pid:
         return None
-    probe_timeout_s = min(lock_timeout_ms / 1000.0, CLOSE_TIMEOUT_SECS)
     try:
-        async with asyncio.timeout(probe_timeout_s):
+        async with asyncio.timeout(_AFFINITY_PROBE_TIMEOUT_S):
             actual_raw = await conn.fetchval("SELECT pg_backend_pid()")
     except TimeoutError as exc:
         raise ValueError(
-            "move_actor_queue could not verify direct-session affinity within "
-            f"{probe_timeout_s:g}s; out-of-transaction moves require a dedicated "
-            "direct asyncpg.Connection or an open caller transaction."
+            "move_actor_queue could not verify backend affinity within "
+            f"{_AFFINITY_PROBE_TIMEOUT_S:g}s; out-of-transaction moves require a "
+            "connection with stable backend affinity for the call (a direct "
+            "asyncpg.Connection or a pool connection held for the whole call) or "
+            "an open caller transaction."
         ) from exc
     actual_pid = (
         actual_raw if isinstance(actual_raw, int) and not isinstance(actual_raw, bool) else None
     )
     if declared_pid is None or actual_pid is None or declared_pid != actual_pid:
         raise ValueError(
-            "move_actor_queue outside a caller transaction requires a dedicated "
-            "direct asyncpg.Connection: get_server_pid()="
+            "move_actor_queue outside a caller transaction requires a connection "
+            "with stable backend affinity for the call (a direct asyncpg.Connection "
+            "or a pool connection held for the whole call): get_server_pid()="
             f"{declared_pid!r} disagrees with pg_backend_pid()={actual_raw!r}, so "
-            "this connection is pooled or proxied and cannot hold a session "
-            "advisory lock. Open a direct connection or run inside a caller "
+            "this connection is proxied through a transaction-mode pooler and "
+            "cannot hold a session advisory lock. Open a direct connection, hold a "
+            "pool connection for the whole call, or run inside a caller "
             "transaction."
         )
     return declared_pid
@@ -764,8 +758,8 @@ class ActorQueueMoveResult:
     snapshot-relative inside a caller transaction. A fixed snapshot
     (``REPEATABLE READ`` or ``SERIALIZABLE``) sees only rows visible in that
     snapshot, so rows committed after it began remain invisible and need a
-    fresh ``READ COMMITTED`` transaction or an out-of-transaction direct
-    connection to recover. A fresh ``READ COMMITTED`` caller, including the
+    fresh ``READ COMMITTED`` transaction or an out-of-transaction connection to
+    recover. A fresh ``READ COMMITTED`` caller, including the
     CLI, gets the full observed-queue guarantee: before the flip, the move
     takes the exclusive queue lifecycle lock on the source queue and on every
     abandoned target the bounded drain observed, and the producer placement
@@ -807,15 +801,17 @@ async def move_actor_queue(
     by *lock_timeout_ms*. Inside a caller transaction the lock is
     transaction-scoped, so both ``asyncpg.Connection`` and a pooled connection
     pinned by that transaction work. Outside a caller transaction the lock is
-    session-scoped, so the caller must pass a dedicated direct
-    ``asyncpg.Connection``; a pooled connection or a backend pid mismatch fails
-    closed before any write. A contender that times out raises
-    :class:`ActorMoveLockTimeoutError` with zero writes, and a contender whose
-    assignment changed while waiting fails before any write instead of draining
-    toward a stale target.
+    session-scoped, so the caller must pass a connection with stable backend
+    affinity for the whole call: a direct ``asyncpg.Connection`` or a pool
+    connection held for the whole call (``async with pool.acquire()``). A
+    ``get_server_pid()`` value that disagrees with ``SELECT pg_backend_pid()``,
+    as through a transaction-mode pooler, fails closed before any lock or write.
+    A contender that times out raises :class:`ActorMoveLockTimeoutError` with
+    zero writes, and a contender whose assignment changed while waiting fails
+    before any write instead of draining toward a stale target.
 
     The move also holds the target queue's move slot, shared, from before the
-    carry until the move ends: teardown on a direct connection, the caller's
+    carry until the move ends: teardown on a session connection, the caller's
     transaction end inside a caller transaction. The guarantee that window
     buys is the carry-to-flip span: a concurrent
     ``deregister_actor(..., purge_queue=True)`` of the target's previous
@@ -861,14 +857,18 @@ async def move_actor_queue(
     ``actor-queue-move-aborted`` event logs the durable state. A follow-up
     move after an abort drains rows already on an abandoned target as well as
     the remaining source backlog, and the flip guard keeps the result and CLI
-    reporting honest if any abandoned-target rows still remain.
+    reporting honest if any abandoned-target rows still remain. An ambiguous or
+    failed unlock of a held session move lock deliberately closes the
+    caller-supplied connection so PostgreSQL drops any surviving session locks:
+    a pool connection proxy recovers on its next acquire, while callers reusing
+    a direct connection must handle its being closed.
 
     Visibility and completion are snapshot-relative inside a caller
     transaction. A fixed snapshot (``REPEATABLE READ`` or ``SERIALIZABLE``) can
     only see, drain, and guard rows visible in that transaction's snapshot, so
     rows committed after the snapshot began remain invisible and must be
     recovered with a fresh ``READ COMMITTED`` transaction or an
-    out-of-transaction direct connection. A fresh ``READ COMMITTED`` caller,
+    out-of-transaction connection. A fresh ``READ COMMITTED`` caller,
     including the CLI, gets the full guarantee for the source queue and every
     abandoned target the bounded drain observed: the flip holds the exclusive
     queue lifecycle lock on each of those abandoned targets, so a producer
@@ -890,10 +890,11 @@ async def move_actor_queue(
     target queue's move slot cannot be acquired within *lock_timeout_ms*,
     :class:`ValueError` when *new_queue*
     equals the current assignment, is not a valid queue name, when the
-    assignment changed while waiting or mid-move, when the connection is not a
-    direct session outside a caller transaction, or when abandoned-target rows
-    remain at the flip. :class:`QueueRetiringError` refuses a retiring target
-    before the carry or at the final flip.
+    assignment changed while waiting or mid-move, when an out-of-transaction
+    connection's declared backend pid disagrees with ``pg_backend_pid()`` or
+    the affinity probe cannot complete, or when abandoned-target rows remain at
+    the flip. :class:`QueueRetiringError` refuses a retiring target before the
+    carry or at the final flip.
     """
 
     require_schema(schema)
@@ -935,9 +936,7 @@ async def move_actor_queue(
         if not acquired:
             raise ActorMoveLockTimeoutError(actor, lock_timeout_ms)
     else:
-        session_lock_owner_pid = await _ensure_direct_out_of_transaction_connection(
-            conn, lock_timeout_ms=lock_timeout_ms
-        )
+        session_lock_owner_pid = await _ensure_stable_backend_affinity(conn)
         acquired = await acquire_session_advisory_lock_bounded(
             conn, move_lock_key, timeout_ms=lock_timeout_ms
         )
@@ -991,6 +990,12 @@ async def move_actor_queue(
                     _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
                     actor,
                 )
+            except AssignmentCurrencyUnattributableError as exc:
+                raise ValueError(
+                    f"actor {actor!r}'s assignment changed while waiting for the move "
+                    "lock and its committed queue could not be attributed; re-run "
+                    "against the current assignment"
+                ) from exc
         else:
             revalidated_from = await conn.fetchval(
                 _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
