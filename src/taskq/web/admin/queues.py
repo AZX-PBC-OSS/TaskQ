@@ -160,8 +160,9 @@ _QUEUE_OVERVIEW_SQL = (
     f"LIMIT {_QUEUE_ROW_CAP}"
 ).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
-# Live workers per subscribed queue - the leader's queue-depth sampler
-# read (worker/_leader_sweeps.py, _QUERY_QUEUE_LIVE_WORKERS_SQL_TEMPLATE):
+# Live workers for the queues selected to render - the leader's queue-depth
+# sampler read (worker/_leader_sweeps.py, _QUERY_QUEUE_LIVE_WORKERS_SQL_TEMPLATE),
+# scoped by $2 so an independent global cut cannot hide a rendered queue's workers:
 # statement_timestamp() (stable) so the liveness bound stays a btree
 # condition on workers_last_seen_idx, and the admin UI's own liveness
 # window, so this page, the orphan banner and the stranded-jobs detector
@@ -169,51 +170,49 @@ _QUEUE_OVERVIEW_SQL = (
 _QUEUE_LIVE_WORKERS_SQL = (
     "SELECT q AS queue, count(*) AS worker_count "
     'FROM "{schema}".workers w, unnest(w.queues) AS q '
-    "WHERE w.last_seen_at > statement_timestamp() - make_interval(secs => $1) "
+    "WHERE q = ANY($2::text[]) "
+    "AND w.last_seen_at > statement_timestamp() - make_interval(secs => $1) "
     "GROUP BY q "
+    "ORDER BY q "
     f"LIMIT {_QUEUE_ROW_CAP}"
 )
 
-# Stranded pending/scheduled rows per routing queue - the stranded-jobs
-# detector's SQL shape (worker/_leader_sweeps.py, _stranded_jobs_loop)
-# grouped by the queue dispatch routes on instead of by actor. THIS READ
-# MIRRORS ONLY THE DETECTOR'S TWO DISPATCH-INVISIBLE ROUTING LEGS (no
-# actor_config row; unserved queue) — it does not implement the dead-stamp
-# leg (stamp_unresolved; not a routing condition) or the run-scoped
-# workflow_root_missing detector; its comment/UI text must not claim the
-# whole detector. The routing discriminator (a durable override first, then
+# Stranded pending/scheduled rows per routing queue, grouped by the queue
+# dispatch routes on instead of by actor. This read mirrors only the
+# stranded-jobs detector's two dispatch-invisible routing legs (no
+# actor_config row; unserved queue). It does not implement the dead-stamp leg
+# (stamp_unresolved is not a routing condition) or the run-scoped
+# workflow_root_missing detector, so its comment and UI text must not claim
+# the whole detector. The routing discriminator (a durable override first, then
 # the actor's stored assignment for an unpinned re-pended row, then the row's
 # own label) and the mutual exclusion of the two strand shapes are the
-# detector's own: a row whose actor has no actor_config row counts once in the no-config shape
-# and is never tested against the workers table. The pending/scheduled
-# predicate is served by jobs_dispatch_idx / jobs_scheduled_wake_idx
-# (the partial indexes the dispatch CTE uses), with actor_config primary-key
-# lookups for the effective routing target;
-# the liveness bound by workers_last_seen_idx. No terminal row enters
-# the read.
+# detector's own: a row whose actor has no actor_config row counts once in the
+# no-config shape and is never tested against the live queue set. The
+# pending/scheduled predicate is served by jobs_dispatch_idx and
+# jobs_scheduled_wake_idx (the partial indexes the dispatch CTE uses); the
+# live queue set is materialized once from workers_last_seen_idx and joined by
+# routing queue, and actor_config is probed once per row. No terminal row
+# enters the read.
 _QUEUE_STRANDED_SQL = f"""\
+WITH live_queues AS MATERIALIZED (
+    SELECT DISTINCT served.queue
+    FROM "{{schema}}".workers w
+    CROSS JOIN LATERAL unnest(w.queues) AS served(queue)
+    WHERE w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
+)
 SELECT r.routing_queue AS queue, count(*) AS stranded_count
 FROM (
-    SELECT j.actor,
-           __ROUTED_QUEUE__ AS routing_queue,
-           NOT EXISTS (
-             SELECT 1 FROM "{{schema}}".actor_config ac2 WHERE ac2.actor = j.actor
-           ) AS no_actor_config
+    SELECT __ROUTED_QUEUE__ AS routing_queue,
+           ac.actor IS NULL AS no_actor_config
     FROM "{{schema}}".jobs j
     LEFT JOIN "{{schema}}".actor_config ac ON ac.actor = j.actor
     WHERE j.status IN ('pending', 'scheduled')
+      AND __ROUTED_QUEUE__ = ANY($2::text[])
 ) r
-WHERE r.no_actor_config
-   OR (
-       NOT r.no_actor_config
-       AND NOT EXISTS (
-         SELECT 1 FROM "{{schema}}".workers w
-         WHERE r.routing_queue = ANY(w.queues)
-           AND w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
-       )
-   )
+LEFT JOIN live_queues lq ON lq.queue = r.routing_queue
+WHERE r.no_actor_config OR lq.queue IS NULL
 GROUP BY r.routing_queue
-ORDER BY stranded_count DESC
+ORDER BY stranded_count DESC, queue ASC
 LIMIT {_QUEUE_ROW_CAP}""".replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 # Tied to _QUEUE_ROW_CAP: both the jobs overview census and this read are
@@ -223,24 +222,27 @@ LIMIT {_QUEUE_ROW_CAP}""".replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 # overfetch (cap + 1) proves more orphans exist and drives the banner notice.
 _ORPHAN_QUEUES_LIMIT: int = _QUEUE_ROW_CAP
 
-_ORPHAN_QUEUES_SQL = (
-    "SELECT DISTINCT __ROUTED_QUEUE__ AS queue "
-    'FROM "{schema}".jobs j '
-    'LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor '
-    "WHERE j.status IN ('pending', 'scheduled') "
-    "AND NOT EXISTS ("
-    '    SELECT 1 FROM "{schema}".workers w '
-    "    WHERE __ROUTED_QUEUE__ = ANY(w.queues) "
-    "    AND w.last_seen_at > clock_timestamp() - make_interval(secs => {live_secs})"
-    ") "
-    f"ORDER BY queue LIMIT {_ORPHAN_QUEUES_LIMIT + 1}"
-).replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
+_ORPHAN_QUEUES_SQL = f"""\
+WITH live_queues AS MATERIALIZED (
+    SELECT DISTINCT served.queue
+    FROM "{{schema}}".workers w
+    CROSS JOIN LATERAL unnest(w.queues) AS served(queue)
+    WHERE w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
+)
+SELECT DISTINCT __ROUTED_QUEUE__ AS queue
+FROM "{{schema}}".jobs j
+LEFT JOIN "{{schema}}".actor_config ac ON ac.actor = j.actor
+LEFT JOIN live_queues lq ON lq.queue = __ROUTED_QUEUE__
+WHERE j.status IN ('pending', 'scheduled')
+  AND lq.queue IS NULL
+ORDER BY queue
+LIMIT {_ORPHAN_QUEUES_LIMIT + 1}""".replace("__ROUTED_QUEUE__", _ROUTED_QUEUE_SQL)
 
 _QUEUE_HAS_ALIVE_WORKER_SQL = (
     "SELECT EXISTS ("
     '    SELECT 1 FROM "{schema}".workers w '
     "    WHERE $1 = ANY(w.queues) "
-    "    AND w.last_seen_at > clock_timestamp() - make_interval(secs => {live_secs})"
+    "    AND w.last_seen_at > statement_timestamp() - make_interval(secs => $2)"
     ")"
 )
 
@@ -469,9 +471,7 @@ def register(router: APIRouter) -> None:
                 headers={"HX-Redirect": quote(f"{base_path}/queues", safe=":/%#?=@[]!$&'()*+,;")},
             )
         overview_sql = _QUEUE_OVERVIEW_SQL.format(schema=schema)
-        orphan_sql = _ORPHAN_QUEUES_SQL.format(
-            schema=schema, live_secs=settings.admin_worker_liveness_seconds
-        )
+        orphan_sql = _ORPHAN_QUEUES_SQL.format(schema=schema)
         live_workers_sql = _QUEUE_LIVE_WORKERS_SQL.format(schema=schema)
         stranded_sql = _QUEUE_STRANDED_SQL.format(schema=schema)
         config_sql = _QUEUE_CONFIG_SQL.format(schema=schema, cap=_QUEUE_ROW_CAP)
@@ -526,11 +526,13 @@ def register(router: APIRouter) -> None:
                     retirement_by_queue = await reads.read(
                         queue_retirement_statuses, retiring_names, schema=schema
                     )
-            orphan_rows = await reads.fetch(orphan_sql)
+            orphan_rows = await reads.fetch(orphan_sql, settings.admin_worker_liveness_seconds)
             worker_rows = await reads.fetch(
-                live_workers_sql, settings.admin_worker_liveness_seconds
+                live_workers_sql, settings.admin_worker_liveness_seconds, names
             )
-            stranded_rows = await reads.fetch(stranded_sql, settings.admin_worker_liveness_seconds)
+            stranded_rows = await reads.fetch(
+                stranded_sql, settings.admin_worker_liveness_seconds, names
+            )
         state_by_queue: dict[str, asyncpg.Record] = {str(r["name"]): r for r in state_rows}
         cap_slots_by_bucket: dict[str, asyncpg.Record] = {
             str(r["bucket_name"]): r for r in cap_slot_rows
@@ -859,9 +861,7 @@ def register(router: APIRouter) -> None:
         detail_cursor_sql = (
             _QUEUE_DETAIL_SQL_CURSOR_BACKWARD if cursor_dir == "prev" else _QUEUE_DETAIL_SQL_CURSOR
         ).format(schema=schema, limit=_FETCH_SIZE)
-        has_worker_sql = _QUEUE_HAS_ALIVE_WORKER_SQL.format(
-            schema=schema, live_secs=settings.admin_worker_liveness_seconds
-        )
+        has_worker_sql = _QUEUE_HAS_ALIVE_WORKER_SQL.format(schema=schema)
         # The overview page's own state and occupancy reads, re-bound to this
         # one queue: the detail page's #queue-capacity section shows the same
         # stored cap, held and draining numbers the overview's Capacity column
@@ -903,7 +903,10 @@ def register(router: APIRouter) -> None:
         cap_slots: asyncpg.Record | None = None
         retirement_status: QueueRetirementStatus | None = None
         async with pool.acquire() as conn:
-            has_alive_worker = await conn.fetchval(has_worker_sql, queue) or False
+            has_alive_worker = (
+                await conn.fetchval(has_worker_sql, queue, settings.admin_worker_liveness_seconds)
+                or False
+            )
             state = await conn.fetchrow(state_sql, [queue])
             cap_slots = await conn.fetchrow(
                 cap_slots_sql, [queue_concurrency_reservation_name(queue)]

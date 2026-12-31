@@ -46,20 +46,46 @@ of a non-override row (failure retry, lease/heartbeat reclaim, operator retry)
 keeps the row's queue label as an audit trail while dispatch routes it by the
 actor's CURRENT assignment (``taskq/backend/_dispatch_sql.py``'s routing
 contract), so the running-job tail drains through the target's consumers
-rather than stranding on the retired source queue. A mid-drain abort
-re-raises after the ``actor-queue-move-aborted`` event names the
-committed-so-far count. See :class:`ActorQueueMoveResult` for the
-return contract.
+rather than stranding on the retired source queue. The whole move is
+serialized per actor under a bounded advisory lock, drains rows left on
+abandoned non-target queues as well as the source backlog, and refuses to
+report completion while stranded rows remain on an abandoned target. The
+completion and recovery guarantee covers the source queue and every abandoned
+target the bounded drain observed. The flip fences concurrent producer
+placements into those observed queues by holding their queue lifecycle lock
+exclusively while producer placement takes its shared twin. A placement into
+an observed abandoned target is refused when it commits before the flip lock;
+a source placement still in flight at that lock is reported as source residual
+when it commits first.
+A producer that concurrently places a row on a queue absent from the observed set, or keeps
+placing rows on an old or abandoned queue, is producer-side residual outside
+the guarantee, served by that queue's consumers, so operators must quiesce
+stale producers targeting old or abandoned queues before moving. That
+visibility is snapshot-relative inside a caller transaction: a fixed snapshot
+(``REPEATABLE READ`` or ``SERIALIZABLE``) sees, drains, and guards only rows
+visible in its snapshot, so rows committed after the snapshot began need a
+fresh ``READ COMMITTED`` transaction or an out-of-transaction direct
+connection to recover. A mid-drain abort re-raises after the
+``actor-queue-move-aborted`` event names the committed-so-far count. See
+:class:`ActorQueueMoveResult` for the return contract.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, assert_never
 from uuid import UUID
 
+from taskq._advisory import (
+    acquire_advisory_xact_lock_bounded,
+    acquire_session_advisory_lock_bounded,
+    release_session_advisory_lock_bounded,
+)
+from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._json import loads
+from taskq._shield import shield_until_complete
 from taskq.actor_config import UNSET, Unset
 from taskq.backend._fence_probes import (
     committed_retiring_queue,
@@ -78,6 +104,7 @@ from taskq.backend._sql_fragments import (
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
+    DEFAULT_ACTOR_MOVE_LOCK_TIMEOUT_MS,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_ACTOR_DEREGISTERED,
@@ -87,14 +114,16 @@ from taskq.constants import (
 from taskq.exceptions import (
     ActorHasActiveJobsError,
     ActorHasEnabledSchedulesError,
+    ActorMoveLockTimeoutError,
     ActorNotFoundError,
     QueueRetiringError,
 )
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_exception_message
 from taskq.queue_retirement import (
     ACTOR_ASSIGNMENT_LOCK_SQL,
     QUEUE_RETIREMENT_LOCKS_SQL,
     actor_assignment_lock_key,
+    actor_queue_move_lock_key,
     queue_retiring_error_from,
 )
 
@@ -336,9 +365,68 @@ async def set_actor_config_capacity(
 
 # Preflight read (no lock): ActorNotFoundError takes precedence over every
 # other outcome, exactly as deregister's exists-check does, so callers get
-# the right error for an actor that was never registered.
+# the right error for an actor that was never registered. It is error
+# precedence only; the authoritative read runs again under the move lock.
 _MOVE_GET_ASSIGNMENT_SQL = """
 SELECT queue FROM "{schema}".actor_config WHERE actor = $1
+""".strip()
+
+# Distinct non-target queues holding the actor's drainable backlog, source
+# queue included. Ordered so the source queue and any abandoned target drain
+# deterministically; each queue then drains through _MOVE_BACKLOG_BATCH_SQL
+# in bounded (actor, queue, id) batches.
+_MOVE_LIST_DRAIN_QUEUES_SQL = """
+SELECT DISTINCT queue
+  FROM "{schema}".jobs
+ WHERE actor = $1
+   AND queue <> $2
+   AND status IN ('pending', 'scheduled')
+   AND queue_override IS NULL
+ ORDER BY queue
+""".strip()
+
+# Flip-time completion guard: non-override pending/scheduled rows left on a
+# queue other than the current source or chosen target are stranded on an
+# abandoned target and must not be reported as a completed move. The guard is
+# scoped to the queues the bounded drain observed: the flip holds the exclusive
+# queue lifecycle lock on every abandoned target the drain observed, the same
+# lock the producer placement fence takes its shared twin on. An in-flight
+# placement into an observed abandoned target either commits before the guard
+# and is seen here, or waits until the flip commits. A source placement still
+# in flight at that lock is counted by the source-residual read when it commits
+# first. A producer placement on a
+# queue absent from the observed set, or on an old or abandoned queue after the
+# flip commits, is producer-side residual outside this guard; operators quiesce
+# stale producers targeting old or abandoned queues before moving. Inside a
+# fixed-snapshot caller transaction the query still sees only rows visible in
+# that snapshot, so rows committed after the snapshot began are outside this
+# guard.
+_MOVE_STRANDED_ON_ABANDONED_SQL = """
+SELECT queue, count(*)::int AS stranded_count
+  FROM "{schema}".jobs
+ WHERE actor = $1
+   AND queue NOT IN ($2, $3)
+   AND status IN ('pending', 'scheduled')
+   AND queue_override IS NULL
+ GROUP BY queue
+ ORDER BY queue
+""".strip()
+
+# Session-lock ownership proof for the flip: PostgreSQL stores a single-int8
+# advisory lock as the high and low 32-bit halves of classid and objid with
+# objsubid 1, so this checks both backend identity and the exact key hold.
+_MOVE_VERIFY_SESSION_LOCK_SQL = """
+SELECT pg_backend_pid()::int AS backend_pid,
+       EXISTS (
+           SELECT 1
+             FROM pg_locks
+            WHERE locktype = 'advisory'
+              AND pid = pg_backend_pid()
+              AND granted
+              AND objsubid = 1
+              AND classid::bigint = ((hashtextextended($1, 0) >> 32) & 4294967295)
+              AND objid::bigint = (hashtextextended($1, 0) & 4294967295)
+       ) AS lock_held
 """.strip()
 
 # The assignment lock is taken in the final transaction, after the backlog
@@ -426,6 +514,9 @@ SELECT count(*) FROM "{schema}".jobs WHERE actor = $1 AND status = 'running'
 # producer placed on the source queue during the drain land here; they are
 # served by the source queue's consumers, and this is the only supported
 # way for an operator to know when that queue can stop being consumed.
+# Producer rows committed onto a queue absent from the observed drain set, or
+# onto an old or abandoned queue after the flip, are likewise producer-side
+# residual outside the move guarantee.
 # Override rows are excluded: they are pinned by their durable override,
 # reported separately in `override_jobs_on_old_queue`, and the move never
 # rewrites them.
@@ -458,14 +549,177 @@ def _affected_count(status: str | None) -> int:
     return int(status.split()[-1])
 
 
+def _declared_server_pid(conn: object) -> tuple[bool, int | None]:
+    """Return whether *conn* exposes ``get_server_pid`` and its integer value."""
+    getter = getattr(conn, "get_server_pid", None)
+    if not callable(getter):
+        return False, None
+    try:
+        raw = getter()
+    except Exception:
+        return True, None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return True, raw
+    return True, None
+
+
+def _conn_backend_pid(conn: object) -> int | None:
+    """Best-effort driver-reported backend pid for structured log fields."""
+    return _declared_server_pid(conn)[1]
+
+
+def _is_pool_connection_proxy(conn: object) -> bool:
+    """True for an ``asyncpg.pool.PoolConnectionProxy`` without a top-level driver import."""
+    # Why lazy: importing taskq.testing transitively imports this module and
+    # must stay importable without asyncpg installed.
+    import asyncpg
+
+    return isinstance(conn, asyncpg.pool.PoolConnectionProxy)
+
+
+async def _ensure_direct_out_of_transaction_connection(
+    conn: ConnLike, *, lock_timeout_ms: int
+) -> int | None:
+    """Fail closed unless an out-of-transaction caller is on a direct session.
+
+    A session advisory lock only protects the backend it was acquired on. A
+    pooled checkout can switch backends between statements, and a bare driver
+    connection dialed through a transaction-mode pooler reports a synthetic
+    ``get_server_pid()`` that disagrees with ``SELECT pg_backend_pid()``.
+    Rejecting both before acquiring any lock keeps session affinity guaranteed.
+    """
+    if _is_pool_connection_proxy(conn):
+        raise ValueError(
+            "move_actor_queue outside a caller transaction requires a dedicated "
+            "direct asyncpg.Connection; an asyncpg PoolConnectionProxy can switch "
+            "backends between statements and cannot hold a session advisory lock. "
+            "Run inside an open caller transaction or pass a direct connection."
+        )
+    exposes_pid, declared_pid = _declared_server_pid(conn)
+    if not exposes_pid:
+        return None
+    probe_timeout_s = min(lock_timeout_ms / 1000.0, CLOSE_TIMEOUT_SECS)
+    try:
+        async with asyncio.timeout(probe_timeout_s):
+            actual_raw = await conn.fetchval("SELECT pg_backend_pid()")
+    except TimeoutError as exc:
+        raise ValueError(
+            "move_actor_queue could not verify direct-session affinity within "
+            f"{probe_timeout_s:g}s; out-of-transaction moves require a dedicated "
+            "direct asyncpg.Connection or an open caller transaction."
+        ) from exc
+    actual_pid = (
+        actual_raw if isinstance(actual_raw, int) and not isinstance(actual_raw, bool) else None
+    )
+    if declared_pid is None or actual_pid is None or declared_pid != actual_pid:
+        raise ValueError(
+            "move_actor_queue outside a caller transaction requires a dedicated "
+            "direct asyncpg.Connection: get_server_pid()="
+            f"{declared_pid!r} disagrees with pg_backend_pid()={actual_raw!r}, so "
+            "this connection is pooled or proxied and cannot hold a session "
+            "advisory lock. Open a direct connection or run inside a caller "
+            "transaction."
+        )
+    return declared_pid
+
+
+_MoveUnlockReason = Literal["teardown", "abandoned_acquire"]
+
+
+async def _release_actor_move_session_lock(
+    conn: ConnLike,
+    actor: str,
+    lock_key: str,
+    *,
+    reason: _MoveUnlockReason,
+) -> None:
+    """Release the held session move lock and handle every unlock verdict.
+
+    Never raises an ordinary error so teardown cannot mask an in-flight move
+    failure. A close that times out, an unconfirmed verdict, or an unlock
+    error emits ``actor-queue-move-advisory-unlock-failed`` and deterministically
+    closes the connection so PostgreSQL drops any surviving session lock.
+    """
+    result = await shield_until_complete(
+        release_session_advisory_lock_bounded(conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS)
+    )
+    outcome = result.outcome
+    if outcome == "released":
+        return
+    if outcome == "session_closed":
+        if result.error is not None:
+            logger.debug(
+                "actor-queue-move-advisory-unlock-session-closed",
+                actor=actor,
+                lock_name=lock_key,
+                reason=reason,
+                outcome=outcome,
+                backend_pid=_conn_backend_pid(conn),
+                error_type=type(result.error).__name__,
+                error=safe_exception_message(result.error),
+            )
+        return
+    if outcome == "not_held":
+        if reason == "abandoned_acquire":
+            return
+        logger.warning(
+            "actor-queue-move-advisory-unlock-failed",
+            actor=actor,
+            lock_name=lock_key,
+            reason=reason,
+            outcome=outcome,
+            backend_pid=_conn_backend_pid(conn),
+            error_type="AdvisoryLockNotHeld",
+            error="pg_advisory_unlock returned False; lock was not held by this session",
+            conn_closed=False,
+        )
+        return
+    if outcome == "timeout":
+        err = result.error
+        error_type = type(err).__name__ if err is not None else "TimeoutError"
+        error = safe_exception_message(err) if err is not None else "advisory unlock timed out"
+    elif outcome == "unconfirmed":
+        error_type = "AdvisoryUnlockUnconfirmed"
+        error = (
+            "the session still held the advisory lock after the bounded release drain"
+            if result.drain_exhausted
+            else "pg_advisory_unlock returned no boolean verdict"
+        )
+    elif outcome == "error":
+        err = result.error
+        error_type = type(err).__name__ if err is not None else "Exception"
+        error = safe_exception_message(err) if err is not None else "advisory unlock failed"
+    else:
+        assert_never(outcome)
+    logger.warning(
+        "actor-queue-move-advisory-unlock-failed",
+        actor=actor,
+        lock_name=lock_key,
+        reason=reason,
+        outcome=outcome,
+        backend_pid=_conn_backend_pid(conn),
+        error_type=error_type,
+        error=error,
+        conn_closed=True,
+    )
+    await shield_until_complete(
+        close_conn_bounded(
+            conn,  # type: ignore[arg-type]  # Why: ConnLike is a structural union and this branch closes a live driver connection.
+            "actor-queue-move-unlock-failed",
+            CLOSE_TIMEOUT_SECS,
+        )
+    )
+    return
+
+
 @dataclass(frozen=True, slots=True)
 class ActorQueueMoveResult:
     """Outcome of a ``move_actor_queue`` call.
 
-    ``jobs_moved`` counts the actor's pending+scheduled rows rewritten onto
-    the target queue by THIS call (the backlog that now drains through the
-    target's consumers; a re-run after an aborted move counts only the
-    remainder it moved itself). ``running_jobs_left`` counts the actor's
+    ``jobs_moved`` counts the actor's non-override pending and scheduled rows
+    rewritten onto the target queue by THIS call, including rows drained from
+    an abandoned non-target queue left by an earlier aborted or losing move
+    (the backlog that now drains through the target's consumers). ``running_jobs_left`` counts the actor's
     running rows, which are deliberately untouched, each finishes on the
     worker that claimed it — except a ``wf`` flow root, which is never
     claimed and finishes when its run terminalizes - and a non-override row that
@@ -479,7 +733,7 @@ class ActorQueueMoveResult:
     and pause; a configured target stands unchanged.
 
     ``pending_jobs_on_old_queue`` counts the actor's non-override pending
-    rows still carrying the SOURCE queue label after the flip, the
+    and scheduled rows still carrying the SOURCE queue label after the flip, the
     irreducible producer-side residual. The move deliberately does not
     chase these: a producer still running the old literal keeps placing
     rows there, and producer placement governs a never-claimed row's
@@ -492,6 +746,26 @@ class ActorQueueMoveResult:
     source queue by a durable ``queue_override``. A move never rewrites or
     carries an override row; the operator retargets or clears them with
     ``taskq queues retarget-overrides`` before retiring the source queue.
+
+    All counts, draining, and the abandoned-target completion guard are
+    snapshot-relative inside a caller transaction. A fixed snapshot
+    (``REPEATABLE READ`` or ``SERIALIZABLE``) sees only rows visible in that
+    snapshot, so rows committed after it began remain invisible and need a
+    fresh ``READ COMMITTED`` transaction or an out-of-transaction direct
+    connection to recover. A fresh ``READ COMMITTED`` caller, including the
+    CLI, gets the full observed-queue guarantee: before the flip, the move
+    takes the exclusive queue lifecycle lock on the source queue and on every
+    abandoned target the bounded drain observed, and the producer placement
+    fence takes that lock's shared twin on the placement queue. A producer
+    placement into an observed abandoned target either commits before the lock
+    is granted and is seen by the guard, which refuses completion, or waits
+    until the flip has committed. A source placement still in flight at that
+    lock is included in ``pending_jobs_on_old_queue`` when it commits first.
+    A producer that concurrently places a row on a
+    queue absent from the observed set, or keeps placing rows on an old or
+    abandoned queue after the flip commits, is producer-side residual outside
+    that guarantee, served by that queue's consumers. Quiesce stale producers
+    targeting old or abandoned queues before moving.
     """
 
     actor: str
@@ -512,105 +786,85 @@ async def move_actor_queue(
     schema: str = "taskq",
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    lock_timeout_ms: int = DEFAULT_ACTOR_MOVE_LOCK_TIMEOUT_MS,
 ) -> ActorQueueMoveResult:
-    """Move an actor to a different queue in one operator action.
+    """Move an actor to a different queue in one serialized operator action.
 
-    This is the one-step replacement for the four-write lockstep (code
-    literal + stored row + consumed-queue set + target ``queues`` row)
-    whose fail-closed half refused worker boot mid-move. Three steps:
+    The whole move is serialized per actor by a dedicated advisory lock bounded
+    by *lock_timeout_ms*. Inside a caller transaction the lock is
+    transaction-scoped, so both ``asyncpg.Connection`` and a pooled connection
+    pinned by that transaction work. Outside a caller transaction the lock is
+    session-scoped, so the caller must pass a dedicated direct
+    ``asyncpg.Connection``; a pooled connection or a backend pid mismatch fails
+    closed before any write. A contender that times out raises
+    :class:`ActorMoveLockTimeoutError` with zero writes, and a contender whose
+    assignment changed while waiting fails before any write instead of draining
+    toward a stale target.
 
     * **The carry** commits first, on its own: the target queue's row
       inherits the source queue's ``mode``, ``max_concurrent``,
-      ``max_concurrent_per_key``, and ``paused_at`` when (and only when) the
-      target has no row, otherwise
-      a round_robin queue's move silently degraded the actor to
-      strict_fifo, dropped its cap, and a paused source resumed its work
-      as it moved; a configured target is never overwritten, and the
-      source queue's row is never touched (other actors may still live
-      there). It runs before the drain because every drain batch publishes
-      rows the target's consumers can claim the moment that batch commits:
-      a worker polling between that commit and the flip must already find
-      the inherited configuration, pause included, on the target. The
-      write is idempotent (``ON CONFLICT DO NOTHING``), so a re-run after
-      an aborted move is a no-op here.
-    * **The backlog drain** then runs as bounded committed batches (the
-      deregister force-drain doctrine: MATERIALIZED window CTE with a
-      LIMIT, per-batch server-side ``statement_timeout`` with the sweeps'
-      capture/restore discipline, termination on the WINDOW count so an
-      EPQ drop cannot end it early). Each batch rewrites up to
-      ``batch_size`` of the actor's own pending/scheduled rows onto the
-      target queue, the actor predicate keeps a neighbor's rows on the
-      source queue, so they drain through the target's consumers. Running
-      rows are untouched: each finishes on the worker that claimed it, and
-      a non-override row that instead re-pends keeps its original queue label as an
-      audit trail but is routed at dispatch by the actor's CURRENT
-      assignment (``taskq/backend/_dispatch_sql.py``'s routing contract:
-      ``assignment_routed`` rows follow ``actor_config.queue``), so
-      the running-job tail drains through the target's consumers too. A
-      crash mid-drain leaves the carried row and the batches already
-      committed as partial progress; a re-run continues where it stopped
-      (the drain's queue predicate skips rows earlier batches moved, and
-      the carry is a no-op the second time), and the abort itself is
-      observable, the ``actor-queue-move-aborted`` event carries the
-      committed-so-far count.
-    * **The flip** lands in one final transaction: the assignment row is
-      locked and validated first (``FOR UPDATE``), then the actor's
-      EXCLUSIVE assignment advisory lock, then both queues' lifecycle
-      locks in advisory-key order (the vacated queue EXCLUSIVE, the target
-      SHARED - the one lock order every writer takes, so the flip can
-      never hold an advisory lock while waiting for a row lock), the
-      target's retirement is re-checked inside the transaction (a fresh
-      read for ``READ COMMITTED`` callers, the committed-marker probe for
-      snapshot-isolated ones, so a snapshot that predates a retirement
-      cannot hide it), the actor's running count and the producer-side
-      residual are read, and the stored assignment is rewritten. Capacity
-      fields, ``max_attempts``/``retry_kind``, and metadata are untouched.
-      The cron leader's fires follow the stored queue, so they land on the
-      target from the flip on.
+      ``max_concurrent_per_key``, and ``paused_at`` when the target has no
+      row. A configured target is never overwritten, and the source queue's
+      row is never touched.
+    * **The backlog drain** runs as bounded committed batches in the
+      deregister force-drain shape: MATERIALIZED window CTE with a LIMIT,
+      per-batch server-side ``statement_timeout`` with the sweeps'
+      capture/restore discipline, and termination on the window count so an
+      EPQ drop cannot end it early. It drains the actor's non-override
+      pending/scheduled rows from the source queue and from any abandoned
+      non-target queue left by an earlier aborted or losing move, one
+      ``(actor, queue, id)`` batch at a time, each batch committing on its
+      own. Durable queue overrides are never rewritten. Running rows are
+      untouched; a non-override row that re-pends keeps its label but routes
+      by the actor's current assignment at dispatch.
+    * **The flip** lands in one final transaction: the session-lock branch
+      verifies backend pid and lock ownership first, then the assignment row
+      is locked and validated (``FOR UPDATE``), then the actor's EXCLUSIVE
+      assignment advisory lock, then the queue lifecycle locks in
+      advisory-key order (the source queue and every abandoned target the
+      drain observed exclusive, the destination shared). The target's
+      retirement is re-checked inside the transaction, a flip-time guard
+      refuses completion if non-override pending/scheduled rows remain on an
+      abandoned target, the running count and producer-side residual are read,
+      and the stored assignment is rewritten. Capacity fields,
+      ``max_attempts``/``retry_kind``, and metadata are untouched.
 
-    The carry and the drain both land before the flip so a crash before it
-    leaves a re-runnable state (the stored assignment still names the
-    source queue, so a re-run re-carries, re-drains, and re-flips); a
-    crash after the flip means the move was already complete. Any failure
-    after the carry, the drain's own aborts (a per-batch
-    ``statement_timeout``, a lost connection) and the flip's races alike,
-    is re-raised after the ``actor-queue-move-aborted`` event logs the
-    durable state: *actor*, *from_queue*, *to_queue*, *jobs_moved* (this
-    call's committed count), *drain_batches* (committed drain batches),
-    *queues_row_carried* (whether the target's queue row was carried
-    over), and *error_class*. That progress is real:
-    rows already on the target, and, when the target had no row, the
-    configuration the carry gave it (pause included), so an abandoned move
-    leaves the target held rather than quietly serving. The event and the
-    typed ``QueueRetiringError``'s committed-progress fields are the
-    operator's evidence that a re-run continues rather than restarts.
-    Preflight refusals (unknown actor,
-    same-queue no-op, invalid queue name) raise before any write and log
-    nothing. Jobs a stale producer enqueues to the source queue after the
-    flip are served by source-queue consumers (see the rolling-deploy note
-    below), never stranded, and never served by the target's: producer
-    placement governs a never-claimed row's routing, which is exactly what
-    keeps the stray contract distinguishable from the re-pended tail's.
+    A failure after the first committed write re-raises after the
+    ``actor-queue-move-aborted`` event logs the durable state. A follow-up
+    move after an abort drains rows already on an abandoned target as well as
+    the remaining source backlog, and the flip guard keeps the result and CLI
+    reporting honest if any abandoned-target rows still remain.
 
-    Rolling deploys: run this before, during, or after deploying the
-    matching ``@actor(queue=...)`` literal, in any order. At every
-    intermediate state the stored row names one queue and a differing
-    literal only logs ``actor-config-queue-override`` at boot, so workers
-    on either side of the window boot, and the startup UPSERT preserves
-    the stored assignment so neither side can undo the move. Keep workers
-    consuming the source queue until every producer carries the new
-    literal, then drop it.
+    Visibility and completion are snapshot-relative inside a caller
+    transaction. A fixed snapshot (``REPEATABLE READ`` or ``SERIALIZABLE``) can
+    only see, drain, and guard rows visible in that transaction's snapshot, so
+    rows committed after the snapshot began remain invisible and must be
+    recovered with a fresh ``READ COMMITTED`` transaction or an
+    out-of-transaction direct connection. A fresh ``READ COMMITTED`` caller,
+    including the CLI, gets the full guarantee for the source queue and every
+    abandoned target the bounded drain observed: the flip holds the exclusive
+    queue lifecycle lock on each of those abandoned targets, so a producer
+    placement in flight into an observed abandoned target either commits before
+    that lock and is refused by the guard or waits until the flip completes. A
+    source placement still in flight at that lock is reported as source residual
+    when it commits first. A producer that concurrently places a row on a queue absent from the
+    observed set, or keeps placing rows on an old or abandoned queue after the
+    flip commits, is producer-side residual outside that guarantee, served by
+    that queue's consumers. Quiesce stale producers targeting old or abandoned
+    queues before moving.
 
-    Raises :class:`ActorNotFoundError` when the actor has no stored row
-    (nothing to move, a row only exists after a worker has synced it),
-    :class:`ValueError` when *new_queue* equals the current assignment (a
-    move onto itself is a no-op the operator should be told about, not
-    silently executed), when *new_queue* is not a valid queue name (the
-    same rule every producer's queue name follows), or when the assignment
-    changed concurrently mid-move (a second operator's move or a
-    deregister won the race). :class:`QueueRetiringError` refuses a retiring
-    target before the carry or at the final flip; a placement-fence refusal
-    during the drain can leave earlier batches committed and safe to re-run.
+    Rolling deploys: run this before, during, or after deploying the matching
+    ``@actor(queue=...)`` literal, in any order. Keep workers consuming the
+    source queue until every producer carries the new literal, then drop it.
+
+    Raises :class:`ActorNotFoundError` when the actor has no stored row,
+    :class:`ActorMoveLockTimeoutError` when the per-actor move lock cannot be
+    acquired within *lock_timeout_ms*, :class:`ValueError` when *new_queue*
+    equals the current assignment, is not a valid queue name, when the
+    assignment changed while waiting or mid-move, when the connection is not a
+    direct session outside a caller transaction, or when abandoned-target rows
+    remain at the flip. :class:`QueueRetiringError` refuses a retiring target
+    before the carry or at the final flip.
     """
 
     require_schema(schema)
@@ -619,246 +873,361 @@ async def move_actor_queue(
     # disables the batch's safety net outright (deregister's guards).
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("lock_timeout_ms", lock_timeout_ms)
 
     # Preflight, no lock: error precedence before any work, an unknown
     # actor must not drain zero rows and then fail confusingly at the flip.
-    from_queue = await conn.fetchval(
+    preflight_from = await conn.fetchval(
         _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
         actor,
     )
-    if from_queue is None:
+    if preflight_from is None:
         raise ActorNotFoundError(actor)
-    if new_queue == from_queue:
+    if new_queue == preflight_from:
         raise ValueError(
             f"actor {actor!r} is already assigned to queue {new_queue!r}; "
             "a move onto the same queue is a no-op"
         )
-    from asyncpg.exceptions import UndefinedColumnError
+
+    move_lock_key = actor_queue_move_lock_key(schema, actor)
+    in_caller_transaction = conn.is_in_transaction()
+    session_lock_owner_pid: int | None = None
+    session_lock_held = False
+    if in_caller_transaction:
+        acquired = await acquire_advisory_xact_lock_bounded(
+            conn, move_lock_key, timeout_ms=lock_timeout_ms
+        )
+        if not acquired:
+            raise ActorMoveLockTimeoutError(actor, lock_timeout_ms)
+    else:
+        session_lock_owner_pid = await _ensure_direct_out_of_transaction_connection(
+            conn, lock_timeout_ms=lock_timeout_ms
+        )
+        acquired = await acquire_session_advisory_lock_bounded(
+            conn, move_lock_key, timeout_ms=lock_timeout_ms
+        )
+        if not acquired:
+            raise ActorMoveLockTimeoutError(actor, lock_timeout_ms)
+        session_lock_held = True
 
     try:
-        async with conn.transaction():
-            target_retiring_at = await conn.fetchval(
-                _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema), new_queue
+        # Authoritative assignment read under the move lock: a contender whose
+        # assignment changed while waiting fails before any write instead of
+        # draining toward a stale target.
+        revalidated_from: str | None = await conn.fetchval(
+            _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
+            actor,
+        )
+        if revalidated_from is None:
+            raise ActorNotFoundError(actor)
+        if revalidated_from == new_queue:
+            raise ValueError(
+                f"actor {actor!r}'s assignment changed while waiting for the move "
+                f"lock: it now names {revalidated_from!r}, so a move onto "
+                f"{new_queue!r} is a no-op; re-run against the current assignment"
             )
-    except UndefinedColumnError:
-        # Pre-01.00.61_02 schema: retirement does not exist yet, so the
-        # preflight and final flip have no visible fence to read.
-        target_retiring_at = None
-    if target_retiring_at is not None:
-        if not await snapshot_isolated(conn):
-            raise QueueRetiringError(new_queue)
-        # A fixed snapshot can still show a retirement that a committed
-        # unretire already cleared. Use the committed marker for this early
-        # refusal too; the final flip repeats it under the lifecycle locks.
-        # This preflight probe only avoids partial progress, so a retirement
-        # that commits after it is still caught by that final locked proof.
-        from asyncpg.exceptions import UndefinedTableError
+        if revalidated_from != preflight_from:
+            raise ValueError(
+                f"actor {actor!r}'s assignment changed while waiting for the move "
+                f"lock (it now names {revalidated_from!r}); re-run against the "
+                "current assignment"
+            )
+        from_queue = revalidated_from
+
+        from asyncpg.exceptions import UndefinedColumnError
 
         try:
-            committed_retiring = await committed_retiring_queue(conn, [new_queue], schema=schema)
-        except UndefinedTableError:
-            # Pre-01.00.61_03 schema: the visible read is the best proof.
-            committed_retiring = new_queue
-        if committed_retiring is not None:
-            raise QueueRetiringError(new_queue)
-
-    # The carry, the drain, and the flip run under one abort reporter: every
-    # failure after the first committed write leaves durable partial progress
-    # (the carry and each drain batch commit on their own; a flip failure
-    # rolls back only the flip). The structured event and a translated
-    # QueueRetiringError's committed-progress fields carry that state so a
-    # re-run continues rather than restarts. The preflight refusals above raised before any
-    # write, so they correctly never reach this handler.
-    jobs_moved = 0
-    drain_batches = 0
-    # False until Step 1's carry commits a target queue row, so an abort
-    # during the carry itself reports no row carried.
-    queues_row_carried = False
-    try:
-        # Step 1, the carry: the target inherits the source's dispatch
-        # configuration before the drain publishes the first claimable row
-        # onto it (see _MOVE_CARRY_QUEUE_ROW_SQL).
-        carry_status = await conn.execute(
-            _MOVE_CARRY_QUEUE_ROW_SQL.format(schema=schema),
-            from_queue,
-            new_queue,
-        )
-        queues_row_carried = _affected_count(carry_status) > 0
-        if queues_row_carried:
-            # The carry commits a queue-state write outside the queue-ops
-            # module; workers holding the target's pre-carry state would keep
-            # polling it on the old defaults until their TTL expired.
-            # lazy-imported so taskq.testing stays free of transitive asyncpg
-            # imports.
-            from taskq.backend._dispatch import invalidate_queue_state_caches
-
-            invalidate_queue_state_caches()
-
-        # Step 2, the bounded backlog drain.
-        while True:
-            try:
-                async with bounded_batch_gucs(
-                    conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
-                ):
-                    row = await conn.fetchrow(
-                        _MOVE_BACKLOG_BATCH_SQL.format(schema=schema),
-                        actor,
-                        from_queue,
-                        new_queue,
-                        batch_size,
-                    )
-            except Exception as exc:
-                translated = queue_retiring_error_from(
-                    exc,
-                    queue=new_queue,
-                    committed_rows=jobs_moved,
-                    committed_batches=drain_batches,
-                    queues_row_carried=queues_row_carried,
+            async with conn.transaction():
+                target_retiring_at = await conn.fetchval(
+                    _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema), new_queue
                 )
-                if translated is not None:
-                    raise translated from exc
-                raise
-            matched = int(row["matched_count"]) if row is not None else 0
-            # Affected rows only, an epq-dropped row is never reported as moved.
-            jobs_moved += int(row["moved_count"]) if row is not None else 0
-            if matched > 0:
-                drain_batches += 1
-            if matched < batch_size:
-                break
+        except UndefinedColumnError:
+            # Pre-01.00.61_02 schema: retirement does not exist yet, so the
+            # preflight and final flip have no visible fence to read.
+            target_retiring_at = None
+        if target_retiring_at is not None:
+            if not await snapshot_isolated(conn):
+                raise QueueRetiringError(new_queue)
+            # A fixed snapshot can still show a retirement that a committed
+            # unretire already cleared. Use the committed marker for this early
+            # refusal too; the final flip repeats it under the lifecycle locks.
+            from asyncpg.exceptions import UndefinedTableError
 
-        # Step 3, the flip, in one transaction.
-        async with conn.transaction():
-            # The one lock order every writer takes: the actor_config row
-            # lock first (R_ac), then the actor-scoped EXCLUSIVE assignment
-            # lock (L_a), then both endpoint queues' lifecycle locks (L_q,
-            # the vacated queue EXCLUSIVE and the destination SHARED, in
-            # hashtextextended order). The assignment row is locked and
-            # validated BEFORE any advisory lock so the flip can never hold
-            # a queue lock while waiting for an actor_config row a peer
-            # writer (boot sync, a raw UPDATE) holds; the marker trigger's
-            # own lock requests inside the UPDATE below are re-entrant
-            # under these pre-acquisitions, zero-wait.
-            locked_from: str | None = await conn.fetchval(
-                _MOVE_LOCK_ASSIGNMENT_SQL.format(schema=schema),
+            try:
+                committed_retiring = await committed_retiring_queue(
+                    conn, [new_queue], schema=schema
+                )
+            except UndefinedTableError:
+                # Pre-01.00.61_03 schema: the visible read is the best proof.
+                committed_retiring = new_queue
+            if committed_retiring is not None:
+                raise QueueRetiringError(new_queue)
+
+        # The carry, the drain, and the flip run under one abort reporter: every
+        # failure after the first committed write leaves durable partial progress
+        # (the carry and each drain batch commit on their own; a flip failure
+        # rolls back only the flip).
+        jobs_moved = 0
+        drain_batches = 0
+        # False until Step 1's carry commits a target queue row, so an abort
+        # during the carry itself reports no row carried.
+        queues_row_carried = False
+        try:
+            # Step 1, the carry: the target inherits the source's dispatch
+            # configuration before the drain publishes the first claimable row
+            # onto it (see _MOVE_CARRY_QUEUE_ROW_SQL).
+            carry_status = await conn.execute(
+                _MOVE_CARRY_QUEUE_ROW_SQL.format(schema=schema),
+                from_queue,
+                new_queue,
+            )
+            queues_row_carried = _affected_count(carry_status) > 0
+            if queues_row_carried:
+                # The carry commits a queue-state write outside the queue-ops
+                # module; workers holding the target's pre-carry state would keep
+                # polling it on the old defaults until their TTL expired.
+                # lazy-imported so taskq.testing stays free of transitive asyncpg
+                # imports.
+                from taskq.backend._dispatch import invalidate_queue_state_caches
+
+                invalidate_queue_state_caches()
+
+            # Step 2, the bounded backlog drain. The source queue drains first
+            # and any abandoned target queues follow in deterministic order.
+            queue_rows = await conn.fetch(
+                _MOVE_LIST_DRAIN_QUEUES_SQL.format(schema=schema),
                 actor,
+                new_queue,
             )
-            if locked_from is None:
-                # The concurrent-delete race (a deregister won between the
-                # preflight and this lock), same handling as deregister's
-                # DELETE-zero-rows case.
-                raise ActorNotFoundError(actor)
-            if locked_from != from_queue:
-                detail = (
-                    "the same move completed concurrently"
-                    if locked_from == new_queue
-                    else f"it now names {locked_from!r}"
-                )
-                raise ValueError(
-                    f"actor {actor!r}'s assignment changed while the move was "
-                    f"draining ({detail}); re-run against the current assignment"
-                )
-            await conn.execute(
-                ACTOR_ASSIGNMENT_LOCK_SQL,
-                actor_assignment_lock_key(schema, actor),
-            )
-            await conn.execute(QUEUE_RETIREMENT_LOCKS_SQL, schema, [from_queue], [new_queue])
-            try:
-                async with conn.transaction():
-                    locked_retiring_at = await conn.fetchval(
-                        _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema),
-                        new_queue,
-                    )
-            except UndefinedColumnError:
-                locked_retiring_at = None
-            if await snapshot_isolated(conn):
-                # The caller's fixed snapshot can hide a retirement that
-                # committed after it began (the read above cannot see it)
-                # and can equally show one a committed unretire already
-                # cleared, so the committed-marker probe decides instead,
-                # the database fence trigger's own split. A unique-index
-                # conflict is checked against committed rows, not the
-                # caller's snapshot.
-                # Why: imported here rather than at module level so
-                # importing taskq.worker stays asyncpg-free (the
-                # lean-import invariant); the probe's degradation is this
-                # flip's only driver dependency.
-                from asyncpg.exceptions import UndefinedTableError
+            drain_queues = [str(row["queue"]) for row in queue_rows]
+            if from_queue in drain_queues:
+                drain_queues.remove(from_queue)
+                drain_queues.insert(0, from_queue)
+            abandoned_queues = [queue for queue in drain_queues if queue != from_queue]
+            for drain_queue in drain_queues:
+                while True:
+                    try:
+                        async with bounded_batch_gucs(
+                            conn,
+                            statement_timeout_ms=statement_timeout_ms,
+                            statement_count=1,
+                        ):
+                            row = await conn.fetchrow(
+                                _MOVE_BACKLOG_BATCH_SQL.format(schema=schema),
+                                actor,
+                                drain_queue,
+                                new_queue,
+                                batch_size,
+                            )
+                    except Exception as exc:
+                        translated = queue_retiring_error_from(
+                            exc,
+                            queue=new_queue,
+                            committed_rows=jobs_moved,
+                            committed_batches=drain_batches,
+                            queues_row_carried=queues_row_carried,
+                        )
+                        if translated is not None:
+                            raise translated from exc
+                        raise
+                    matched = int(row["matched_count"]) if row is not None else 0
+                    # Affected rows only, an epq-dropped row is never reported as moved.
+                    jobs_moved += int(row["moved_count"]) if row is not None else 0
+                    if matched > 0:
+                        drain_batches += 1
+                    if matched < batch_size:
+                        break
 
-                try:
-                    committed_retiring = await committed_retiring_queue(
-                        conn, [new_queue], schema=schema
+            # Step 3, the flip, in one transaction.
+            async with conn.transaction():
+                if session_lock_owner_pid is not None:
+                    current_declared_pid = _conn_backend_pid(conn)
+                    if current_declared_pid != session_lock_owner_pid:
+                        raise RuntimeError(
+                            f"actor {actor!r}'s move advisory lock ownership was "
+                            "lost before the flip: the driver backend pid changed "
+                            f"from {session_lock_owner_pid} to {current_declared_pid}"
+                        )
+                    proof = await conn.fetchrow(_MOVE_VERIFY_SESSION_LOCK_SQL, move_lock_key)
+                    actual_backend_pid = (
+                        int(proof["backend_pid"])
+                        if proof is not None and proof["backend_pid"] is not None
+                        else None
                     )
-                except UndefinedTableError:
-                    # Pre-01.00.61_03 schema: no marker to probe; the read
-                    # above is the best fence that schema can offer.
-                    committed_retiring = None
-                if committed_retiring is not None:
+                    lock_held = bool(proof["lock_held"]) if proof is not None else False
+                    if actual_backend_pid != session_lock_owner_pid or not lock_held:
+                        raise RuntimeError(
+                            f"actor {actor!r}'s move advisory lock ownership was "
+                            "lost before the flip: "
+                            f"lock_owner_pid={session_lock_owner_pid}, "
+                            f"pg_backend_pid={actual_backend_pid}, lock_held={lock_held}"
+                        )
+                # The one lock order every writer takes: the actor_config row
+                # lock first (R_ac), then the actor-scoped EXCLUSIVE assignment
+                # lock (L_a), then both endpoint queues' lifecycle locks (L_q,
+                # the vacated queue EXCLUSIVE and the destination SHARED, in
+                # hashtextextended order). The assignment row is locked and
+                # validated BEFORE any advisory lock so the flip can never hold
+                # a queue lock while waiting for an actor_config row a peer
+                # writer (boot sync, a raw UPDATE) holds; the marker trigger's
+                # own lock requests inside the UPDATE below are re-entrant
+                # under these pre-acquisitions, zero-wait.
+                locked_from: str | None = await conn.fetchval(
+                    _MOVE_LOCK_ASSIGNMENT_SQL.format(schema=schema),
+                    actor,
+                )
+                if locked_from is None:
+                    # The concurrent-delete race (a deregister won between the
+                    # preflight and this lock), same handling as deregister's
+                    # DELETE-zero-rows case.
+                    raise ActorNotFoundError(actor)
+                if locked_from != from_queue:
+                    detail = (
+                        "the same move completed concurrently"
+                        if locked_from == new_queue
+                        else f"it now names {locked_from!r}"
+                    )
+                    raise ValueError(
+                        f"actor {actor!r}'s assignment changed while the move was "
+                        f"draining ({detail}); re-run against the current assignment"
+                    )
+                await conn.execute(
+                    ACTOR_ASSIGNMENT_LOCK_SQL,
+                    actor_assignment_lock_key(schema, actor),
+                )
+                # The vacated source queue and every abandoned target this
+                # drain observed take the exclusive lifecycle lock, while the
+                # destination takes the shared placement twin. Producer
+                # placement into an abandoned queue takes that same shared
+                # lock, so an in-flight producer either commits before this
+                # lock and is caught by the guard below, or waits until the
+                # flip completes. Queues absent from the observed set are not
+                # locked here; producer rows placed there are residual outside
+                # the move guarantee.
+                await conn.execute(
+                    QUEUE_RETIREMENT_LOCKS_SQL,
+                    schema,
+                    [from_queue, *abandoned_queues],
+                    [new_queue],
+                )
+                try:
+                    async with conn.transaction():
+                        locked_retiring_at = await conn.fetchval(
+                            _MOVE_SELECT_TARGET_RETIRING_AT_SQL.format(schema=schema),
+                            new_queue,
+                        )
+                except UndefinedColumnError:
+                    locked_retiring_at = None
+                if await snapshot_isolated(conn):
+                    # The caller's fixed snapshot can hide a retirement that
+                    # committed after it began (the read above cannot see it)
+                    # and can equally show one a committed unretire already
+                    # cleared, so the committed-marker probe decides instead,
+                    # the database fence trigger's own split. A unique-index
+                    # conflict is checked against committed rows, not the
+                    # caller's snapshot.
+                    # Why: imported here rather than at module level so
+                    # importing taskq.worker stays asyncpg-free (the
+                    # lean-import invariant); the probe's degradation is this
+                    # flip's only driver dependency.
+                    from asyncpg.exceptions import UndefinedTableError
+
+                    try:
+                        committed_retiring = await committed_retiring_queue(
+                            conn, [new_queue], schema=schema
+                        )
+                    except UndefinedTableError:
+                        # Pre-01.00.61_03 schema: no marker to probe; the read
+                        # above is the best fence that schema can offer.
+                        committed_retiring = None
+                    if committed_retiring is not None:
+                        raise QueueRetiringError(
+                            new_queue,
+                            committed_rows=jobs_moved,
+                            committed_batches=drain_batches,
+                            queues_row_carried=queues_row_carried,
+                        )
+                elif locked_retiring_at is not None:
+                    # READ COMMITTED: the read above is a fresh statement read
+                    # taken while holding the target queue's lifecycle lock.
                     raise QueueRetiringError(
                         new_queue,
                         committed_rows=jobs_moved,
                         committed_batches=drain_batches,
                         queues_row_carried=queues_row_carried,
                     )
-            elif locked_retiring_at is not None:
-                # READ COMMITTED: the read above is a fresh statement read
-                # taken while holding the target queue's lifecycle lock.
-                raise QueueRetiringError(
+
+                stranded_rows = await conn.fetch(
+                    _MOVE_STRANDED_ON_ABANDONED_SQL.format(schema=schema),
+                    actor,
+                    from_queue,
                     new_queue,
-                    committed_rows=jobs_moved,
-                    committed_batches=drain_batches,
-                    queues_row_carried=queues_row_carried,
+                )
+                if stranded_rows:
+                    stranded_total = sum(int(row["stranded_count"]) for row in stranded_rows)
+                    stranded_queues = ", ".join(
+                        f"{row['queue']!r} ({int(row['stranded_count'])})" for row in stranded_rows
+                    )
+                    raise ValueError(
+                        f"actor {actor!r} move onto {new_queue!r} refused before "
+                        f"flipping the assignment: {stranded_total} non-override "
+                        f"pending/scheduled job(s) remain on abandoned queue(s) "
+                        f"{stranded_queues}; re-run the move to drain them"
+                    )
+
+                running_left = await conn.fetchval(
+                    _MOVE_COUNT_RUNNING_SQL.format(schema=schema),
+                    actor,
                 )
 
-            running_left = await conn.fetchval(
-                _MOVE_COUNT_RUNNING_SQL.format(schema=schema),
-                actor,
-            )
+                residual_on_old = await conn.fetchval(
+                    _MOVE_COUNT_PENDING_ON_OLD_QUEUE_SQL.format(schema=schema),
+                    actor,
+                    from_queue,
+                )
 
-            residual_on_old = await conn.fetchval(
-                _MOVE_COUNT_PENDING_ON_OLD_QUEUE_SQL.format(schema=schema),
-                actor,
-                from_queue,
-            )
+                override_on_old = await conn.fetchval(
+                    _MOVE_COUNT_OVERRIDE_ON_OLD_QUEUE_SQL.format(schema=schema),
+                    actor,
+                    from_queue,
+                )
 
-            override_on_old = await conn.fetchval(
-                _MOVE_COUNT_OVERRIDE_ON_OLD_QUEUE_SQL.format(schema=schema),
-                actor,
-                from_queue,
+                await conn.execute(
+                    _MOVE_SET_ASSIGNMENT_SQL.format(schema=schema),
+                    actor,
+                    new_queue,
+                )
+        except BaseException as exc:
+            # Log-then-reraise, never swallow: the count names writes that are
+            # already committed and that the raised exception cannot carry.
+            # error_class only (not the message): the exception text leaves the
+            # trust boundary for whatever telemetry backend is configured, and
+            # asyncpg str() appends the server's detail quoting row values.
+            logger.error(
+                "actor-queue-move-aborted",
+                actor=actor,
+                from_queue=from_queue,
+                to_queue=new_queue,
+                jobs_moved=jobs_moved,
+                drain_batches=drain_batches,
+                queues_row_carried=queues_row_carried,
+                error_class=type(exc).__name__,
             )
+            raise
 
-            await conn.execute(
-                _MOVE_SET_ASSIGNMENT_SQL.format(schema=schema),
-                actor,
-                new_queue,
-            )
-    except BaseException as exc:
-        # Log-then-reraise, never swallow: the count names writes that are
-        # already committed and that the raised exception cannot carry.
-        # error_class only (not the message): the exception text leaves the
-        # trust boundary for whatever telemetry backend is configured, and
-        # asyncpg str() appends the server's detail quoting row values.
-        logger.error(
-            "actor-queue-move-aborted",
+        return ActorQueueMoveResult(
             actor=actor,
             from_queue=from_queue,
             to_queue=new_queue,
             jobs_moved=jobs_moved,
-            drain_batches=drain_batches,
+            running_jobs_left=int(running_left or 0),
             queues_row_carried=queues_row_carried,
-            error_class=type(exc).__name__,
+            pending_jobs_on_old_queue=int(residual_on_old or 0),
+            override_jobs_on_old_queue=int(override_on_old or 0),
         )
-        raise
-
-    return ActorQueueMoveResult(
-        actor=actor,
-        from_queue=from_queue,
-        to_queue=new_queue,
-        jobs_moved=jobs_moved,
-        running_jobs_left=int(running_left or 0),
-        queues_row_carried=queues_row_carried,
-        pending_jobs_on_old_queue=int(residual_on_old or 0),
-        override_jobs_on_old_queue=int(override_on_old or 0),
-    )
+    finally:
+        if session_lock_held:
+            await _release_actor_move_session_lock(conn, actor, move_lock_key, reason="teardown")
 
 
 # ── deregister_actor ────────────────────────────────────────────────────

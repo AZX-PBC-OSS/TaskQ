@@ -227,6 +227,7 @@ async def test_redrive_refuses_a_retiring_override_target_on_both_backends(
 
 async def test_redrive_refuses_a_retiring_actor_assignment_on_both_backends(
     clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
 ) -> None:
     """An unpinned clone follows the actor's new queue, so that queue fences it."""
     pg_backend = clean_jobs_app.backend
@@ -239,13 +240,17 @@ async def test_redrive_refuses_a_retiring_actor_assignment_on_both_backends(
     pg_entry = (await _pg_entry(pg_backend))[0]
     memory_entry = (await _memory_entry(memory_backend))[0]
 
-    async with pg_backend._worker_pool.acquire() as move_conn:
+    move_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
         await move_actor_queue(
             move_conn,
             "test_actor",
             "retiring_assignment",
             schema=pg_backend._schema_name,
         )
+    finally:
+        if not move_conn.is_closed():
+            await move_conn.close()
     memory_backend.register_actor_config(actor="test_actor", queue="retiring_assignment")
     await pg_backend.set_queue_retiring("retiring_assignment", True)
     await memory_backend.set_queue_retiring("retiring_assignment", True)

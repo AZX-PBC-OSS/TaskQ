@@ -44,6 +44,7 @@ __all__ = [
     "OverrideRetargetResult",
     "QueueRetirementStatus",
     "actor_assignment_lock_key",
+    "actor_queue_move_lock_key",
     "normalize_status_queue_filter",
     "queue_retirement_lock_key",
     "queue_retirement_status",
@@ -165,6 +166,16 @@ def queue_retirement_lock_key(schema: str, queue: str) -> str:
 def actor_assignment_lock_key(schema: str, actor: str) -> str:
     """The advisory-lock key for one schema's actor assignment stream."""
     return f"taskq:actor_assignment:{schema}:{actor}"
+
+
+def actor_queue_move_lock_key(schema: str, actor: str) -> str:
+    """The advisory-lock key serializing one actor's queue moves.
+
+    Distinct from :func:`actor_assignment_lock_key` so a long-lived move lock
+    never collides with or inverts the short flip lock order, and never blocks
+    dispatch, enqueue, or worker boot.
+    """
+    return f"taskq:actor_queue_move:{schema}:{actor}"
 
 
 _RETIRING_QUEUE_DETAIL_RE: Final[re.Pattern[str]] = re.compile(

@@ -11,8 +11,9 @@ Contract under attack, in the feature's own words:
   already committed as partial progress; a re-run continues where it
   stopped", and a move that loses the concurrent-assignment race raises
   ``ValueError``;
-* the stale-producer residual is the one carve-out: jobs enqueued to the
-  source queue after the flip "are served by source-queue consumers".
+* the stale-producer residual carve-outs: jobs enqueued to the source queue
+  after the flip, or onto a queue the drain never observed, are served by that
+  queue's consumers; operators quiesce stale producers before moving.
 
 The author's own pins cover the happy-path move, the both-sides boot
 window, the refusal errors, and the configured-target carry.  This file
@@ -31,6 +32,7 @@ through the production enqueue, dispatch, terminal-write, and sweep paths.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -42,6 +44,7 @@ import pytest
 import structlog
 from asyncpg.exceptions import QueryCanceledError
 
+from taskq._advisory import acquire_session_advisory_lock_bounded
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import ActorQueueMoveResult, move_actor_queue
@@ -49,9 +52,13 @@ from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobId
 from taskq.backend._sweeps import sweep_expired_locks, sweep_scheduled_to_pending
+from taskq.exceptions import ActorMoveLockTimeoutError
+from taskq.queue_retirement import actor_queue_move_lock_key
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import set_queue_paused
 from taskq.worker.startup import sync_actor_config
+from tests._pg_locks import wait_for_lock_waiter
 
 from .test_rt_cron_harness import cron_settings, make_backend, pool_backend
 
@@ -390,11 +397,9 @@ class TestMidDrainAbort:
 
 
 class TestConcurrentMoves:
-    """Both moves preflight the same source assignment, partition the backlog
-    between their drains, and then serialize on the flip's ``FOR UPDATE`` of
-    the assignment row: exactly one flip may land, the loser must refuse
-    with the assignment-changed ``ValueError``, and no row may be lost,
-    duplicated, or left behind on the source queue."""
+    """Two concurrent moves serialize under the per-actor move lock: one
+    completes and the other wakes to a changed assignment and refuses before
+    writing, so every row ends on the winner's target and none on the loser's."""
 
     async def test_two_concurrent_moves_flip_exactly_once_and_lose_no_rows(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -426,14 +431,24 @@ class TestConcurrentMoves:
         assert "changed" in str(losers[0])
         winner = winners[0]
         assert winner.to_queue in (_NEW_QUEUE, _ALT_QUEUE)
+        loser_queue = _ALT_QUEUE if winner.to_queue == _NEW_QUEUE else _NEW_QUEUE
         assert await _stored_queue(conn, schema, _ACTOR) == winner.to_queue
 
-        total = 0
-        for queue in (_OLD_QUEUE, _NEW_QUEUE, _ALT_QUEUE):
-            total += await _count_jobs(conn, schema, actor=_ACTOR, queue=queue, status="pending")
-        assert total == 30
+        rows = await conn.fetch(
+            f'SELECT queue, status::text AS status FROM "{schema}".jobs WHERE actor = $1',  # Why: schema is fixture-derived; actor is $1-bound.
+            _ACTOR,
+        )
+        assert len(rows) == 30
+        assert all(row["queue"] == winner.to_queue for row in rows), (
+            f"every pending row must live on the winning target {winner.to_queue!r}; "
+            f"got {sorted({row['queue'] for row in rows})!r}"
+        )
+        assert all(row["status"] == "pending" for row in rows)
         assert (
             await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 0
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=loser_queue, status="pending") == 0
         )
 
 
@@ -571,3 +586,490 @@ class TestSourceQueueStray:
         assert stray_id not in {UUID(str(r["id"])) for r in claimed_new}
         claimed_old = await _dispatch(conn, schema, [_OLD_QUEUE], 5)
         assert [UUID(str(r["id"])) for r in claimed_old] == [stray_id]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Abandoned-target recovery and honest completion reporting.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+async def _advisory_lock_count(conn: asyncpg.Connection) -> int:
+    count = await conn.fetchval(
+        "SELECT count(*)::int FROM pg_locks "
+        "WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted"
+    )
+    return int(count or 0)
+
+
+async def _assert_producer_placement_flip_fence(
+    conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    *,
+    abandoned: str,
+    preload_abandoned: bool,
+    min_jobs_moved: int,
+) -> None:
+    """A producer placement during the move is handled by the observed-queue fence.
+
+    Producer placement takes the shared twin of a queue's lifecycle lock, and
+    the move's flip takes the exclusive twin on the source queue and on every
+    abandoned target its bounded drain observed. When *preload_abandoned* gives
+    the abandoned queue a visible backlog, the drain observes it, so an
+    in-flight producer placement into that queue either commits before the
+    flip and the guard refuses completion with the assignment unchanged, or
+    waits until the flip commits. A queue absent from the observed set takes
+    no exclusive lock: the move completes and flips the assignment while the
+    producer transaction is open, and the row committed afterward remains
+    producer-side residual on that queue. Operators quiesce stale producers
+    targeting old or abandoned queues before moving.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        conn,
+        [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+        schema=schema,
+    )
+    await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=1)
+    if preload_abandoned:
+        await _enqueue(conn, schema, actor=_ACTOR, queue=abandoned, count=1)
+    producer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    move_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+    try:
+        await producer.execute("BEGIN")
+        await _enqueue(producer, schema, actor=_ACTOR, queue=abandoned, count=1)
+        move_pid = int(await move_conn.fetchval("SELECT pg_backend_pid()"))
+        move_task = asyncio.create_task(
+            move_actor_queue(move_conn, _ACTOR, _NEW_QUEUE, schema=schema)
+        )
+
+        if not preload_abandoned:
+            # The unobserved queue is absent from the drain set, so the move
+            # neither locks it nor sees the uncommitted placement; it finishes
+            # and flips the assignment while the producer transaction is open.
+            result = await asyncio.wait_for(move_task, timeout=10.0)
+            await producer.execute("COMMIT")
+            assert result.jobs_moved >= min_jobs_moved
+            assert await _stored_queue(conn, schema, _ACTOR) == _NEW_QUEUE
+            assert (
+                await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending")
+                == 1
+            )
+            return
+
+        async def _flip_fenced_or_finished() -> bool:
+            if move_task.done():
+                return True
+            await conn.execute("SELECT pg_stat_clear_snapshot()")
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE pid = $1 AND state = 'active' "
+                    "AND wait_event_type = 'Lock')",
+                    move_pid,
+                )
+            )
+
+        await wait_for_condition(
+            _flip_fenced_or_finished,
+            description="the move to reach the producer-placement fence or finish",
+        )
+        await producer.execute("COMMIT")
+        try:
+            result = await asyncio.wait_for(move_task, timeout=10.0)
+        except ValueError as exc:
+            assert "abandoned" in str(exc)
+            assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+            assert (
+                await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending")
+                == 1
+            )
+            return
+    finally:
+        if producer.is_in_transaction():
+            await producer.execute("ROLLBACK")
+        if move_task is not None and not move_task.done():
+            move_task.cancel()
+            with contextlib.suppress(BaseException):
+                await move_task
+        if not move_conn.is_closed():
+            await move_conn.close()
+        if not producer.is_closed():
+            await producer.close()
+
+    assert result.jobs_moved >= min_jobs_moved
+    assert await _stored_queue(conn, schema, _ACTOR) == _NEW_QUEUE
+    assert await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending") == 0
+
+
+class TestAbandonedTargetRecovery:
+    """An aborted move leaves committed rows on its abandoned target; a later
+    move to another target drains them too so no row is left behind there."""
+
+    async def test_aborted_move_then_retarget_drains_abandoned_target(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        abandoned = "tqm_abandoned"
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=12)
+        id_rows = await conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE actor = $1 ORDER BY id',  # Why: schema is fixture-derived; actor is $1-bound.
+            _ACTOR,
+        )
+        assert len(id_rows) == 12
+        blocked_id: Any = id_rows[6]["id"]
+
+        async with _held_row_lock(
+            module_pg_schema.pg_dsn,
+            f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',  # Why: schema is fixture-derived; id is $1-bound.
+            blocked_id,
+        ):
+            with pytest.raises(QueryCanceledError):
+                await move_actor_queue(
+                    conn,
+                    _ACTOR,
+                    abandoned,
+                    schema=schema,
+                    batch_size=5,
+                    statement_timeout_ms=1000,
+                )
+        assert await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending") == 5
+        assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+
+        result = await move_actor_queue(conn, _ACTOR, _ALT_QUEUE, schema=schema, batch_size=5)
+
+        assert result.jobs_moved == 12
+        assert result.from_queue == _OLD_QUEUE
+        assert result.to_queue == _ALT_QUEUE
+        assert await _stored_queue(conn, schema, _ACTOR) == _ALT_QUEUE
+        assert await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending") == 0
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 0
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_ALT_QUEUE, status="pending") == 12
+        )
+
+    async def test_producer_row_committed_after_the_flip_guard_is_recovered_or_refused(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        await _assert_producer_placement_flip_fence(
+            clean_pg_conn,
+            module_pg_schema,
+            abandoned="tqm_late_abandoned",
+            preload_abandoned=True,
+            min_jobs_moved=2,
+        )
+
+    async def test_producer_row_on_an_unobserved_queue_remains_producer_residual(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        await _assert_producer_placement_flip_fence(
+            clean_pg_conn,
+            module_pg_schema,
+            abandoned="tqm_unobserved_abandoned",
+            preload_abandoned=False,
+            min_jobs_moved=1,
+        )
+
+    async def test_flip_guard_refuses_completion_then_retry_drains_the_stranded_row(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        abandoned = "tqm_guard_abandoned"
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+
+        async def _drained_to_target() -> bool:
+            return (
+                await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending")
+                == 2
+            )
+
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE',
+                _ACTOR,
+            )
+            move_task = asyncio.create_task(
+                move_actor_queue(move_conn, _ACTOR, _NEW_QUEUE, schema=schema)
+            )
+            await wait_for_condition(
+                _drained_to_target,
+                description="the drain to finish before the flip guard runs",
+            )
+            await _enqueue(conn, schema, actor=_ACTOR, queue=abandoned, count=1)
+            await blocker.execute("ROLLBACK")
+            with pytest.raises(ValueError, match="abandoned"):
+                await asyncio.wait_for(move_task, timeout=10.0)
+        finally:
+            if move_task is not None and not move_task.done():
+                move_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await move_task
+            if not move_conn.is_closed():
+                await move_conn.close()
+            if not blocker.is_closed():
+                await blocker.close()
+
+        assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+        assert await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending") == 1
+        result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
+        assert result.to_queue == _NEW_QUEUE
+        assert await _count_jobs(conn, schema, actor=_ACTOR, queue=abandoned, status="pending") == 0
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 3
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-actor move lock lifetimes and cancellation.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class _GrantThenHangConn:
+    """Delegating connection double whose blocking session lock grants then hangs."""
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+
+    def is_closed(self) -> bool:
+        return self._conn.is_closed()
+
+    def get_server_pid(self) -> int:
+        return self._conn.get_server_pid()
+
+    def is_in_transaction(self) -> bool:
+        return self._conn.is_in_transaction()
+
+    def transaction(self) -> Any:
+        return self._conn.transaction()
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in query:
+            return False
+        return await self._conn.fetchval(query, *args)
+
+    async def execute(self, query: str, *args: object) -> str:
+        if "pg_advisory_lock(" in query:
+            result = await self._conn.execute(query, *args)
+            await asyncio.Event().wait()
+            return result
+        return await self._conn.execute(query, *args)
+
+    async def close(self) -> None:
+        await self._conn.close()
+
+    def terminate(self) -> None:
+        self._conn.terminate()
+
+
+class TestMoveSerializationLock:
+    """The per-actor move lock is bounded, cancellable, and compensated."""
+
+    async def test_lock_timeout_refuses_session_and_caller_transaction_branches_without_writes(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        key = actor_queue_move_lock_key(schema, _ACTOR)
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            acquired = await blocker.fetchval(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key
+            )
+            assert acquired is True
+
+            with pytest.raises(ActorMoveLockTimeoutError) as exc_info:
+                await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, lock_timeout_ms=50)
+            assert exc_info.value.actor == _ACTOR
+            assert exc_info.value.timeout_ms == 50
+
+            async with module_pg_pool.acquire() as pooled, pooled.transaction():
+                with pytest.raises(ActorMoveLockTimeoutError):
+                    await move_actor_queue(
+                        pooled, _ACTOR, _NEW_QUEUE, schema=schema, lock_timeout_ms=50
+                    )
+                assert await pooled.fetchval("SELECT 1") == 1
+        finally:
+            if not blocker.is_closed():
+                await blocker.fetchval("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
+                await blocker.close()
+
+        assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 2
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 0
+        )
+
+    async def test_cancellation_while_waiting_on_move_lock_releases_cleanly(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        key = actor_queue_move_lock_key(schema, _ACTOR)
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            acquired = await blocker.fetchval(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key
+            )
+            assert acquired is True
+            move_pid = int(await conn.fetchval("SELECT pg_backend_pid()"))
+            task = asyncio.create_task(
+                move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, lock_timeout_ms=30000)
+            )
+            await wait_for_lock_waiter(
+                blocker,
+                query_fragment="pg_advisory_lock",
+                pid=move_pid,
+                timeout_s=5.0,
+            )
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if not blocker.is_closed():
+                await blocker.fetchval("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
+                await blocker.close()
+
+        assert await _advisory_lock_count(conn) == 0
+        assert await conn.fetchval("SELECT 1") == 1
+
+    async def test_in_flight_session_lock_grant_is_compensated_on_cancellation(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        conn = clean_pg_conn
+        key = actor_queue_move_lock_key(module_pg_schema.schema_name, _ACTOR)
+        wrapper = _GrantThenHangConn(conn)
+        monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+        task = asyncio.create_task(
+            acquire_session_advisory_lock_bounded(wrapper, key, timeout_ms=30000)
+        )
+        try:
+
+            async def _lock_granted() -> bool:
+                count = await monitor.fetchval(
+                    "SELECT count(*)::int FROM pg_locks "
+                    "WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                    conn.get_server_pid(),
+                )
+                return int(count or 0) > 0
+
+            await wait_for_condition(
+                _lock_granted, description="the in-flight session lock grant to land"
+            )
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if not monitor.is_closed():
+                await monitor.close()
+
+        assert await _advisory_lock_count(conn) == 0
+        assert await conn.fetchval("SELECT 1") == 1
+
+    async def test_cancellation_mid_drain_releases_lock_and_keeps_committed_batches(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        job_rows = await conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE actor = $1 ORDER BY id', _ACTOR
+        )
+        assert len(job_rows) == 2
+        parked_id = job_rows[1]["id"]
+        move_pid = int(await conn.fetchval("SELECT pg_backend_pid()"))
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', parked_id
+            )
+            task = asyncio.create_task(
+                move_actor_queue(
+                    conn,
+                    _ACTOR,
+                    _NEW_QUEUE,
+                    schema=schema,
+                    batch_size=1,
+                    statement_timeout_ms=5000,
+                )
+            )
+            await wait_for_lock_waiter(
+                blocker,
+                query_fragment=["WITH matching AS MATERIALIZED", "SET queue = $3"],
+                pid=move_pid,
+                timeout_s=10.0,
+            )
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await blocker.execute("ROLLBACK")
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if not blocker.is_closed():
+                await blocker.close()
+
+        assert await _advisory_lock_count(conn) == 0
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 1
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 1
+        )
+        assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+        result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, batch_size=1)
+        assert result.jobs_moved == 1
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 2
+        )

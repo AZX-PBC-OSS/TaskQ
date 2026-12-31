@@ -3,18 +3,21 @@ zero-dependency leaf module.
 
 Shared by the single-enqueue serialization sites (max_pending admission and
 unique_for single-flight in ``taskq.backend._enqueue``) for transaction-scoped
-advisory locks, and by ``taskq.migrate`` plus ``taskq.worker._leader_sweeps``
-for verdict-reading, bounded session-level advisory-lock release. Kept at a
-neutral top-level path (the ``_json``/``_scope`` convention) so callers import
-one implementation instead of carrying copies of the contention or unlock
-machinery.
+advisory locks, by ``taskq.actor_config_ops`` for actor-move serialization on
+both transaction and session scopes, and by ``taskq.migrate`` plus
+``taskq.worker._leader_sweeps`` for verdict-reading, bounded session-level
+advisory-lock release. Kept at a neutral top-level path (the ``_json``/
+``_scope`` convention) so callers import one implementation instead of
+carrying copies of the contention or unlock machinery.
 
 Session-scoped migration lock acquisition lives in ``taskq.migrate`` (polling
 non-blocking ``pg_try_advisory_lock`` so idle contenders hold no open
 transaction or snapshot that would deadlock ``CREATE INDEX CONCURRENTLY``),
-whereas :func:`acquire_advisory_xact_lock_bounded` below owns transaction-
-scoped advisory locks (``pg_advisory_xact_lock``). Both release session locks
-through :func:`release_session_advisory_lock_bounded`.
+whereas :func:`acquire_advisory_xact_lock_bounded` and
+:func:`acquire_session_advisory_lock_bounded` below own the bounded two-tier
+acquires for transaction-scoped (``pg_advisory_xact_lock``) and session-scoped
+(``pg_advisory_lock``) locks. Both release session locks through
+:func:`release_session_advisory_lock_bounded`.
 
 The acquire is two-tier because the two failure regimes need different
 owners for the wait bound:
@@ -41,7 +44,12 @@ import contextlib
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
+from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+from taskq._shield import shield_until_complete
 from taskq.backend._protocol import ConnLike
+from taskq.obs import get_logger, safe_exception_message
+
+logger = get_logger(__name__)
 
 __all__ = [
     "ADVISORY_UNLOCK_SQL",
@@ -51,6 +59,7 @@ __all__ = [
     "AdvisoryUnlockOutcome",
     "AdvisoryUnlockResult",
     "acquire_advisory_xact_lock_bounded",
+    "acquire_session_advisory_lock_bounded",
     "release_session_advisory_lock_bounded",
 ]
 
@@ -140,6 +149,15 @@ _ADVISORY_TRY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 
 #: in Postgres' lock scheduler. Bounded by the ``lock_timeout`` GUC set
 #: inside the surrounding savepoint (see the acquire below).
 _ADVISORY_BLOCKING_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+
+#: Session-scoped fast path: returns bool without queueing, matching the
+#: transaction-scoped try-lock below but on a session lock that survives
+#: the caller's per-batch transactions or a bare connection.
+_ADVISORY_TRY_SESSION_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
+
+#: Session-scoped contended tier: queues in Postgres' lock scheduler while
+#: bounded by the transaction-local ``lock_timeout`` set around it.
+_ADVISORY_BLOCKING_SESSION_LOCK_SQL = "SELECT pg_advisory_lock(hashtextextended($1, 0))"
 
 #: Reads the session/transaction's current ``lock_timeout`` so the
 #: contended tier can restore it exactly, never clobbers a caller-set
@@ -247,6 +265,134 @@ async def acquire_advisory_xact_lock_bounded(
         )
     except (LockNotAvailableError, TimeoutError):
         return False
+    return True
+
+
+def _conn_server_pid(conn: object) -> int | None:
+    """Return the driver-reported backend pid when the connection exposes it."""
+    getter = getattr(conn, "get_server_pid", None)
+    if not callable(getter):
+        return None
+    try:
+        pid = getter()
+    except Exception:
+        return None
+    if isinstance(pid, int) and not isinstance(pid, bool):
+        return pid
+    return None
+
+
+async def _compensate_abandoned_session_acquire(conn: ConnLike, lock_key: str) -> None:
+    """Release a possibly granted session lock after a timed-out or canceled acquire.
+
+    A session advisory lock is not tied to a transaction, so rolling back the
+    short acquire transaction does not undo a grant the server may have issued
+    just before the client gave up. The verdict-reading release turns that
+    uncertain grant into a definite zero-hold verdict. When the release itself
+    cannot confirm zero holds, closing the connection drops the backend session
+    and releases every session lock it owns.
+    """
+    result = await shield_until_complete(
+        release_session_advisory_lock_bounded(conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS)
+    )
+    if result.outcome not in ("timeout", "unconfirmed", "error"):
+        return
+    err = result.error
+    logger.warning(
+        "session-advisory-lock-compensation-release-failed",
+        lock_name=lock_key,
+        outcome=result.outcome,
+        backend_pid=_conn_server_pid(conn),
+        error_type=type(err).__name__ if err is not None else "AdvisoryUnlockFailed",
+        error=(
+            (safe_exception_message(err) or result.outcome) if err is not None else result.outcome
+        ),
+        conn_closed=True,
+    )
+    await shield_until_complete(
+        close_conn_bounded(
+            conn,  # type: ignore[arg-type]  # Why: ConnLike is a structural union; this branch only runs with a live driver connection.
+            "session-advisory-lock-compensation",
+            CLOSE_TIMEOUT_SECS,
+        )
+    )
+
+
+async def acquire_session_advisory_lock_bounded(
+    conn: ConnLike,
+    lock_key: str,
+    *,
+    timeout_ms: float,
+) -> bool:
+    """Acquire the session-scoped advisory lock *lock_key*, bounded by *timeout_ms*.
+
+    Two tiers mirror :func:`acquire_advisory_xact_lock_bounded`, adapted to a
+    lock that must survive the per-batch transactions of a long operation:
+
+    * Uncontended: one ``pg_try_advisory_lock`` bounded by the client-side
+      backstop. A grant returns True immediately.
+    * Contended: a short transaction sets a server-side ``lock_timeout``,
+      issues the blocking ``pg_advisory_lock`` so Postgres queues the waiter
+      fairly, and restores the prior ``lock_timeout`` before committing. The
+      session lock survives that commit.
+
+    A ``TimeoutError`` or cancellation while an acquire statement may have been
+    granted compensates with the bounded verdict-reading release, because a
+    session lock survives the transaction rollback that unwinds the acquire.
+    When compensation cannot confirm zero holds, the connection is closed so
+    the backend session drops the lock. Returns False on lock_timeout expiry
+    (``LockNotAvailableError`` or the client backstop), re-raises
+    ``CancelledError`` after compensation, and propagates every other error
+    unchanged.
+    """
+    from asyncpg.exceptions import LockNotAvailableError
+
+    budget_s = timeout_ms / 1000.0
+    backstop_s = budget_s + DEFAULT_ADVISORY_LOCK_CLIENT_BACKSTOP_SLACK_S
+
+    try:
+        acquired = bool(
+            await asyncio.wait_for(
+                conn.fetchval(_ADVISORY_TRY_SESSION_LOCK_SQL, lock_key),
+                timeout=backstop_s,
+            )
+        )
+    except LockNotAvailableError:
+        return False
+    except TimeoutError:
+        await _compensate_abandoned_session_acquire(conn, lock_key)
+        return False
+    except asyncio.CancelledError:
+        await _compensate_abandoned_session_acquire(conn, lock_key)
+        raise
+    if acquired:
+        return True
+
+    lock_granted = False
+
+    async def _contended_blocking_acquire() -> None:
+        nonlocal lock_granted
+        async with conn.transaction():
+            prior = await conn.fetchval(_LOCK_TIMEOUT_READ_SQL)
+            await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(timeout_ms)}ms")
+            await conn.execute(_ADVISORY_BLOCKING_SESSION_LOCK_SQL, lock_key)
+            lock_granted = True
+            await conn.execute(_LOCK_TIMEOUT_SET_SQL, str(prior))
+
+    try:
+        await asyncio.wait_for(_contended_blocking_acquire(), timeout=backstop_s)
+    except LockNotAvailableError:
+        return False
+    except TimeoutError:
+        await _compensate_abandoned_session_acquire(conn, lock_key)
+        return False
+    except asyncio.CancelledError:
+        await _compensate_abandoned_session_acquire(conn, lock_key)
+        raise
+    except BaseException:
+        if lock_granted:
+            await _compensate_abandoned_session_acquire(conn, lock_key)
+        raise
     return True
 
 

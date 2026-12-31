@@ -162,6 +162,7 @@ from taskq.constants import (
 from taskq.exceptions import (
     ActorConfigDriftList,
     ActorDeregistrationError,
+    ActorMoveLockTimeoutError,
     ActorNotFoundError,
     DependencyCycle,
     DIError,
@@ -1727,9 +1728,14 @@ def actor_config_move_queue(
     a stale `@actor(queue=...)` literal logs `actor-config-queue-override`
     and adopts the stored assignment instead of refusing boot.
 
-    Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, the target is retiring, or the assignment changed
-    concurrently), 3 no stored row.
+    The command dials the direct Postgres DSN only: a session-scoped move
+    lock cannot follow a connection through a transaction-mode pooler, so a
+    pooled-only configuration is refused before connecting.
+
+    Exit codes: 0 moved, 1 direct Postgres DSN unavailable, 2 refusal (invalid
+    queue name, the actor is already on that queue, the target is retiring,
+    the assignment changed concurrently, move-lock contention timed out, or a
+    drain batch timed out), 3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
@@ -1748,7 +1754,7 @@ async def _actor_config_move_queue(
         settings,
         pg_provider_ref=pg_provider_ref,
         close_label="actor-config-move-queue",
-        allow_pooled_fallback=True,
+        allow_pooled_fallback=False,
     ) as conn:
         try:
             result = await move_actor_queue(
@@ -1757,6 +1763,15 @@ async def _actor_config_move_queue(
                 new_queue,
                 schema=settings.schema_name,
             )
+        except ActorMoveLockTimeoutError as exc:
+            typer.echo(
+                f"move-queue of actor {actor!r} onto {new_queue!r} could not acquire "
+                f"the per-actor move lock within {exc.timeout_ms:g} ms: another move "
+                "holds it or the holder is wedged. Nothing was written; wait for "
+                "the holder to finish or release the lock, then retry.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
         except ActorNotFoundError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=3) from None
@@ -1848,10 +1863,13 @@ def queue_migrate(
     those stay served by the source queue's consumers, so that count is
     what tells the operator when the retired queue can stop being consumed.
 
-    Exit codes: 0 moved, 2 refusal (invalid queue name, the actor is
-    already on that queue, the target is retiring, the assignment changed
-    concurrently, or a drain batch timed out and the move is re-runnable),
-    3 no stored row.
+    The command dials the direct Postgres DSN only, because the per-actor
+    move lock is session-scoped outside a caller transaction.
+
+    Exit codes: 0 moved, 1 direct Postgres DSN unavailable, 2 refusal (invalid
+    queue name, the actor is already on that queue, the target is retiring,
+    the assignment changed concurrently, move-lock contention timed out, or a
+    drain batch timed out and the move is re-runnable), 3 no stored row.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(

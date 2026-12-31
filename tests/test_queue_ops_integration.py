@@ -81,6 +81,17 @@ from .test_rt_cron_harness import cron_settings, make_backend, pool_backend
 pytestmark = pytest.mark.integration
 
 
+@contextlib.asynccontextmanager
+async def _direct_connection(dsn: str) -> AsyncGenerator[asyncpg.Connection, None]:
+    """Open a dedicated direct connection for an out-of-transaction move."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        yield conn
+    finally:
+        if not conn.is_closed():
+            await conn.close()
+
+
 async def test_plain_update_is_a_silent_noop_on_a_fresh_deployment(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
@@ -852,7 +863,7 @@ async def test_retire_queue_sees_an_assignment_committed_after_its_snapshot(
     )
     async with (
         module_pg_pool.acquire() as retiring_conn,
-        module_pg_pool.acquire() as moving_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as moving_conn,
         retiring_conn.transaction(isolation="repeatable_read"),
     ):
         assert await retiring_conn.fetchval("SELECT 1") == 1
@@ -881,7 +892,7 @@ async def test_snapshot_isolated_retire_allows_an_assignment_that_moved_away_aft
     )
     async with (
         module_pg_pool.acquire() as retiring_conn,
-        module_pg_pool.acquire() as moving_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as moving_conn,
         retiring_conn.transaction(isolation="repeatable_read"),
     ):
         assert await retiring_conn.fetchval("SELECT 1") == 1
@@ -1786,7 +1797,7 @@ async def test_snapshot_isolated_retarget_clear_follows_an_assignment_moved_afte
 
     async with (
         module_pg_pool.acquire() as retarget_conn,
-        module_pg_pool.acquire() as moving_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as moving_conn,
         retarget_conn.transaction(isolation="repeatable_read"),
     ):
         assert await retarget_conn.fetchval("SELECT 1") == 1
@@ -1867,7 +1878,7 @@ async def test_snapshot_isolated_retarget_clear_follows_an_assignment_moved_to_a
 
     async with (
         module_pg_pool.acquire() as retarget_conn,
-        module_pg_pool.acquire() as moving_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as moving_conn,
         retarget_conn.transaction(isolation="repeatable_read"),
     ):
         assert await retarget_conn.fetchval("SELECT 1") == 1
@@ -2821,7 +2832,7 @@ async def test_concurrent_retire_and_move_flip_serialize_on_the_lifecycle_lock(
 
     async with (
         module_pg_pool.acquire() as retire_conn,
-        module_pg_pool.acquire() as move_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as move_conn,
         module_pg_pool.acquire() as holder_conn,
         module_pg_pool.acquire() as monitor_conn,
     ):
@@ -2992,8 +3003,8 @@ async def test_opposite_moves_do_not_deadlock(
     )
 
     async with (
-        module_pg_pool.acquire() as first_conn,
-        module_pg_pool.acquire() as second_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as first_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as second_conn,
         module_pg_pool.acquire() as holder_conn,
         module_pg_pool.acquire() as monitor_conn,
     ):
@@ -3078,7 +3089,7 @@ async def test_multi_actor_retarget_clear_vs_a_concurrent_move_do_not_deadlock(
 
     async with (
         module_pg_pool.acquire() as clear_conn,
-        module_pg_pool.acquire() as move_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as move_conn,
         module_pg_pool.acquire() as holder_conn,
         module_pg_pool.acquire() as monitor_conn,
     ):
@@ -3231,7 +3242,7 @@ async def test_override_clear_redrive_and_move_do_not_deadlock(
         module_pg_pool.acquire() as gate_conn,
         module_pg_pool.acquire() as dlq_conn,
         module_pg_pool.acquire() as clear_conn,
-        module_pg_pool.acquire() as move_conn,
+        _direct_connection(module_pg_schema.pg_dsn) as move_conn,
     ):
         dlq_pid = int(await dlq_conn.fetchval("SELECT pg_backend_pid()"))
         clear_pid = int(await clear_conn.fetchval("SELECT pg_backend_pid()"))

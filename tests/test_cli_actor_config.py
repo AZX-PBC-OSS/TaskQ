@@ -25,7 +25,7 @@ from taskq.actor import ActorRef, actor
 from taskq.actor_config import actor_config_from_ref
 from taskq.actor_config_ops import ActorConfigRow, ActorQueueMoveResult
 from taskq.cli import app
-from taskq.exceptions import ActorNotFoundError
+from taskq.exceptions import ActorMoveLockTimeoutError, ActorNotFoundError
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.startup import sync_actor_config
@@ -682,7 +682,6 @@ def test_queue_migrate_is_the_same_move_named_by_to(
         ["actor-config", "get", "diff_actor"],
         ["actor-config", "set", "diff_actor", "--max-concurrent", "4"],
         ["actor-config", "deregister", "diff_actor"],
-        ["actor-config", "move-queue", "diff_actor", "billing"],
         ["actor-config", "diff", "--actors", _REGISTRY_PATH],
     ],
     ids=[
@@ -690,7 +689,6 @@ def test_queue_migrate_is_the_same_move_named_by_to(
         "actor_config_get",
         "actor_config_set",
         "actor_config_deregister",
-        "actor_config_move_queue",
         "actor_config_diff",
     ],
 )
@@ -766,6 +764,66 @@ def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
     assert calls[0]["dsn"] == pooled_dsn
     assert calls[0]["statement_cache_size"] == 0
     assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["actor-config", "move-queue", "diff_actor", "billing"],
+        ["queue", "migrate", "diff_actor", "--to", "billing"],
+    ],
+    ids=["actor_config_move_queue", "queue_migrate"],
+)
+def test_move_commands_refuse_pooled_only_pod_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """Both move verbs require a direct Postgres DSN and exit 1 before dialing."""
+    connect_calls: list[str] = []
+
+    async def _fake_connect(dsn: str, **_kwargs: Any) -> Any:
+        connect_calls.append(dsn)
+        raise AssertionError("pooled-only move commands must not connect")
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler:6432/taskq")
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1, f"{argv}: stderr={result.stderr!r}"
+    assert connect_calls == []
+    stderr = plain_cli_output(result.stderr)
+    assert "TASKQ_PG_DSN_DIRECT" in stderr
+    assert "Traceback" not in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["actor-config", "move-queue", "diff_actor", "billing"],
+        ["queue", "migrate", "diff_actor", "--to", "billing"],
+    ],
+    ids=["actor_config_move_queue", "queue_migrate"],
+)
+def test_move_commands_report_move_lock_timeout_with_exit_2(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """Lock contention is a clean refusal that confirms nothing was written."""
+    _patch_move_db(monkeypatch, error=ActorMoveLockTimeoutError("diff_actor", 250))
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 2, f"{argv}: stderr={result.stderr!r}"
+    stderr = plain_cli_output(result.stderr)
+    assert "move lock" in stderr
+    assert "250" in stderr
+    assert "Nothing was written" in stderr
+    assert "Traceback" not in plain_cli_output(result.output)
 
 
 # ── real PostgreSQL: the rows a worker boot synced ───────────────────────

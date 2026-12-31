@@ -26,6 +26,7 @@ __all__ = [
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEAD_LETTER_DEPTH_SAMPLE_CAP",
+    "DEFAULT_ACTOR_MOVE_LOCK_TIMEOUT_MS",
     "DEFAULT_ADMIN_ACQUIRE_TIMEOUT",
     "DEFAULT_ARCHIVE_RETENTION",
     "DEFAULT_CHUNK_SIZE",
@@ -584,6 +585,15 @@ any operator's triage capacity, and the alert's threshold sits well below
 the saturation point so a saturated gauge still fires. Shared here because
 the sampler, the gauge description and the alert rules' threshold bound all
 quote the same number.
+"""
+
+DEFAULT_ACTOR_MOVE_LOCK_TIMEOUT_MS: Final[int] = 30_000
+"""Default bounded wait for the per-actor queue move advisory lock, in ms.
+
+Serializes actor queue moves without holding a transaction or row lock across
+the backlog drain. A move waiting behind another move gives up after this
+budget and raises ``ActorMoveLockTimeoutError`` before writing anything, so a
+wedged holder cannot park contenders indefinitely.
 """
 
 DEFAULT_EVENT_WRITER_BATCH_SIZE: Final[int] = 100
