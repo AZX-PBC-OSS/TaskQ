@@ -419,9 +419,9 @@ maps.
 The admin router streams progress at
 `/admin/api/flow/{flow_id}/progress/stream`: a `display` frame first, then
 `progress` frames in sequence order, and a named `resync` frame when a
-reconnecting client's cursor has been pruned. Progress is not a metric label,
-so per-child series never appear; the rows and these read faces are the
-source.
+reconnecting client's cursor has fallen behind a node's retained ring that
+rotated past the cursor. Progress is not a metric label, so per-child series
+never appear; the rows and these read faces are the source.
 
 ## Cancellation
 

@@ -16,11 +16,13 @@ ported verbatim from the proof's shape):
 2.  ``PROGRESS_STREAM_APPEND_TRIM_SQL`` — the STREAM channel: append +
     the drop-oldest trim in one statement (the drop count RETURNED).
 3.  ``PROGRESS_RING_PRUNE_SQL`` — the retention sweep arm's backstop
-    (the rank-based per-node trim, set-based over the over-bound owners).
+    (the rank-based per-node trim, set-based over the over-bound owners,
+    recording each node's pruned count on its stream counter row).
 4.  ``PROGRESS_REPLAY_NODE_SQL`` — the SSE face's node-scoped replay.
 5.  ``PROGRESS_REPLAY_RUN_SQL`` — the SSE face's run-scoped replay.
 6.  ``PROGRESS_RING_OLDEST_NODE_SQL`` — the named-partial check (node).
-7.  ``PROGRESS_RING_OLDEST_RUN_SQL`` — the named-partial check (run).
+7.  ``PROGRESS_RING_OLDEST_RUN_SQL`` — the named-partial check (run,
+    including any rotated per-node ring).
 8.  ``PROGRESS_STATE_READ_NODE_SQL`` — the state re-sync / backfill (node).
 9.  ``PROGRESS_STATE_READ_RUN_SQL`` — the state re-sync / backfill (run).
 10. ``PROGRESS_CHILD_RESULTS_SQL`` — the ``aggregate=`` fn's input (the
@@ -96,7 +98,11 @@ SELECT (SELECT seq FROM ins) AS seq, (SELECT count(*) FROM trim)::int AS dropped
 # set-based pass, rank-based per node. Bounded twice: the owners set is
 # LIMITed ($2) and each owner's trim is the append-trim's own rank shape —
 # a leak (the red world's unpruned rings) drains over passes, never
-# unbounded in one.
+# unbounded in one. Each node's pruned count lands on its stream counter
+# row in the same statement (creating the row when absent, accumulating
+# when present, matching the append-trim's accounting), so a sweep-pruned
+# ring is as visible to the run-scoped partial check as an append-trimmed
+# one.
 PROGRESS_RING_PRUNE_SQL = """\
 WITH owners AS (
     SELECT node_id
@@ -105,7 +111,7 @@ WITH owners AS (
     HAVING count(*) > $1::int
     LIMIT $2::int
 ), ranked AS (
-    SELECT seq, row_number() OVER (PARTITION BY node_id ORDER BY seq DESC) AS rn
+    SELECT seq, node_id, row_number() OVER (PARTITION BY node_id ORDER BY seq DESC) AS rn
     FROM {schema}.wf_node_stream
     WHERE node_id IN (SELECT node_id FROM owners)
 ), victims AS (
@@ -113,9 +119,21 @@ WITH owners AS (
 ), gone AS (
     DELETE FROM {schema}.wf_node_stream v USING victims
     WHERE v.seq = victims.seq
+    RETURNING v.node_id
+), pruned AS (
+    SELECT node_id, count(*)::bigint AS dropped
+    FROM gone
+    GROUP BY node_id
+), counted AS (
+    INSERT INTO {schema}.wf_node_progress AS p
+        (node_id, channel, occurrences, dropped)
+    SELECT node_id, '__stream__', 0, dropped FROM pruned
+    ON CONFLICT (node_id, channel) DO UPDATE SET
+        dropped    = p.dropped + EXCLUDED.dropped,
+        updated_at = clock_timestamp()
     RETURNING 1
 )
-SELECT count(*)::int AS pruned FROM gone
+SELECT COALESCE(sum(dropped), 0)::int AS pruned FROM pruned
 """
 
 # 4-5. the SSE face's replay reads (decision f) — the seq-cursor replay,
@@ -138,14 +156,49 @@ LIMIT $3::int
 """
 
 # 6-7. the ring-oldest checks — the named-partial mode's predicate input:
-# the oldest seq the node's / the run's rings still retain. A cursor below
-# it is a cursor the ring pruned past (the honest degraded mode).
+# the oldest seq the node's / the run's rings still retain. When that
+# oldest exceeds the cursor's next seq, the event after the cursor was
+# pruned away (the honest degraded mode). The
+# run-scoped read also takes the newest per-node retained bound among
+# nodes whose stream ring has dropped rows: a shared seq space lets one
+# unrotated node's older event mask another node's rotated ring, while
+# gating on the dropped counter keeps an unrotated late-starting node from
+# falsely marking a complete run partial. Stream owners come from the
+# flow's own stream rows (which carry flow_id), not the hot jobs table —
+# terminal-job archival removes the jobs row while the node's progress
+# counter and ring remain. Retention prevents an unrotated counter from
+# retiring before its ring: both retention arms hold an unrotated stream
+# counter while its ring exists, so a retained ring with a missing counter
+# represents rotation (a rotated counter retires first) or legacy remnants,
+# and must fail toward partial rather than lose the rotation evidence.
+# The flow's stream rows are
+# read through wf_node_stream_flow_seq_idx, the stream counter is probed by its
+# (node_id, channel) primary key, and each distinct node is aggregated
+# once, so the read stays bounded to one run rather than the fleet.
+# GREATEST ignores NULLs, so a flow with no stream rows (or no rotated
+# node) still yields the run-wide min (or NULL).
 PROGRESS_RING_OLDEST_NODE_SQL = """\
 SELECT min(seq)::bigint FROM {schema}.wf_node_stream WHERE node_id = $1::uuid
 """
 
 PROGRESS_RING_OLDEST_RUN_SQL = """\
-SELECT min(seq)::bigint FROM {schema}.wf_node_stream WHERE flow_id = $1::uuid
+WITH per_node AS MATERIALIZED (
+    SELECT s.node_id, min(s.seq)::bigint AS oldest
+    FROM {schema}.wf_node_stream s
+    WHERE s.flow_id = $1::uuid
+    GROUP BY s.node_id
+), rotated AS (
+    SELECT pn.oldest
+    FROM per_node pn
+    LEFT JOIN {schema}.wf_node_progress p
+      ON p.node_id = pn.node_id
+     AND p.channel = '__stream__'
+    WHERE p.dropped > 0 OR p.node_id IS NULL
+)
+SELECT GREATEST(
+    (SELECT min(oldest)::bigint FROM per_node),
+    (SELECT max(oldest)::bigint FROM rotated)
+)::bigint
 """
 
 # 8-9. The state channel reads (the re-sync payload + the display's

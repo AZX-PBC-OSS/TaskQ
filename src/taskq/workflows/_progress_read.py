@@ -73,14 +73,18 @@ __all__ = [
 class ReplayFace:
     """One replay read's outcome.
 
-    * ``mode='full'`` — the cursor is inside the retained window; the
-      replay alone reconstructs the display.
-    * ``mode='partial'`` — NAMED: the cursor predates the ring's
-      oldest retained seq (the window was pruned under it). The partial
-      tail is served and the state channel's latest-wins rows ride along
-      as the re-sync payload — never a silent empty-success (the
-      silent-gap shape — full + zero events over a pruned window — is
-      structurally impossible: a pruned-past cursor NAMES the mode).
+    * ``mode='full'`` — the cursor has not fallen behind any ring's
+      retained history; an unrotated node whose first event is later is
+      not a gap. The replay tail reconstructs the display.
+    * ``mode='partial'`` — NAMED: the cursor's successor was pruned out of
+      a retained window. A run-scoped read also names partial when any
+      node's ring has rotated past the cursor's successor — its retained
+      window no longer includes the next event — even while another node
+      still retains older events. The partial tail is served and the
+      state channel's latest-wins rows ride along as the re-sync
+      payload — never a silent empty-success (the silent-gap shape — full
+      + zero events over a pruned window — is structurally impossible: a
+      pruned-past cursor NAMES the mode).
     """
 
     mode: str
@@ -100,7 +104,13 @@ async def progress_sse_face(
     limit: int = 5000,
 ) -> ReplayFace:
     """The SSE face's read: the seq-cursor replay, node- or run-scoped
-    (exactly one scope binds). See :class:`ReplayFace` for the modes."""
+    (exactly one scope binds). See :class:`ReplayFace` for the modes.
+
+    The run scope's oldest-retained check takes the newest per-node
+    retained bound among nodes whose ring has dropped rows, so a node
+    rotated past the cursor's successor is named partial even when another
+    node still retains older events (and a late-starting unrotated node
+    never marks a complete run partial)."""
     assert (flow_id is None) != (node_id is None), "scope: exactly one of flow/node"
     async with pool.acquire() as conn:
         if node_id is not None:
@@ -479,6 +489,7 @@ async def progress_stream_generator(
     *,
     flow_id: JobId,
     last_event_id: int = 0,
+    page_limit: int = 5000,
     poll_s: float = 1.0,
     stop: asyncio.Event | None = None,
     listener: ProgressListener | None = None,
@@ -507,6 +518,14 @@ async def progress_stream_generator(
     push buys latency). The poll tick stays as the FALLBACK BELT: a
     missed knock (the PgBouncer landmine, a dead session) costs one
     ``poll_s`` interval, never correctness.
+
+    *page_limit* bounds each replay page. A page that fills it (and
+    advances the cursor) is re-read immediately — the same full-batch
+    drain the lifecycle event feed uses — so a consumer far behind
+    catches up at query speed instead of one page per poll interval. The
+    idle sleep or listener wait runs only once the replay is caught up
+    (or a full page did not advance the cursor, so a non-advancing source
+    cannot spin).
 
     *resolve_pool* makes the stream follow its pool's replacement: the
     initial display and each poll iteration re-resolve it, and when the
@@ -575,7 +594,9 @@ async def progress_stream_generator(
                 "id": str(cursor),
                 "data": _dumps_str({"nodes": display}),
             }
-        face = await progress_sse_face(read_pool, wsql, flow_id=flow_id, last_event_id=cursor)
+        face = await progress_sse_face(
+            read_pool, wsql, flow_id=flow_id, last_event_id=cursor, limit=page_limit
+        )
         if face.mode == "partial":
             # the window was pruned under the cursor — the re-sync rides before
             # the tail (the display converges from the state rows; latest-wins
@@ -591,6 +612,7 @@ async def progress_stream_generator(
                     }
                 ),
             }
+        cursor_before_page = cursor
         for e in face.events:
             seq = int(e["seq"])
             if seq > cursor:
@@ -600,6 +622,12 @@ async def progress_stream_generator(
                 "id": str(seq),
                 "data": _dumps_str(e),
             }
+        if len(face.events) >= page_limit and cursor > cursor_before_page:
+            # A full page means more rows may already be waiting: re-read
+            # immediately so catch-up drains at query speed. The loop top
+            # still runs stop, liveness, listener health, and pool
+            # resolution before the next read.
+            continue
         # the knock wakes the replay; the timeout is the poll cadence (a missed
         # knock costs freshness only).
         if listener is None:

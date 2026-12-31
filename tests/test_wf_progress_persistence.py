@@ -32,6 +32,7 @@ from taskq.workflows._progress import (
     KIND_NODE_TERMINAL,
     KIND_PROGRESS,
     PROGRESS_RING_BOUND,
+    STREAM_CHANNEL,
     project_auto_event,
 )
 from taskq.workflows._sql import WorkflowSql
@@ -303,6 +304,9 @@ async def test_ring_prune_arm_prunes_leaked_ring(
     head_before = await wf_conn.fetchval(
         f'SELECT max(seq) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node
     )
+    await wf_conn.fetchrow(
+        wf_sql.progress_state_upsert, node, STREAM_CHANNEL, None, None, None, 10, 5, 77
+    )
     from taskq.workflows._sweep import sweep_progress_ring_prune
 
     n = await sweep_progress_ring_prune(wf_pool, wf_sql)
@@ -312,6 +316,18 @@ async def test_ring_prune_arm_prunes_leaked_ring(
     assert n == leak - PROGRESS_RING_BOUND
     assert after == PROGRESS_RING_BOUND, (
         f"the arm pruned to {after}, not the bound — the backstop's own trim is broken"
+    )
+    counter = await wf_conn.fetchrow(
+        f'''SELECT occurrences, dropped, last_seq FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = $1 AND channel = $2''',
+        node,
+        STREAM_CHANNEL,
+    )
+    assert counter is not None
+    assert counter["occurrences"] == 10, "the prune overwrote the stream occurrence count"
+    assert counter["last_seq"] == 77, "the prune overwrote the stream's last appended seq"
+    assert counter["dropped"] == 5 + (leak - PROGRESS_RING_BOUND), (
+        "the sweep prune did not accumulate its pruned count on the stream counter row"
     )
     # The newest rows survive (drop-oldest): the node's own head seq — the
     # global seq space's position at its last append — is untouched.

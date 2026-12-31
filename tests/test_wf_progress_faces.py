@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -25,8 +26,10 @@ import meteorjson
 import pytest
 from pydantic import BaseModel
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
 from taskq.backend._sweeps import sweep_expired_results
+from taskq.testing.assertions import wait_for_condition
 from taskq.workflows import (
     AggregateRead,
     FlowRunner,
@@ -39,10 +42,15 @@ from taskq.workflows import (
     sink,
     step,
 )
-from taskq.workflows._progress import ProgressEmitter
+from taskq.workflows._progress import (
+    PROGRESS_RING_BOUND,
+    STREAM_CHANNEL,
+    ProgressEmitter,
+)
 from taskq.workflows._progress_read import (
     map_progress_line,
     progress_sse_face,
+    progress_stream_generator,
     rebuild_display,
     run_display,
 )
@@ -223,6 +231,523 @@ async def test_silent_gap_variant_is_structurally_impossible(
         "window while claiming mode=full — the stale display forever",
         {"observed": "mode='partial' + the state re-sync; the variant cannot be built"},
     )
+
+
+# ── run-scoped per-node ring rotation ────────────────────────────────────
+
+
+async def _flush_progress_events(
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    flow_id: JobId,
+    node_id: JobId,
+    *,
+    count: int,
+    ring_bound: int = PROGRESS_RING_BOUND,
+) -> None:
+    """Commit *count* separate stream appends through the real emitter."""
+    emitter = ProgressEmitter(
+        wf_pool,
+        wf_sql,
+        flow_id=flow_id,
+        node_id=node_id,
+        ring_bound=ring_bound,
+        cadence_s=0.001,
+    )
+    try:
+        for i in range(count):
+            await emitter.emit(i % 101, f"progress {i}", None)
+            await wait_for_condition(
+                lambda expected=i + 1: emitter.appended == expected,
+                description=f"progress flush {i + 1} committed",
+            )
+    finally:
+        await emitter.aclose()
+
+
+async def _node_stream_seqs(
+    wf_conn: asyncpg.Connection, wf_schema: str, node_id: JobId
+) -> list[int]:
+    rows = await wf_conn.fetch(
+        f'SELECT seq FROM "{wf_schema}".wf_node_stream WHERE node_id = $1 ORDER BY seq',
+        node_id,
+    )
+    return [int(r["seq"]) for r in rows]
+
+
+async def _stream_dropped(wf_conn: asyncpg.Connection, wf_schema: str, node_id: JobId) -> int:
+    dropped = await wf_conn.fetchval(
+        f'''SELECT dropped FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = $1 AND channel = $2''',
+        node_id,
+        STREAM_CHANNEL,
+    )
+    assert dropped is not None, "the node has no stream counter row"
+    return int(dropped)
+
+
+async def _assert_partial_resync(
+    wf_pool: asyncpg.Pool, wf_sql: WorkflowSql, *, flow_id: JobId, cursor: int
+) -> int:
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow_id, last_event_id=cursor)
+    assert face.mode == "partial", "a rotated node's ring must name the partial mode"
+    assert face.state_sync, "the partial mode must carry the state re-sync"
+    assert face.oldest_retained is not None and face.oldest_retained > cursor + 1
+    assert face.events, "the retained tail must still replay"
+    stop = asyncio.Event()
+    gen = progress_stream_generator(
+        wf_pool, wf_sql, flow_id=flow_id, last_event_id=cursor, poll_s=30.0, stop=stop
+    )
+    try:
+        display = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        resync = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        tail = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+    finally:
+        stop.set()
+        await gen.aclose()
+    assert display["event"] == "display"
+    assert resync["event"] == "resync", "the partial mode must emit resync before the tail"
+    resync_doc = _loads(resync["data"])
+    assert resync_doc["mode"] == "partial"
+    assert resync_doc["state_sync"], "the resync frame must carry the state payload"
+    assert tail["event"] == "progress", "the replayed tail must follow the resync frame"
+    assert int(tail["id"]) == int(face.events[0]["seq"])
+    return int(tail["id"])
+
+
+async def test_run_replay_marks_partial_when_a_node_ring_trims_past_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """One node retains an event at or before the cursor while another node's
+    append-trim rotates its ring past it: the run-scoped face must name the
+    partial mode and carry the state re-sync, and the stream must emit the
+    resync frame before the replayed tail."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] == cursor + 2, "the rotated ring did not start past the cursor"
+
+    first_tail_seq = await _assert_partial_resync(wf_pool, wf_sql, flow_id=flow, cursor=cursor)
+    assert first_tail_seq == retained_b[0]
+
+
+async def test_run_replay_marks_partial_after_the_rotated_node_is_archived(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Archiving a terminal node moves it out of the hot jobs table but
+    leaves its progress counter and stream ring for their own retention pass.
+    Its rotated ring must still name a reconnecting run partial."""
+    from taskq.worker._leader_shared import prune_terminal_jobs
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+    assert (
+        await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = $1', node_b)
+        == 0
+    )
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+
+
+@pytest.mark.parametrize("retire_first", ["counter", "ring"])
+async def test_run_replay_stays_partial_across_archived_node_retention_orders(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    retire_first: str,
+) -> None:
+    """Rootless retention walks progress counters and stream rows independently.
+
+    The counter-first order leaves a retained ring with no counter (a loss
+    remnant that fails partial). The ring-first order keeps the ring while its
+    counter survives, so the counter is never stranded without a flow-scoped
+    owner row; once the counter retires, the ring is cleared. In both states the
+    face names partial before the retained tail and stays full at the
+    immediate-successor boundary.
+    """
+    from taskq.worker._leader_shared import prune_terminal_jobs
+    from taskq.workflows._sweep import prune_wf_node_progress_rootless
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+
+    # Hold back the walk that must not delete in this pass, reproducing the
+    # persisted-cursor state where the two independent walks retire the archived
+    # node's counter and ring in opposite orders.
+    if retire_first == "counter":
+        await wf_conn.execute(
+            f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state (arm, cursor_a)
+                SELECT 'wf_node_stream', max(seq)::text FROM "{wf_schema}".wf_node_stream
+                ON CONFLICT (arm) DO UPDATE SET cursor_a = EXCLUDED.cursor_a'''
+        )
+    else:
+        await wf_conn.execute(
+            f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state
+                    (arm, cursor_a, cursor_b)
+                SELECT 'wf_node_progress', node_id::text, channel
+                FROM "{wf_schema}".wf_node_progress
+                ORDER BY node_id DESC, channel DESC LIMIT 1
+                ON CONFLICT (arm) DO UPDATE SET
+                    cursor_a = EXCLUDED.cursor_a, cursor_b = EXCLUDED.cursor_b'''
+        )
+    deleted = await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+    assert deleted == (2 if retire_first == "counter" else 0)
+    assert await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+    ) == len(retained_b)
+    assert await wf_conn.fetchval(
+        f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                WHERE node_id = $1 AND channel = $2''',
+        node_b,
+        STREAM_CHANNEL,
+    ) == (0 if retire_first == "counter" else 1)
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+
+    boundary = await progress_sse_face(
+        wf_pool, wf_sql, flow_id=flow, last_event_id=retained_b[0] - 1
+    )
+    assert boundary.mode == "full", "the immediate successor is still on the ring"
+    assert boundary.state_sync == []
+
+    if retire_first == "ring":
+        # Once the counter walk retires the counter, the ring walk clears the
+        # preserved ring on a later pass (no retention leak).
+        for _ in range(4):
+            await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+            if not await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+            ):
+                break
+        assert not await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+        )
+        assert not await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+            node_b,
+            STREAM_CHANNEL,
+        )
+
+
+async def test_run_replay_marks_partial_when_a_node_ring_is_sweep_pruned_past_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """The retention sweep backstop trims one node's leaked ring past the
+    cursor while another node retains an older event: the sweep records its
+    pruned count on the stream counter row and the run-scoped face names the
+    partial mode."""
+    from taskq.workflows._sweep import sweep_progress_ring_prune
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    leaked = PROGRESS_RING_BOUND + 7
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_node_stream (node_id, flow_id, class, kind, payload)
+            SELECT $1, $2, 'user', 'progress', '{{}}'::jsonb FROM generate_series(1, $3)''',
+        node_b,
+        flow,
+        leaked,
+    )
+
+    pruned = await sweep_progress_ring_prune(wf_pool, wf_sql)
+    assert pruned == 7
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 7
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1
+
+    first_tail_seq = await _assert_partial_resync(wf_pool, wf_sql, flow_id=flow, cursor=cursor)
+    assert first_tail_seq == retained_b[0]
+
+
+async def test_run_replay_stays_full_when_an_unrotated_node_starts_after_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """A later node's first emission after the cursor is not rotation: a
+    complete multi-node run whose nodes have dropped nothing stays full.
+    Truncated retention holds an unrotated counter while its ring exists, so
+    the ring retires first and no ring-without-counter state can form; the
+    counter then retires once the stream walk catches up."""
+    from taskq.worker._leader_shared import prune_terminal_jobs
+    from taskq.workflows._sweep import prune_wf_node_progress_rootless
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=2)
+    retained_a = await _node_stream_seqs(wf_conn, wf_schema, node_a)
+    cursor = retained_a[0]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert face.mode == "full"
+    assert face.state_sync == []
+    assert [int(e["seq"]) for e in face.events] == [retained_a[1], retained_b[0]]
+
+    # Archiving leaves the intact ring for rootless retention. Hold its walk
+    # back for one pass: the unrotated counter must survive its ring, while
+    # the node's state row retires normally.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state (arm, cursor_a)
+            SELECT 'wf_node_stream', max(seq)::text FROM "{wf_schema}".wf_node_stream
+            ON CONFLICT (arm) DO UPDATE SET cursor_a = EXCLUDED.cursor_a'''
+    )
+    assert await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0)) == 1
+    assert await _node_stream_seqs(wf_conn, wf_schema, node_b) == retained_b
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 0
+
+    retained = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert retained.mode == "full"
+    assert retained.state_sync == []
+    assert [int(e["seq"]) for e in retained.events] == [retained_a[1], retained_b[0]]
+
+    # When the stream walk catches up the ring retires before its unrotated
+    # counter; no pass may leave a ring without its counter, and the run-scoped
+    # replay stays full through the cleanup.
+    ring_retired_before_counter = False
+    for _ in range(6):
+        ring_present = bool(await _node_stream_seqs(wf_conn, wf_schema, node_b))
+        counter_present = bool(
+            await wf_conn.fetchval(
+                f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+                node_b,
+                STREAM_CHANNEL,
+            )
+        )
+        if not ring_present and not counter_present:
+            break
+        await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+        ring_present = bool(await _node_stream_seqs(wf_conn, wf_schema, node_b))
+        counter_present = bool(
+            await wf_conn.fetchval(
+                f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+                node_b,
+                STREAM_CHANNEL,
+            )
+        )
+        assert not (ring_present and not counter_present), (
+            "an unrotated node was left with a ring but no stream counter"
+        )
+        if not ring_present and counter_present:
+            ring_retired_before_counter = True
+        still_full = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+        assert still_full.mode == "full"
+    assert ring_retired_before_counter, "the unrotated ring did not retire before its counter"
+    assert not await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                WHERE node_id = $1 AND channel = $2''',
+            node_b,
+            STREAM_CHANNEL,
+        )
+        == 0
+    )
+    final = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert final.mode == "full"
+    assert final.state_sync == []
+    assert [int(e["seq"]) for e in final.events] == [retained_a[1]]
+
+
+async def test_run_replay_stays_full_across_terminal_flow_progress_retention(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Flows-side retention of a terminal-aged flow must not leave an
+    unrotated late-start node's ring without its counter: the counter is held
+    while the ring exists and the ring retires first, so the run replay stays
+    full rather than falsely naming partial."""
+    from taskq.workflows._sweep import prune_wf_node_progress
+
+    flow = await seed_flow(wf_conn, wf_schema, status="succeeded")
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=2)
+    retained_a = await _node_stream_seqs(wf_conn, wf_schema, node_a)
+    cursor = retained_a[0]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1
+    await wf_conn.execute(
+        f'''UPDATE "{wf_schema}".jobs
+            SET status = 'succeeded',
+                finished_at = clock_timestamp() - interval '2 hours'
+            WHERE id = ANY($1::uuid[])''',
+        [flow, node_a, node_b],
+    )
+
+    before = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert before.mode == "full"
+    assert [int(e["seq"]) for e in before.events] == [retained_a[1], retained_b[0]]
+
+    # First pass: state progress rows and the unrotated rings retire; the
+    # unrotated stream counters are held while their rings existed in the
+    # statement's snapshot, so no ring-without-counter state is created.
+    deleted = await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0))
+    assert deleted == 5
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE flow_id = $1', flow
+        )
+        == 0
+    )
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = ANY($1::uuid[]) AND channel = $2''',
+            [node_a, node_b],
+            STREAM_CHANNEL,
+        )
+        == 2
+    )
+    after = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert after.mode == "full"
+    assert after.state_sync == []
+
+    # Once the rings are gone the held counters retire on the next pass.
+    assert await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0)) == 2
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = ANY($1::uuid[])''',
+            [node_a, node_b],
+        )
+        == 0
+    )
+    final = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert final.mode == "full"
+    assert final.state_sync == []
+
+
+async def test_run_ring_oldest_read_stays_on_the_stream_flow_index(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """The per-poll rotated-ring read must inspect one run, not the fleet.
+
+    Stream owners are discovered from the run's stream rows, so the flow
+    index must narrow the stream scan, and each node's counter lookup must
+    probe the progress primary key rather than scan the table. Unrelated
+    stream and counter rows give the planner a meaningful choice between
+    the flow index and whole-table scans.
+    """
+    flow = await seed_flow(wf_conn, wf_schema)
+    node = await seed_running_node(wf_conn, wf_schema, flow)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node, count=2, ring_bound=1)
+    other_flow = new_uuid()
+    noise_node_ids = [new_uuid() for _ in range(5000)]
+    await wf_conn.copy_records_to_table(
+        "wf_node_stream",
+        schema_name=wf_schema,
+        columns=["node_id", "flow_id", "class", "kind", "payload"],
+        records=[(noise_node_ids[i], other_flow, "user", "progress", "{}") for i in range(5000)],
+    )
+    await wf_conn.copy_records_to_table(
+        "wf_node_progress",
+        schema_name=wf_schema,
+        columns=["node_id", "channel", "dropped"],
+        records=[(node_id, "__stream__", 1) for node_id in noise_node_ids],
+    )
+    await wf_conn.execute(
+        f'ANALYZE "{wf_schema}".wf_node_stream; ANALYZE "{wf_schema}".wf_node_progress'
+    )
+
+    rows = await wf_conn.fetch(f"EXPLAIN (BUFFERS) {wf_sql.progress_ring_oldest_run}", flow)
+    plan = "\n".join(row["QUERY PLAN"] for row in rows)
+
+    assert "wf_node_stream_flow_seq_idx" in plan, plan
+    assert "Seq Scan on wf_node_stream" not in plan, plan
+    assert "Seq Scan on wf_node_progress" not in plan, plan
+
+
+async def test_run_replay_stays_full_when_the_cursor_is_inside_every_rotated_ring(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """A node that rotated has still lost nothing the cursor needs once its
+    oldest retained event is at or before the cursor: full, empty state_sync."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=10, ring_bound=4)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert len(retained_b) == 4
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 6
+    cursor = retained_b[1]
+    assert retained_b[0] <= cursor + 1, "the cursor is not inside the rotated retained window"
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert face.mode == "full"
+    assert face.state_sync == []
+    assert face.oldest_retained == retained_b[0]
+    assert [int(e["seq"]) for e in face.events] == retained_b[2:]
 
 
 # ── the progress-lie fence (DH4) + the crash window (DH7) ────────────────

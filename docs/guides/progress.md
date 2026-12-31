@@ -727,9 +727,13 @@ covers where emissions live and how to read them.
 
 Both read faces are views over these rows: the admin UI's
 `GET /api/flow/{flow_id}/progress/stream` SSE endpoint (the seq-cursor replay, with a
-named partial mode when the ring has pruned past a reconnecting cursor) and
-`taskq.workflows.run_display` for your own UI. A map or typed route that declared an
-`aggregate=` function reads results with `taskq.workflows.read_map_aggregate` instead.
+named partial mode when the cursor has fallen behind any node's retained ring — one
+that rotated past the cursor through append-trim or the retention sweep, even while
+another node still holds older events) and `taskq.workflows.run_display` for your own
+UI. A reconnecting stream re-reads full replay pages immediately until caught up, and
+only idles on its poll interval (or listener knock) once the tail is drained. A map or
+typed route that declared an `aggregate=` function reads results with
+`taskq.workflows.read_map_aggregate` instead.
 
 Progress is advisory: a node's status always comes from the run's ledger. A node that
 reported 99% and then failed renders as failed, with `pct=99` inside.
