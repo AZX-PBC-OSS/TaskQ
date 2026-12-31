@@ -12,8 +12,9 @@ unpinned:
 * a deadline-family abort inside a batch counts against the
   ``SweepBatchSizer`` (the breaker that latches to smaller batches) and
   re-raises — a stopped drain is a pause, never a silent rollback;
-* the drain gate ends the drain between batches, and a full batch
-  (``batch_total == size``) loops for more, the loop's exit conditions.
+* the drain gate ends the drain between batches, and an arm keeps draining
+  while its candidate window is full or skips rows at lock time, up to a
+  bounded attempt cap, the loop's exit conditions.
 
 The fake connection answers the exact duck-typing surface the machinery
 uses (``fetch`` / ``execute`` / ``transaction``), scripted per statement.
@@ -25,8 +26,10 @@ from typing import Any
 
 import asyncpg
 import pytest
+import structlog.testing
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
+import taskq.worker._leader_shared as leader_shared_mod
 from taskq._ids import new_uuid
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
@@ -71,6 +74,7 @@ class _ScriptedConn:
         *,
         candidate_windows: dict[str, list[list[dict[str, Any]]]] | None = None,
         write_rows: dict[str, list[dict[str, Any]]] | None = None,
+        arm_batches: dict[tuple[str, str | None], list[tuple[int, int]]] | None = None,
         fail_other_fetches_with: BaseException | None = None,
         catalog_rows: list[dict[str, Any]] | None = None,
     ) -> None:
@@ -81,6 +85,13 @@ class _ScriptedConn:
             k: list(v) for k, v in (candidate_windows or {}).items()
         }
         self._writes = write_rows or {}
+        # Per-arm scripts of (candidate_count, written_count), one batch
+        # each: the concise encodings for a full window with skipped rows,
+        # a short window with a locked row, and a converging window.
+        self._arm_batches: dict[tuple[str, str | None], list[tuple[int, int]]] | None = (
+            {k: list(v) for k, v in arm_batches.items()} if arm_batches is not None else None
+        )
+        self._pending_arm_write: tuple[int, str, str] | None = None
         self._fail_other = fail_other_fetches_with
         self._catalog_rows = catalog_rows
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
@@ -104,8 +115,20 @@ class _ScriptedConn:
             raise self._fail_other
         status = str(args[0])
         if "ORDER BY finished_at" in sql:  # the candidate window
+            if self._arm_batches is not None:
+                actor = str(args[3]) if len(args) > 3 else None
+                script = self._arm_batches.get((status, actor), [])
+                candidate_count, written = script.pop(0) if script else (0, 0)
+                self._pending_arm_write = (written, actor or "fleet", status)
+                return [{"id": i} for i in range(candidate_count)]
             windows = self._windows.get(status, [])
             return windows.pop(0) if windows else []
+        if self._pending_arm_write is not None:  # the archive write
+            written, actor, written_status = self._pending_arm_write
+            self._pending_arm_write = None
+            if written == 0:
+                return []
+            return [{"actor": actor, "status": written_status, "cnt": written}]
         return list(self._writes.get(status, []))  # the archive write
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, Any] | None:
@@ -278,6 +301,9 @@ async def test_a_closed_drain_gate_ends_the_drain_before_any_batch() -> None:
 
     assert result.total_deleted == 0
     assert result.archived == 0
+    assert result.exhausted is False, (
+        "a drain stopped by its gate never observed an exhausted window"
+    )
     batch_fetches = [call for call in conn.fetch_calls if "current_setting(" not in call[0]]
     assert batch_fetches == [], (
         "a closed drain gate must end the drain before the first batch "
@@ -286,19 +312,19 @@ async def test_a_closed_drain_gate_ends_the_drain_before_any_batch() -> None:
 
 
 async def test_a_full_batch_loops_for_another() -> None:
-    """``batch_total < size`` is the loop's exit condition: a batch that
-    returned exactly ``size`` jobs may have more behind it, so the loop
-    must run again (the drain gate re-checked) until a short batch or an
-    empty one ends it."""
+    """A full candidate window (``candidate_count == size``) may have more
+    behind it, so the arm runs another window until an empty or fully
+    written short window ends it."""
     size = 2
     conn = _ScriptedConn(
-        candidate_windows={"failed": [[{"id": 1}], []]},
-        write_rows={"failed": [{"actor": "email", "status": "failed", "cnt": size}]},
+        arm_batches={
+            ("failed", None): [(size, size), (0, 0)],
+        }
     )
 
     result = await prune_terminal_jobs(
         conn,  # type: ignore[arg-type]
-        retention_per_status={"succeeded": timedelta(days=1)},
+        retention_per_status={"failed": timedelta(days=1)},
         archive_retention=timedelta(days=30),
         batch_size=size,
         schema="taskq",
@@ -310,11 +336,139 @@ async def test_a_full_batch_loops_for_another() -> None:
         if call[1][:1] == ("failed",) and "ORDER BY finished_at" in call[0]
     ]
     assert len(failed_batches) == 2, (
-        f"a full batch must loop for another; ran {len(failed_batches)} batches for the full status"
+        f"a full window must loop for another; ran {len(failed_batches)} windows for the full status"
     )
     assert result.total_deleted == size
-    assert result.by_actor == {"email": size}
+    assert result.by_actor == {"fleet": size}
     assert result.by_status == {"failed": size}
+    assert result.exhausted is True
+
+
+async def test_an_empty_candidate_window_is_exhausted() -> None:
+    conn = _ScriptedConn()
+
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        retention_per_status={"succeeded": timedelta(days=1)},
+        archive_retention=timedelta(days=30),
+        schema="taskq",
+    )
+
+    assert result.total_deleted == 0
+    assert result.exhausted is True
+
+
+async def test_a_short_fully_written_window_is_exhausted() -> None:
+    conn = _ScriptedConn(arm_batches={("succeeded", None): [(1, 1)]})
+
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        retention_per_status={"succeeded": timedelta(days=1)},
+        archive_retention=timedelta(days=30),
+        batch_size=2,
+        schema="taskq",
+    )
+
+    assert result.total_deleted == 1
+    assert result.exhausted is True
+    assert len(_arm_candidate_calls(conn, "succeeded", None)) == 1
+
+
+def _prune_arm_kwargs(actor: str | None) -> dict[str, Any]:
+    """Retention arguments that exercise the fleet-wide or a per-actor arm."""
+    if actor is None:
+        return {"retention_per_status": {"succeeded": timedelta(days=1)}}
+    return {
+        "retention_per_status": {"succeeded": timedelta(days=365)},
+        "actor_overrides": {actor: timedelta(days=1)},
+    }
+
+
+def _arm_candidate_calls(conn: _ScriptedConn, status: str, actor: str | None) -> list[object]:
+    return [
+        call
+        for call in conn.fetch_calls
+        if "ORDER BY finished_at" in call[0]
+        and call[1][:1] == (status,)
+        and (str(call[1][3]) if len(call[1]) > 3 else None) == actor
+    ]
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+@pytest.mark.parametrize(
+    ("size", "batches", "expected_deleted", "expected_windows"),
+    [
+        pytest.param(2, [(2, 1), (1, 1)], 2, 2, id="short-write-over-full-window"),
+        pytest.param(2, [(2, 0), (2, 2), (0, 0)], 2, 3, id="empty-write-over-full-window"),
+        pytest.param(2, [(1, 0), (1, 1)], 1, 2, id="short-window-skipped-row"),
+    ],
+)
+async def test_skipped_rows_keep_draining_until_a_window_is_exhausted(
+    actor: str | None,
+    size: int,
+    batches: list[tuple[int, int]],
+    expected_deleted: int,
+    expected_windows: int,
+) -> None:
+    """A window with skipped rows is not exhaustion: the arm keeps draining
+    until an empty or fully written window, for both prune arms."""
+    conn = _ScriptedConn(arm_batches={("succeeded", actor): batches})
+
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        archive_retention=timedelta(days=30),
+        batch_size=size,
+        schema="taskq",
+        **_prune_arm_kwargs(actor),
+    )
+
+    assert result.total_deleted == expected_deleted
+    assert result.exhausted is True
+    assert len(_arm_candidate_calls(conn, "succeeded", actor)) == expected_windows, (
+        "the arm must keep querying past skipped rows until the window converges"
+    )
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+@pytest.mark.parametrize(
+    ("size", "candidate_count"),
+    [pytest.param(2, 2, id="all-locked-full-window"), pytest.param(2, 1, id="locked-short-window")],
+)
+async def test_a_persistent_lock_stops_at_the_attempt_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    actor: str | None,
+    size: int,
+    candidate_count: int,
+) -> None:
+    """A persistently locked candidate stops the arm at the bounded attempt
+    cap, reports non-exhaustion, and names the cap in a structured warning."""
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 3)
+    conn = _ScriptedConn(
+        arm_batches={("succeeded", actor): [(candidate_count, 0)] * 3},
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = await prune_terminal_jobs(
+            conn,  # type: ignore[arg-type]
+            archive_retention=timedelta(days=30),
+            batch_size=size,
+            schema="taskq",
+            **_prune_arm_kwargs(actor),
+        )
+
+    assert result.total_deleted == 0
+    assert result.exhausted is False
+    assert len(_arm_candidate_calls(conn, "succeeded", actor)) == 3
+    capped = [event for event in captured if event.get("event") == "prune-drain-arm-capped"]
+    assert len(capped) == 1, f"the capped arm must emit one structured warning; got {captured!r}"
+    assert capped[0]["log_level"] == "warning"
+    assert capped[0]["kind"] == "prune"
+    assert capped[0]["status"] == "succeeded"
+    assert capped[0]["actor"] == actor
+    assert capped[0]["attempts"] == 3
+    assert capped[0]["candidates"] == candidate_count
+    assert capped[0]["written"] == 0
+    assert capped[0]["skipped"] == candidate_count
 
 
 # ── The breaker arms on any repeated batch failure ───────────────────────

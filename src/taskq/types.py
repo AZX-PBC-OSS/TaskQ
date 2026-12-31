@@ -171,7 +171,11 @@ class PruneResult:
     the same statement. ``by_actor``/``by_status`` are the deleted-row
     counts per grouping, ``cutoffs`` reports each terminal status's retention
     boundary from the run's database-clock reading, and ``duration_ms`` is the
-    elapsed run time in milliseconds.
+    elapsed run time in milliseconds. ``exhausted`` is ``True`` when every
+    drain arm reached an empty candidate window, or a short window whose every
+    candidate was written, and ``False`` when an arm stopped at its bounded
+    attempt cap (or a drain gate) before proving exhaustion; the default keeps
+    direct constructors compatible.
     """
 
     total_deleted: int
@@ -180,6 +184,7 @@ class PruneResult:
     by_status: dict[str, int]
     cutoffs: dict[str, datetime]
     duration_ms: int
+    exhausted: bool = True
 
 
 @dataclass(frozen=True, slots=True)

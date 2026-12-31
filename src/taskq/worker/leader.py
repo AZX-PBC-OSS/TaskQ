@@ -3068,7 +3068,13 @@ class MaintenanceLeader:
                             timeout=self._deps.settings.dispatcher_command_timeout
                         ) as conn:
                             await conn.execute(WAKE_NOTIFY_SQL, channel)
-                guard.ok()
+                if (
+                    not shutdown.is_set()
+                    and not self._deps.shutdown_start_event.is_set()
+                    and self._deps.leading()
+                    and self._demotion_count() == demotion_count
+                ):
+                    guard.ok()
             except NotImplementedError as exc:
                 if not warned:
                     _err("scheduled_wake_backend_unimplemented", _EK1, self._worker_id, exc)
@@ -3401,10 +3407,11 @@ class MaintenanceLeader:
                                 # The same instant this scope expires, so a
                                 # factory wait can never be granted past it.
                                 tick_deadline_at=tick_deadline_at,
-                                is_leader=lambda elected_at=tick_elected_at: (
+                                is_leader=lambda elected_at=tick_elected_at, generation=gen: (
                                     not shutdown.is_set()
                                     and not self._deps.shutdown_start_event.is_set()
                                     and self._deps.leading()
+                                    and self._demotion_count() == generation
                                     and (
                                         self._deps.leader_term.elected_at
                                         if self._deps.leader_term is not None
@@ -3413,7 +3420,13 @@ class MaintenanceLeader:
                                     == elected_at
                                 ),
                             )
-                guard.ok()
+                if (
+                    not shutdown.is_set()
+                    and not self._deps.shutdown_start_event.is_set()
+                    and self._deps.leading()
+                    and self._demotion_count() == gen
+                ):
+                    guard.ok()
             except TRANSIENT_PG_ERRORS as exc:
                 # Why TRANSIENT_PG_ERRORS first: a hand-rolled isinstance
                 # classification misses 7 of the 12 transient shapes

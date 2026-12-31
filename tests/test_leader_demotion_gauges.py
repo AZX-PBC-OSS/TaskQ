@@ -1893,6 +1893,194 @@ async def test_scheduled_wake_loop_fences_sweep_success_stamp_on_leadership_or_s
         )
 
 
+async def test_scheduled_wake_leadership_cut_does_not_reset_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scheduled-wake result from a cut term must not clear prior failures."""
+    import structlog.testing
+
+    import taskq.worker.leader as leader_mod
+    from taskq.settings import WorkerSettings
+
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "1.0",
+        },
+        validate=False,
+    )
+    calls = 0
+
+    class _WakeBackend:
+        scheduled_to_pending_emits_wake = True
+
+        async def scheduled_to_pending(self) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: complete one batch across a demote/re-elect boundary.
+                is_leader.set()
+                return 0
+            if calls == 3:
+                shutdown.set()
+            raise ValueError(f"scheduled-wake-bug-{calls}")
+
+    leader, _ctx = _leader_sampler_context(
+        settings,
+        is_leader,
+        dispatcher_pool=_SingleConnPool(object()),
+        backend=_WakeBackend(),
+    )
+
+    async def _yield_at_sleep(shutdown: asyncio.Event, _seconds: float) -> None:
+        if not shutdown.is_set():
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(leader_mod, "_sleep_interruptible", _yield_at_sleep)
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(leader._scheduled_wake_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    unexpected = [event for event in captured if event.get("event") == "loop-unexpected-error"]
+    assert [event.get("consecutive") for event in unexpected[:2]] == [1, 2]
+
+
+async def test_cron_tick_fence_detects_reelection_without_a_lease_term(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flag-only demotion and re-election must close the old cron tick's gate."""
+    import taskq.worker.leader as leader_mod
+    from taskq.settings import WorkerSettings
+
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "1.0",
+        },
+        validate=False,
+    )
+
+    class _CronConn:
+        def is_closed(self) -> bool:
+            return False
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> AsyncGenerator[object]:
+            yield self
+
+    gate_results: list[bool] = []
+
+    async def _fake_tick_cron(*_args: object, **kwargs: object) -> int:
+        leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise a flag-only demotion and re-election during the old tick.
+        is_leader.set()
+        is_active = kwargs["is_leader"]
+        assert callable(is_active)
+        gate_results.append(is_active())
+        asyncio.get_running_loop().call_soon(shutdown.set)
+        return 0
+
+    monkeypatch.setattr(leader_mod, "tick_cron", _fake_tick_cron)
+    leader, _ctx = _leader_sampler_context(
+        settings, is_leader, dispatcher_pool=_SingleConnPool(object())
+    )
+    leader._cron_conn = cast("object", _CronConn())  # type: ignore[assignment]  # Why: minimal asyncpg connection double driving MaintenanceLeader._cron_loop.
+
+    await asyncio.wait_for(leader._cron_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert gate_results == [False], (
+        "a tick from the old flag-only leadership term must not continue after re-election"
+    )
+
+
+async def test_cron_leadership_cut_does_not_reset_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cron tick cut by re-election must not clear prior unexpected failures."""
+    import structlog.testing
+
+    import taskq.worker.leader as leader_mod
+    from taskq.settings import WorkerSettings
+
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "1.0",
+        },
+        validate=False,
+    )
+
+    class _CronConn:
+        def __init__(self) -> None:
+            self._closed = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        async def close(self) -> None:
+            self._closed = True
+
+        def terminate(self) -> None:
+            self._closed = True
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> AsyncGenerator[object]:
+            yield self
+
+    calls = 0
+
+    async def _fake_tick_cron(*_args: object, **_kwargs: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: return one tick across a demote/re-elect boundary.
+            is_leader.set()
+            return 0
+        if calls == 3:
+            shutdown.set()
+        raise ValueError(f"cron-bug-{calls}")
+
+    monkeypatch.setattr(leader_mod, "tick_cron", _fake_tick_cron)
+    leader, _ctx = _leader_sampler_context(
+        settings, is_leader, dispatcher_pool=_SingleConnPool(object())
+    )
+    leader._cron_conn = cast("object", _CronConn())  # type: ignore[assignment]  # Why: minimal asyncpg connection double driving MaintenanceLeader._cron_loop.
+
+    async def _reelect_after_first_error() -> None:
+        await is_leader.demoted.wait()
+        leader._cron_conn = cast("object", _CronConn())  # type: ignore[assignment]  # Why: install the next term's dedicated connection.
+        is_leader.set()
+
+    async def _yield_at_sleep(shutdown: asyncio.Event, _seconds: float) -> None:
+        if not shutdown.is_set():
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(leader_mod, "_sleep_interruptible", _yield_at_sleep)
+    reelection = asyncio.create_task(_reelect_after_first_error())
+    try:
+        with structlog.testing.capture_logs() as captured:
+            await asyncio.wait_for(leader._cron_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(reelection, timeout=5.0)
+
+    unexpected = [event for event in captured if event.get("event") == "loop-unexpected-error"]
+    assert [event.get("consecutive") for event in unexpected[:2]] == [1, 2]
+
+
 @pytest.mark.parametrize(
     "mid_tick_transition",
     ["leading", "demoted", "demoted_and_reelected", "shutdown", "shutdown_started"],

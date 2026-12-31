@@ -1357,8 +1357,10 @@ async def prune_terminal_jobs(
     transaction: each batch becomes a savepoint of it and the batch's
     ``SET LOCAL`` bounds are restored on exit.
 
-    The leader-only knobs stay internal: this helper always drains to
-    completion (no ``drain_gate``) and starts no sweep breaker (no ``sizer``).
+    The leader-only knobs stay internal: this helper passes no ``drain_gate``
+    and starts no sweep breaker (no ``sizer``). A run stopped at the bounded
+    attempt cap under persistent contention returns ``exhausted=False`` on the
+    result so callers can retry the remainder.
 
     Args:
         conn: A driver connection or pool proxy on a migrated schema.

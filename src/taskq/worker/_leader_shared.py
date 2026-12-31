@@ -1190,6 +1190,18 @@ def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     return sql.replace(_EXPIRY_DELETE_ANCHOR, _EXPIRY_DELETE_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
 
 
+_PRUNE_DRAIN_MAX_ATTEMPTS: int = 1000
+"""Bounded batches one prune arm may run before reporting non-exhaustion.
+
+A short or empty write over a full candidate window means concurrent locks or
+lock-time re-checks skipped rows, so the arm keeps draining to see whether the
+window converges; a row held forever must not turn that into a hot loop. 1000
+batches is 10,000,000 rows at the default batch size - far past a realistic
+daily backlog - and a capped attempt returns ``exhausted=False`` so the loop
+finishes the remainder on its retry ladder instead of stamping the day done.
+"""
+
+
 def _effective_prune_batch_size(batch_size: int, sizer: SweepBatchSizer | None) -> int:
     """The tier one batch uses: the breaker's when draining breaker-wrapped,
     the explicit bound for direct (sizer-less) calls."""
@@ -1254,6 +1266,19 @@ async def _run_prune_batch(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PruneArchiveBatch:
+    """One archive batch's candidate window size and deleted grouped rows.
+
+    The drain needs both halves to tell an exhausted window (nothing selected,
+    or every selected row written) from a window that yielded fewer writes than
+    candidates because rows were locked or dropped at lock time.
+    """
+
+    candidate_count: int
+    rows: Sequence[asyncpg.Record]
+
+
 async def _run_prune_archive_batch(
     conn: ConnLike,
     *,
@@ -1268,7 +1293,7 @@ async def _run_prune_archive_batch(
     sweep_name: str,
     sizer: SweepBatchSizer | None,
     ignored_errors: tuple[type[Exception], ...] = (),
-) -> Sequence[asyncpg.Record]:
+) -> _PruneArchiveBatch:
     """Run one archive batch: the candidate window, then the lock-bearing
     write, inside one transaction.
 
@@ -1305,22 +1330,23 @@ async def _run_prune_archive_batch(
     unexpected-error accounting; every other aborted batch keeps that
     failure accounting.
 
-    Returns the write statement's
+    Returns the candidate window's size alongside the write statement's
     deleted groups (empty when the window found nothing eligible, and
     empty when every candidate dropped out at lock time: a row a
     concurrent retry made live, or a batch another transaction is
     already moving).
     """
 
-    async def work() -> Sequence[asyncpg.Record]:
+    async def work() -> _PruneArchiveBatch:
         candidate_args: tuple[object, ...] = (status, retention, size)
         if actor is not None:
             candidate_args += (actor,)
         candidates = await conn.fetch(candidate_sql, *candidate_args)
         if not candidates:
-            return ()
+            return _PruneArchiveBatch(candidate_count=0, rows=())
         ids = [row["id"] for row in candidates]
-        return await conn.fetch(write_sql, status, archive_interval, ids, retention)
+        rows = await conn.fetch(write_sql, status, archive_interval, ids, retention)
+        return _PruneArchiveBatch(candidate_count=len(candidates), rows=rows)
 
     return await _run_bounded_batch(
         conn,
@@ -1481,7 +1507,7 @@ class _ArchiveCompatibilityRunner:
         statement_timeout_ms: int,
         sweep_name: str,
         sizer: SweepBatchSizer | None,
-    ) -> Sequence[asyncpg.Record]:
+    ) -> _PruneArchiveBatch:
         excluded: frozenset[str] = frozenset()
         while True:
             selection = await _select_archive_sql(
@@ -1553,6 +1579,14 @@ async def prune_terminal_jobs(
     the next attempt). The prune loop passes a gate that returns False on
     shutdown and ticks detector-2 liveness between batches.
 
+    Each status arm keeps draining while its candidate window is full or
+    yields fewer writes than candidates (rows locked by a concurrent
+    transaction or dropped at lock time), up to a bounded attempt cap. A
+    drain that reaches the cap or is stopped by *drain_gate* before an empty
+    or short, fully written window returns ``PruneResult.exhausted == False`` so the
+    caller retries the remainder; an empty window or a short window with zero
+    skipped rows returns ``exhausted == True``.
+
     The archive predicate's clock is the database's own
     (``statement_timestamp()`` in the candidate statement, re-verified
     at lock time by the write statement's), and the reported cutoffs are
@@ -1598,7 +1632,67 @@ async def prune_terminal_jobs(
     cutoffs: dict[str, datetime] = {}
     archive_interval = archive_retention
     failed = False
+    exhausted = True
     archive_compat = _ArchiveCompatibilityRunner(schema=schema, workflows_enabled=workflows_enabled)
+
+    async def drain_arm(*, status: str, retention: timedelta, actor: str | None) -> bool:
+        """Drain one status (or actor-override status) arm to an exhausted window.
+
+        Returns whether the arm exhausted its eligible windows. A full window
+        (``candidate_count == size``) can write fewer rows because rows were
+        locked (``FOR UPDATE SKIP LOCKED``) or dropped at lock time, so an arm
+        is exhausted only when the window was empty or every candidate was
+        written; otherwise it keeps draining up to the attempt cap and reports
+        non-exhaustion if the cap is reached.
+        """
+        nonlocal total_deleted, total_archived
+        attempts = 0
+        while True:
+            if drain_gate is not None and not drain_gate():
+                return False
+            size = _effective_prune_batch_size(batch_size, sizer)
+            _record_prune_batch_size("prune", size, sizer)
+            attempts += 1
+            batch = await archive_compat.run_batch(
+                conn,
+                status=status,
+                retention=retention,
+                size=size,
+                archive_interval=archive_interval,
+                actor=actor,
+                statement_timeout_ms=statement_timeout_ms,
+                sweep_name="prune",
+                sizer=sizer,
+            )
+            batch_total = 0
+            for row in batch.rows:
+                actor_name: str = row["actor"]
+                row_status: str = row["status"]
+                cnt: int = row["cnt"]
+                batch_total += cnt
+                by_actor[actor_name] = by_actor.get(actor_name, 0) + cnt
+                by_status[row_status] = by_status.get(row_status, 0) + cnt
+                record_pruned_jobs(actor_name, row_status, cnt)
+                record_archived_jobs(row_status, cnt)
+            total_deleted += batch_total
+            total_archived += batch_total
+            if batch.candidate_count == 0 or (
+                batch.candidate_count < size and batch_total == batch.candidate_count
+            ):
+                return True
+            if attempts >= _PRUNE_DRAIN_MAX_ATTEMPTS:
+                log.warning(
+                    "prune-drain-arm-capped",
+                    kind="prune",
+                    schema=schema,
+                    status=status,
+                    actor=actor,
+                    attempts=attempts,
+                    candidates=batch.candidate_count,
+                    written=batch_total,
+                    skipped=batch.candidate_count - batch_total,
+                )
+                return False
 
     try:
         # Anchored to the database clock, not this process's: the archive
@@ -1613,77 +1707,20 @@ async def prune_terminal_jobs(
         for status in TERMINAL_STATUSES:
             retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
             cutoffs[status] = db_now - retention
-
-            while True:
-                if drain_gate is not None and not drain_gate():
-                    break
-                size = _effective_prune_batch_size(batch_size, sizer)
-                _record_prune_batch_size("prune", size, sizer)
-                rows = await archive_compat.run_batch(
-                    conn,
-                    status=status,
-                    retention=retention,
-                    size=size,
-                    archive_interval=archive_interval,
-                    actor=None,
-                    statement_timeout_ms=statement_timeout_ms,
-                    sweep_name="prune",
-                    sizer=sizer,
-                )
-                if not rows:
-                    break
-                batch_total = 0
-                for row in rows:
-                    actor_name: str = row["actor"]
-                    row_status: str = row["status"]
-                    cnt: int = row["cnt"]
-                    batch_total += cnt
-                    by_actor[actor_name] = by_actor.get(actor_name, 0) + cnt
-                    by_status[row_status] = by_status.get(row_status, 0) + cnt
-                    record_pruned_jobs(actor_name, row_status, cnt)
-                    record_archived_jobs(row_status, cnt)
-                total_deleted += batch_total
-                total_archived += batch_total
-                if batch_total < size:
-                    break
+            if not await drain_arm(status=status, retention=retention, actor=None):
+                exhausted = False
 
         if actor_overrides:
             for actor_name, actor_retention in actor_overrides.items():
                 for status in TERMINAL_STATUSES:
                     if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
                         continue
-                    while True:
-                        if drain_gate is not None and not drain_gate():
-                            break
-                        size = _effective_prune_batch_size(batch_size, sizer)
-                        _record_prune_batch_size("prune", size, sizer)
-                        rows = await archive_compat.run_batch(
-                            conn,
-                            status=status,
-                            retention=actor_retention,
-                            size=size,
-                            archive_interval=archive_interval,
-                            actor=actor_name,
-                            statement_timeout_ms=statement_timeout_ms,
-                            sweep_name="prune",
-                            sizer=sizer,
-                        )
-                        if not rows:
-                            break
-                        batch_total = 0
-                        for row in rows:
-                            a_name: str = row["actor"]
-                            r_status: str = row["status"]
-                            cnt: int = row["cnt"]
-                            batch_total += cnt
-                            by_actor[a_name] = by_actor.get(a_name, 0) + cnt
-                            by_status[r_status] = by_status.get(r_status, 0) + cnt
-                            record_pruned_jobs(a_name, r_status, cnt)
-                            record_archived_jobs(r_status, cnt)
-                        total_deleted += batch_total
-                        total_archived += batch_total
-                        if batch_total < size:
-                            break
+                    if not await drain_arm(
+                        status=status,
+                        retention=actor_retention,
+                        actor=actor_name,
+                    ):
+                        exhausted = False
 
         duration_ms = int((time.monotonic() - start) * 1000)
         return PruneResult(
@@ -1693,6 +1730,7 @@ async def prune_terminal_jobs(
             by_status=by_status,
             cutoffs=cutoffs,
             duration_ms=duration_ms,
+            exhausted=exhausted,
         )
     except BaseException:
         failed = True

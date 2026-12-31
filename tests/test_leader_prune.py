@@ -338,6 +338,7 @@ async def test_archive_move(pg_conn: asyncpg.Connection, settings: TaskQSettings
 
     assert result.total_deleted == 50
     assert result.archived == 50
+    assert result.exhausted is True
 
     archive_count = await _count(pg_conn, "jobs_archive", schema=schema)
     assert archive_count == 50
@@ -593,10 +594,171 @@ async def test_batch_drain(pg_conn: asyncpg.Connection, settings: TaskQSettings)
     )
 
     assert result.total_deleted == 2500
+    assert result.exhausted is True
     archive_count = await _count(pg_conn, "jobs_archive", schema=schema)
     assert archive_count == 2500
     jobs_remaining = await _count(pg_conn, "jobs", where="status = 'succeeded'", schema=schema)
     assert jobs_remaining == 0
+
+
+def _prune_arm_retention(
+    actor: str | None,
+) -> tuple[dict[str, timedelta], dict[str, timedelta] | None]:
+    if actor is None:
+        return {"succeeded": timedelta(days=30)}, None
+    return {"succeeded": timedelta(days=365)}, {actor: timedelta(days=30)}
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+async def test_prune_continues_past_skip_locked_short_batch(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    actor: str | None,
+) -> None:
+    """A concurrent row lock makes a full candidate window write short; the
+    arm must keep draining for both the fleet-wide and per-actor paths."""
+    import taskq.worker._leader_shared as leader_shared_mod
+
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    old = datetime.now(UTC) - timedelta(days=31)
+    locked_jid = await _seed_terminal_job(
+        pg_conn,
+        schema=schema,
+        status="succeeded",
+        finished_at=old - timedelta(minutes=2),
+        actor="email",
+    )
+    second_jid = await _seed_terminal_job(
+        pg_conn,
+        schema=schema,
+        status="succeeded",
+        finished_at=old - timedelta(minutes=1),
+        actor="email",
+    )
+    third_jid = await _seed_terminal_job(
+        pg_conn, schema=schema, status="succeeded", finished_at=old, actor="email"
+    )
+    retention_per_status, actor_overrides = _prune_arm_retention(actor)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 5)
+
+    lock_conn = await asyncpg.connect(str(settings.pg_dsn))
+    lock_tx = lock_conn.transaction()
+    await lock_tx.start()
+    try:
+        await lock_conn.fetchrow(
+            f"SELECT id FROM {schema}.jobs WHERE id = $1 FOR UPDATE",  # noqa: S608
+            locked_jid,
+        )
+        result = await prune_terminal_jobs(
+            pg_conn,
+            retention_per_status=retention_per_status,
+            archive_retention=timedelta(days=365),
+            batch_size=2,
+            schema=schema,
+            actor_overrides=actor_overrides,
+        )
+    finally:
+        await lock_tx.rollback()
+        await lock_conn.close()
+
+    assert result.total_deleted == 2, (
+        "the arm must drain past the skipped full window to the other candidate"
+    )
+    assert result.exhausted is False
+    live = {
+        row["id"]
+        for row in await pg_conn.fetch(
+            f"SELECT id FROM {schema}.jobs WHERE id = ANY($1::uuid[])",  # noqa: S608
+            [locked_jid, second_jid, third_jid],
+        )
+    }
+    assert live == {locked_jid}
+
+    resumed = await prune_terminal_jobs(
+        pg_conn,
+        retention_per_status=retention_per_status,
+        archive_retention=timedelta(days=365),
+        batch_size=2,
+        schema=schema,
+        actor_overrides=actor_overrides,
+    )
+    assert resumed.total_deleted == 1
+    assert resumed.exhausted is True
+    locked_live = await pg_conn.fetchval(
+        f"SELECT 1 FROM {schema}.jobs WHERE id = $1",  # noqa: S608
+        locked_jid,
+    )
+    assert locked_live is None
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+@pytest.mark.parametrize(
+    ("size", "candidate_count"),
+    [pytest.param(2, 2, id="all-locked-full-window"), pytest.param(2, 1, id="locked-short-window")],
+)
+async def test_prune_persistent_lock_stops_at_the_attempt_cap(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    actor: str | None,
+    size: int,
+    candidate_count: int,
+) -> None:
+    """A persistently locked candidate window stops at the bounded attempt
+    cap and reports non-exhaustion instead of hot-looping."""
+    import taskq.worker._leader_shared as leader_shared_mod
+
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    old = datetime.now(UTC) - timedelta(days=31)
+    job_ids = [
+        await _seed_terminal_job(
+            pg_conn,
+            schema=schema,
+            status="succeeded",
+            finished_at=old - timedelta(minutes=count),
+            actor="email",
+        )
+        for count in range(candidate_count)
+    ]
+    retention_per_status, actor_overrides = _prune_arm_retention(actor)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 3)
+
+    lock_conn = await asyncpg.connect(str(settings.pg_dsn))
+    lock_tx = lock_conn.transaction()
+    await lock_tx.start()
+    try:
+        await lock_conn.fetch(
+            f"SELECT id FROM {schema}.jobs WHERE id = ANY($1::uuid[]) FOR UPDATE",  # noqa: S608
+            job_ids,
+        )
+        result = await prune_terminal_jobs(
+            pg_conn,
+            retention_per_status=retention_per_status,
+            archive_retention=timedelta(days=365),
+            batch_size=size,
+            schema=schema,
+            actor_overrides=actor_overrides,
+        )
+    finally:
+        await lock_tx.rollback()
+        await lock_conn.close()
+
+    assert result.total_deleted == 0
+    assert result.exhausted is False
+
+    resumed = await prune_terminal_jobs(
+        pg_conn,
+        retention_per_status=retention_per_status,
+        archive_retention=timedelta(days=365),
+        batch_size=size,
+        schema=schema,
+        actor_overrides=actor_overrides,
+    )
+    assert resumed.total_deleted == candidate_count
+    assert resumed.exhausted is True
 
 
 # ── Partial retry ────────────────────────────────────────────────

@@ -497,7 +497,14 @@ class _FakeConnForPrune(FakeConn):
         return []
 
     def _candidate_ids(self, write_rows: list[_FakeRecord]) -> list[_FakeRecord]:
-        ids = [new_uuid() for _ in write_rows]
+        # One candidate id per row the scripted write aggregates: the grouped
+        # ``cnt`` is the number of rows that window selected, so a full batch
+        # reports a full candidate window and a partial batch a short one.
+        ids = [
+            new_uuid()
+            for row in write_rows
+            for _ in range(int(row["cnt"]))  # type: ignore[arg-type]  # Why: scripted fake rows carry an integer cnt.
+        ]
         self._pending_ids = ids
         return [_FakeRecord({"id": i}) for i in ids]
 

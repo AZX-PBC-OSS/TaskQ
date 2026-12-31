@@ -1893,10 +1893,15 @@ class _FakeConnForPrune(FakeConn):
         return []
 
     def _candidate_ids(self, write_rows: list[_FakeRecord]) -> list[_FakeRecord]:
-        # One candidate id per scripted write row, stashed so the write
-        # fetch can prove the production caller bound exactly these ids
-        # (the candidate window's returned set, unmodified).
-        ids = [new_uuid() for _ in write_rows]
+        # One candidate id per row the scripted write aggregates (the grouped
+        # ``cnt`` is the selected window size), stashed so the write fetch can
+        # prove the production caller bound exactly these ids (the candidate
+        # window's returned set, unmodified).
+        ids = [
+            new_uuid()
+            for row in write_rows
+            for _ in range(int(row["cnt"]))  # type: ignore[arg-type]  # Why: scripted fake rows carry an integer cnt.
+        ]
         self._pending_ids = ids
         return [_FakeRecord({"id": i}) for i in ids]
 

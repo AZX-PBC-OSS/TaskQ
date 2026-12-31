@@ -2743,6 +2743,21 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             )
                         continue
 
+                    if not result.exhausted:
+                        # The drain stopped at its bounded attempt cap (or its
+                        # gate) with eligible rows remaining. Like a cut, the
+                        # day is not done: leave the latch unstamped and let
+                        # the retry ladder land the remainder.
+                        retry_in_secs = state.arm_retry(turn.fire_date)
+                        log.warning(
+                            "prune-drain-capped",
+                            kind="prune",
+                            worker_id=str(ctx.worker_id),
+                            deleted_so_far=result.total_deleted,
+                            retry_in_secs=retry_in_secs,
+                        )
+                        continue
+
                     # Only a finished attempt stamps the day: every cut and
                     # every failure above left the latch unstamped, so the
                     # retry ladder (never tomorrow's cron fire) lands the

@@ -580,10 +580,14 @@ assert result.by_status == {"succeeded": 1}
 ```
 
 It returns `taskq.types.PruneResult` (`total_deleted`, `archived`, `by_actor`, `by_status`,
-`cutoffs`, `duration_ms`) and runs the leader's bounded, self-committing batches under a
-server-side `statement_timeout`. Called inside an open transaction its batches become
-savepoints and the caller's rollback discards them. The leader's workflow root and liveness
-holds still apply.
+`cutoffs`, `duration_ms`, `exhausted`) and runs the leader's bounded, self-committing batches
+under a server-side `statement_timeout`. `exhausted` is `True` when every arm reached an
+empty candidate window, or a short window whose every candidate was written, and `False`
+when the drain stopped before proving exhaustion (for example at its bounded attempt cap),
+so callers can distinguish a completed drain from a capped one and retry the remainder.
+Called inside an open transaction its
+batches become savepoints and the caller's rollback discards them. The leader's workflow
+root and liveness holds still apply.
 
 `retention` and `retention_per_status` are mutually exclusive; with neither, every terminal
 status gets `timedelta(0)`. A terminal status absent from `retention_per_status` keeps

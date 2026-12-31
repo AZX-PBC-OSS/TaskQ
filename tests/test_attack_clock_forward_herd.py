@@ -866,11 +866,11 @@ async def test_prune_herd_batches_stay_bounded_and_archive_conserves(
             size = kwargs["size"]
             assert isinstance(size, int)
             batch_sizes.append(size)
-            rows = await real_batch(*args, **kwargs)  # type: ignore[arg-type]
+            batch = await real_batch(*args, **kwargs)  # type: ignore[arg-type]
             # The write statement returns deleted groups (actor, status,
             # cnt); the batch's moved-row total is the cnt sum.
-            batch_rows.append(sum(int(r["cnt"]) for r in rows))  # type: ignore[union-attr,index-any-item]
-            return rows
+            batch_rows.append(sum(int(r["cnt"]) for r in batch.rows))  # type: ignore[union-attr,index-any-item]
+            return batch
 
         monkeypatch.setattr(leader_shared, "_run_prune_archive_batch", _measured_batch)
 

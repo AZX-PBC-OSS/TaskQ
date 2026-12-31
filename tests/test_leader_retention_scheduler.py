@@ -1551,6 +1551,83 @@ async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day
     )
 
 
+async def test_capped_prune_drain_arms_retry_without_stamping_the_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prune drain capped with eligible rows remaining is not a done day:
+    the latch stays unstamped, the retry ladder arms, and only the later
+    exhausted retry completes the day."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    batch_size = 10
+    full = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size})
+    partial = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size - 1})
+
+    class _CappedThenPartialConn(_FakeConnForPrune):
+        """Caps every status arm once, moves the clock past today's fire, then
+        answers one partial (fully written) batch on the retry."""
+
+        def __init__(self) -> None:
+            super().__init__(
+                batch_rows=[[full] for _ in range(2 * len(TERMINAL_STATUSES))] + [[partial]],
+                fetchval_result=True,
+                actor_config_rows=[],
+            )
+            self._candidate_fetches = 0
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if _is_prune_candidate_sql(sql):
+                self._candidate_fetches += 1
+                if self._candidate_fetches == 2 * len(TERMINAL_STATUSES):
+                    clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return await super().fetch(sql, *args)
+
+    conn = _CappedThenPartialConn()
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig("prune", is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = batch_size
+    completed_event = "prune-completed"
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "prune")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == completed_event for event in captured),
+                description="the retry after the capped drain must complete the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    capped_events = [event for event in captured if event.get("event") == "prune-drain-capped"]
+    assert len(capped_events) == 1, f"expected one capped-drain warning; got {events!r}"
+    capped_event = capped_events[0]
+    assert capped_event.get("log_level") == "warning"
+    assert capped_event.get("kind") == "prune"
+    assert capped_event.get("worker_id") == str(worker_id)
+    assert capped_event.get("deleted_so_far") == 2 * len(TERMINAL_STATUSES) * batch_size
+    assert capped_event.get("retry_in_secs") == 0.02
+    arm_capped = [event for event in captured if event.get("event") == "prune-drain-arm-capped"]
+    assert len(arm_capped) == len(TERMINAL_STATUSES)
+    assert all(event.get("attempts") == 2 for event in arm_capped)
+    completed = [event for event in captured if event.get("event") == completed_event]
+    assert completed and completed[0].get("count") == batch_size - 1
+    assert events.index("prune-drain-capped") < events.index(completed_event)
+    assert len(ok_instants) == 1, "only the exhausted retry resets the backstop streak"
+    assert observer.sleep_calls[1][1] == 0.02, "the capped drain must arm the retry ladder"
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None, (
+        "the completed retry leaves no retry debt for the next wake"
+    )
+
+
 @pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
 async def test_uninterrupted_retry_completes_the_day_and_resets_the_streak(
     monkeypatch: pytest.MonkeyPatch, kind: str
