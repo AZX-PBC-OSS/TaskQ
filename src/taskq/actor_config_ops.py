@@ -88,6 +88,7 @@ from taskq._json import loads
 from taskq._shield import shield_until_complete
 from taskq.actor_config import UNSET, Unset
 from taskq.backend._fence_probes import (
+    committed_current_assignment,
     committed_retiring_queue,
     snapshot_isolated,
 )
@@ -913,11 +914,32 @@ async def move_actor_queue(
     try:
         # Authoritative assignment read under the move lock: a contender whose
         # assignment changed while waiting fails before any write instead of
-        # draining toward a stale target.
-        revalidated_from: str | None = await conn.fetchval(
-            _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
-            actor,
-        )
+        # draining toward a stale target. A fixed caller snapshot cannot see a
+        # winner that committed after the snapshot began, so use the committed
+        # assignment marker there rather than re-reading the stale queue row.
+        revalidated_from: str | None
+        if await snapshot_isolated(conn):
+            from asyncpg.exceptions import UndefinedTableError
+
+            try:
+                revalidated_from = await committed_current_assignment(
+                    conn,
+                    actor,
+                    candidate=preflight_from,
+                    schema=schema,
+                )
+            except UndefinedTableError:
+                # Pre-01.00.61_13 schema: the visible row is the only assignment
+                # proof available, matching the other snapshot-isolated guards.
+                revalidated_from = await conn.fetchval(
+                    _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
+                    actor,
+                )
+        else:
+            revalidated_from = await conn.fetchval(
+                _MOVE_GET_ASSIGNMENT_SQL.format(schema=schema),
+                actor,
+            )
         if revalidated_from is None:
             raise ActorNotFoundError(actor)
         if revalidated_from == new_queue:

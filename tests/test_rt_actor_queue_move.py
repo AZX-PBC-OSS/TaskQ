@@ -33,8 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -58,6 +56,7 @@ from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import set_queue_paused
 from taskq.worker.startup import sync_actor_config
+from tests._pg_locks import held_row_lock as _held_row_lock
 from tests._pg_locks import wait_for_lock_waiter
 
 from .test_rt_cron_harness import cron_settings, make_backend, pool_backend
@@ -167,23 +166,6 @@ async def _make_tail_due(conn: asyncpg.Connection, schema: str, job_id: UUID) ->
     """Normalize a re-pend's backoff/due stamp to a past instant: the attacks
     assert WHERE the tail re-landed, not when it next comes due."""
     await conn.execute(f'UPDATE "{schema}".jobs SET scheduled_at = $2 WHERE id = $1', job_id, _DUE)
-
-
-@asynccontextmanager
-async def _held_row_lock(dsn: str, sql: str, *args: object) -> AsyncGenerator[None]:
-    """Hold one row's ``FOR UPDATE`` lock on its own connection for the block.
-
-    The interlock every mid-drain abort needs: a statement that reaches the
-    locked row blocks until its ``statement_timeout`` cancels it.
-    """
-    blocker = await asyncpg.connect(dsn)
-    try:
-        await blocker.execute("BEGIN")
-        await blocker.execute(sql, *args)
-        yield
-    finally:
-        await blocker.execute("ROLLBACK")
-        await blocker.close()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -449,6 +431,89 @@ class TestConcurrentMoves:
         )
         assert (
             await _count_jobs(conn, schema, actor=_ACTOR, queue=loser_queue, status="pending") == 0
+        )
+
+    async def test_concurrent_caller_transactions_revalidate_committed_assignment(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """A fixed snapshot must not hide the winning move after the lock wait.
+
+        Both caller transactions start before either move commits. The loser
+        must revalidate the committed assignment, refuse before writing, and
+        leave its caller transaction usable instead of draining toward its
+        stale target and failing on a serialization error.
+        """
+        schema = module_pg_schema.schema_name
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        # A configured source makes the loser's carry observable too: refusal
+        # must precede both that write and every drain batch.
+        await set_queue_paused(clean_pg_conn, _OLD_QUEUE, True, schema=schema)
+        await _enqueue(clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=3)
+        first = await asyncpg.connect(module_pg_schema.pg_dsn)
+        second = await asyncpg.connect(module_pg_schema.pg_dsn)
+        second_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        first_tx = first.transaction(isolation="repeatable_read")
+        second_tx = second.transaction(isolation="repeatable_read")
+        try:
+            await first_tx.start()
+            await second_tx.start()
+            await first.fetchval("SELECT 1")
+            await second.fetchval("SELECT 1")
+
+            await move_actor_queue(first, _ACTOR, _NEW_QUEUE, schema=schema)
+            second_pid = int(await second.fetchval("SELECT pg_backend_pid()"))
+            second_task = asyncio.create_task(
+                move_actor_queue(second, _ACTOR, _ALT_QUEUE, schema=schema)
+            )
+            await wait_for_lock_waiter(
+                clean_pg_conn,
+                query_fragment="pg_advisory_xact_lock",
+                pid=second_pid,
+                timeout_s=5.0,
+            )
+            await first_tx.commit()
+
+            with pytest.raises(ValueError, match="changed"):
+                await asyncio.wait_for(second_task, timeout=10.0)
+            assert await second.fetchval("SELECT 1") == 1
+            assert (
+                await second.fetchval(
+                    f'SELECT count(*) FROM "{schema}".queues WHERE name = $1',
+                    _ALT_QUEUE,
+                )
+                == 0
+            )
+            assert (
+                await _count_jobs(second, schema, actor=_ACTOR, queue=_ALT_QUEUE, status="pending")
+                == 0
+            )
+            await second_tx.rollback()
+        finally:
+            if second_task is not None and not second_task.done():
+                second_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await second_task
+            for connection, transaction in ((first, first_tx), (second, second_tx)):
+                if connection.is_in_transaction():
+                    await transaction.rollback()
+                await connection.close()
+
+        assert await _stored_queue(clean_pg_conn, schema, _ACTOR) == _NEW_QUEUE
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending"
+            )
+            == 3
+        )
+        assert (
+            await _count_jobs(
+                clean_pg_conn, schema, actor=_ACTOR, queue=_ALT_QUEUE, status="pending"
+            )
+            == 0
         )
 
 
