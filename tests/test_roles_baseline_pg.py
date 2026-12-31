@@ -1891,12 +1891,12 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
 ) -> None:
     admin = await asyncpg.connect(role_admin_dsn)
     suffix = new_base62(10).lower()
-    schema = f"tq_w7_{suffix}"
+    schema = f"tq_roles_boot_{suffix}"
     boot_admin = f"boot-admin-{suffix}"
-    owner = f"tq-w7-owner-{suffix}"
-    migration = f"Svc.W7Migrate@corp-{suffix}"
-    runtime = f"Runtime.W7@corp-{suffix}"
-    database = f"tq_w7_db_{suffix}"
+    owner = f"tq-roles-owner-{suffix}"
+    migration = f"Svc.OpsMigrate@corp-{suffix}"
+    runtime = f"Runtime.Ops@corp-{suffix}"
+    database = f"tq_roles_boot_db_{suffix}"
     config = RoleBaselineConfig(
         schema=schema,
         owner_role=owner,
@@ -1953,7 +1953,7 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
         # PostgreSQL 16+ gives a CREATEROLE creator only an inert membership
         # in the roles it created (recorded with the creating superuser as
         # grantor); the bootstrap must have made the owner role effectively
-        # usable for the admin — INHERIT (USAGE) and SET — which is exactly
+        # usable for the admin with INHERIT (USAGE) and SET, which is exactly
         # what ALTER DEFAULT PRIVILEGES FOR ROLE and ALTER ... OWNER TO need.
         effective_membership = await admin.fetchrow(
             """
@@ -1994,11 +1994,11 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
 
         # Verification and the ownership check run inside the throwaway
         # database, where the schema and its objects live.
-        w7 = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
+        check_conn = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
         try:
-            report = await verify_role_baseline(w7, config)
+            report = await verify_role_baseline(check_conn, config)
             assert report.ok, str(report)
-            jobs_owner = await w7.fetchval(
+            jobs_owner = await check_conn.fetchval(
                 "SELECT pg_catalog.pg_get_userbyid(c.relowner) "
                 "FROM pg_catalog.pg_class AS c "
                 "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
@@ -2007,7 +2007,7 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
             )
             assert jobs_owner == owner
         finally:
-            await w7.close()
+            await check_conn.close()
     finally:
         if await admin.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", database):
             # Clear each role's privileges and memberships inside the
@@ -2015,15 +2015,15 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
             # catalogs are cleared through DROP OWNED), members first so the
             # admin's grants lose their dependents, then drop the database
             # and the cluster roles.
-            w7 = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
+            check_conn = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
             try:
                 for role in (runtime, migration, boot_admin):
-                    drop_owned = await w7.fetchval(
+                    drop_owned = await check_conn.fetchval(
                         "SELECT pg_catalog.format('DROP OWNED BY %I', $1::text)", role
                     )
-                    await w7.execute(str(drop_owned))
+                    await check_conn.execute(str(drop_owned))
             finally:
-                await w7.close()
+                await check_conn.close()
             drop_database = await admin.fetchval(
                 "SELECT pg_catalog.format('DROP DATABASE IF EXISTS %I', $1::text)", database
             )

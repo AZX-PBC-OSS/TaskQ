@@ -1,4 +1,4 @@
-"""Shared harness for the role-baseline suites that provision cluster roles.
+"""Shared helpers for the role-baseline suites that provision cluster roles.
 
 Not a test module. The three behaviour suites that exercise the role baseline
 against the disposable role container -- ``test_roles_baseline_pg.py``,

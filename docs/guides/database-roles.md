@@ -26,8 +26,8 @@ role, and a runtime role must not also be the owner role or a migration role.
 Role names may contain mixed case, hyphens, dots, and `@` characters. We validate
 them as PostgreSQL identifiers and quote them with `format('%I', ...)` in SQL.
 The `--schema` option defaults to `TASKQ_SCHEMA_NAME`, or `taskq` when unset.
-Schema names are validated as plain SQL identifiers of at most 63 bytes —
-PostgreSQL's `NAMEDATALEN` limit — so a longer name fails validation instead of
+Schema names are validated as plain SQL identifiers of at most 63 bytes
+(PostgreSQL's `NAMEDATALEN` limit), so a longer name fails validation instead of
 silently addressing a truncated catalog entry.
 
 In the minimal set, the shared owner role is `NOLOGIN` and needs no grants
@@ -180,7 +180,7 @@ deployment role those role memberships and admin options. Managed identities
 from Entra ID and AWS IAM already exist as stable database login roles; list
 each one with `--migration-role` or `--runtime-role`. Vault's dynamic database
 secrets instead issue an ephemeral login per lease, which does not exist at
-apply time — configure a stable baseline role (`taskq_runtime` for applications,
+apply time: configure a stable baseline role (`taskq_runtime` for applications,
 or a migration role such as `taskq_migrate` for migrations) and grant it inside
 Vault's creation statements. A migration lease must assume that stable
 migration role, which already holds database `CREATE` and membership in the
@@ -254,16 +254,16 @@ unqualified application SQL resolves the TaskQ schema first and extensions in
   always use a fully qualified name when a session overrides `search_path`.
 
 The bootstrap example creates the roles if they are missing, grants database
-`CREATE` to the migration roles, sets every role's `search_path`, and — when
-run by a non-superuser `CREATEROLE` admin — grants that admin `INHERIT TRUE,
+`CREATE` to the migration roles, sets every role's `search_path`, and when
+run by a non-superuser `CREATEROLE` admin grants that admin `INHERIT TRUE,
 SET TRUE` membership on the shared owner role and every migration role, so
 `taskq roles apply` can act through them. The session that runs it must own the
 current database or hold `CREATE WITH GRANT OPTION` on it, so the `GRANT CREATE
 ON DATABASE` step can grant database `CREATE` to the migration roles; a
 superuser satisfies both. On PostgreSQL 16 and newer, a non-superuser
 `CREATEROLE` admin also needs `ADMIN OPTION` on every pre-existing role in the
-three lists — directly or through inheritable membership in a role that holds
-it — because `CREATEROLE` alone no longer grants or alters those roles. The
+three lists (directly or through inheritable membership in a role that holds
+it), because `CREATEROLE` alone no longer grants or alters those roles. The
 bootstrap's read-only preflight refuses up front, naming the database when the
 grant authority is missing and the role when `ADMIN OPTION` is missing, instead
 of failing partway through after earlier batches committed; run it as the
@@ -329,13 +329,13 @@ without a per-deployment ownership transfer script:
 - it revokes direct shared owner and listed migration role memberships from
   runtime roles, across every grantor PostgreSQL recorded for them
   (`REVOKE ... GRANTED BY`). When the session may not revoke a row another
-  role granted — on PostgreSQL 16 and newer that takes superuser or
+  role granted (on PostgreSQL 16 and newer that takes superuser or
   inheritable membership in the grantor, alongside `ADMIN OPTION` on the
-  granted role — apply fails loudly naming the blocking grantor instead of
+  granted role), apply fails loudly naming the blocking grantor instead of
   reporting success, and `taskq roles verify` names the direct grantors in
   its findings. Memberships granted through an intermediate role are
-  deliberately left alone — an intermediate role may be a cluster-wide group
-  outside TaskQ's remit — and `taskq roles verify` reports them with the
+  deliberately left alone (an intermediate role may be a cluster-wide group
+  outside TaskQ's remit), and `taskq roles verify` reports them with the
   intermediate-role note so a DBA can break the chain manually;
 - it normalizes schema-scoped default privileges and revokes forbidden
   class-wide defaults.
@@ -420,7 +420,7 @@ Provider-issued usernames can override DSN users, so set both role-specific
 values when the identities differ. The psql examples take the connection only
 from the exported shell environment: `TASKQ_PG_DSN_DIRECT` or `TASKQ_PG_DSN`
 selects `psql -d`, and with neither exported psql uses its own libpq settings
-(`PGSERVICE`, `PGHOST`, `PGDATABASE`, `.pgpass`) — on a shared host, prefer a
+(`PGSERVICE`, `PGHOST`, `PGDATABASE`, `.pgpass`); on a shared host, prefer a
 `.pgpass` or `PGSERVICE` file so the password stays out of the process list.
 They never read DSNs from TaskQ's `.env` cascade: with no exported connection
 target they exit non-zero before rendering or running anything, instead of

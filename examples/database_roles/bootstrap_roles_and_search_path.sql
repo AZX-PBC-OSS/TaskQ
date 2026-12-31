@@ -18,8 +18,8 @@
 -- membership on the shared owner role and every migration role it still
 -- lacks it on (see the step below); superuser sessions are left untouched. On
 -- PostgreSQL 16 and newer the session also needs ADMIN OPTION on every
--- PRE-EXISTING role it touches — directly or through inheritable membership
--- in a role that holds it — or the read-only preflight below refuses before
+-- PRE-EXISTING role it touches (directly or through inheritable membership
+-- in a role that holds it), or the read-only preflight below refuses before
 -- any mutation.
 -- New login roles are created without passwords; set credentials through
 -- your cluster's managed identity, IAM, certificate, or DBA-managed

@@ -32,7 +32,7 @@ not grant that role any privileges. We ship the least-privilege role baseline
 and the `taskq roles` command group for the grants, and the two layers meet at
 the role name: the login role your provider authenticates as, which is the DSN
 user or the provider's `username`, must be the migration or runtime role you
-pass to `taskq roles` — for identity systems whose logins are stable.
+pass to `taskq roles` for identity systems whose logins are stable.
 
 Entra ID and AWS IAM map to stable database login roles. Vault's dynamic
 database secrets do not: `VaultDynamicDbProvider` issues a fresh ephemeral
@@ -47,9 +47,9 @@ GRANT "taskq_runtime" TO "{{name}}" WITH INHERIT TRUE;
 ```
 
 On PostgreSQL 16 and newer, Vault's PostgreSQL connection role needs `ADMIN
-OPTION` on every stable role its `creation_statements` grant —
-`taskq_runtime`, and the stable migration role such as `taskq_migrate` when
-migration leases grant it — or superuser; `CREATEROLE` alone no longer confers
+OPTION` on every stable role its `creation_statements` grant
+(`taskq_runtime`, and the stable migration role such as `taskq_migrate` when
+migration leases grant it) or superuser; `CREATEROLE` alone no longer confers
 that right.
 
 For migration credentials, prefer a stable migration identity. If migrations
@@ -96,8 +96,8 @@ bootstrap SQL only creates the roles that are missing. The bootstrap session
 must own the target database or hold `CREATE WITH GRANT OPTION` on it so it can
 grant database `CREATE` to the migration roles. On PostgreSQL 16 and newer, a
 non-superuser `CREATEROLE` session running the bootstrap additionally needs
-`ADMIN OPTION` on each of those pre-existing roles — directly or through an
-inherited membership. Its preflight refuses, naming the database or the role,
+`ADMIN OPTION` on each of those pre-existing roles, either directly or
+through an inherited membership. Its preflight refuses, naming the database or the role,
 before changing anything when either right is missing; run it as the platform
 administrator in that case. `taskq roles apply` and `taskq roles verify` take
 the same `--pg-credential-provider` and

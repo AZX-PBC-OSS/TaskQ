@@ -14,9 +14,9 @@
 # The psql connection comes only from the exported shell environment:
 # TASKQ_PG_DSN_DIRECT or TASKQ_PG_DSN selects `psql -d`, and with neither set
 # psql uses its own libpq settings (PGSERVICE, PGHOST, PGDATABASE, .pgpass).
-# This wrapper never reads DSNs from TaskQ's .env cascade, so it fails closed
-# — exiting before `taskq` or `psql` runs — when no connection target is
-# exported, rather than letting psql fall back to a default local database.
+# This wrapper never reads DSNs from TaskQ's .env cascade, so it fails
+# closed and exits before `taskq` or `psql` runs when no connection target
+# is exported, rather than letting psql fall back to a default local database.
 # For .env DSNs or --pg-credential-provider authentication, run
 # verify_roles_baseline.sh, which resolves the connection like `taskq roles
 # verify` does.

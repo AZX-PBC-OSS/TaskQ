@@ -1215,7 +1215,7 @@ async def test_example_scripts_honor_dotenv_schema_and_direct_dsn(
             )
             assert completed.returncode == 0, completed.stdout + completed.stderr
 
-        # The schema named in .env — not the taskq default — was applied and
+        # The schema named in .env, not the taskq default, was applied and
         # verifies, proving the scripts left resolution to taskq.
         assert await env.admin.fetchval(
             "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", env.schema

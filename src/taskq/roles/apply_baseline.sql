@@ -835,7 +835,7 @@ BEGIN
 
     -- Restore the caller's lock_timeout: SET LOCAL survives a nested
     -- RELEASE SAVEPOINT, so without this an enclosing transaction would
-    -- inherit the 30s bound. Exception paths need nothing here — statement
+    -- inherit the 30s bound. Exception paths need nothing here: statement
     -- rollback unwinds SET LOCAL on its own.
     PERFORM pg_catalog.set_config('lock_timeout', v_prior_lock_timeout, true);
 END

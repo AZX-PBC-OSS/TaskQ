@@ -104,7 +104,7 @@ def _safe_error(exc: Exception) -> str:
 
     The baseline runs as one PL/pgSQL DO block, so the statement that hit a
     lock timeout, statement timeout, or deadlock exists only in asyncpg's
-    ``CONTEXT`` field — ``str(exc)`` carries just the server message. The
+    ``CONTEXT`` field; ``str(exc)`` carries just the server message. The
     context is appended scrubbed and bounded through the shared redactor
     (credential masking, ``DETAIL:`` dropping, message bound), so the
     operator sees the blocked DDL without any secret or row payload.
