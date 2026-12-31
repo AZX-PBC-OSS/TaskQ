@@ -2490,7 +2490,7 @@ _MOVE_ACTOR = "overview_move_actor"
 # The orphan banner's one invariant phrase (the live-worker column's empty
 # state deliberately capitalizes differently, so this string only matches the
 # banner).
-_ORPHAN_BANNER = "has pending jobs but no alive worker"
+_ORPHAN_BANNER = "has pending or scheduled jobs but no alive worker"
 
 
 async def _pending_rows_by_queue(conn: asyncpg.Connection) -> dict[str, int]:

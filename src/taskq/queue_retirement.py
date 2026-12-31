@@ -45,6 +45,7 @@ __all__ = [
     "QueueRetirementStatus",
     "actor_assignment_lock_key",
     "actor_queue_move_lock_key",
+    "actor_queue_move_target_lock_key",
     "normalize_status_queue_filter",
     "queue_retirement_lock_key",
     "queue_retirement_status",
@@ -176,6 +177,20 @@ def actor_queue_move_lock_key(schema: str, actor: str) -> str:
     dispatch, enqueue, or worker boot.
     """
     return f"taskq:actor_queue_move:{schema}:{actor}"
+
+
+def actor_queue_move_target_lock_key(schema: str, queue: str) -> str:
+    """The advisory-lock key marking one queue as an in-flight move's target.
+
+    A move holds it SHARED from its carry to its assignment flip, so the
+    configuration its committed drain batches rely on cannot be removed
+    mid-move; a deregistration's queue purge takes the EXCLUSIVE twin for its
+    removal decision, and refuses the purge piece when a move holds the slot.
+    Distinct from :func:`queue_retirement_lock_key` so placements and
+    retirements never contend with it, and shared between moves so concurrent
+    moves onto one queue do not serialize.
+    """
+    return f"taskq:actor_queue_move_target:{schema}:{queue}"
 
 
 _RETIRING_QUEUE_DETAIL_RE: Final[re.Pattern[str]] = re.compile(

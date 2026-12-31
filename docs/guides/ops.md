@@ -198,8 +198,13 @@ Move an actor with `taskq actor-config move-queue ACTOR NEW_QUEUE`. The target
 inherits the old queue's mode, `max_concurrent`, `max_concurrent_per_key`, and
 pause state, the non-override backlog moves in bounded batches, and a final
 transaction flips the assignment while holding a per-actor move lock bounded
-by `lock_timeout_ms` (default 30 seconds). Durable override rows stay pinned to the source queue and
-are reported as `override_jobs_on_old_queue`; retarget or clear them before
+by `lock_timeout_ms` (default 30 seconds). The move also holds the target
+queue's move slot, shared, from the carry to the flip, so a concurrent
+deregistration with queue purging cannot delete the carried configuration
+mid-move: its purge piece reports `queue_purged=false`. After the move, the
+moved actor's assignment keeps the queue from being purged. Durable override
+rows stay pinned to the source queue and are reported as
+`override_jobs_on_old_queue`; retarget or clear them before
 retiring that queue, and note that a retiring target refuses the move.
 Re-running an aborted move continues where it stopped and also drains rows
 already committed to an abandoned target. Completion and abandoned-target

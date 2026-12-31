@@ -66,6 +66,13 @@ __all__ = [
 #: Session-level advisory unlock matching TaskQ's ``hashtextextended($1, 0)`` key convention.
 ADVISORY_UNLOCK_SQL: Final[str] = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
 
+#: The SHARED twin: ``pg_advisory_unlock`` releases only an EXCLUSIVE session
+#: hold (PostgreSQL keeps one release function per mode), so a shared acquire
+#: must release through this one or its hold silently survives the release.
+_ADVISORY_UNLOCK_SHARED_SQL: Final[str] = (
+    "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))"
+)
+
 #: Upper bound on the verdict-reading release drain for reentrant session holds.
 DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS: Final[int] = 8
 
@@ -150,6 +157,13 @@ _ADVISORY_TRY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 
 #: inside the surrounding savepoint (see the acquire below).
 _ADVISORY_BLOCKING_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
 
+#: The SHARED twins of the two statements above, for callers whose hold must
+#: not serialize against other holders of the same key, only against an
+#: EXCLUSIVE taker (the actor-move target slot; its exclusive twin is the
+#: deregistration purge's try-lock decision).
+_ADVISORY_TRY_LOCK_SHARED_SQL = "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))"
+_ADVISORY_BLOCKING_LOCK_SHARED_SQL = "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+
 #: Session-scoped fast path: returns bool without queueing, matching the
 #: transaction-scoped try-lock below but on a session lock that survives
 #: the caller's per-batch transactions or a bare connection.
@@ -158,6 +172,14 @@ _ADVISORY_TRY_SESSION_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended($
 #: Session-scoped contended tier: queues in Postgres' lock scheduler while
 #: bounded by the transaction-local ``lock_timeout`` set around it.
 _ADVISORY_BLOCKING_SESSION_LOCK_SQL = "SELECT pg_advisory_lock(hashtextextended($1, 0))"
+
+#: Session-scoped SHARED twins, same pairing as the transaction-scoped pair.
+_ADVISORY_TRY_SESSION_LOCK_SHARED_SQL = (
+    "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))"
+)
+_ADVISORY_BLOCKING_SESSION_LOCK_SHARED_SQL = (
+    "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))"
+)
 
 #: Reads the session/transaction's current ``lock_timeout`` so the
 #: contended tier can restore it exactly, never clobbers a caller-set
@@ -183,6 +205,7 @@ async def acquire_advisory_xact_lock_bounded(
     lock_key: str,
     *,
     timeout_ms: float,
+    shared: bool = False,
 ) -> bool:
     """Acquire the transaction-scoped advisory lock *lock_key*, bounded by
     *timeout_ms*.
@@ -199,6 +222,11 @@ async def acquire_advisory_xact_lock_bounded(
     no savepoint and no GUC statements, the ``lock_timeout`` GUC
     convention shared with migrate.py, and the documented opt-out for
     callers that want the pre-bound queueing behavior.
+
+    *shared* selects the SHARED lock mode: holders do not serialize with
+    each other, only with an EXCLUSIVE taker of the same key. Either mode
+    is released automatically at the transaction's end; there is no
+    explicit transaction-scoped unlock.
 
     Contended-tier mechanics (each step verified against live PG 18):
 
@@ -245,17 +273,20 @@ async def acquire_advisory_xact_lock_bounded(
     # connection, where asyncpg is guaranteed present.
     from asyncpg.exceptions import LockNotAvailableError
 
-    if await conn.fetchval(_ADVISORY_TRY_LOCK_SQL, lock_key):
+    try_sql = _ADVISORY_TRY_LOCK_SHARED_SQL if shared else _ADVISORY_TRY_LOCK_SQL
+    blocking_sql = _ADVISORY_BLOCKING_LOCK_SHARED_SQL if shared else _ADVISORY_BLOCKING_LOCK_SQL
+
+    if await conn.fetchval(try_sql, lock_key):
         return True
     if timeout_ms <= 0:
-        await conn.execute(_ADVISORY_BLOCKING_LOCK_SQL, lock_key)
+        await conn.execute(blocking_sql, lock_key)
         return True
 
     async def _contended_blocking_acquire() -> None:
         async with conn.transaction():
             prior = await conn.fetchval(_LOCK_TIMEOUT_READ_SQL)
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(timeout_ms)}ms")
-            await conn.execute(_ADVISORY_BLOCKING_LOCK_SQL, lock_key)
+            await conn.execute(blocking_sql, lock_key)
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, str(prior))
 
     try:
@@ -282,18 +313,24 @@ def _conn_server_pid(conn: object) -> int | None:
     return None
 
 
-async def _compensate_abandoned_session_acquire(conn: ConnLike, lock_key: str) -> None:
+async def _compensate_abandoned_session_acquire(
+    conn: ConnLike, lock_key: str, *, shared: bool = False
+) -> None:
     """Release a possibly granted session lock after a timed-out or canceled acquire.
 
     A session advisory lock is not tied to a transaction, so rolling back the
     short acquire transaction does not undo a grant the server may have issued
     just before the client gave up. The verdict-reading release turns that
-    uncertain grant into a definite zero-hold verdict. When the release itself
-    cannot confirm zero holds, closing the connection drops the backend session
-    and releases every session lock it owns.
+    uncertain grant into a definite zero-hold verdict, in the acquire's own
+    mode (an exclusive hold needs ``pg_advisory_unlock``, a shared hold
+    ``pg_advisory_unlock_shared``). When the release itself cannot confirm
+    zero holds, closing the connection drops the backend session and releases
+    every session lock it owns.
     """
     result = await shield_until_complete(
-        release_session_advisory_lock_bounded(conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS)
+        release_session_advisory_lock_bounded(
+            conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS, shared=shared
+        )
     )
     if result.outcome not in ("timeout", "unconfirmed", "error"):
         return
@@ -323,6 +360,7 @@ async def acquire_session_advisory_lock_bounded(
     lock_key: str,
     *,
     timeout_ms: float,
+    shared: bool = False,
 ) -> bool:
     """Acquire the session-scoped advisory lock *lock_key*, bounded by *timeout_ms*.
 
@@ -335,6 +373,11 @@ async def acquire_session_advisory_lock_bounded(
       issues the blocking ``pg_advisory_lock`` so Postgres queues the waiter
       fairly, and restores the prior ``lock_timeout`` before committing. The
       session lock survives that commit.
+
+    *shared* selects the SHARED lock mode, as in
+    :func:`acquire_advisory_xact_lock_bounded`; every release of that hold,
+    including the cancellation compensation below, must use the shared
+    release statement.
 
     A ``TimeoutError`` or cancellation while an acquire statement may have been
     granted compensates with the bounded verdict-reading release, because a
@@ -350,20 +393,27 @@ async def acquire_session_advisory_lock_bounded(
     budget_s = timeout_ms / 1000.0
     backstop_s = budget_s + DEFAULT_ADVISORY_LOCK_CLIENT_BACKSTOP_SLACK_S
 
+    try_sql = _ADVISORY_TRY_SESSION_LOCK_SHARED_SQL if shared else _ADVISORY_TRY_SESSION_LOCK_SQL
+    blocking_sql = (
+        _ADVISORY_BLOCKING_SESSION_LOCK_SHARED_SQL
+        if shared
+        else _ADVISORY_BLOCKING_SESSION_LOCK_SQL
+    )
+
     try:
         acquired = bool(
             await asyncio.wait_for(
-                conn.fetchval(_ADVISORY_TRY_SESSION_LOCK_SQL, lock_key),
+                conn.fetchval(try_sql, lock_key),
                 timeout=backstop_s,
             )
         )
     except LockNotAvailableError:
         return False
     except TimeoutError:
-        await _compensate_abandoned_session_acquire(conn, lock_key)
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         return False
     except asyncio.CancelledError:
-        await _compensate_abandoned_session_acquire(conn, lock_key)
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
     if acquired:
         return True
@@ -375,7 +425,7 @@ async def acquire_session_advisory_lock_bounded(
         async with conn.transaction():
             prior = await conn.fetchval(_LOCK_TIMEOUT_READ_SQL)
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(timeout_ms)}ms")
-            await conn.execute(_ADVISORY_BLOCKING_SESSION_LOCK_SQL, lock_key)
+            await conn.execute(blocking_sql, lock_key)
             lock_granted = True
             await conn.execute(_LOCK_TIMEOUT_SET_SQL, str(prior))
 
@@ -384,14 +434,14 @@ async def acquire_session_advisory_lock_bounded(
     except LockNotAvailableError:
         return False
     except TimeoutError:
-        await _compensate_abandoned_session_acquire(conn, lock_key)
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         return False
     except asyncio.CancelledError:
-        await _compensate_abandoned_session_acquire(conn, lock_key)
+        await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
     except BaseException:
         if lock_granted:
-            await _compensate_abandoned_session_acquire(conn, lock_key)
+            await _compensate_abandoned_session_acquire(conn, lock_key, shared=shared)
         raise
     return True
 
@@ -404,21 +454,25 @@ async def release_session_advisory_lock_bounded(
     timeout_s: float | None = None,
     use_initial_execute: bool = False,
     transient_errors: tuple[type[BaseException], ...] | None = None,
+    shared: bool = False,
 ) -> AdvisoryUnlockResult:
     """Release a session-level PostgreSQL advisory lock to zero, reading verdicts.
 
     PostgreSQL session advisory locks are reentrant per session, so a single
     pop can leave stacked holds alive on a reused connection. This helper
     skips already-closed connections cleanly, optionally bounds total release
-    wall-clock time with *timeout_s*, and loops on ``pg_advisory_unlock``
-    boolean verdicts until the server confirms zero holds (``False``) or
-    *max_drain_rounds* is reached.
+    wall-clock time with *timeout_s*, and loops on unlock verdicts until the
+    server confirms zero holds (``False``) or *max_drain_rounds* is reached.
+    *shared* selects the release statement matching the acquire's mode
+    (``pg_advisory_unlock`` releases only exclusive holds), so a shared
+    acquire must pass ``shared=True`` or its hold survives this release.
 
-    By design, the terminal confirm-zero ``pg_advisory_unlock`` call runs after
-    the last hold has been released, returning ``False`` and causing PostgreSQL
-    to emit server-side ``WARNING: you don't own a lock of type ExclusiveLock``.
-    That server warning confirms the session hold count reached zero rather
-    than indicating a lock fault.
+    By design, the terminal confirm-zero unlock call runs after the last hold
+    has been released, returning ``False`` and causing PostgreSQL to emit a
+    server-side ``WARNING: you don't own a lock of type ShareLock`` (shared
+    mode) or ``... ExclusiveLock`` (exclusive mode). That server warning
+    confirms the session hold count reached zero rather than indicating a
+    lock fault.
 
     When *transient_errors* is supplied, non-transient exceptions propagate
     unchanged (preserving leader-sweep loud-crash semantics); when ``None``,
@@ -432,6 +486,7 @@ async def release_session_advisory_lock_bounded(
     # Lazy driver import preserves this module's zero-dependency-leaf contract.
     import asyncpg
 
+    unlock_sql = _ADVISORY_UNLOCK_SHARED_SQL if shared else ADVISORY_UNLOCK_SQL
     session_gone_errors: tuple[type[BaseException], ...] = (
         asyncpg.PostgresConnectionError,
         asyncpg.InterfaceError,
@@ -446,7 +501,7 @@ async def release_session_advisory_lock_bounded(
         async with timeout_ctx:
             if use_initial_execute:
                 try:
-                    await conn.execute(ADVISORY_UNLOCK_SQL, lock_name)
+                    await conn.execute(unlock_sql, lock_name)
                 except Exception as exc:
                     if transient_errors is not None:
                         if not isinstance(exc, transient_errors):
@@ -461,7 +516,7 @@ async def release_session_advisory_lock_bounded(
 
             for _ in range(max_drain_rounds):
                 try:
-                    verdict = await conn.fetchval(ADVISORY_UNLOCK_SQL, lock_name)
+                    verdict = await conn.fetchval(unlock_sql, lock_name)
                 except TimeoutError as exc:
                     return AdvisoryUnlockResult(
                         outcome="timeout",
@@ -487,8 +542,9 @@ async def release_session_advisory_lock_bounded(
                     )
 
                 # Confirm-zero verdict: PostgreSQL returns False and emits
-                # server-side "WARNING: you don't own a lock of type ExclusiveLock"
-                # once all reentrant holds on this session are released.
+                # server-side "WARNING: you don't own a lock of type
+                # ShareLock/ExclusiveLock" once all reentrant holds on this
+                # session are released.
                 if verdict is False:
                     if use_initial_execute or released_count > 0:
                         return AdvisoryUnlockResult(

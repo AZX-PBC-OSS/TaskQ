@@ -781,6 +781,44 @@ async def test_queue_overview_unserved_routing_queue_is_orphan_and_stranded(
     )
 
 
+async def test_queue_overview_marks_scheduled_only_orphan_in_banner_and_row(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A scheduled-only orphan must not be described or marked as pending-only."""
+    schema = module_pg_schema.schema_name
+    queue = "scheduled_only_orphan"
+    await _seed_pending_job(clean_pg_conn, schema, queue=queue)
+    await clean_pg_conn.execute(
+        f"UPDATE \"{schema}\".jobs SET status = 'scheduled', "
+        "scheduled_at = clock_timestamp() + interval '1 hour' WHERE queue = $1",
+        queue,
+    )
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert _orphan_banner_names(html) == [queue]
+    row = queue_overview_row(html, queue)
+    assert row["Pending"] == "0"
+    assert row["Scheduled"] == "1"
+    assert row["Stranded"] == "1"
+    assert html.count('title="No alive worker"') == 1
+    assert "pending or scheduled jobs" in html
+    row_html = next(
+        block
+        for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+        if f"/queues/{queue}" in block
+    )
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.DOTALL)
+    assert 'title="No alive worker"' not in cells[4], (
+        "a scheduled-only orphan must not paint a zero Pending count as the affected work"
+    )
+    assert 'title="No alive worker"' in cells[5], (
+        "the orphan marker belongs on the scheduled work that has no alive worker"
+    )
+
+
 async def test_queue_live_workers_cap_preserves_a_rendered_queue_worker_count(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,

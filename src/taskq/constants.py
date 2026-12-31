@@ -588,12 +588,15 @@ quote the same number.
 """
 
 DEFAULT_ACTOR_MOVE_LOCK_TIMEOUT_MS: Final[int] = 30_000
-"""Default bounded wait for the per-actor queue move advisory lock, in ms.
+"""Default bounded wait, in ms, for an actor queue move's advisory locks.
 
-Serializes actor queue moves without holding a transaction or row lock across
-the backlog drain. A move waiting behind another move gives up after this
-budget and raises ``ActorMoveLockTimeoutError`` before writing anything, so a
-wedged holder cannot park contenders indefinitely.
+Governs both locks a move acquires before writing anything: the per-actor
+move lock (serializing moves of one actor) and the target queue's move slot
+(shared, held from the carry to the flip, fencing concurrent queue purges).
+Moves serialize without holding a transaction or row lock across the backlog
+drain. A move waiting behind another holder gives up after this budget and
+raises ``ActorMoveLockTimeoutError`` before writing anything, so a wedged
+holder cannot park contenders indefinitely.
 """
 
 DEFAULT_EVENT_WRITER_BATCH_SIZE: Final[int] = 100

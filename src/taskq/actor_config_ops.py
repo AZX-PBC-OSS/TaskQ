@@ -38,8 +38,9 @@ queue's dispatch configuration is carried to the target first (when the target
 has none), then the actor's pending/scheduled backlog is rewritten onto it as
 bounded committed batches, then one final transaction locks and flips the
 stored assignment, so no moved row is claimable under a configuration the
-target did not inherit, old-queue strays drain through the target's
-consumers, and worker boot stays consistent at every intermediate state of
+target did not inherit, the moved backlog and re-pended running rows drain
+through the target's consumers, and worker boot stays consistent at every
+intermediate state of
 the rolling deploy. The actor's left-behind running rows are
 untouched; each finishes on the worker that claimed it, and any re-pend
 of a non-override row (failure retry, lease/heartbeat reclaim, operator retry)
@@ -60,7 +61,13 @@ when it commits first.
 A producer that concurrently places a row on a queue absent from the observed set, or keeps
 placing rows on an old or abandoned queue, is producer-side residual outside
 the guarantee, served by that queue's consumers, so operators must quiesce
-stale producers targeting old or abandoned queues before moving. That
+stale producers targeting old or abandoned queues before moving. The move
+also holds the target queue's move slot, shared, from its carry to its flip,
+so a concurrent ``deregister_actor(..., purge_queue=True)`` of the target's
+previous owner cannot delete the carried configuration in that window: the
+purge piece refuses with ``queue_purged=False`` while any move holds the
+slot, and the moving actor's assignment guards the queue from the flip on.
+That
 visibility is snapshot-relative inside a caller transaction: a fixed snapshot
 (``REPEATABLE READ`` or ``SERIALIZABLE``) sees, drains, and guards only rows
 visible in its snapshot, so rows committed after the snapshot began need a
@@ -125,6 +132,7 @@ from taskq.queue_retirement import (
     QUEUE_RETIREMENT_LOCKS_SQL,
     actor_assignment_lock_key,
     actor_queue_move_lock_key,
+    actor_queue_move_target_lock_key,
     queue_retiring_error_from,
 )
 
@@ -388,17 +396,17 @@ SELECT DISTINCT queue
 
 # Flip-time completion guard: non-override pending/scheduled rows left on a
 # queue other than the current source or chosen target are stranded on an
-# abandoned target and must not be reported as a completed move. The guard is
-# scoped to the queues the bounded drain observed: the flip holds the exclusive
-# queue lifecycle lock on every abandoned target the drain observed, the same
-# lock the producer placement fence takes its shared twin on. An in-flight
+# abandoned target and must not be reported as a completed move. The guard
+# checks every such queue, while the flip holds the exclusive queue lifecycle
+# lock on every abandoned target the drain observed, the same lock the producer
+# placement fence takes its shared twin on. An in-flight
 # placement into an observed abandoned target either commits before the guard
 # and is seen here, or waits until the flip commits. A source placement still
 # in flight at that lock is counted by the source-residual read when it commits
-# first. A producer placement on a
-# queue absent from the observed set, or on an old or abandoned queue after the
-# flip commits, is producer-side residual outside this guard; operators quiesce
-# stale producers targeting old or abandoned queues before moving. Inside a
+# first. A placement on a queue absent from the observed set takes no
+# lifecycle fence here; one that commits after the guard's snapshot is
+# producer-side residual, as is any placement on an old or abandoned queue
+# after the flip. Operators quiesce stale producers before moving. Inside a
 # fixed-snapshot caller transaction the query still sees only rows visible in
 # that snapshot, so rows committed after the snapshot began are outside this
 # guard.
@@ -624,7 +632,7 @@ async def _ensure_direct_out_of_transaction_connection(
     return declared_pid
 
 
-_MoveUnlockReason = Literal["teardown", "abandoned_acquire"]
+_MoveUnlockReason = Literal["teardown"]
 
 
 async def _release_actor_move_session_lock(
@@ -633,16 +641,22 @@ async def _release_actor_move_session_lock(
     lock_key: str,
     *,
     reason: _MoveUnlockReason,
+    shared: bool = False,
 ) -> None:
-    """Release the held session move lock and handle every unlock verdict.
+    """Release one held session move lock and handle every unlock verdict.
 
     Never raises an ordinary error so teardown cannot mask an in-flight move
-    failure. A close that times out, an unconfirmed verdict, or an unlock
-    error emits ``actor-queue-move-advisory-unlock-failed`` and deterministically
-    closes the connection so PostgreSQL drops any surviving session lock.
+    failure. *shared* must match the acquire's mode: the exclusive
+    ``pg_advisory_unlock`` statement does not release a shared hold, so a
+    mismatched release would report ``not_held`` and leak the slot. A close
+    that times out, an unconfirmed verdict, or an unlock error emits
+    ``actor-queue-move-advisory-unlock-failed`` and deterministically closes
+    the connection so PostgreSQL drops any surviving session lock.
     """
     result = await shield_until_complete(
-        release_session_advisory_lock_bounded(conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS)
+        release_session_advisory_lock_bounded(
+            conn, lock_key, timeout_s=CLOSE_TIMEOUT_SECS, shared=shared
+        )
     )
     outcome = result.outcome
     if outcome == "released":
@@ -661,8 +675,6 @@ async def _release_actor_move_session_lock(
             )
         return
     if outcome == "not_held":
-        if reason == "abandoned_acquire":
-            return
         logger.warning(
             "actor-queue-move-advisory-unlock-failed",
             actor=actor,
@@ -802,6 +814,21 @@ async def move_actor_queue(
     assignment changed while waiting fails before any write instead of draining
     toward a stale target.
 
+    The move also holds the target queue's move slot, shared, from before the
+    carry until the move ends: teardown on a direct connection, the caller's
+    transaction end inside a caller transaction. The guarantee that window
+    buys is the carry-to-flip span: a concurrent
+    ``deregister_actor(..., purge_queue=True)`` of the target's previous
+    owner takes that slot's exclusive twin for its queue-removal decision,
+    so the carried configuration and every already-committed drain batch stay
+    owned across the whole window; the purge that would delete them refuses
+    its purge piece instead. Once the move finishes, the moving actor's
+    assignment protects the queue from later purge attempts. The slot is
+    shared between moves, so
+    concurrent moves onto one target queue do not serialize behind each
+    other, and placements, retirements, dispatch, enqueue, and worker boot
+    never contend with it.
+
     * **The carry** commits first, on its own: the target queue's row
       inherits the source queue's ``mode``, ``max_concurrent``,
       ``max_concurrent_per_key``, and ``paused_at`` when the target has no
@@ -859,8 +886,9 @@ async def move_actor_queue(
     source queue until every producer carries the new literal, then drop it.
 
     Raises :class:`ActorNotFoundError` when the actor has no stored row,
-    :class:`ActorMoveLockTimeoutError` when the per-actor move lock cannot be
-    acquired within *lock_timeout_ms*, :class:`ValueError` when *new_queue*
+    :class:`ActorMoveLockTimeoutError` when the per-actor move lock or the
+    target queue's move slot cannot be acquired within *lock_timeout_ms*,
+    :class:`ValueError` when *new_queue*
     equals the current assignment, is not a valid queue name, when the
     assignment changed while waiting or mid-move, when the connection is not a
     direct session outside a caller transaction, or when abandoned-target rows
@@ -891,9 +919,15 @@ async def move_actor_queue(
         )
 
     move_lock_key = actor_queue_move_lock_key(schema, actor)
+    target_slot_key = actor_queue_move_target_lock_key(schema, new_queue)
     in_caller_transaction = conn.is_in_transaction()
     session_lock_owner_pid: int | None = None
-    session_lock_held = False
+    # Session advisory locks held by this move, as (key, shared) pairs in
+    # acquisition order; teardown releases them in reverse, each through the
+    # release statement matching its mode. A caller transaction holds its
+    # locks at transaction scope instead, released by the caller's own
+    # commit/rollback.
+    held_session_locks: list[tuple[str, bool]] = []
     if in_caller_transaction:
         acquired = await acquire_advisory_xact_lock_bounded(
             conn, move_lock_key, timeout_ms=lock_timeout_ms
@@ -909,9 +943,31 @@ async def move_actor_queue(
         )
         if not acquired:
             raise ActorMoveLockTimeoutError(actor, lock_timeout_ms)
-        session_lock_held = True
+        held_session_locks = [(move_lock_key, False)]
 
     try:
+        # The target queue's move slot, SHARED: held from before the carry to
+        # teardown (or the caller's commit), it fences the one queues-row
+        # removal that has no lifecycle rendezvous of its own. A purge's
+        # decision to delete the target row cannot interleave between the
+        # carry that publishes the configuration and the flip that makes the
+        # moving actor's assignment guard it, because the purge's exclusive
+        # try of this slot fails while any move holds it. Shared so
+        # concurrent moves onto one target never serialize behind each other.
+        if in_caller_transaction:
+            slot_acquired = await acquire_advisory_xact_lock_bounded(
+                conn, target_slot_key, timeout_ms=lock_timeout_ms, shared=True
+            )
+        else:
+            slot_acquired = await acquire_session_advisory_lock_bounded(
+                conn, target_slot_key, timeout_ms=lock_timeout_ms, shared=True
+            )
+            if slot_acquired:
+                held_session_locks.append((target_slot_key, True))
+        if not slot_acquired:
+            # Zero writes: the refusal precedes the carry, and teardown (or
+            # the caller's rollback) releases whatever this move already holds.
+            raise ActorMoveLockTimeoutError(actor, lock_timeout_ms, lock="target-queue move")
         # Authoritative assignment read under the move lock: a contender whose
         # assignment changed while waiting fails before any write instead of
         # draining toward a stale target. A fixed caller snapshot cannot see a
@@ -1248,8 +1304,21 @@ async def move_actor_queue(
             override_jobs_on_old_queue=int(override_on_old or 0),
         )
     finally:
-        if session_lock_held:
-            await _release_actor_move_session_lock(conn, actor, move_lock_key, reason="teardown")
+        # Reverse acquisition order: the target slot (the resource other
+        # actors' purges wait on) returns first, the per-actor lock last.
+        # One shield wraps the WHOLE loop: each release re-raises a
+        # cancellation it absorbed after finishing, so an unshielded loop
+        # would abort between the two releases and leak the second lock.
+        # Shielded, both releases run on every exit path and the
+        # cancellation surfaces only after the last one completes.
+        async def _release_held_session_locks() -> None:
+            for held_key, held_shared in reversed(held_session_locks):
+                await _release_actor_move_session_lock(
+                    conn, actor, held_key, reason="teardown", shared=held_shared
+                )
+
+        if held_session_locks:
+            await shield_until_complete(_release_held_session_locks())
 
 
 # ── deregister_actor ────────────────────────────────────────────────────
@@ -1398,6 +1467,16 @@ DELETE FROM "{schema}".queues
 RETURNING name
 """.strip().replace("{effective_routing_queue}", effective_routing_queue_sql("j", "ac"))
 
+# The purge side of the move-target rendezvous: one non-queueing try of the
+# target slot's EXCLUSIVE twin. A move onto this queue holds the slot shared
+# from its carry to its assignment flip, so a failed try means the carried
+# configuration and every committed drain batch still have an owner: the
+# purge piece refuses (queue_purged reports False) while the deregistration
+# itself proceeds. Try-only on purpose: a bounded wait would park this small
+# final transaction, and its row and actor locks with it, behind a move-sized
+# backlog drain.
+_DEREGISTER_TRY_MOVE_SLOT_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))"
+
 _DEREGISTER_COUNT_TERMINAL_SQL = """
 SELECT count(*) FROM "{schema}".jobs
  WHERE actor = $1 AND status = ANY($2::"{schema}".job_status[])
@@ -1423,13 +1502,17 @@ async def _finalize_deregister(
     takes: the ``actor_config`` row lock (R_ac, an explicit
     ``SELECT ... FOR UPDATE`` that also resolves the queue to purge and
     races the concurrent-delete check up front), the actor's EXCLUSIVE
-    assignment advisory lock (L_a), the ``queues`` row lock (R_q, only when
-    the row exists), and only then the DELETE - whose statement trigger
-    requests L_a and the queue's EXCLUSIVE lifecycle lock (L_q) re-entrantly
-    under the pre-acquisitions. The purge itself runs only when the level-3
-    row lock actually found a row: a queue row that appears concurrently
-    after that read is not ours to purge, and chasing it would take R_q
-    after L_q, inverting against ``retire_queue``.
+    assignment advisory lock (L_a), one non-queueing try of the queue's
+    move slot (a move onto the queue holds it shared from its carry to its
+    flip; a failed try refuses the purge piece without parking this
+    transaction behind a move-sized drain), the ``queues`` row lock (R_q,
+    only when the row exists), and only then the DELETE - whose statement
+    trigger requests L_a and the queue's EXCLUSIVE lifecycle lock (L_q)
+    re-entrantly under the pre-acquisitions. The purge itself runs only
+    when the slot try succeeded and the level-3 row lock actually found a
+    row: a queue row that appears concurrently after that read is not ours
+    to purge, and chasing it would take R_q after L_q, inverting against
+    ``retire_queue``.
     """
     queue_name: str | None = None
     locked_queue_row: asyncpg.Record | None = None
@@ -1447,12 +1530,28 @@ async def _finalize_deregister(
             ACTOR_ASSIGNMENT_LOCK_SQL,
             actor_assignment_lock_key(schema, actor),
         )
-        # R_q: the queue row, when it exists, before the DELETE's trigger
-        # takes the queue's lifecycle advisory lock.
-        locked_queue_row = await conn.fetchrow(
-            _DEREGISTER_LOCK_QUEUE_ROW_SQL.format(schema=schema),
-            locked_queue,
+        # The move-target rendezvous before R_q: while a move onto this queue
+        # holds the slot, the carried configuration and the move's committed
+        # drain batches still depend on the queue row, so the purge refuses
+        # its piece (the deregistration itself proceeds) instead of deleting
+        # underneath a window the data-only guards below cannot see.
+        slot_free = await conn.fetchval(
+            _DEREGISTER_TRY_MOVE_SLOT_SQL,
+            actor_queue_move_target_lock_key(schema, locked_queue),
         )
+        if slot_free:
+            # R_q: the queue row, when it exists, before the DELETE's trigger
+            # takes the queue's lifecycle advisory lock.
+            locked_queue_row = await conn.fetchrow(
+                _DEREGISTER_LOCK_QUEUE_ROW_SQL.format(schema=schema),
+                locked_queue,
+            )
+        else:
+            logger.info(
+                "queue-purge-refused-move-in-flight",
+                actor=actor,
+                queue=locked_queue,
+            )
         queue_name = locked_queue
 
     deleted_rows = await conn.fetch(
@@ -1512,8 +1611,11 @@ async def deregister_actor(
       3. Delete the ``actor_config`` row.
       4. Optionally purge the orphaned queue (if ``purge_queue=True``, no
           other ``actor_config`` row assigns the queue, no hot job carries
-          ``queue_override`` pointing at it in any status, and no pending,
-          scheduled, or running non-override job is effectively routed to it;
+          ``queue_override`` pointing at it in any status, no pending,
+          scheduled, or running non-override job is effectively routed to it,
+          and no actor queue move onto the queue is in flight - a move holds
+          the queue's move slot from its carry to its flip, and the purge
+          piece refuses with ``queue_purged=False`` while one is;
           ``jobs.actor`` and ``jobs.queue`` are plain text with no FK, so jobs
           enqueued to unregistered actors are invisible to the
           actor_config-only guard).
@@ -1532,7 +1634,8 @@ async def deregister_actor(
       5. Delete the ``actor_config`` row.
       6. Optionally purge the orphaned queue (same guards as above: no
          actor assignment, no hot override row pointing at it, and no pending,
-         scheduled, or running non-override row effectively routed to it).
+         scheduled, or running non-override row effectively routed to it,
+         and no in-flight actor queue move onto it).
 
     Terminal job history is never deleted or modified. With ``force=False``
     the whole operation runs inside a single ``conn.transaction()`` block;

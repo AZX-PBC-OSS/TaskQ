@@ -362,8 +362,9 @@ taskq actor-config deregister my_actor --force --purge-queue
 pending and scheduled jobs and disables cron schedules while still refusing
 active workflow-owned rows and running jobs. `--purge-queue` also removes the
 queue definition only when no actor assignment remains, no hot row has a
-`queue_override` pointing at it (any status), and no pending, scheduled, or
-running non-override row is effectively routed to it.
+`queue_override` pointing at it (any status), no pending, scheduled, or
+running non-override row is effectively routed to it, and no actor queue move
+onto it is in flight.
 
 ```sh
 taskq actor-config move-queue my_actor new_queue
@@ -374,8 +375,13 @@ taskq actor-config move-queue my_actor new_queue
 row, moves non-override pending and scheduled rows from the source and any
 abandoned target queue in bounded batches, and then flips the assignment while
 holding a per-actor move lock bounded by `lock_timeout_ms` (default 30 seconds
-in the library and CLI). Durable override rows stay pinned to the source queue
-and are reported as `override_jobs_on_old_queue`; retarget or clear them
+in the library and CLI). The move also holds the target queue's move slot,
+shared, from the carry to the flip, so a concurrent `deregister` with
+`--purge-queue` cannot delete the carried configuration mid-move: that purge
+piece refuses and reports `queue_purged=false`. After the move, the moved
+actor's assignment keeps the queue from being purged. Durable override rows
+stay pinned to the source queue and are reported as
+`override_jobs_on_old_queue`; retarget or clear them
 before retiring that queue. A retiring target queue refuses the move. Re-running after an abort
 continues where it stopped and drains rows already committed to an abandoned
 target. Completion and abandoned-target recovery are guaranteed for the source
@@ -400,7 +406,8 @@ COMMITTED` and gets this guard.
 
 The move lock is session-scoped outside a caller transaction, so the command
 dials `TASKQ_PG_DSN_DIRECT` and a pooled-only pod exits `1` before connecting.
-Lock contention raises `ActorMoveLockTimeoutError` with nothing written and
+Lock contention on either of the move's locks raises
+`ActorMoveLockTimeoutError` with nothing written and
 exits `2` with an actionable message. A move that cannot verify direct-session
 affinity also exits `2`.
 

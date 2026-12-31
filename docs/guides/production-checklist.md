@@ -11,7 +11,8 @@ that explains each one.
   session-scoped and break under transaction pooling. Set
   `TASKQ_PG_DSN_DIRECT` for the dispatcher pool, heartbeat pool, slot pool,
   notify connection, leader connection, migrations, the admin UI, `taskq
-  doctor`, and session-scoped workflow commands. Set `TASKQ_PG_DSN_POOLED`
+  doctor`, `taskq actor-config move-queue`, `taskq queue migrate`, and
+  session-scoped workflow commands. Set `TASKQ_PG_DSN_POOLED`
   for the worker pool and client-side CLI commands. `TASKQ_PG_DSN` is the
   fallback for both.
 - [ ] **Size `max_connections` from the pool arithmetic, not the pod count.**

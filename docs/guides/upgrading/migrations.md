@@ -1803,8 +1803,8 @@ the extended trigger maintains the per-actor mirror too, the
 `actor_config` grants above now also cover `actor_assignment_fences`: a
 role that inserts `actor_config` rows or changes their queue needs
 `INSERT` on it, a role that removes assignments needs `DELETE` too, and a
-snapshot-isolated DLQ redrive or override-clear role needs `INSERT` for
-the rolled-back probe.
+snapshot-isolated DLQ redrive, override-clear, or actor queue move role needs
+`INSERT` for the rolled-back probe.
 
 Placement and retirement also serialize on a per-queue advisory lock. The
 operator verbs and the `queues` sync trigger take it exclusively; the jobs

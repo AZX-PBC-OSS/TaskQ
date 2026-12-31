@@ -58,8 +58,12 @@ transaction-scoped lock and accepts either an `asyncpg.Connection` or an
 session-scoped, so the caller must pass a dedicated direct
 `asyncpg.Connection`; a `PoolConnectionProxy` or a `get_server_pid()` value
 that disagrees with `SELECT pg_backend_pid()` fails closed with `ValueError`
-before any lock or write. Lock contention raises `ActorMoveLockTimeoutError`
-with nothing written. The drain rewrites non-override pending and scheduled
+before any lock or write. Lock contention on either of the move's locks
+raises `ActorMoveLockTimeoutError`
+with nothing written: the per-actor move lock, and the target queue's move
+slot, held shared from the carry to the flip so a concurrent queue purge
+cannot delete the carried configuration mid-move (the purge piece refuses
+with `queue_purged=false` instead). The drain rewrites non-override pending and scheduled
 rows from the source queue and from any abandoned non-target queue in bounded
 `(actor, queue, id)` batches. Completion and abandoned-target recovery are
 guaranteed for the source queue and every abandoned target the bounded drain

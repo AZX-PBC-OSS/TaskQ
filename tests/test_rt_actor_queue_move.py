@@ -21,8 +21,10 @@ attacks what those pins do not: the running-job tail (every re-pend path -
 failure retry, lease-expiry reclaim, operator retry - keeps the row's OLD
 queue label as an audit trail while ``assignment_routed`` sends it through
 the actor's current assignment), the mid-drain abort's report, two
-concurrent moves of one actor, and the unconfigured-to-unconfigured
-queue-row carry.  Integration tier only:
+concurrent moves of one actor, the unconfigured-to-unconfigured queue-row
+carry, and the target queue's move slot (moves of two actors onto one
+shared target hold it together, and its exclusive contention refuses a move
+without writes).  Integration tier only:
 every attack runs against a real migrated schema (``module_pg_schema``)
 through the production enqueue, dispatch, terminal-write, and sweep paths.
 """
@@ -42,7 +44,11 @@ import pytest
 import structlog
 from asyncpg.exceptions import QueryCanceledError
 
-from taskq._advisory import acquire_session_advisory_lock_bounded
+from taskq._advisory import (
+    AdvisoryUnlockResult,
+    acquire_session_advisory_lock_bounded,
+    release_session_advisory_lock_bounded,
+)
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import ActorQueueMoveResult, move_actor_queue
@@ -51,7 +57,10 @@ from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobId
 from taskq.backend._sweeps import sweep_expired_locks, sweep_scheduled_to_pending
 from taskq.exceptions import ActorMoveLockTimeoutError
-from taskq.queue_retirement import actor_queue_move_lock_key
+from taskq.queue_retirement import (
+    actor_queue_move_lock_key,
+    actor_queue_move_target_lock_key,
+)
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import set_queue_paused
@@ -381,7 +390,9 @@ class TestMidDrainAbort:
 class TestConcurrentMoves:
     """Two concurrent moves serialize under the per-actor move lock: one
     completes and the other wakes to a changed assignment and refuses before
-    writing, so every row ends on the winner's target and none on the loser's."""
+    writing, so every row ends on the winner's target and none on the loser's.
+    Moves of different actors onto one shared target hold that queue's move
+    slot together instead of serializing, because the slot is shared."""
 
     async def test_two_concurrent_moves_flip_exactly_once_and_lose_no_rows(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -432,6 +443,90 @@ class TestConcurrentMoves:
         assert (
             await _count_jobs(conn, schema, actor=_ACTOR, queue=loser_queue, status="pending") == 0
         )
+
+    async def test_two_actors_moving_onto_one_target_do_not_serialize(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """The target queue's move slot is shared: a second actor's move onto
+        the same target completes while a first move is still parked mid-drain
+        holding the slot, so the slot fences queue-removal decisions without
+        fencing moves against each other."""
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        actor_a = "tqm_shared_a"
+        actor_b = "tqm_shared_b"
+        src_a = "tqm_src_a"
+        src_b = "tqm_src_b"
+        await sync_actor_config(
+            conn,
+            [
+                ActorConfig(actor=actor_a, max_concurrent=None, queue=src_a),
+                ActorConfig(actor=actor_b, max_concurrent=None, queue=src_b),
+            ],
+            schema=schema,
+        )
+        paused = await set_queue_paused(conn, src_a, True, schema=schema)
+        await _enqueue(conn, schema, actor=actor_a, queue=src_a, count=1)
+        await _enqueue(conn, schema, actor=actor_b, queue=src_b, count=2)
+        job_a = await conn.fetchval(f'SELECT id FROM "{schema}".jobs WHERE actor = $1', actor_a)
+
+        move_a_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_b_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        move_a_task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', job_a)
+            move_a_task = asyncio.create_task(
+                move_actor_queue(move_a_conn, actor_a, _NEW_QUEUE, schema=schema)
+            )
+            await wait_for_lock_waiter(
+                blocker,
+                query_fragment=["WITH matching AS MATERIALIZED", "SET queue = $3"],
+                schema=schema,
+                timeout_s=10.0,
+            )
+            carried = await conn.fetchrow(
+                f'SELECT paused_at FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+            )
+            assert carried is not None and carried["paused_at"] == paused.paused_at, (
+                "setup: the parked move's carry must commit before it blocks"
+            )
+
+            # The pinned property: actor_b's move finishes while actor_a's is
+            # still parked holding the slot. A serialized slot would park this
+            # acquire until the blocker releases, past the bounded wait.
+            result_b = await asyncio.wait_for(
+                move_actor_queue(move_b_conn, actor_b, _NEW_QUEUE, schema=schema),
+                timeout=10.0,
+            )
+            assert result_b.jobs_moved == 2
+            assert await _stored_queue(conn, schema, actor_b) == _NEW_QUEUE
+
+            await blocker.execute("ROLLBACK")
+            result_a = await asyncio.wait_for(move_a_task, timeout=15.0)
+        finally:
+            if move_a_task is not None and not move_a_task.done():
+                move_a_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await move_a_task
+            if blocker.is_in_transaction():
+                await blocker.execute("ROLLBACK")
+            await blocker.close()
+            await move_a_conn.close()
+            await move_b_conn.close()
+
+        assert result_a.jobs_moved == 1
+        assert await _stored_queue(conn, schema, actor_a) == _NEW_QUEUE
+        for actor, expected in ((actor_a, 1), (actor_b, 2)):
+            assert (
+                await _count_jobs(conn, schema, actor=actor, queue=_NEW_QUEUE, status="pending")
+                == expected
+            )
+        target = await conn.fetchrow(
+            f'SELECT paused_at FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+        )
+        assert target is not None and target["paused_at"] == paused.paused_at
 
     async def test_concurrent_caller_transactions_revalidate_committed_assignment(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -944,6 +1039,15 @@ class _GrantThenHangConn:
         self._conn.terminate()
 
 
+class _GrantThenFailRestoreConn(_GrantThenHangConn):
+    """Fail the lock-timeout restore after a real shared lock grant."""
+
+    async def execute(self, query: str, *args: object) -> str:
+        if "set_config('lock_timeout'" in query and args == ("0",):
+            raise QueryCanceledError("injected post-grant lock-timeout restore failure")
+        return await self._conn.execute(query, *args)
+
+
 class TestMoveSerializationLock:
     """The per-actor move lock is bounded, cancellable, and compensated."""
 
@@ -992,6 +1096,156 @@ class TestMoveSerializationLock:
         assert (
             await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 0
         )
+
+    async def test_target_slot_timeout_refuses_without_writes_on_both_branches(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """The target queue's move slot is the purge rendezvous: a holder of
+        its exclusive twin (a purge's removal decision, simulated here) fences
+        the move on both branches, exactly like the per-actor lock does, with
+        zero writes and a retry that then succeeds."""
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=2)
+        slot_key = actor_queue_move_target_lock_key(schema, _NEW_QUEUE)
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            acquired = await blocker.fetchval(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", slot_key
+            )
+            assert acquired is True
+
+            with pytest.raises(ActorMoveLockTimeoutError) as exc_info:
+                await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, lock_timeout_ms=50)
+            assert exc_info.value.actor == _ACTOR
+            assert exc_info.value.timeout_ms == 50
+            assert exc_info.value.lock == "target-queue move"
+
+            async with module_pg_pool.acquire() as pooled, pooled.transaction():
+                with pytest.raises(ActorMoveLockTimeoutError) as pooled_exc_info:
+                    await move_actor_queue(
+                        pooled, _ACTOR, _NEW_QUEUE, schema=schema, lock_timeout_ms=50
+                    )
+                assert pooled_exc_info.value.lock == "target-queue move"
+                assert await pooled.fetchval("SELECT 1") == 1
+        finally:
+            if not blocker.is_closed():
+                await blocker.fetchval(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))", slot_key
+                )
+                await blocker.close()
+
+        assert await _stored_queue(conn, schema, _ACTOR) == _OLD_QUEUE
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, status="pending") == 2
+        )
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 0
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+            )
+            == 0
+        ), "the refusal must precede the carry, so no target queue row exists"
+
+        # The contention was the only obstacle: once the holder releases, the
+        # same move completes, proving the refusal leaked no lock or write.
+        result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
+        assert result.jobs_moved == 2
+        assert await _stored_queue(conn, schema, _ACTOR) == _NEW_QUEUE
+
+    async def test_teardown_releases_both_locks_when_cancelled_mid_release(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A cancellation landing while the teardown's first release is still
+        running must not skip the second: each release re-raises a
+        cancellation it absorbed, so the whole loop is one shielded unit and
+        both session locks reach zero on every exit path. The work itself has
+        already committed, so the caller sees a cancellation over a finished
+        move and no lock survives it."""
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=1)
+        slot_key = actor_queue_move_target_lock_key(schema, _NEW_QUEUE)
+        actor_key = actor_queue_move_lock_key(schema, _ACTOR)
+        real_release = release_session_advisory_lock_bounded
+        first_release_started = asyncio.Event()
+        first_release_may_finish = asyncio.Event()
+
+        async def _gated_release(
+            conn_arg: object,
+            lock_name: str,
+            *,
+            timeout_s: float | None = None,
+            shared: bool = False,
+            **_kwargs: object,
+        ) -> AdvisoryUnlockResult:
+            if lock_name == slot_key and not first_release_started.is_set():
+                first_release_started.set()
+                await first_release_may_finish.wait()
+            return await real_release(
+                conn_arg,  # pyright: ignore[reportArgumentType]  # Why: delegates to the real helper on this test's live connection.
+                lock_name,
+                timeout_s=timeout_s,
+                shared=shared,
+            )
+
+        monkeypatch.setattr(
+            "taskq.actor_config_ops.release_session_advisory_lock_bounded", _gated_release
+        )
+
+        monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+        task: asyncio.Task[ActorQueueMoveResult] | None = None
+        try:
+            task = asyncio.create_task(move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema))
+            await asyncio.wait_for(first_release_started.wait(), timeout=10.0)
+            # The move's work is done and the teardown is parked inside its
+            # first release; deliver the cancellation exactly there.
+            assert await _stored_queue(monitor, schema, _ACTOR) == _NEW_QUEUE
+            task.cancel()
+            first_release_may_finish.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Both keys back to zero holds: an exclusive try from another
+            # session succeeds for each, which a leaked hold would refuse.
+            for key in (slot_key, actor_key):
+                acquired = await monitor.fetchval(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key
+                )
+                assert acquired is True, f"lock {key} leaked past the cancelled teardown"
+                assert (
+                    await monitor.fetchval(
+                        "SELECT pg_advisory_unlock(hashtextextended($1, 0))", key
+                    )
+                    is True
+                )
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            first_release_may_finish.set()
+            if not monitor.is_closed():
+                await monitor.close()
 
     async def test_cancellation_while_waiting_on_move_lock_releases_cleanly(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -1072,6 +1326,42 @@ class TestMoveSerializationLock:
 
         assert await _advisory_lock_count(conn) == 0
         assert await conn.fetchval("SELECT 1") == 1
+
+    async def test_shared_lock_post_grant_failure_compensates_in_shared_mode(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """A post-grant error must not leave the shared target slot held.
+
+        The contended acquire restores the caller's lock_timeout after the
+        server grants its session lock. If that restore fails, compensation
+        must use pg_advisory_unlock_shared; the exclusive unlock reports
+        not_held while the shared hold survives on the reusable connection.
+        """
+        conn = clean_pg_conn
+        key = actor_queue_move_target_lock_key(module_pg_schema.schema_name, _NEW_QUEUE)
+        wrapper = _GrantThenFailRestoreConn(conn)
+        monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+        acquired = False
+        try:
+            with pytest.raises(QueryCanceledError, match="post-grant"):
+                await acquire_session_advisory_lock_bounded(
+                    wrapper, key, timeout_ms=30_000, shared=True
+                )
+
+            acquired = bool(
+                await monitor.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", key)
+            )
+            if acquired:
+                await monitor.fetchval("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
+            assert acquired, "the failed shared acquire leaked its target slot"
+            assert await conn.fetchval("SELECT 1") == 1
+        finally:
+            if not acquired and not conn.is_closed():
+                await conn.fetchval(
+                    "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))", key
+                )
+            if not monitor.is_closed():
+                await monitor.close()
 
     async def test_cancellation_mid_drain_releases_lock_and_keeps_committed_batches(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
