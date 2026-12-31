@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
-from taskq.constants import require_schema
+from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT, require_schema
 
 if TYPE_CHECKING:
     import asyncpg
@@ -85,17 +85,26 @@ class RefusingPool:
 class _BackendDeps:
     """The minimal deps surface ``PostgresBackend`` reads at construction."""
 
-    def __init__(self, pool: object) -> None:
-        self.settings = SimpleNamespace(schema_name="taskq")
+    def __init__(self, pool: object, *, dispatcher_command_timeout: float) -> None:
+        self.settings = SimpleNamespace(
+            schema_name="taskq",
+            dispatcher_command_timeout=dispatcher_command_timeout,
+        )
         self.worker_pool = pool
         self.heartbeat_pool = pool
         self.dispatcher_pool = None
 
 
-def postgres_backend(pool: object) -> PostgresBackend:
+def postgres_backend(
+    pool: object,
+    *,
+    dispatcher_command_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+) -> PostgresBackend:
     """A ``PostgresBackend`` over *pool*, with no real connection behind it."""
     return PostgresBackend(
-        _BackendDeps(pool),  # pyright: ignore[reportArgumentType]  # Why: the protocol double declares exactly the fields this constructor reads.
+        _BackendDeps(  # pyright: ignore[reportArgumentType]  # Why: the protocol double declares exactly the fields this constructor reads.
+            pool, dispatcher_command_timeout=dispatcher_command_timeout
+        ),
         clock=SystemClock(),
         cancellation_grace_period=timedelta(seconds=5),
         cleanup_grace_period=timedelta(seconds=5),

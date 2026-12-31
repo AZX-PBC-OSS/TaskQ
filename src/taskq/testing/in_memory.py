@@ -116,6 +116,7 @@ from taskq.backend._protocol import (
     QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
@@ -125,6 +126,7 @@ from taskq.backend._protocol import (
     normalize_schedule_text_collection,
     validate_list_workers_bounds,
     validate_schedule_key,
+    validate_schedule_list_args,
 )
 from taskq.backend._sql_fragments import effective_routing_queue
 from taskq.backend.clock import Clock
@@ -1926,14 +1928,30 @@ class InMemoryBackend:
         *,
         actor: str | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> list[ScheduleRecord]:
+        validated = validate_schedule_list_args(
+            actor=actor,
+            enabled=enabled,
+            disabled_by=disabled_by,
+            limit=limit,
+            cursor=cursor,
+        )
         results: list[ScheduleRecord] = []
-        for rec in self._schedules.values():
-            if actor is not None and rec.actor != actor:
+        for rec in sorted(self._schedules.values(), key=lambda r: r.id):
+            if validated.actor is not None and rec.actor != validated.actor:
                 continue
-            if enabled is not None and rec.enabled != enabled:
+            if validated.enabled is not None and rec.enabled != validated.enabled:
+                continue
+            if validated.disabled_by is not None and rec.disabled_by != validated.disabled_by:
+                continue
+            if validated.cursor is not None and rec.id <= validated.cursor:
                 continue
             results.append(_schedule_read_copy(rec))
+            if validated.limit is not None and len(results) == validated.limit:
+                break
         return results
 
     async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:

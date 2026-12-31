@@ -48,6 +48,7 @@ else:
 from pydantic import AfterValidator, BaseModel, ConfigDict
 
 from taskq._json import check_no_nul_str
+from taskq._query import InvalidQueryError
 from taskq.constants import (
     ADMIN_SNOOZE_MAX_SECONDS,
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
@@ -136,6 +137,7 @@ __all__ = [
     "ScheduleConvergenceResult",
     "ScheduleCreateArgs",
     "ScheduleDisabledBy",
+    "ScheduleListArgs",
     "ScheduleRecord",
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
@@ -167,6 +169,7 @@ __all__ = [
     "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
     "validate_schedule_key",
+    "validate_schedule_list_args",
     "validate_snooze_outcome",
     "validate_timezone",
     "validate_unique_for",
@@ -1947,6 +1950,14 @@ client's list entry, not by :class:`JobFilter`
 itself: the same filter drives ``cancel_where``, which ignores ``limit``
 and whose in-process implementation lists with no page at all."""
 
+MAX_SCHEDULE_LIST_LIMIT: Final[int] = 10_000
+"""Largest page ``list_schedules`` will accept.
+
+A supplied ``limit`` is bounded by the same ceiling as
+:data:`MAX_JOB_LIST_LIMIT`; ``None`` preserves the unbounded read. The
+constant stays internal to the backend protocol, matching
+:data:`MAX_JOB_LIST_LIMIT`."""
+
 
 @dataclass(frozen=True, slots=True)
 class JobFilter:
@@ -2178,6 +2189,10 @@ CRON_SCHEDULE_OWNERS: Final[frozenset[CronScheduleOwner]] = frozenset(
 #: disabled-at-birth row, or a pre-ownership legacy row.
 type ScheduleDisabledBy = Literal["auto", "operator"]
 
+_SCHEDULE_DISABLED_BY_VALUES: Final[frozenset[ScheduleDisabledBy]] = frozenset(
+    get_args(ScheduleDisabledBy.__value__)
+)
+
 
 def validate_cron_expr(cron_expr: str) -> None:
     """Validate a cron expression string (valid croniter syntax and NUL-free)."""
@@ -2275,6 +2290,103 @@ def initial_schedule_disabled_by(args: "ScheduleCreateArgs") -> ScheduleDisabled
     if not args.enabled and args.owner == "operator":
         return "operator"
     return None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ScheduleListArgs:
+    """Validated, normalized arguments for one ``list_schedules`` read.
+
+    Returned by :func:`validate_schedule_list_args`: ``cursor`` is already a
+    parsed :class:`~uuid.UUID` and ``disabled_by`` is narrowed to the closed
+    :data:`ScheduleDisabledBy` set; ``None`` on the other fields keeps its
+    unfiltered/unbounded meaning.
+    """
+
+    actor: str | None = None
+    enabled: bool | None = None
+    disabled_by: ScheduleDisabledBy | None = None
+    limit: int | None = None
+    cursor: UUID | None = None
+
+
+def _parse_canonical_schedule_cursor(value: str) -> UUID | None:
+    """Return *value* as a UUID only when it is canonical UUID text.
+
+    Canonical is the lowercase, hyphenated 36-character RFC 4122 rendering
+    ``str(uuid)`` produces, matching the job-cursor parser's acceptance rule:
+    uppercase, hyphenless, braced, padded, or otherwise non-canonical text is
+    rejected rather than silently normalized.
+    """
+    if len(value) != 36:
+        return None
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return None
+    return parsed if str(parsed) == value else None
+
+
+def validate_schedule_list_args(
+    *,
+    actor: str | None = None,
+    enabled: bool | None = None,
+    disabled_by: ScheduleDisabledBy | None = None,
+    limit: int | None = None,
+    cursor: UUID | str | None = None,
+) -> ScheduleListArgs:
+    """Validate one ``list_schedules`` request before storage is touched.
+
+    The single validator for the ``list_schedules`` contract, so every face
+    that calls it refuses the same inputs identically. Returns
+    validated/normalized values (including a parsed :class:`~uuid.UUID`
+    cursor). Raises
+    :class:`TypeError` for wrong-typed ``actor``, ``enabled``, ``disabled_by``,
+    or ``cursor``; raises :class:`ValueError` for NUL in ``actor`` (``""``
+    remains legal), unknown ``disabled_by``, an invalid ``limit``
+    (``bool``/non-``int``/below 1/above :data:`MAX_SCHEDULE_LIST_LIMIT`), and
+    malformed or non-canonical cursor text
+    (:class:`~taskq._query.InvalidQueryError`).
+    """
+    if actor is not None:
+        if not isinstance(actor, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a non-str; the annotation cannot enforce the Python boundary this guard exists for.
+            raise TypeError(f"actor must be str or None, got {type(actor).__name__}")
+        check_no_nul_str(actor, what="actor")
+    if enabled is not None and not isinstance(enabled, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a non-bool; the annotation cannot enforce the Python boundary this guard exists for.
+        raise TypeError(f"enabled must be bool or None, got {type(enabled).__name__}")
+    if disabled_by is not None:
+        if not isinstance(disabled_by, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a non-str; the annotation cannot enforce the Python boundary this guard exists for.
+            raise TypeError(f"disabled_by must be str or None, got {type(disabled_by).__name__}")
+        if disabled_by not in _SCHEDULE_DISABLED_BY_VALUES:
+            raise ValueError(
+                f"disabled_by must be one of {sorted(_SCHEDULE_DISABLED_BY_VALUES)} or None, "
+                f"got {disabled_by!r}"
+            )
+    if limit is not None:
+        _validate_positive_int_bound(limit, name="limit")
+        if limit > MAX_SCHEDULE_LIST_LIMIT:
+            raise ValueError(
+                f"limit must be <= {MAX_SCHEDULE_LIST_LIMIT}, got {limit}; "
+                "page with cursor for larger result sets"
+            )
+    parsed_cursor: UUID | None = None
+    if cursor is not None:
+        if isinstance(cursor, UUID):
+            parsed_cursor = cursor
+        elif isinstance(cursor, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a non-str; the annotation cannot enforce the Python boundary this guard exists for.
+            parsed_cursor = _parse_canonical_schedule_cursor(cursor)
+            if parsed_cursor is None:
+                raise InvalidQueryError(
+                    f"cursor must be a canonical lowercase hyphenated UUID string, got {cursor!r}"
+                )
+        else:
+            raise TypeError(f"cursor must be a UUID, str, or None, got {type(cursor).__name__}")
+    return ScheduleListArgs(
+        actor=actor,
+        enabled=enabled,
+        disabled_by=disabled_by,
+        limit=limit,
+        cursor=parsed_cursor,
+    )
 
 
 def _require_schedule_text(value: object, *, what: str) -> str:
@@ -4532,7 +4644,31 @@ class Backend(Protocol):
         *,
         actor: str | None = None,
         enabled: bool | None = None,
-    ) -> list[ScheduleRecord]: ...
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
+    ) -> list[ScheduleRecord]:
+        """List cron schedules in deterministic ``id ASC`` keyset order.
+
+        Filters compose with literal ``AND``: *actor* matches the actor name
+        exactly (``""`` is a legal actor), *enabled* matches the stored flag,
+        and *disabled_by* matches provenance. ``disabled_by=None`` leaves the
+        provenance unfiltered rather than selecting ``IS NULL`` rows.
+
+        *limit* caps the page; ``None`` preserves the unbounded read and a
+        supplied value must be ``1..MAX_SCHEDULE_LIST_LIMIT``. *cursor* is an
+        exclusive ``id > cursor`` keyset bound given as a :class:`UUID` or a
+        canonical lowercase hyphenated UUID string. Callers advance with
+        ``cursor=page[-1].id`` and stop on a short page
+        (``len(page) < limit``); an exact multiple produces one trailing empty
+        page, and a cursor-only call returns the unbounded suffix.
+
+        Arguments are validated eagerly before storage is touched: wrong
+        types raise :class:`TypeError`; a NUL in *actor*, an unknown
+        *disabled_by*, an out-of-range *limit*, or a malformed/non-canonical
+        *cursor* (``InvalidQueryError``) raise :class:`ValueError`.
+        """
+        ...
 
     async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
         """Read the schedule keyed by ``(actor, name)``, ``None`` when absent.

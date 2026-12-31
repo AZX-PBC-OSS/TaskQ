@@ -88,6 +88,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "prune_closed_dead_letters": "tests/test_dlq_parity_pg.py",
     "poll_job_events": "tests/test_events_poll_parity_pg.py",
     "converge_schedule": "tests/test_cron_convergence.py",
+    "list_schedules": "tests/test_schedule_list_pagination.py",
     "disable_schedules_for_actors": "tests/test_cron_bulk_drain.py",
     "recover_auto_disabled_schedules": "tests/test_cron_bulk_drain.py",
     "prune_orphan_schedules": "tests/test_cron_orphan_prune.py",
@@ -107,7 +108,6 @@ _SEMANTIC_SEAMS: dict[str, str] = {
 _SEMANTIC_SEAMS_UNPINNED: dict[str, str] = {
     "list_jobs": "filter predicates, cursor ordering, pagination bounds",
     "list_batches": "filter predicates and ordering",
-    "list_schedules": "ordering",
     "get_attempts": "per-job ordering (ORDER BY attempt)",
     "get_events": "per-job ordering (ORDER BY occurred_at)",
     "poll_reclaim_events": "watermark predicate + ORDER BY id + LIMIT",

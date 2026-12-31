@@ -24,11 +24,14 @@ from taskq.backend._protocol import (
     DstStrategy,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
+    ScheduleListArgs,
     ScheduleRecord,
     ScheduleUpdateArgs,
     initial_schedule_disabled_by,
     normalize_orphan_schedule_prune_scope,
     normalize_schedule_text_collection,
+    validate_schedule_list_args,
 )
 from taskq.backend._records import jsonb_param
 from taskq.backend._txn_gucs import (
@@ -164,16 +167,10 @@ RETURNING
     NEW.metadata"""
 
 _SCHEDULE_LIST_SQL = """\
-SELECT * FROM "{schema}".cron_schedules"""
-
-_SCHEDULE_LIST_WHERE_ACTOR_SQL = """\
-SELECT * FROM "{schema}".cron_schedules WHERE actor = $1"""
-
-_SCHEDULE_LIST_WHERE_ENABLED_SQL = """\
-SELECT * FROM "{schema}".cron_schedules WHERE enabled = $1"""
-
-_SCHEDULE_LIST_WHERE_ACTOR_ENABLED_SQL = """\
-SELECT * FROM "{schema}".cron_schedules WHERE actor = $1 AND enabled = $2"""
+SELECT id, actor, name, cron_expr, timezone, dst_strategy, overlap_policy,
+       payload_factory, enabled, last_fired_at, last_fire_error,
+       consecutive_failures, next_fire_at, identity_key, metadata, disabled_by
+FROM "{schema}".cron_schedules"""
 
 _SCHEDULE_UPDATE_SQL = """\
 UPDATE "{schema}".cron_schedules SET"""
@@ -295,10 +292,7 @@ class ScheduleSql:
 
     create: str
     converge: str
-    list_all: str
-    list_where_actor: str
-    list_where_enabled: str
-    list_where_actor_enabled: str
+    list_select: str
     update: str
     delete: str
     select_by_actor_name: str
@@ -314,10 +308,7 @@ class ScheduleSql:
         return ScheduleSql(
             create=_SCHEDULE_CREATE_SQL.format(schema=schema),
             converge=_SCHEDULE_CONVERGE_SQL.format(schema=schema),
-            list_all=_SCHEDULE_LIST_SQL.format(schema=schema),
-            list_where_actor=_SCHEDULE_LIST_WHERE_ACTOR_SQL.format(schema=schema),
-            list_where_enabled=_SCHEDULE_LIST_WHERE_ENABLED_SQL.format(schema=schema),
-            list_where_actor_enabled=_SCHEDULE_LIST_WHERE_ACTOR_ENABLED_SQL.format(schema=schema),
+            list_select=_SCHEDULE_LIST_SQL.format(schema=schema),
             update=_SCHEDULE_UPDATE_SQL.format(schema=schema),
             delete=_SCHEDULE_DELETE_SQL.format(schema=schema),
             select_by_actor_name=_SCHEDULE_SELECT_BY_ACTOR_NAME_SQL.format(schema=schema),
@@ -440,23 +431,69 @@ async def converge_schedule(
     )
 
 
+def _build_schedule_list_query(
+    sql: ScheduleSql,
+    validated: ScheduleListArgs,
+) -> tuple[str, list[object]]:
+    """Render the parameterized ``list_schedules`` statement and bind params.
+
+    Predicates are appended in fixed order ``actor``, ``enabled``,
+    ``disabled_by``, ``id > $n::uuid``, with every value bound through a
+    ``$n`` placeholder. ``ORDER BY id ASC`` is unconditional; ``LIMIT $n`` is
+    appended last only when the request supplies a limit.
+    """
+    clauses: list[str] = []
+    params: list[object] = []
+    if validated.actor is not None:
+        params.append(validated.actor)
+        clauses.append(f"actor = ${len(params)}")
+    if validated.enabled is not None:
+        params.append(validated.enabled)
+        clauses.append(f"enabled = ${len(params)}")
+    if validated.disabled_by is not None:
+        params.append(validated.disabled_by)
+        clauses.append(f"disabled_by = ${len(params)}")
+    if validated.cursor is not None:
+        params.append(validated.cursor)
+        clauses.append(f"id > ${len(params)}::uuid")
+    statement = sql.list_select
+    if clauses:
+        statement = f"{statement} WHERE {' AND '.join(clauses)}"
+    statement = f"{statement} ORDER BY id ASC"
+    if validated.limit is not None:
+        params.append(validated.limit)
+        statement = f"{statement} LIMIT ${len(params)}"
+    return statement, params
+
+
 async def list_schedules(
     pool: "asyncpg.Pool",
     sql: ScheduleSql,
     *,
     actor: str | None = None,
     enabled: bool | None = None,
+    disabled_by: ScheduleDisabledBy | None = None,
+    limit: int | None = None,
+    cursor: UUID | str | None = None,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> list[ScheduleRecord]:
-    """Query ``cron_schedules`` with optional WHERE predicates."""
-    async with _bounded_checkout(pool, "list_schedules") as conn:
-        if actor is not None and enabled is not None:
-            rows = await conn.fetch(sql.list_where_actor_enabled, actor, enabled)
-        elif actor is not None:
-            rows = await conn.fetch(sql.list_where_actor, actor)
-        elif enabled is not None:
-            rows = await conn.fetch(sql.list_where_enabled, enabled)
-        else:
-            rows = await conn.fetch(sql.list_all)
+    """List ``cron_schedules`` in ``id ASC`` keyset order.
+
+    Arguments and *acquire_timeout* are validated before any pool checkout;
+    ``disabled_by=None`` is unfiltered, ``cursor`` is an exclusive keyset
+    bound, and ``limit=None`` reads the whole suffix.
+    """
+    validated = validate_schedule_list_args(
+        actor=actor,
+        enabled=enabled,
+        disabled_by=disabled_by,
+        limit=limit,
+        cursor=cursor,
+    )
+    _validate_acquire_timeout(acquire_timeout)
+    statement, params = _build_schedule_list_query(sql, validated)
+    async with _bounded_checkout(pool, "list_schedules", acquire_timeout=acquire_timeout) as conn:
+        rows = await conn.fetch(statement, *params)
     return [schedule_record_from_record(r) for r in rows]
 
 

@@ -153,6 +153,7 @@ from taskq.backend._protocol import (
     QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
@@ -2553,9 +2554,19 @@ class PostgresBackend:
         *,
         actor: str | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> list[ScheduleRecord]:
         return await _list_schedules(
-            self._worker_pool, self._schedule_sql, actor=actor, enabled=enabled
+            self._worker_pool,
+            self._schedule_sql,
+            actor=actor,
+            enabled=enabled,
+            disabled_by=disabled_by,
+            limit=limit,
+            cursor=cursor,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 
     async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
