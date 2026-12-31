@@ -523,6 +523,38 @@ async def test_column_level_schema_migrations_writes_are_revoked_and_rejected(
         assert (await verify_role_baseline(env.admin, config)).ok
 
 
+async def test_existing_schema_adoption_grants_execute_on_custom_aggregate(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        q = _q(env.schema)
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await env.admin.execute(
+            f"CREATE AGGREGATE {q}.total_integer(integer) (SFUNC = int4pl, STYPE = integer)"
+        )
+        await env.admin.execute(f"REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA {q} FROM PUBLIC")
+        assert not await env.admin.fetchval(
+            "SELECT pg_catalog.has_function_privilege($1::text, $2::regprocedure, 'EXECUTE')",
+            env.runtime_role,
+            f"{q}.total_integer(integer)",
+        )
+
+        await apply_role_baseline(env.admin, config)
+
+        assert (await verify_role_baseline(env.admin, config)).ok
+        runtime_conn = await asyncpg.connect(
+            _dsn_for_role(env.admin_dsn, env.runtime_role, env.password)
+        )
+        try:
+            total = await runtime_conn.fetchval(
+                f"SELECT {q}.total_integer(value) FROM (VALUES (1), (2)) AS inputs(value)"  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+            )
+            assert total == 3
+        finally:
+            await runtime_conn.close()
+
+
 async def test_hardened_database_runtime_role_still_passes_verify_and_uses_functions_and_types(
     role_admin_dsn: str,
 ) -> None:
@@ -625,6 +657,29 @@ async def test_exclude_workflows_suppresses_workflow_grants_and_defers_core_tabl
         assert not normalized_future.ok
         assert any("wf_future" in finding.message for finding in normalized_future.findings)
 
+        await apply_role_baseline(env.admin, config)
+        assert (await verify_role_baseline(env.admin, config)).ok
+
+        await env.admin.execute(f"GRANT SELECT ON TABLE {q}.wf_future TO {_q(env.runtime_role)}")
+        excluded_table = await verify_role_baseline(env.admin, config)
+        assert not excluded_table.ok
+        assert any(
+            "wf_future" in finding.message and "must not have SELECT on table" in finding.message
+            for finding in excluded_table.findings
+        ), str(excluded_table)
+        await apply_role_baseline(env.admin, config)
+        assert (await verify_role_baseline(env.admin, config)).ok
+
+        await env.admin.execute(
+            f"GRANT USAGE ON SEQUENCE {q}.wf_future_seq TO {_q(env.runtime_role)}"
+        )
+        excluded_sequence = await verify_role_baseline(env.admin, config)
+        assert not excluded_sequence.ok
+        assert any(
+            "wf_future_seq" in finding.message
+            and "must not have USAGE on sequence" in finding.message
+            for finding in excluded_sequence.findings
+        ), str(excluded_sequence)
         await apply_role_baseline(env.admin, config)
         assert (await verify_role_baseline(env.admin, config)).ok
 

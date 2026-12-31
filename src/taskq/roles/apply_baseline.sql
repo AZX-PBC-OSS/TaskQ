@@ -452,14 +452,6 @@ BEGIN
                     v_rec.identity_args,
                     v_runtime
                 );
-            ELSIF v_rec.prokind = 'a' THEN
-                EXECUTE format(
-                    'GRANT EXECUTE ON AGGREGATE %I.%I(%s) TO %I',
-                    v_schema,
-                    v_rec.proname,
-                    v_rec.identity_args,
-                    v_runtime
-                );
             ELSE
                 EXECUTE format(
                     'GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
