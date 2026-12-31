@@ -61,7 +61,7 @@ _LEDGER_CLAIM_TAIL = """\
 ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch) DO UPDATE
     SET updated_at = clock_timestamp()
 RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
-          result, error_class, error_message, updated_at
+          result::text AS result, error_class, error_message, updated_at
 """
 
 _VALUES_ROW = """\
@@ -145,7 +145,7 @@ ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch) D
                        THEN NULL ELSE wf_step_ledger.capture END,
         updated_at = clock_timestamp()
 RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
-          result, error_class, error_message, updated_at
+          result::text AS result, error_class, error_message, updated_at
 """
 
 
@@ -162,7 +162,7 @@ RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
 # the latest CURRENT claimant is deterministic — never buffer/UUID arrival
 # order.
 LEDGER_MEMOIZED_SQL = """\
-SELECT attempt, status, result, error_class, error_message, job_id
+SELECT attempt, status, result::text AS result, error_class, error_message, job_id
 FROM {schema}.wf_step_ledger
 WHERE flow_id = $1
   AND step_key = $2
@@ -192,7 +192,7 @@ LIMIT 1
 # claim re-opens (the retired-failure signal's own condition) without a
 # second query.
 LEDGER_SUBSTEP_MEMOIZED_SQL = """\
-SELECT id, attempt, status, result, error_class, error_message, job_id, step_key
+SELECT id, attempt, status, result::text AS result, error_class, error_message, job_id, step_key
 FROM {schema}.wf_step_ledger
 WHERE flow_id = $1
   AND step_key = ANY($2::text[])
@@ -222,13 +222,18 @@ LIMIT 1
 #   those four expressions would rewrite the parked attempt's 'awaited'
 #   history beside the current row (the demonstrated UPDATE 2), and a
 #   status-only by-id write could re-stamp a row a later re-mint owns.
+#: The two JSONB binds are TEXT-FIRST (``$3::text::jsonb``, ``$6::text::jsonb``):
+#: callers pass encoded JSON text and PostgreSQL parses it into jsonb, so a
+#: caller-owned ``jsonb`` codec's encoder cannot re-serialize it into a JSON
+#: string. Ledger reads project ``result::text`` for the same reason: a
+#: registered jsonb decoder never sees a value before ``ledger._decode_jsonb``.
 LEDGER_TERMINAL_BY_ID_SQL = """\
 UPDATE {schema}.wf_step_ledger
 SET status = $2,
-    result = $3::jsonb,
+    result = $3::text::jsonb,
     error_class = $4,
     error_message = $5,
-    capture = $6::jsonb,
+    capture = $6::text::jsonb,
     updated_at = clock_timestamp()
 WHERE id = $1
   AND (status IN ('running', 'awaited', 'crashed')

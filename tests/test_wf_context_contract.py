@@ -15,7 +15,18 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+from taskq._ids import new_uuid
+from taskq.backend._protocol import JobId
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, loop, map_source, step
+from taskq.workflows._sql import WorkflowSql
+from taskq.workflows.api._ctx import build_step_context
+from tests._wf_fixtures import (
+    JSONB_DECODED_VALUES,
+    JSONB_POOL_MODES,
+    JSONB_ROUND_TRIP_VALUES,
+    assert_json_value_equal,
+    jsonb_pool,
+)
 
 
 class Ingest(BaseModel):
@@ -122,3 +133,122 @@ async def test_the_loop_ctx_carries_the_budget_wall(wf_pool: Any, wf_schema: str
     assert seen["flow_name"] == "ctx_budget"
     assert seen["budget_ms"] is not None
     assert 0 < seen["budget_ms"] <= 3600 * 1000
+
+
+class _DecodedMemoConn:
+    """A connection double returning an already-decoded ``jsonb`` memo row."""
+
+    def __init__(self, job_id: JobId, step_key: str, result: object) -> None:
+        self._job_id = job_id
+        self._step_key = step_key
+        self._result = result
+
+    async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+        return {
+            "id": new_uuid(),
+            "job_id": self._job_id,
+            "step_key": self._step_key,
+            "attempt": 1,
+            "status": "succeeded",
+            "result": self._result,
+            "error_class": None,
+            "error_message": None,
+        }
+
+
+class _AcquireCtx:
+    def __init__(self, conn: _DecodedMemoConn) -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> _DecodedMemoConn:
+        return self._conn
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+class _DecodedMemoPool:
+    def __init__(self, job_id: JobId, step_key: str, result: object) -> None:
+        self._conn = _DecodedMemoConn(job_id, step_key, result)
+
+    def acquire(self, timeout: float | None = None) -> _AcquireCtx:
+        return _AcquireCtx(self._conn)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [value for _, value in JSONB_DECODED_VALUES],
+    ids=[name for name, _ in JSONB_DECODED_VALUES],
+)
+async def test_ctx_substep_replays_already_decoded_codec_values(value: object) -> None:
+    """A codec double handing back an already-decoded Python value (including
+    a bare non-JSON string) replays through ``ctx.substep`` without raising."""
+    job_id = JobId(new_uuid())
+    ctx = build_step_context(
+        flow_id=JobId(new_uuid()),
+        job_id=job_id,
+        node_key="solo",
+        attempt=1,
+        claim_epoch=0,
+        input=None,
+        pool=_DecodedMemoPool(job_id, f"{job_id}/replayed", value),
+        wsql=WorkflowSql.build("tq_wf_context_test"),
+    )
+    ran: list[bool] = []
+
+    async def body() -> str:
+        ran.append(True)
+        return "re-ran"
+
+    got = await ctx.substep("replayed", body)
+
+    assert_json_value_equal(got, value)
+    assert ran == [], "a succeeded memo replay must not re-run the substep"
+
+
+async def _record_value(seen: list[object], value: object) -> object:
+    seen.append(value)
+    return value
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", JSONB_POOL_MODES)
+async def test_ctx_substep_round_trips_json_values_across_jsonb_codec_pools(
+    wf_conn: Any, wf_schema: str, pg_dsn: str, mode: str
+) -> None:
+    """``ctx.substep`` records and replays every JSON value with its exact
+    Python type on an un-coded pool, a full ``json.dumps``/``json.loads``
+    codec pool, and a decode-only codec pool."""
+    wsql = WorkflowSql.build(wf_schema)
+    flow_id, job_id = JobId(new_uuid()), JobId(new_uuid())
+    async with jsonb_pool(pg_dsn, mode) as pool:
+        ctx = build_step_context(
+            flow_id=flow_id,
+            job_id=job_id,
+            node_key="solo",
+            attempt=1,
+            claim_epoch=0,
+            input=None,
+            pool=pool,
+            wsql=wsql,
+        )
+        replay_ctx = build_step_context(
+            flow_id=flow_id,
+            job_id=job_id,
+            node_key="solo",
+            attempt=1,
+            claim_epoch=0,
+            input=None,
+            pool=pool,
+            wsql=wsql,
+        )
+        for name, value in JSONB_ROUND_TRIP_VALUES:
+            produced: list[object] = []
+            first = await ctx.substep(name, _record_value, produced, value)
+            assert_json_value_equal(first, value)
+            assert produced == [value], f"the first call did not run {name}"
+
+            replayed: list[object] = []
+            again = await replay_ctx.substep(name, _record_value, replayed, value)
+            assert_json_value_equal(again, value)
+            assert replayed == [], f"the resume re-executed {name}"

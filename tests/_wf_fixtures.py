@@ -1171,6 +1171,99 @@ async def snapshot_workflow_run(
     return [tuple(row[column] for column in columns) for row in rows]
 
 
+JSONB_POOL_MODES: Final[tuple[str, ...]] = ("uncoded", "full", "decode_only")
+
+JSONB_ROUND_TRIP_VALUES: Final[tuple[tuple[str, object], ...]] = (
+    ("string-hello", "hello"),
+    ("string-numeric", "42"),
+    ("string-true", "true"),
+    ("string-false", "false"),
+    ("string-null", "null"),
+    ("string-object", "{}"),
+    ("string-array", "[1, 2]"),
+    ("string-empty", ""),
+    ("object", {"nested": [1, True, None]}),
+    ("array", [1, 2.5, "x", False]),
+    ("int", 7),
+    ("float", 1.25),
+    ("bool", True),
+    ("none", None),
+)
+
+JSONB_DECODED_VALUES: Final[tuple[tuple[str, object], ...]] = (
+    ("bare-string", "hello"),
+    ("object", {"nested": [1, True, None]}),
+    ("array", [1, 2.5, "x", False]),
+    ("int", 7),
+    ("float", 1.25),
+    ("bool", True),
+    ("none", None),
+)
+
+
+async def _register_full_jsonb_codec(conn: asyncpg.Connection) -> None:
+    await conn.set_type_codec(
+        "jsonb",
+        schema="pg_catalog",
+        encoder=json.dumps,
+        decoder=json.loads,
+        format="text",
+    )
+
+
+async def _register_decode_only_jsonb_codec(conn: asyncpg.Connection) -> None:
+    await conn.set_type_codec(
+        "jsonb",
+        schema="pg_catalog",
+        encoder=lambda value: value,
+        decoder=json.loads,
+        format="text",
+    )
+
+
+_JSONB_CODEC_INITS = {
+    "full": _register_full_jsonb_codec,
+    "decode_only": _register_decode_only_jsonb_codec,
+}
+
+
+@asynccontextmanager
+async def jsonb_pool(pg_dsn: str, mode: str) -> AsyncGenerator[asyncpg.Pool]:
+    """A scratch pool exercising one ``jsonb`` codec shape, closed on every exit."""
+    if mode not in JSONB_POOL_MODES:
+        raise ValueError(f"unknown jsonb pool mode: {mode!r}")
+    pool = await asyncpg.create_pool(
+        pg_dsn, min_size=1, max_size=2, init=_JSONB_CODEC_INITS.get(mode)
+    )
+    try:
+        yield pool
+    finally:
+        try:
+            await asyncio.wait_for(pool.close(), timeout=5.0)
+        except TimeoutError:
+            pool.terminate()
+
+
+def assert_json_value_equal(actual: object, expected: object) -> None:
+    """Compare decoded JSON values with Python type fidelity (``True`` != ``1``)."""
+    assert type(actual) is type(expected), (
+        f"expected {expected!r} ({type(expected).__name__}), "
+        f"got {actual!r} ({type(actual).__name__})"
+    )
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict)
+        assert actual.keys() == expected.keys(), (actual, expected)
+        for key, expected_value in expected.items():
+            assert_json_value_equal(actual[key], expected_value)
+    elif isinstance(expected, list):
+        assert isinstance(actual, list)
+        assert len(actual) == len(expected), (actual, expected)
+        for actual_item, expected_item in zip(actual, expected, strict=True):
+            assert_json_value_equal(actual_item, expected_item)
+    else:
+        assert actual == expected, (actual, expected)
+
+
 async def workflow_rows_by_step(
     conn: asyncpg.Connection, schema: str, flow_id: JobId
 ) -> dict[str, asyncpg.Record]:

@@ -23,18 +23,32 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
+from taskq._json import dumps_jsonb_str
+from taskq.backend._protocol import JobId
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import reap_phantom_ledger
 from taskq.workflows.engine import finalize_node
 from taskq.workflows.ledger import (
     claim_step_ledger,
+    claim_step_ledger_if_live,
+    claim_substep_ledger,
     insert_flow_run,
     memoized_step_result,
+    memoized_substep_result,
     run_idempotency_scope,
     step_idempotency_key,
     step_idempotency_scope,
 )
-from tests._wf_fixtures import FlowStandIn, RedLog, seed_flow
+from tests._wf_fixtures import (
+    JSONB_DECODED_VALUES,
+    JSONB_POOL_MODES,
+    JSONB_ROUND_TRIP_VALUES,
+    FlowStandIn,
+    RedLog,
+    assert_json_value_equal,
+    jsonb_pool,
+    seed_flow,
+)
 
 
 @pytest.mark.integration
@@ -695,3 +709,261 @@ def test_step_key_derivation_golden() -> None:
     assert step_idempotency_scope(flow) == f"workflow:{flow}"
     assert step_idempotency_key("enrich") == "wf:enrich"
     assert step_idempotency_key("enrich", 7) == "wf:enrich:7"
+
+
+def _jsonb_type_name(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    raise TypeError(f"not a JSON value: {value!r}")
+
+
+class _CodecResultRowConn:
+    """A connection double whose ``fetchrow`` already decoded ``jsonb`` into
+    Python values — the shape a caller-owned codec returns from a read."""
+
+    def __init__(self, flow_id: JobId, job_id: JobId, result: object) -> None:
+        self._flow_id = flow_id
+        self._job_id = job_id
+        self._result = result
+
+    async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+        return {
+            "id": new_uuid(),
+            "flow_id": self._flow_id,
+            "job_id": self._job_id,
+            "step_key": "codec-step",
+            "map_index": None,
+            "attempt": 1,
+            "status": "succeeded",
+            "result": self._result,
+            "error_class": None,
+            "error_message": None,
+            "updated_at": datetime.now(UTC),
+        }
+
+
+async def _assert_ledger_reads_decode(
+    conn: _CodecResultRowConn,
+    wsql: WorkflowSql,
+    flow_id: JobId,
+    job_id: JobId,
+    expected: object,
+) -> None:
+    claim = await claim_step_ledger(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key="codec-step",
+        map_index=None,
+        attempt=1,
+        claim_epoch=0,
+    )
+    assert_json_value_equal(claim.result, expected)
+
+    live = await claim_step_ledger_if_live(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key="codec-step",
+        map_index=None,
+        attempt=1,
+        claim_epoch=0,
+        code_version=None,
+    )
+    assert live is not None
+    assert_json_value_equal(live.result, expected)
+
+    substep = await claim_substep_ledger(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key="codec-step",
+        map_index=None,
+        attempt=1,
+        claim_epoch=0,
+    )
+    assert_json_value_equal(substep.result, expected)
+
+    memo = await memoized_step_result(
+        conn, wsql, flow_id=flow_id, step_key="codec-step", map_index=None
+    )
+    assert memo is not None
+    assert_json_value_equal(memo.result, expected)
+
+    substep_memo = await memoized_substep_result(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_keys=["codec-step"],
+        map_index=None,
+    )
+    assert substep_memo is not None
+    assert_json_value_equal(substep_memo.result, expected)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [value for _, value in JSONB_ROUND_TRIP_VALUES],
+    ids=[name for name, _ in JSONB_ROUND_TRIP_VALUES],
+)
+async def test_ledger_reads_decode_raw_json_text_result(value: object) -> None:
+    """Raw JSON text (the un-coded asyncpg shape) decodes to the exact JSON
+    value and Python type for every ledger read path."""
+    flow_id, job_id = JobId(new_uuid()), JobId(new_uuid())
+    conn = _CodecResultRowConn(flow_id, job_id, dumps_jsonb_str(value))
+
+    await _assert_ledger_reads_decode(
+        conn, WorkflowSql.build("tq_ledger_test"), flow_id, job_id, value
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [value for _, value in JSONB_DECODED_VALUES],
+    ids=[name for name, _ in JSONB_DECODED_VALUES],
+)
+async def test_ledger_reads_accept_already_decoded_python_values(value: object) -> None:
+    """A codec double that returns already-decoded values — including a bare
+    non-JSON string — replays through every ledger read path without raising."""
+    flow_id, job_id = JobId(new_uuid()), JobId(new_uuid())
+    conn = _CodecResultRowConn(flow_id, job_id, value)
+
+    await _assert_ledger_reads_decode(
+        conn, WorkflowSql.build("tq_ledger_test"), flow_id, job_id, value
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", JSONB_POOL_MODES)
+async def test_ledger_round_trips_json_values_across_jsonb_codec_pools(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    pg_dsn: str,
+    mode: str,
+) -> None:
+    """Writes bind JSON text and reads project ``result::text``, so scalar
+    strings keep their type and every JSON value round-trips identically on an
+    un-coded pool, a full ``json.dumps``/``json.loads`` codec pool, and a
+    decode-only codec pool. The stored capture stays a JSON object rather than
+    a double-encoded string."""
+    flow_id, job_id = JobId(new_uuid()), JobId(new_uuid())
+    capture_id: JobId | None = None
+    async with jsonb_pool(pg_dsn, mode) as pool:
+        for name, value in JSONB_ROUND_TRIP_VALUES:
+            encoded = dumps_jsonb_str(value)
+            step_key = f"step/{name}"
+            claim = await claim_step_ledger(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=job_id,
+                step_key=step_key,
+                map_index=None,
+                attempt=1,
+                claim_epoch=0,
+            )
+            assert claim.ledger_id is not None and claim.claimed_at is not None
+            written = await pool.fetchval(
+                wf_sql.ledger_terminal_by_id,
+                claim.ledger_id,
+                "succeeded",
+                encoded,
+                None,
+                None,
+                dumps_jsonb_str({"case": name}),
+                claim.claimed_at,
+            )
+            assert written == claim.ledger_id
+            stored_type = await wf_conn.fetchval(
+                f'SELECT pg_catalog.jsonb_typeof(result) FROM "{wf_schema}".wf_step_ledger '
+                "WHERE id = $1",
+                claim.ledger_id,
+            )
+            assert stored_type == _jsonb_type_name(value), (name, stored_type)
+            if capture_id is None:
+                capture_id = claim.ledger_id
+            reclaimed = await claim_step_ledger(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=job_id,
+                step_key=step_key,
+                map_index=None,
+                attempt=1,
+                claim_epoch=0,
+            )
+            assert reclaimed.status == "succeeded"
+            assert_json_value_equal(reclaimed.result, value)
+            memo = await memoized_step_result(
+                pool, wf_sql, flow_id=flow_id, step_key=step_key, map_index=None
+            )
+            assert memo is not None
+            assert_json_value_equal(memo.result, value)
+
+            substep_key = f"{job_id}/{name}"
+            substep_claim = await claim_substep_ledger(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=job_id,
+                step_key=substep_key,
+                map_index=None,
+                attempt=1,
+                claim_epoch=0,
+            )
+            assert substep_claim.ledger_id is not None and substep_claim.claimed_at is not None
+            substep_written = await pool.fetchval(
+                wf_sql.ledger_terminal_by_id,
+                substep_claim.ledger_id,
+                "succeeded",
+                encoded,
+                None,
+                None,
+                None,
+                substep_claim.claimed_at,
+            )
+            assert substep_written == substep_claim.ledger_id
+            resub = await claim_substep_ledger(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=job_id,
+                step_key=substep_key,
+                map_index=None,
+                attempt=1,
+                claim_epoch=0,
+            )
+            assert resub.status == "succeeded"
+            assert_json_value_equal(resub.result, value)
+            substep_memo = await memoized_substep_result(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=job_id,
+                step_keys=[substep_key],
+                map_index=None,
+            )
+            assert substep_memo is not None
+            assert_json_value_equal(substep_memo.result, value)
+
+    assert capture_id is not None
+    capture_type = await wf_conn.fetchval(
+        f'SELECT pg_catalog.jsonb_typeof(capture) FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        capture_id,
+    )
+    assert capture_type == "object", capture_type
