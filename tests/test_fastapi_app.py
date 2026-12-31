@@ -930,9 +930,17 @@ async def test_worker_deps_mode_mounts_authenticated_health_routes(
     enqueue_headers: dict[str, str],
     runs_headers: dict[str, str],
     health_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real WorkerDeps mounts authenticated health routes with no Redis client."""
     pytest.importorskip("opentelemetry.exporter.prometheus")
+
+    async def _healthy_live() -> tuple[bool, str]:
+        return True, "ok"
+
+    # The router resolves check_live from its module at call time; a stubbed
+    # verdict keeps this route/auth test off the real event-loop timer.
+    monkeypatch.setattr("taskq.web.health.check_live", _healthy_live)
     async with _worker_deps(postgres_only_db) as deps:
         app = create_app(worker_deps=deps)
         async with live_lifespan(app):
