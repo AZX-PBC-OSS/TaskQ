@@ -11,9 +11,12 @@
 --
 -- The statements are idempotent. Roles that already exist, including managed
 -- identity login roles, are left untouched apart from their search_path and
--- the migration roles' database CREATE grant. New login roles are created
--- without passwords; set credentials through your
--- cluster's managed identity, IAM, certificate, or DBA-managed password method.
+-- the migration roles' database CREATE grant. A non-superuser CREATEROLE
+-- session additionally grants itself INHERIT TRUE, SET TRUE membership on
+-- the shared owner role and every migration role it still lacks it on (see
+-- the step below); superuser sessions are left untouched. New login roles
+-- are created without passwords; set credentials through your cluster's
+-- managed identity, IAM, certificate, or DBA-managed password method.
 \set ON_ERROR_STOP on
 
 \getenv schema_name TASKQ_SCHEMA_NAME
@@ -69,6 +72,31 @@ SELECT format('CREATE ROLE %I LOGIN', role_name)
    AND NOT EXISTS (
        SELECT 1 FROM pg_catalog.pg_roles AS r WHERE r.rolname = roles.role_name
    )
+ ORDER BY role_name
+\gexec
+
+-- PostgreSQL 16 and newer grant a CREATEROLE non-superuser only an inert
+-- membership (ADMIN OPTION, INHERIT FALSE, SET FALSE) in the roles it
+-- creates, which cannot run the ALTER DEFAULT PRIVILEGES FOR ROLE and
+-- ALTER ... OWNER TO statements of `taskq roles apply`. A non-superuser
+-- session therefore grants itself INHERIT TRUE, SET TRUE membership on the
+-- shared owner role and every migration role it still lacks it on;
+-- superuser sessions skip this, they already hold every right.
+SELECT format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', role_name, current_user)
+  FROM (
+        SELECT :'owner_role' AS role_name
+        UNION ALL
+        SELECT unnest(regexp_split_to_array(:'migration_roles', '[[:space:]]+'))
+       ) AS roles(role_name)
+ WHERE role_name <> ''
+   AND role_name <> current_user
+   AND NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)
+   AND NOT COALESCE((
+        SELECT pg_catalog.pg_has_role(current_user, r.rolname, 'USAGE')
+             AND pg_catalog.pg_has_role(current_user, r.rolname, 'SET')
+          FROM pg_catalog.pg_roles AS r
+         WHERE r.rolname = roles.role_name
+       ), false)
  ORDER BY role_name
 \gexec
 

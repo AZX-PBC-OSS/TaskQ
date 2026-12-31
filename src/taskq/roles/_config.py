@@ -36,7 +36,16 @@ def _validate_role_name(name: object, what: str) -> str:
 def _validate_schema(schema: object) -> str:
     if not isinstance(schema, str):
         raise ValueError(f"schema must be a string, got {type(schema).__name__}")
-    return require_schema(schema)
+    validated = require_schema(schema)
+    # Chars == bytes: require_schema admits ASCII only. PostgreSQL truncates
+    # identifiers longer than NAMEDATALEN - 1, so a longer schema would
+    # silently address a truncated catalog entry instead of failing here.
+    if len(validated) > PG_MAX_IDENTIFIER_BYTES:
+        raise ValueError(
+            f"schema must be at most {PG_MAX_IDENTIFIER_BYTES} bytes "
+            f"(PostgreSQL NAMEDATALEN truncates longer identifiers), got {len(validated)}"
+        )
+    return validated
 
 
 def _validate_bool(value: object, what: str) -> bool:

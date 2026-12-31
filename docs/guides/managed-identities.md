@@ -32,7 +32,26 @@ not grant that role any privileges. We ship the least-privilege role baseline
 and the `taskq roles` command group for the grants, and the two layers meet at
 the role name: the login role your provider authenticates as, which is the DSN
 user or the provider's `username`, must be the migration or runtime role you
-pass to `taskq roles`.
+pass to `taskq roles` — for identity systems whose logins are stable.
+
+Entra ID and AWS IAM map to stable database login roles. Vault's dynamic
+database secrets do not: `VaultDynamicDbProvider` issues a fresh ephemeral
+username for every lease, which does not exist when `taskq roles apply` runs
+and is revoked when the lease expires. Do not pass a lease username as a
+`--migration-role` or `--runtime-role`. Instead configure one stable `NOLOGIN`
+baseline role per purpose in `taskq roles` (for example `taskq_runtime`), and
+grant it to every lease user inside Vault's PostgreSQL `creation_statements`:
+
+```sql
+GRANT "taskq_runtime" TO "{{name}}" WITH INHERIT TRUE;
+```
+
+For migration credentials, prefer a stable migration identity. If migrations
+must run under Vault leases, grant the shared owner role in the creation
+statements (`GRANT "taskq_owner" TO "{{name}}" WITH INHERIT TRUE, SET TRUE;`),
+run the migration with `SET ROLE "taskq_owner"`, and re-run `taskq roles
+apply` before the lease expires so objects created during the lease converge
+on the shared owner instead of being revoked with the lease user.
 
 When several services run migrations under their own managed identities, give
 each identity its own migration role and pass every one of them with the
@@ -40,16 +59,18 @@ repeatable `--migration-role` option. `taskq roles apply` makes each migration
 role a member of one shared NOLOGIN owner role and configures default
 privileges for the shared owner and every migration identity. Post-migration
 apply transfers objects created by any identity to the shared owner, so later
-migrations keep working. The administrative role that runs `taskq roles apply` needs
-`ADMIN OPTION` on the shared owner role, membership in every migration role,
-and the privileges to create the schema or transfer existing ownership. It
-also needs `ADMIN OPTION` on a migration role when apply must revoke an
-existing runtime role from that migration role. On managed cloud services, use
-the platform administrator login or grant the deployment role those memberships
+migrations keep working. The administrative role that runs `taskq roles apply`
+needs `ADMIN OPTION` on the shared owner role, membership in the shared owner
+role and in every migration role `WITH INHERIT TRUE, SET TRUE` (the bootstrap
+SQL grants these to a non-superuser `CREATEROLE` session automatically), and
+the privileges to create the schema or transfer existing ownership. It also
+needs `ADMIN OPTION` on a migration role when apply must revoke an existing
+runtime role from that migration role. On managed cloud services, use the
+platform administrator login or grant the deployment role those memberships
 and admin options.
 
-Managed identities usually already exist as database login roles, so the
-bootstrap SQL only creates roles that are missing. `taskq roles apply` and
+Stable managed identity logins usually already exist as database roles, so the
+bootstrap SQL only creates the roles that are missing. `taskq roles apply` and
 `taskq roles verify` take the same `--pg-credential-provider` and
 `TASKQ_PG_CREDENTIAL_PROVIDER` wiring as the other Postgres-backed commands,
 and both use the direct DSN. `taskq roles sql` renders the SQL without

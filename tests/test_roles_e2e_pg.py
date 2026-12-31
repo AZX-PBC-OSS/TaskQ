@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
 
 import asyncpg
 import pytest
@@ -55,11 +54,18 @@ from taskq.testing.pg import create_worker
 from taskq.worker import _leader_sweeps as sweeps_mod
 from taskq.worker.deps import open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
+from tests._role_test_helpers import (
+    _ROLE_PASSWORD,
+    _create_role,
+    _drop_schemas_and_roles,
+    _dsn_for_role,
+    _grant_create_on_database,
+    _q,
+)
 
 pytestmark = pytest.mark.integration
 
 _CLI_RUNNER = CliRunner()
-_ROLE_PASSWORD = "tplrole"
 _E2E_QUEUE = "roles_e2e_queue"
 _EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples" / "database_roles"
 _TABLE_PRIVILEGES = (
@@ -112,19 +118,6 @@ def _clean_role_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("TASKQ_") or name == "DOTENV_DIR":
             monkeypatch.delenv(name, raising=False)
-
-
-def _q(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
-
-
-def _dsn_for_role(base_dsn: str, role: str, password: str) -> str:
-    parts = urlsplit(base_dsn)
-    host_and_port = parts.netloc.rpartition("@")[2]
-    userinfo = f"{quote(role, safe='')}:{quote(password, safe='')}"
-    return urlunsplit(
-        (parts.scheme, f"{userinfo}@{host_and_port}", parts.path, parts.query, parts.fragment)
-    )
 
 
 def _taskq_bin() -> Path:
@@ -217,47 +210,6 @@ class _RoleEnvironment:
         )
 
 
-async def _drop_schemas_and_roles(
-    admin: asyncpg.Connection,
-    schemas: Sequence[str],
-    roles: Sequence[str],
-) -> None:
-    errors: list[Exception] = []
-    for schema in schemas:
-        try:
-            statement = await admin.fetchval(
-                "SELECT pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE', $1::text)",
-                schema,
-            )
-            await admin.execute(str(statement))
-        except Exception as exc:
-            errors.append(exc)
-    for role in reversed(roles):
-        try:
-            exists = await admin.fetchval(
-                "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1",
-                role,
-            )
-            if exists is None:
-                continue
-            drop_owned = await admin.fetchval(
-                "SELECT pg_catalog.format('DROP OWNED BY %I', $1::text)",
-                role,
-            )
-            await admin.execute(str(drop_owned))
-            drop_role = await admin.fetchval(
-                "SELECT pg_catalog.format('DROP ROLE %I', $1::text)",
-                role,
-            )
-            await admin.execute(str(drop_role))
-        except Exception as exc:
-            errors.append(exc)
-    if len(errors) == 1:
-        raise errors[0]
-    if errors:
-        raise ExceptionGroup("role test cleanup failed", errors)
-
-
 @asynccontextmanager
 async def _role_environment(
     admin_dsn: str,
@@ -295,27 +247,12 @@ async def _role_environment(
     )
     try:
         if create_roles:
-            owner_stmt = await admin.fetchval(
-                "SELECT pg_catalog.format('CREATE ROLE %I NOLOGIN', $1::text)",
-                owner,
-            )
-            await admin.execute(str(owner_stmt))
+            await _create_role(admin, owner)
             for role in (*migrations, runtime):
-                role_stmt = await admin.fetchval(
-                    "SELECT pg_catalog.format("
-                    "'CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
-                    role,
-                    _ROLE_PASSWORD,
-                )
-                await admin.execute(str(role_stmt))
+                await _create_role(admin, role, login=True)
         if grant_create_database:
             for role in migrations:
-                create_stmt = await admin.fetchval(
-                    "SELECT pg_catalog.format("
-                    "'GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
-                    role,
-                )
-                await admin.execute(str(create_stmt))
+                await _grant_create_on_database(admin, role)
         if preinstall_btree_gist:
             # Keep the trusted extension owned by the administrator so test
             # role teardown never owns or drops database-wide extension objects.

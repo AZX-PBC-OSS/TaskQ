@@ -14,27 +14,36 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import AsyncGenerator, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import asyncpg
 import pytest
 from typer.testing import CliRunner, Result
 
+from taskq._cli_roles import _safe_error
 from taskq._ids import new_base62
 from taskq.auth import PgCredential
 from taskq.cli import app
 from taskq.testing.assertions import plain_cli_output
+from tests._role_test_helpers import (
+    _ROLE_PASSWORD,
+    _create_minimal_schema,
+    _create_role,
+    _drop_schemas_and_roles,
+    _dsn_for_role,
+    _q,
+)
 
 runner = CliRunner()
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _DATABASE_ROLE_EXAMPLES = _TESTS_DIR.parent / "examples" / "database_roles"
-_ROLE_PASSWORD = "tplrole"
 _PROVIDER_REF = f"{__name__}:make_provider"
 
 
@@ -361,10 +370,6 @@ def test_roles_commands_fail_closed_on_unreachable_database_without_leaking_cred
 # ── Real-PostgreSQL role lifecycle ──────────────────────────────────────
 
 
-def _q(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
-
-
 @dataclass(frozen=True, slots=True)
 class _RoleEnvironment:
     admin: asyncpg.Connection
@@ -394,76 +399,15 @@ async def _role_environment(admin_dsn: str) -> AsyncGenerator[_RoleEnvironment, 
         runtime_role=runtime,
     )
     try:
-        owner_stmt = await admin.fetchval(
-            "SELECT pg_catalog.format('CREATE ROLE %I NOLOGIN', $1::text)", owner
-        )
-        await admin.execute(str(owner_stmt))
+        await _create_role(admin, owner)
         for role in (migrate_one, migrate_two, runtime):
-            statement = await admin.fetchval(
-                "SELECT pg_catalog.format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
-                role,
-                _ROLE_PASSWORD,
-            )
-            await admin.execute(str(statement))
+            await _create_role(admin, role, login=True)
         yield env
     finally:
-        errors: list[Exception] = []
         try:
-            drop_schema = await admin.fetchval(
-                "SELECT pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE', $1::text)",
-                schema,
-            )
-            await admin.execute(str(drop_schema))
-        except Exception as exc:
-            errors.append(exc)
-        for role in reversed(roles):
-            try:
-                exists = await admin.fetchval(
-                    "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1", role
-                )
-                if exists is None:
-                    continue
-                drop_owned = await admin.fetchval(
-                    "SELECT pg_catalog.format('DROP OWNED BY %I', $1::text)", role
-                )
-                await admin.execute(str(drop_owned))
-                drop_role = await admin.fetchval(
-                    "SELECT pg_catalog.format('DROP ROLE %I', $1::text)", role
-                )
-                await admin.execute(str(drop_role))
-            except Exception as exc:
-                errors.append(exc)
-        await admin.close()
-        if errors:
-            raise ExceptionGroup("role test cleanup failed", errors)
-
-
-async def _create_minimal_schema(conn: asyncpg.Connection, schema: str) -> None:
-    q = _q(schema)
-    statements = [
-        f"CREATE SCHEMA {q}",
-        f"CREATE TABLE {q}.schema_migrations (version text PRIMARY KEY)",
-        f"CREATE TABLE {q}.jobs (id bigserial PRIMARY KEY, status text)",
-        f"CREATE TABLE {q}.wf_node (id int)",
-        f"CREATE TABLE {q}.maintenance_leader (id int)",
-        f"CREATE SEQUENCE {q}.wf_seq",
-        f"CREATE VIEW {q}.jobs_view AS SELECT id FROM {q}.jobs",  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
-        f"CREATE MATERIALIZED VIEW {q}.jobs_mv AS SELECT id FROM {q}.jobs",  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
-        f"CREATE TYPE {q}.job_status AS ENUM ('pending', 'running')",
-        f"CREATE FUNCTION {q}.runtime_constant() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
-        f"CREATE FUNCTION {q}.runtime_echo(value int) RETURNS int LANGUAGE sql AS $$ SELECT value $$",
-    ]
-    for statement in statements:
-        await conn.execute(statement)
-
-
-def _dsn_for_role(base_dsn: str, role: str) -> str:
-    parts = urlsplit(base_dsn)
-    host_and_port = parts.netloc.rpartition("@")[2]
-    userinfo = f"{quote(role, safe='')}:{quote(_ROLE_PASSWORD, safe='')}"
-    return urlunsplit(
-        (parts.scheme, f"{userinfo}@{host_and_port}", parts.path, parts.query, parts.fragment)
-    )
+            await _drop_schemas_and_roles(admin, [schema], roles)
+        finally:
+            await admin.close()
 
 
 def _with_sslmode_disable(dsn: str) -> str:
@@ -566,12 +510,6 @@ def test_narrowed_deployment_script_keeps_dsn_out_of_process_arguments(
 ) -> None:
     argv_log = tmp_path / "process-argv"
     secret = "deployment-password"
-    env = tmp_path / "env"
-    env.write_text(
-        '#!/bin/bash\nprintf \'%s\\n\' "$@" >> "$PROCESS_ARGV_LOG"\n',
-        encoding="utf-8",
-    )
-    env.chmod(0o755)
     taskq = tmp_path / "taskq"
     taskq.write_text(
         '#!/bin/bash\nprintf \'%s\\n\' "$@" >> "$PROCESS_ARGV_LOG"\n',
@@ -585,6 +523,7 @@ def test_narrowed_deployment_script_keeps_dsn_out_of_process_arguments(
             "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "PROCESS_ARGV_LOG": str(argv_log),
             "TASKQ_PG_DSN_DIRECT": f"postgresql://svc:{secret}@db.internal/taskq",
+            "TASKQ_ROLES_PG_DSN_DIRECT": f"postgresql://admin:{secret}@db.internal/taskq",
         },
         capture_output=True,
         text=True,
@@ -593,8 +532,16 @@ def test_narrowed_deployment_script_keeps_dsn_out_of_process_arguments(
     )
 
     assert completed.returncode == 0, completed.stderr
-    process_arguments = argv_log.read_text(encoding="utf-8") if argv_log.exists() else ""
-    assert secret not in process_arguments
+    assert argv_log.exists(), "the deployment script never invoked taskq"
+    process_arguments_text = argv_log.read_text(encoding="utf-8")
+    process_arguments = process_arguments_text.splitlines()
+    # All four taskq steps ran (apply, migrate, apply, verify)...
+    assert process_arguments.count("apply") == 2, process_arguments
+    assert process_arguments.count("migrate") == 1, process_arguments
+    assert process_arguments.count("verify") == 1, process_arguments
+    # ...and no DSN reached any child process's argv, including inside an argument.
+    assert secret not in process_arguments_text
+    assert "postgresql://" not in process_arguments_text
 
 
 def test_narrowed_deployment_script_allows_both_exclusions_disabled(tmp_path: Path) -> None:
@@ -1027,3 +974,230 @@ async def test_apply_cli_fails_closed_on_missing_role_without_leaking_credential
         userinfo = f"{unquote(parts.username or '')}:{unquote(parts.password or '')}@"
         assert env.admin_dsn not in result.output
         assert userinfo not in result.output
+
+
+def test_roles_cli_validates_schema_consistently_before_connection_settings() -> None:
+    overlong_schema = "t" + "x" * 63
+    sql_overlong = _invoke_roles(*_sql_args(schema=overlong_schema))
+    assert sql_overlong.exit_code == 1
+    assert "invalid role baseline configuration:" in plain_cli_output(sql_overlong.stderr)
+
+    for command in ("apply", "verify"):
+        bad_schema = _invoke_roles(
+            command,
+            "--schema",
+            "1bad",
+            "--owner-role",
+            "taskq_owner",
+            "--migration-role",
+            "taskq_migrate",
+            "--runtime-role",
+            "taskq_runtime",
+        )
+        assert bad_schema.exit_code == 1
+        assert "invalid role baseline configuration:" in plain_cli_output(bad_schema.stderr)
+
+
+def test_example_scripts_preserve_dotenv_schema_and_direct_dsn(tmp_path: Path) -> None:
+    log_path = tmp_path / "taskq-calls.jsonl"
+    stub = tmp_path / "taskq"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "with open(os.environ['TASKQ_CALL_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({\n"
+        "        'argv': sys.argv[1:],\n"
+        "        'has_schema': 'TASKQ_SCHEMA_NAME' in os.environ,\n"
+        "        'has_direct_dsn': 'TASKQ_PG_DSN_DIRECT' in os.environ,\n"
+        "    }) + '\\n')\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    psql_stub = tmp_path / "psql"
+    psql_stub.write_text("#!/bin/sh\ncat > /dev/null\n", encoding="utf-8")
+    psql_stub.chmod(0o755)
+    base_env = {
+        "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "TASKQ_CALL_LOG": str(log_path),
+    }
+
+    scripts = (
+        "apply_roles_baseline.sh",
+        "verify_roles_baseline.sh",
+        "apply_roles_sql_with_psql.sh",
+        "verify_roles_sql_with_psql.sh",
+        "deploy_narrowed_roles.sh",
+    )
+    for script_name in scripts:
+        completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+            ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / script_name)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+    calls = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    # apply + verify + sql-apply + sql-verify + deploy's apply/migrate/apply/verify.
+    assert len(calls) == 8, calls
+    for call in calls:
+        assert "--schema" not in call["argv"], call
+        assert not call["has_schema"], call
+        assert not call["has_direct_dsn"], call
+
+
+@pytest.mark.integration
+async def test_example_scripts_honor_dotenv_schema_and_direct_dsn(
+    role_admin_dsn: str,
+    tmp_path: Path,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        dotenv_dir = tmp_path / "dotenv"
+        dotenv_dir.mkdir()
+        (dotenv_dir / ".env").write_text(
+            f"TASKQ_SCHEMA_NAME={env.schema}\nTASKQ_PG_DSN_DIRECT={env.admin_dsn}\n",
+            encoding="utf-8",
+        )
+        venv_bin = str(Path(sys.executable).parent)
+        existing_path = os.environ.get("PATH", "")
+        child_env = {
+            "PATH": f"{venv_bin}{os.pathsep}{existing_path}" if existing_path else venv_bin,
+            "DOTENV_DIR": str(dotenv_dir),
+            "TASKQ_OWNER_ROLE": env.owner_role,
+            "TASKQ_MIGRATION_ROLES": env.migration_roles[0],
+            "TASKQ_RUNTIME_ROLES": env.runtime_role,
+        }
+        for script_name in ("apply_roles_baseline.sh", "verify_roles_baseline.sh"):
+            completed = await asyncio.to_thread(
+                subprocess.run,  # Why: fixed repository script and argv, no untrusted shell input.
+                ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / script_name)],
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            assert completed.returncode == 0, completed.stdout + completed.stderr
+
+        # The schema named in .env — not the taskq default — was applied and
+        # verifies, proving the scripts left resolution to taskq.
+        assert await env.admin.fetchval(
+            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", env.schema
+        )
+
+
+def _roles_cli_error_with_context() -> asyncpg.LockNotAvailableError:
+    return asyncpg.LockNotAvailableError.new(
+        {
+            "M": "canceling statement due to lock timeout",
+            "W": 'SQL statement "ALTER TABLE tq.jobs OWNER TO tq_owner"\n'
+            "DETAIL:  leaked token postgresql://svc:super-secret-password@db.internal/tq\n"
+            "PL/pgSQL function inline_code_block line 204 at EXECUTE",
+            "C": "55P03",
+        }
+    )
+
+
+def test_roles_error_context_is_scrubbed_and_bounded() -> None:
+    rendered = _safe_error(_roles_cli_error_with_context())
+
+    assert "canceling statement due to lock timeout" in rendered
+    assert "CONTEXT:" in rendered
+    assert 'SQL statement "ALTER TABLE tq.jobs OWNER TO tq_owner"' in rendered
+    # The URI password is masked and the DETAIL payload is dropped.
+    assert "super-secret-password" not in rendered
+    assert "DETAIL:" not in rendered
+
+    overlong = _safe_error(
+        asyncpg.LockNotAvailableError.new(
+            {
+                "M": "canceling statement due to lock timeout",
+                "W": "W" * 5000,
+                "C": "55P03",
+            }
+        )
+    )
+    assert "more characters)" in overlong
+    assert len(overlong) < 2500
+
+    # Non-asyncpg exceptions and asyncpg errors without a CONTEXT keep the
+    # plain scrubbed message; no unrelated attribute is ever read.
+    assert "CONTEXT:" not in _safe_error(RuntimeError("vault request failed"))
+    assert "CONTEXT:" not in _safe_error(
+        asyncpg.LockNotAvailableError.new({"M": "lock timeout", "C": "55P03"})
+    )
+
+
+@pytest.mark.integration
+async def test_roles_apply_reports_blocked_ddl_from_asyncpg_context(
+    role_admin_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        q = _q(env.schema)
+        await env.admin.execute(f"CREATE SCHEMA {q} AUTHORIZATION {_q(env.owner_role)}")
+        # The migration identity has not been granted owner membership yet
+        # (the CLI apply does that), so it needs schema CREATE to create the
+        # table whose ownership apply will normalize.
+        await env.admin.execute(
+            f"GRANT CREATE, USAGE ON SCHEMA {q} TO {_q(env.migration_roles[0])}"
+        )
+        migration_conn = await asyncpg.connect(_dsn_for_role(env.admin_dsn, env.migration_roles[0]))
+        try:
+            await migration_conn.execute(
+                f"CREATE TABLE {q}.jobs (id bigint PRIMARY KEY, queue text)"
+            )
+        finally:
+            await migration_conn.close()
+
+        # A dedicated login role whose session default is a fast lock timeout
+        # stands in for the CLI connection; it can run apply through its
+        # memberships in the owner and migration roles.
+        locky = f"lock-timeout-admin-{env.schema.removeprefix('tq_cli_')}"
+        locky_dsn = _dsn_for_role(env.admin_dsn, locky)
+        await _create_role(env.admin, locky, login=True)
+        await env.admin.execute(
+            f"GRANT {_q(env.owner_role)} TO {_q(locky)} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+        )
+        await env.admin.execute(
+            f"GRANT {_q(env.migration_roles[0])} TO {_q(locky)} WITH INHERIT TRUE, SET TRUE"
+        )
+        await env.admin.execute(f"ALTER ROLE {_q(locky)} SET lock_timeout = '50ms'")
+        try:
+            holder = await asyncpg.connect(env.admin_dsn)
+            try:
+                async with holder.transaction():
+                    await holder.execute(f"LOCK TABLE {q}.jobs IN ACCESS SHARE MODE")
+
+                    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", locky_dsn)
+                    monkeypatch.setenv("TASKQ_SCHEMA_NAME", env.schema)
+                    result = await _run_roles(
+                        "apply",
+                        "--owner-role",
+                        env.owner_role,
+                        "--migration-role",
+                        env.migration_roles[0],
+                        "--runtime-role",
+                        env.runtime_role,
+                    )
+            finally:
+                await holder.close()
+
+            assert result.exit_code == 1, result.output
+            stderr = plain_cli_output(result.stderr)
+            assert "taskq roles apply failed:" in stderr
+            # The failing DDL statement and its object are named from the
+            # asyncpg CONTEXT field, which str(exc) does not carry.
+            assert "CONTEXT:" in stderr
+            assert "ALTER TABLE" in stderr
+            assert env.schema in stderr
+            assert "jobs" in stderr
+            assert locky_dsn not in result.output
+        finally:
+            await _drop_schemas_and_roles(env.admin, [], [locky])

@@ -10,10 +10,14 @@ schema carrying every object class the verifier inspects.
 
 from __future__ import annotations
 
+import asyncio
+import shutil
+import subprocess
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from urllib.parse import quote, urlsplit, urlunsplit
+from pathlib import Path
+from typing import Any
 
 import asyncpg
 import pytest
@@ -27,23 +31,21 @@ from taskq.roles import (
     render_verify_baseline_sql,
     verify_role_baseline,
 )
+from taskq.roles._render import packaged_sql
+from tests._role_test_helpers import (
+    _ROLE_PASSWORD,
+    _create_minimal_schema,
+    _create_role,
+    _drop_schemas_and_roles,
+    _dsn_for_database,
+    _dsn_for_role,
+    _grant_create_on_database,
+    _q,
+)
 
 pytestmark = pytest.mark.integration
 
-_ROLE_PASSWORD = "tplrole"
-
-
-def _q(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
-
-
-def _dsn_for_role(base_dsn: str, role: str, password: str) -> str:
-    parts = urlsplit(base_dsn)
-    host_and_port = parts.netloc.rpartition("@")[2]
-    userinfo = f"{quote(role, safe='')}:{quote(password, safe='')}"
-    return urlunsplit(
-        (parts.scheme, f"{userinfo}@{host_and_port}", parts.path, parts.query, parts.fragment)
-    )
+_EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples" / "database_roles"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,83 +102,20 @@ async def _role_environment(admin_dsn: str) -> AsyncGenerator[_RoleEnvironment]:
         runtime_role=runtime,
     )
     try:
-        await admin.execute(
-            str(
-                await admin.fetchval(
-                    "SELECT pg_catalog.format('CREATE ROLE %I NOLOGIN', $1::text)", owner
-                )
-            )
-        )
+        await _create_role(admin, owner)
         for role in (migrate_one, migrate_two, runtime):
-            statement = await admin.fetchval(
-                "SELECT pg_catalog.format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
-                role,
-                _ROLE_PASSWORD,
-            )
-            await admin.execute(str(statement))
+            await _create_role(admin, role, login=True)
         for role in (migrate_one, migrate_two):
-            statement = await admin.fetchval(
-                "SELECT pg_catalog.format("
-                "'GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
-                role,
-            )
-            await admin.execute(str(statement))
+            await _grant_create_on_database(admin, role)
         # Keep the trusted extension owned by the administrator so test role
         # teardown never owns or drops database-wide extension objects.
         await admin.execute("CREATE EXTENSION IF NOT EXISTS btree_gist")
         yield env
     finally:
-        errors: list[Exception] = []
         try:
-            statement = await admin.fetchval(
-                "SELECT pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE', $1::text)",
-                schema,
-            )
-            await admin.execute(str(statement))
-        except Exception as exc:
-            errors.append(exc)
-        for role in reversed(roles):
-            try:
-                exists = await admin.fetchval(
-                    "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1", role
-                )
-                if exists is None:
-                    continue
-                drop_owned = await admin.fetchval(
-                    "SELECT pg_catalog.format('DROP OWNED BY %I', $1::text)", role
-                )
-                await admin.execute(str(drop_owned))
-                drop_role = await admin.fetchval(
-                    "SELECT pg_catalog.format('DROP ROLE %I', $1::text)", role
-                )
-                await admin.execute(str(drop_role))
-            except Exception as exc:
-                errors.append(exc)
-        await admin.close()
-        if errors:
-            raise ExceptionGroup("role test cleanup failed", errors)
-
-
-async def _create_minimal_schema(conn: asyncpg.Connection, schema: str) -> None:
-    q = _q(schema)
-    statements = [
-        f"CREATE SCHEMA {q}",
-        f"CREATE TABLE {q}.schema_migrations (version text PRIMARY KEY)",
-        f"CREATE TABLE {q}.jobs (id bigserial PRIMARY KEY, status text)",
-        f"CREATE TABLE {q}.wf_node (id int)",
-        f"CREATE TABLE {q}.maintenance_leader (id int)",
-        f"CREATE SEQUENCE {q}.wf_seq",
-        f"CREATE VIEW {q}.jobs_view AS SELECT id FROM {q}.jobs",  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
-        f"CREATE MATERIALIZED VIEW {q}.jobs_mv AS SELECT id FROM {q}.jobs",  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
-        f"CREATE TYPE {q}.job_status AS ENUM ('pending', 'running')",
-        f"CREATE DOMAIN {q}.nonempty_text AS text CHECK (VALUE <> '')",
-        f"CREATE TYPE {q}.int_range AS RANGE (subtype = integer)",
-        f"CREATE TYPE {q}.pair AS (left_value int, right_value int)",
-        f"CREATE FUNCTION {q}.runtime_constant() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
-        f"CREATE FUNCTION {q}.runtime_echo(value int) RETURNS int LANGUAGE sql AS $$ SELECT value $$",
-    ]
-    for statement in statements:
-        await conn.execute(statement)
+            await _drop_schemas_and_roles(admin, [schema], roles)
+        finally:
+            await admin.close()
 
 
 async def _apply_migrations(
@@ -283,6 +222,63 @@ async def test_fresh_schema_apply_and_rerun_are_idempotent(role_admin_dsn: str) 
         assert report_after_rerun.ok, str(report_after_rerun)
 
 
+async def test_apply_revokes_public_usage_from_every_schema_type(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+
+        await apply_role_baseline(env.admin, config)
+        q = _q(env.schema)
+        await env.admin.execute(f"GRANT USAGE ON TYPE {q}.jobs TO PUBLIC")
+        drift = await verify_role_baseline(env.admin, config)
+        assert any(
+            finding.code == "forbidden_privilege"
+            and finding.role == "PUBLIC"
+            and finding.object_name == f"{env.schema}.jobs"
+            and finding.privilege == "USAGE"
+            for finding in drift.findings
+        ), str(drift)
+
+        await apply_role_baseline(env.admin, config)
+        remaining = await env.admin.fetch(
+            "SELECT t.typname::text AS name, t.typtype::text AS kind "
+            "FROM pg_catalog.pg_type AS t "
+            "JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace "
+            "WHERE n.nspname = $1 "
+            "AND pg_catalog.has_type_privilege('public', t.oid, 'USAGE') "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_depend AS d "
+            "WHERE d.classid = 'pg_catalog.pg_type'::regclass "
+            "AND d.objid = t.oid AND d.deptype = 'e'"
+            ")",
+            env.schema,
+        )
+        assert not remaining, remaining
+        assert (await verify_role_baseline(env.admin, config)).ok
+
+
+async def test_apply_rerun_preserves_migration_role_admin_option(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await env.admin.execute(
+            f"GRANT {_q(env.owner_role)} TO {_q(env.migration_role)} WITH ADMIN OPTION"
+        )
+
+        await apply_role_baseline(env.admin, config)
+        await apply_role_baseline(env.admin, config)
+
+        assert await env.admin.fetchval(
+            "SELECT bool_and(am.admin_option) "
+            "FROM pg_catalog.pg_auth_members AS am "
+            "JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid "
+            "JOIN pg_catalog.pg_roles AS member ON member.oid = am.member "
+            "WHERE granted.rolname = $1 AND member.rolname = $2",
+            env.owner_role,
+            env.migration_role,
+        )
+
+
 @pytest.mark.parametrize("use_rendered_sql", [False, True], ids=["api", "rendered-sql"])
 async def test_apply_bounds_ddl_lock_wait_and_preserves_session_override(
     role_admin_dsn: str,
@@ -291,6 +287,7 @@ async def test_apply_bounds_ddl_lock_wait_and_preserves_session_override(
     async with _role_environment(role_admin_dsn) as env:
         config = env.config()
         await _create_minimal_schema(env.admin, env.schema)
+        q = _q(env.schema)
 
         async def apply() -> None:
             if use_rendered_sql:
@@ -298,45 +295,81 @@ async def test_apply_bounds_ddl_lock_wait_and_preserves_session_override(
             else:
                 await apply_role_baseline(env.admin, config)
 
-        transaction = env.admin.transaction()
-        await transaction.start()
+        # A ddl_command_start event trigger records the lock_timeout active
+        # while the DO block takes its DDL locks, so the 30s bound is proven
+        # live during execution, not only after the fact.
+        await env.admin.execute(f"CREATE TABLE {q}.lock_timeout_probe (recorded_setting text)")
+        await env.admin.execute(
+            f"CREATE FUNCTION {q}.record_lock_timeout() RETURNS event_trigger "  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+            "LANGUAGE plpgsql AS $$ BEGIN "
+            f"INSERT INTO {q}.lock_timeout_probe (recorded_setting) "
+            "VALUES (pg_catalog.current_setting('lock_timeout')); END $$"
+        )
+        await env.admin.execute(
+            f"CREATE EVENT TRIGGER taskq_lock_timeout_probe_{env.schema.removeprefix('tq_roles_')} "
+            "ON ddl_command_start WHEN TAG IN ('ALTER TABLE') "
+            f"EXECUTE FUNCTION {q}.record_lock_timeout()"
+        )
         try:
-            await apply()
-            assert (
-                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
-                == "30s"
-            )
-        finally:
-            await transaction.rollback()
-
-        transaction = env.admin.transaction()
-        await transaction.start()
-        try:
-            await env.admin.execute("SET LOCAL lock_timeout = '250ms'")
-            await apply()
-            assert (
-                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
-                == "250ms"
-            )
-        finally:
-            await transaction.rollback()
-
-        holder = await asyncpg.connect(env.admin_dsn)
-        try:
-            holder_transaction = holder.transaction()
-            await holder_transaction.start()
-            await holder.execute(f"LOCK TABLE {_q(env.schema)}.jobs IN ACCESS SHARE MODE")
             transaction = env.admin.transaction()
             await transaction.start()
             try:
-                await env.admin.execute("SET LOCAL lock_timeout = '50ms'")
-                with pytest.raises(asyncpg.LockNotAvailableError):
-                    await apply()
+                await apply()
+                # The DO block armed its own 30s bound while DDL ran...
+                recorded = await env.admin.fetch(
+                    f"SELECT DISTINCT recorded_setting FROM {q}.lock_timeout_probe"  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+                )
+                assert {str(row["recorded_setting"]) for row in recorded} == {"30s"}, recorded
+                # ...and restored the caller's unbounded default afterwards.
+                assert (
+                    await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
+                    == "0"
+                )
             finally:
                 await transaction.rollback()
-                await holder_transaction.rollback()
+
+            transaction = env.admin.transaction()
+            await transaction.start()
+            try:
+                await env.admin.execute("SET LOCAL lock_timeout = '250ms'")
+                await apply()
+                recorded_override = await env.admin.fetch(
+                    f"SELECT DISTINCT recorded_setting FROM {q}.lock_timeout_probe"  # noqa: S608  # Why: schema is an internal generated identifier quoted by _q.
+                )
+                # A finite caller bound is both active during DDL and kept.
+                assert {str(row["recorded_setting"]) for row in recorded_override} == {"250ms"}, (
+                    recorded_override
+                )
+                assert (
+                    await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
+                    == "250ms"
+                )
+            finally:
+                await transaction.rollback()
+
+            holder = await asyncpg.connect(env.admin_dsn)
+            try:
+                holder_transaction = holder.transaction()
+                await holder_transaction.start()
+                await holder.execute(f"LOCK TABLE {q}.jobs IN ACCESS SHARE MODE")
+                transaction = env.admin.transaction()
+                await transaction.start()
+                try:
+                    await env.admin.execute("SET LOCAL lock_timeout = '50ms'")
+                    with pytest.raises(asyncpg.LockNotAvailableError):
+                        await apply()
+                finally:
+                    await transaction.rollback()
+                    await holder_transaction.rollback()
+            finally:
+                await holder.close()
         finally:
-            await holder.close()
+            await env.admin.execute(
+                f"DROP EVENT TRIGGER IF EXISTS taskq_lock_timeout_probe_"
+                f"{env.schema.removeprefix('tq_roles_')}"
+            )
+            await env.admin.execute(f"DROP TABLE IF EXISTS {q}.lock_timeout_probe")
+            await env.admin.execute(f"DROP FUNCTION IF EXISTS {q}.record_lock_timeout()")
 
 
 async def test_role_admin_applies_baseline_with_membership_only_on_migration_roles(
@@ -365,11 +398,11 @@ async def test_role_admin_applies_baseline_with_membership_only_on_migration_rol
         assert report.ok, str(report)
 
 
-async def test_schema_beyond_postgresql_identifier_limit_is_normalized_and_verified(
+async def test_schema_at_postgresql_identifier_limit_applies_and_verifies(
     role_admin_dsn: str,
 ) -> None:
     async with _role_environment(role_admin_dsn) as env:
-        schema = "t" + "x" * 63
+        schema = "t" + "x" * 62  # exactly NAMEDATALEN - 1
         config = env.config(schema=schema)
         try:
             await apply_role_baseline(env.admin, config)
@@ -378,6 +411,26 @@ async def test_schema_beyond_postgresql_identifier_limit_is_normalized_and_verif
             assert report.ok, str(report)
         finally:
             await env.admin.execute(f"DROP SCHEMA IF EXISTS {_q(schema)} CASCADE")
+
+
+async def test_packaged_apply_sql_fails_closed_on_over_long_schema(
+    role_admin_dsn: str,
+) -> None:
+    # Direct SQL callers set taskq_roles.* themselves, bypassing the Python
+    # config layer; an over-long schema must fail closed at the SQL boundary
+    # instead of silently addressing a truncated catalog entry.
+    async with _role_environment(role_admin_dsn) as env:
+        transaction = env.admin.transaction()
+        await transaction.start()
+        try:
+            await env.admin.execute(
+                "SELECT pg_catalog.set_config('taskq_roles.schema', $1, true)",
+                "t" + "x" * 63,
+            )
+            with pytest.raises(asyncpg.PostgresError, match="63"):
+                await env.admin.execute(packaged_sql("apply_baseline.sql"))
+        finally:
+            await transaction.rollback()
 
 
 async def test_second_migration_identity_post_phase_objects_use_default_privileges(
@@ -1280,3 +1333,548 @@ async def test_verify_fails_closed_on_drift_and_rendered_check_names_the_offende
         with pytest.raises(asyncpg.PostgresError) as exc_info:
             await env.admin.execute(render_verify_baseline_sql(config))
         assert expected_message in str(exc_info.value)
+
+
+async def test_apply_normalizes_and_verify_enforces_extended_statistics_ownership(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        q = _q(env.schema)
+        migrate_q = _q(env.migration_role)
+        await env.admin.execute(f"CREATE SCHEMA {q} AUTHORIZATION {migrate_q}")
+        await env.admin.execute(f"CREATE TABLE {q}.jobs (id int, queue text)")
+        await env.admin.execute(f"ALTER TABLE {q}.jobs OWNER TO {migrate_q}")
+        await env.admin.execute(f"SET ROLE {migrate_q}")
+        try:
+            await env.admin.execute(
+                f"CREATE STATISTICS {q}.jobs_stats ON (COALESCE(queue, queue)) FROM {q}.jobs"
+            )
+        finally:
+            await env.admin.execute("RESET ROLE")
+
+        await apply_role_baseline(env.admin, config)
+
+        stxowner = await env.admin.fetchval(
+            "SELECT pg_catalog.pg_get_userbyid(s.stxowner) "
+            "FROM pg_catalog.pg_statistic_ext AS s "
+            "JOIN pg_catalog.pg_namespace AS n ON n.oid = s.stxnamespace "
+            "WHERE n.nspname = $1 AND s.stxname = 'jobs_stats'",
+            env.schema,
+        )
+        assert stxowner == env.owner_role
+        assert (await verify_role_baseline(env.admin, config)).ok
+
+        await env.admin.execute(f"ALTER STATISTICS {q}.jobs_stats OWNER TO {migrate_q}")
+        drift_report = await verify_role_baseline(env.admin, config)
+        assert not drift_report.ok
+        assert any(
+            finding.code == "ownership_drift" and finding.object_name == f"{env.schema}.jobs_stats"
+            for finding in drift_report.findings
+        ), str(drift_report)
+
+        await env.admin.execute(f"ALTER STATISTICS {q}.jobs_stats OWNER TO {_q(env.runtime_role)}")
+        forbidden_report = await verify_role_baseline(env.admin, config)
+        assert not forbidden_report.ok
+        assert any(
+            finding.code == "forbidden_ownership"
+            and finding.object_name == f"{env.schema}.jobs_stats"
+            and "extended statistics" in finding.message
+            for finding in forbidden_report.findings
+        ), str(forbidden_report)
+
+
+async def test_nested_apply_restores_enclosing_transaction_lock_timeout(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+
+        transaction = env.admin.transaction()
+        await transaction.start()
+        try:
+            assert (
+                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')") == "0"
+            )
+            await apply_role_baseline(env.admin, config)
+            assert (
+                await env.admin.fetchval("SELECT pg_catalog.current_setting('lock_timeout')") == "0"
+            )
+        finally:
+            await transaction.rollback()
+
+
+async def test_verify_rejects_forbidden_global_default_from_unlisted_grantor(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        unlisted_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {unlisted_q} "
+            f"GRANT TRUNCATE ON TABLES TO {runtime_q}"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_default_privilege"
+            and finding.role == env.runtime_role
+            and finding.privilege == "TRUNCATE"
+            and env.second_migration_role in finding.message
+            for finding in report.findings
+        ), str(report)
+
+
+async def test_apply_clean_run_emits_no_owner_revoke_warnings(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        warnings: list[str] = []
+
+        def _capture_log(_conn: asyncpg.Connection, msg: asyncpg.PostgresLogMessage) -> None:
+            if msg.severity == "WARNING":
+                warnings.append(str(msg))
+
+        env.admin.add_log_listener(_capture_log)
+        try:
+            await apply_role_baseline(env.admin, config)
+        finally:
+            env.admin.remove_log_listener(_capture_log)
+
+        assert warnings == [], f"unexpected WARNING(s) on clean apply: {warnings!r}"
+
+
+async def test_verify_rejects_public_grants_and_defaults_and_apply_clears_them(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        q = _q(env.schema)
+        owner_q = _q(env.owner_role)
+        await env.admin.execute(f"GRANT USAGE, CREATE ON SCHEMA {q} TO PUBLIC")
+        await env.admin.execute(f"GRANT SELECT ON TABLE {q}.jobs TO PUBLIC")
+        await env.admin.execute(f"GRANT USAGE ON SEQUENCE {q}.jobs_id_seq TO PUBLIC")
+        await env.admin.execute(f"GRANT EXECUTE ON FUNCTION {q}.runtime_constant() TO PUBLIC")
+        await env.admin.execute(f"GRANT USAGE ON TYPE {q}.job_status TO PUBLIC")
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA {q} "
+            "GRANT SELECT ON TABLES TO PUBLIC"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        public_findings = [finding for finding in report.findings if finding.role == "PUBLIC"]
+        assert {(finding.object_name, finding.privilege) for finding in public_findings} >= {
+            (env.schema, "USAGE"),
+            (env.schema, "CREATE"),
+            (f"{env.schema}.jobs", "SELECT"),
+            (f"{env.schema}.jobs_id_seq", "USAGE"),
+            (f"{env.schema}.runtime_constant()", "EXECUTE"),
+            (f"{env.schema}.job_status", "USAGE"),
+        }, str(report)
+        assert all(
+            finding.message.startswith("PUBLIC must not have") for finding in public_findings
+        ), str(report)
+        assert any(
+            finding.code == "forbidden_default_privilege"
+            and "default SELECT on TABLES" in finding.message
+            for finding in public_findings
+        ), str(report)
+
+        await apply_role_baseline(env.admin, config)
+
+        cleared = await verify_role_baseline(env.admin, config)
+        assert cleared.ok, str(cleared)
+
+
+async def test_verify_rejects_unlisted_grantor_schema_scoped_and_grant_option_defaults(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        q = _q(env.schema)
+        unlisted_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {unlisted_q} IN SCHEMA {q} "
+            f"GRANT TRUNCATE ON TABLES TO {runtime_q}"
+        )
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {unlisted_q} "
+            f"GRANT SELECT ON TABLES TO {runtime_q} WITH GRANT OPTION"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_default_privilege"
+            and finding.role == env.runtime_role
+            and finding.privilege == "TRUNCATE"
+            and env.second_migration_role in finding.message
+            and "global default privileges" not in finding.message
+            for finding in report.findings
+        ), str(report)
+        assert any(
+            finding.code == "forbidden_default_grant_option"
+            and finding.role == env.runtime_role
+            and finding.privilege == "SELECT"
+            and env.second_migration_role in finding.message
+            and "global default privileges" in finding.message
+            for finding in report.findings
+        ), str(report)
+
+
+async def test_verify_default_privileges_follow_usable_role_membership(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        group_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(env.owner_role)} IN SCHEMA {_q(env.schema)} "
+            f"GRANT TRUNCATE ON TABLES TO {group_q}"
+        )
+        await env.admin.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(env.owner_role)} IN SCHEMA {_q(env.schema)} "
+            f"GRANT SELECT ON TABLES TO {group_q} WITH GRANT OPTION"
+        )
+        await env.admin.execute(f"GRANT {group_q} TO {runtime_q} WITH INHERIT FALSE, SET FALSE")
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert report.ok, str(report)
+
+        await env.admin.execute(f"GRANT {group_q} TO {runtime_q} WITH INHERIT TRUE, SET FALSE")
+        usable_report = await verify_role_baseline(env.admin, config)
+        assert any(
+            finding.code == "forbidden_default_privilege"
+            and finding.role == env.runtime_role
+            and finding.privilege == "TRUNCATE"
+            for finding in usable_report.findings
+        ), str(usable_report)
+        assert any(
+            finding.code == "forbidden_default_grant_option"
+            and finding.role == env.runtime_role
+            and finding.privilege == "SELECT"
+            for finding in usable_report.findings
+        ), str(usable_report)
+
+
+async def test_verify_rejects_inert_runtime_to_migration_membership(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        await env.admin.execute(
+            f"GRANT {_q(env.migration_role)} TO {_q(env.runtime_role)} "
+            "WITH INHERIT FALSE, SET FALSE"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_migration_membership"
+            and finding.role == env.runtime_role
+            and finding.object_name == env.migration_role
+            for finding in report.findings
+        ), str(report)
+
+
+async def test_verify_rejects_indirect_owner_membership_via_intermediate_role(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        intermediate_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        owner_q = _q(env.owner_role)
+        await env.admin.execute(f"GRANT {owner_q} TO {intermediate_q}")
+        await env.admin.execute(
+            f"GRANT {intermediate_q} TO {runtime_q} WITH INHERIT TRUE, SET FALSE"
+        )
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert not report.ok
+        assert any(
+            finding.code == "forbidden_owner_membership"
+            and finding.role == env.runtime_role
+            and finding.object_name == env.owner_role
+            and "intermediate role" in finding.message
+            for finding in report.findings
+        ), str(report)
+
+        # Apply revokes only direct memberships, so the intermediate chain is
+        # left for a DBA and verification keeps reporting it.
+        await apply_role_baseline(env.admin, config)
+        still = await verify_role_baseline(env.admin, config)
+        assert any(
+            finding.code == "forbidden_owner_membership" and "intermediate role" in finding.message
+            for finding in still.findings
+        ), str(still)
+
+
+async def test_verify_rejects_admin_and_grant_options_via_inherit_only_intermediate_role(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        q = _q(env.schema)
+        intermediate_q = _q(env.second_migration_role)
+        runtime_q = _q(env.runtime_role)
+        group = f"tq-delegating-group-{new_base62(6).lower()}"
+        group_q = _q(group)
+        await env.admin.execute(f"CREATE ROLE {group_q} NOLOGIN")
+        try:
+            # The intermediate role is reachable from the runtime role only
+            # through its INHERIT TRUE (USAGE) membership; it holds both an
+            # ADMIN OPTION on a third role and a GRANT OPTION on a required
+            # table privilege.
+            await env.admin.execute(f"GRANT {group_q} TO {intermediate_q} WITH ADMIN OPTION")
+            await env.admin.execute(
+                f"GRANT SELECT ON TABLE {q}.jobs TO {intermediate_q} WITH GRANT OPTION"
+            )
+            await env.admin.execute(
+                f"GRANT {intermediate_q} TO {runtime_q} WITH INHERIT TRUE, SET FALSE"
+            )
+
+            report = await verify_role_baseline(env.admin, config)
+
+            assert not report.ok
+            assert any(
+                finding.code == "forbidden_role_admin_option"
+                and finding.role == env.runtime_role
+                and finding.object_name == group
+                for finding in report.findings
+            ), str(report)
+            assert any(
+                finding.code == "forbidden_grant_option"
+                and finding.role == env.runtime_role
+                and finding.object_name == f"{env.schema}.jobs"
+                and finding.privilege == "SELECT"
+                for finding in report.findings
+            ), str(report)
+        finally:
+            await env.admin.execute(f"REVOKE {group_q} FROM {intermediate_q}")
+            await env.admin.execute(f"DROP ROLE {group_q}")
+
+
+async def test_verify_accepts_effective_owner_membership_with_multiple_grantors(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        await apply_role_baseline(env.admin, config)
+        owner_q = _q(env.owner_role)
+        migration_q = _q(env.migration_role)
+        alternate_grantor_q = _q(env.second_migration_role)
+        await env.admin.execute(f"GRANT {owner_q} TO {alternate_grantor_q} WITH ADMIN OPTION")
+        alternate_grantor = await asyncpg.connect(
+            _dsn_for_role(env.admin_dsn, env.second_migration_role, env.password)
+        )
+        try:
+            await alternate_grantor.execute(
+                f"GRANT {owner_q} TO {migration_q} WITH INHERIT FALSE, SET FALSE"
+            )
+        finally:
+            await alternate_grantor.close()
+
+        effective = await env.admin.fetchrow(
+            "SELECT pg_catalog.pg_has_role($1::text, $2::text, 'USAGE') AS has_usage, "
+            "pg_catalog.pg_has_role($1::text, $2::text, 'SET') AS has_set",
+            env.migration_role,
+            env.owner_role,
+        )
+        assert effective is not None
+        assert effective["has_usage"] is True
+        assert effective["has_set"] is True
+
+        report = await verify_role_baseline(env.admin, config)
+
+        assert report.ok, str(report)
+
+
+async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
+    role_admin_dsn: str,
+    role_container: Any,
+) -> None:
+    admin = await asyncpg.connect(role_admin_dsn)
+    suffix = new_base62(10).lower()
+    schema = f"tq_w7_{suffix}"
+    boot_admin = f"boot-admin-{suffix}"
+    owner = f"tq-w7-owner-{suffix}"
+    migration = f"Svc.W7Migrate@corp-{suffix}"
+    runtime = f"Runtime.W7@corp-{suffix}"
+    database = f"tq_w7_db_{suffix}"
+    config = RoleBaselineConfig(
+        schema=schema,
+        owner_role=owner,
+        migration_roles=(migration,),
+        runtime_roles=(runtime,),
+    )
+    try:
+        boot_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format("
+            "'CREATE ROLE %I LOGIN PASSWORD %L CREATEROLE', $1::text, $2::text)",
+            boot_admin,
+            _ROLE_PASSWORD,
+        )
+        await admin.execute(str(boot_stmt))
+        # A database owned by the CREATEROLE admin is the realistic starting
+        # point: it can grant CREATE on it to the migration identity itself.
+        await admin.execute(f'CREATE DATABASE "{database}" OWNER "{boot_admin}"')
+        boot_dsn = _dsn_for_role(_dsn_for_database(role_admin_dsn, database), boot_admin)
+        migrate_dsn = _dsn_for_role(_dsn_for_database(role_admin_dsn, database), migration)
+
+        docker = shutil.which("docker")
+        assert docker is not None
+        bootstrap_sql = await asyncio.to_thread(
+            (_EXAMPLES_DIR / "bootstrap_roles_and_search_path.sql").read_text,
+            encoding="utf-8",
+        )
+        bootstrap = await asyncio.to_thread(
+            subprocess.run,
+            [
+                docker,
+                "exec",
+                "-i",
+                "-e",
+                f"TASKQ_SCHEMA_NAME={schema}",
+                "-e",
+                f"TASKQ_OWNER_ROLE={owner}",
+                "-e",
+                f"TASKQ_MIGRATION_ROLES={migration}",
+                "-e",
+                f"TASKQ_RUNTIME_ROLES={runtime}",
+                role_container.get_container_id(),
+                "psql",
+                "-U",
+                boot_admin,
+                "-d",
+                database,
+                "-v",
+                "ON_ERROR_STOP=1",
+            ],
+            input=bootstrap_sql,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert bootstrap.returncode == 0, bootstrap.stdout + bootstrap.stderr
+
+        # The bootstrap creates login roles without passwords (credentials
+        # come from the cluster's identity method); the test sets one so the
+        # migration identity can authenticate over TCP.
+        set_password = await admin.fetchval(
+            "SELECT pg_catalog.format('ALTER ROLE %I PASSWORD %L', $1::text, $2::text)",
+            migration,
+            _ROLE_PASSWORD,
+        )
+        await admin.execute(str(set_password))
+
+        # PostgreSQL 16+ gives a CREATEROLE creator only an inert membership
+        # in the roles it created (recorded with the creating superuser as
+        # grantor); the bootstrap must have made the owner role effectively
+        # usable for the admin — INHERIT (USAGE) and SET — which is exactly
+        # what ALTER DEFAULT PRIVILEGES FOR ROLE and ALTER ... OWNER TO need.
+        effective_membership = await admin.fetchrow(
+            """
+            SELECT
+                pg_catalog.pg_has_role($1::text, $2::text, 'USAGE') AS has_usage,
+                pg_catalog.pg_has_role($1::text, $2::text, 'SET') AS has_set,
+                EXISTS (
+                    SELECT 1
+                      FROM pg_catalog.pg_auth_members AS am
+                      JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid
+                      JOIN pg_catalog.pg_roles AS member ON member.oid = am.member
+                     WHERE granted.rolname = $2 AND member.rolname = $1
+                       AND am.admin_option
+                ) AS has_admin
+            """,
+            boot_admin,
+            owner,
+        )
+        assert effective_membership is not None
+        assert effective_membership["has_usage"] is True
+        assert effective_membership["has_set"] is True
+        assert effective_membership["has_admin"] is True
+
+        migration_conn = await asyncpg.connect(migrate_dsn)
+        try:
+            await migration_conn.execute(f"CREATE SCHEMA {_q(schema)}")
+            await migration_conn.execute(
+                f"CREATE TABLE {_q(schema)}.jobs (id bigint PRIMARY KEY, queue text)"
+            )
+        finally:
+            await migration_conn.close()
+
+        boot = await asyncpg.connect(boot_dsn)
+        try:
+            await apply_role_baseline(boot, config)
+        finally:
+            await boot.close()
+
+        # Verification and the ownership check run inside the throwaway
+        # database, where the schema and its objects live.
+        w7 = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
+        try:
+            report = await verify_role_baseline(w7, config)
+            assert report.ok, str(report)
+            jobs_owner = await w7.fetchval(
+                "SELECT pg_catalog.pg_get_userbyid(c.relowner) "
+                "FROM pg_catalog.pg_class AS c "
+                "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = $1 AND c.relname = 'jobs'",
+                schema,
+            )
+            assert jobs_owner == owner
+        finally:
+            await w7.close()
+    finally:
+        if await admin.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", database):
+            # Clear each role's privileges and memberships inside the
+            # throwaway database (memberships are cluster-wide but shared
+            # catalogs are cleared through DROP OWNED), members first so the
+            # admin's grants lose their dependents, then drop the database
+            # and the cluster roles.
+            w7 = await asyncpg.connect(_dsn_for_database(role_admin_dsn, database))
+            try:
+                for role in (runtime, migration, boot_admin):
+                    drop_owned = await w7.fetchval(
+                        "SELECT pg_catalog.format('DROP OWNED BY %I', $1::text)", role
+                    )
+                    await w7.execute(str(drop_owned))
+            finally:
+                await w7.close()
+            drop_database = await admin.fetchval(
+                "SELECT pg_catalog.format('DROP DATABASE IF EXISTS %I', $1::text)", database
+            )
+            await admin.execute(str(drop_database))
+        await _drop_schemas_and_roles(admin, [], [owner, boot_admin, migration, runtime])
+        await admin.close()

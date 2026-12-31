@@ -26,20 +26,33 @@ DECLARE
     v_owner_oid oid;
     v_schema_oid oid;
     v_schema_owner oid;
+    v_prior_lock_timeout text := pg_catalog.current_setting('lock_timeout');
     v_migration text;
     v_runtime text;
     v_grantor text;
     v_rec record;
 BEGIN
     -- Ownership changes take ACCESS EXCLUSIVE. Match the migration runner's
-    -- bounded DDL wait unless the caller already chose a finite bound.
-    IF pg_catalog.current_setting('lock_timeout') = '0' THEN
+    -- bounded DDL wait unless the caller already chose a finite bound. The
+    -- prior value is restored before returning: SET LOCAL survives a nested
+    -- RELEASE SAVEPOINT, so without the restore an API caller's open
+    -- transaction would keep this block's 30s bound after it returns.
+    IF v_prior_lock_timeout = '0' THEN
         SET LOCAL lock_timeout = '30s';
     END IF;
 
     IF v_schema IS NULL THEN
         RAISE EXCEPTION
             'taskq_roles.schema must be set before applying the TaskQ role baseline';
+    END IF;
+    -- PostgreSQL truncates identifiers longer than NAMEDATALEN - 1, so an
+    -- over-long schema would silently address a truncated catalog entry;
+    -- direct SQL callers fail closed instead (the Python config layer
+    -- already refuses one before any statement reaches the server).
+    IF pg_catalog.octet_length(v_schema) > 63 THEN
+        RAISE EXCEPTION
+            'schema identifier % is longer than the 63-byte PostgreSQL identifier limit',
+            v_schema;
     END IF;
     IF v_owner IS NULL THEN
         RAISE EXCEPTION
@@ -118,12 +131,10 @@ BEGIN
 
     -- ── Schema ownership ────────────────────────────────────────────────
 
-    -- require_schema admits ASCII identifiers. PostgreSQL truncates names
-    -- longer than its 63-byte limit, so catalog lookups use the same form.
     SELECT n.oid, n.nspowner
       INTO v_schema_oid, v_schema_owner
       FROM pg_catalog.pg_namespace AS n
-     WHERE n.nspname = left(v_schema, 63);
+     WHERE n.nspname = v_schema;
 
     IF v_schema_oid IS NULL THEN
         EXECUTE format(
@@ -134,7 +145,7 @@ BEGIN
         SELECT n.oid, n.nspowner
           INTO v_schema_oid, v_schema_owner
           FROM pg_catalog.pg_namespace AS n
-         WHERE n.nspname = left(v_schema, 63);
+         WHERE n.nspname = v_schema;
     END IF;
 
     SELECT
@@ -176,7 +187,19 @@ BEGIN
     END LOOP;
 
     FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
-        EXECUTE format('REVOKE %I FROM %I', v_owner, v_runtime);
+        -- REVOKE of a membership the grantee does not hold emits a server
+        -- WARNING on every clean run, so both revokes are guarded by the
+        -- existence of the membership row.
+        IF EXISTS (
+            SELECT 1
+              FROM pg_catalog.pg_auth_members AS am
+              JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid
+              JOIN pg_catalog.pg_roles AS member ON member.oid = am.member
+             WHERE granted.rolname = v_owner
+               AND member.rolname = v_runtime
+        ) THEN
+            EXECUTE format('REVOKE %I FROM %I', v_owner, v_runtime);
+        END IF;
         FOREACH v_migration IN ARRAY v_migration_roles LOOP
             -- Membership alone authorizes ALTER DEFAULT PRIVILEGES FOR ROLE.
             -- Require ADMIN OPTION on a migration role only when there is a
@@ -356,6 +379,150 @@ BEGIN
         END IF;
     END LOOP;
 
+    -- ALTER TABLE ... OWNER TO does not cascade to extended statistics, so
+    -- migration-created CREATE STATISTICS objects drift unless they are
+    -- normalized like every other object class.
+    FOR v_rec IN
+        SELECT s.stxname
+          FROM pg_catalog.pg_statistic_ext AS s
+         WHERE s.stxnamespace = v_schema_oid
+           AND s.stxowner <> v_owner_oid
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_statistic_ext'::regclass
+                  AND d.objid = s.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY s.stxname
+    LOOP
+        EXECUTE format(
+            'ALTER STATISTICS %I.%I OWNER TO %I',
+            v_schema,
+            v_rec.stxname,
+            v_owner
+        );
+    END LOOP;
+
+    -- ── PUBLIC privileges ──────────────────────────────────────────────
+    -- PostgreSQL grants PUBLIC EXECUTE on functions and USAGE on types by
+    -- default, and a stray GRANT can reach further. No unnamed role may
+    -- reach TaskQ objects, so every PUBLIC grant inside the schema is
+    -- revoked once; runtime roles receive their explicit grants below.
+    -- Extension-owned objects keep the extension's own PUBLIC access.
+
+    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', v_schema);
+
+    FOR v_rec IN
+        SELECT c.relkind, c.relname
+          FROM pg_catalog.pg_class AS c
+         WHERE c.relnamespace = v_schema_oid
+           AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                  AND d.objid = c.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY c.relname
+    LOOP
+        EXECUTE format(
+            'REVOKE ALL ON TABLE %I.%I FROM PUBLIC',
+            v_schema,
+            v_rec.relname
+        );
+    END LOOP;
+
+    FOR v_rec IN
+        SELECT c.relname
+          FROM pg_catalog.pg_class AS c
+         WHERE c.relnamespace = v_schema_oid
+           AND c.relkind = 'S'
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                  AND d.objid = c.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY c.relname
+    LOOP
+        EXECUTE format(
+            'REVOKE ALL ON SEQUENCE %I.%I FROM PUBLIC',
+            v_schema,
+            v_rec.relname
+        );
+    END LOOP;
+
+    FOR v_rec IN
+        SELECT
+            p.proname,
+            p.prokind,
+            pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
+          FROM pg_catalog.pg_proc AS p
+         WHERE p.pronamespace = v_schema_oid
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                  AND d.objid = p.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY p.proname, identity_args
+    LOOP
+        IF v_rec.prokind = 'p' THEN
+            EXECUTE format(
+                'REVOKE ALL ON PROCEDURE %I.%I(%s) FROM PUBLIC',
+                v_schema,
+                v_rec.proname,
+                v_rec.identity_args
+            );
+        ELSE
+            EXECUTE format(
+                'REVOKE ALL ON FUNCTION %I.%I(%s) FROM PUBLIC',
+                v_schema,
+                v_rec.proname,
+                v_rec.identity_args
+            );
+        END IF;
+    END LOOP;
+
+    -- Relation row types carry PUBLIC USAGE too. Array types cannot be
+    -- granted directly; PostgreSQL derives their privileges from the
+    -- element type, so covering every row/composite type covers its array.
+    FOR v_rec IN
+        SELECT t.typname
+          FROM pg_catalog.pg_type AS t
+         WHERE t.typnamespace = v_schema_oid
+           AND (
+               t.typtype IN ('e', 'r', 'd')
+               OR (
+                   t.typtype = 'c'
+                   AND EXISTS (
+                       SELECT 1
+                         FROM pg_catalog.pg_class AS c
+                        WHERE c.oid = t.typrelid
+                          AND c.relkind IN ('c', 'r', 'p', 'f', 'v', 'm')
+                   )
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_type'::regclass
+                  AND d.objid = t.oid
+                  AND d.deptype = 'e'
+           )
+         ORDER BY t.typname
+    LOOP
+        EXECUTE format(
+            'REVOKE ALL ON TYPE %I.%I FROM PUBLIC',
+            v_schema,
+            v_rec.typname
+        );
+    END LOOP;
+
     -- ── Existing object privileges for runtime roles ──────────────────
 
     FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
@@ -519,7 +686,7 @@ BEGIN
                            SELECT 1
                              FROM pg_catalog.pg_class AS c
                             WHERE c.oid = t.typrelid
-                              AND c.relkind = 'c'
+                              AND c.relkind IN ('c', 'r', 'p', 'f', 'v', 'm')
                        )
                    )
                )
@@ -557,6 +724,37 @@ BEGIN
         SELECT DISTINCT g.role_name
           FROM unnest(ARRAY[v_owner] || v_migration_roles) AS g(role_name)
     LOOP
+        -- Schema-scoped PUBLIC defaults are revoked once per grantor. This
+        -- clears only explicitly stored schema-scoped PUBLIC entries:
+        -- PostgreSQL merges the built-in global defaults, so functions and
+        -- types created after this apply still inherit PUBLIC EXECUTE and
+        -- USAGE until the next apply revokes them on the existing objects,
+        -- where verification fails closed.
+        EXECUTE format(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+            'REVOKE ALL ON TABLES FROM PUBLIC',
+            v_grantor,
+            v_schema
+        );
+        EXECUTE format(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+            'REVOKE ALL ON SEQUENCES FROM PUBLIC',
+            v_grantor,
+            v_schema
+        );
+        EXECUTE format(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+            'REVOKE ALL ON FUNCTIONS FROM PUBLIC',
+            v_grantor,
+            v_schema
+        );
+        EXECUTE format(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
+            'REVOKE ALL ON TYPES FROM PUBLIC',
+            v_grantor,
+            v_schema
+        );
+
         FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
             EXECUTE format(
                 'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I '
@@ -623,5 +821,11 @@ BEGIN
             );
         END LOOP;
     END LOOP;
+
+    -- Restore the caller's lock_timeout: SET LOCAL survives a nested
+    -- RELEASE SAVEPOINT, so without this an enclosing transaction would
+    -- inherit the 30s bound. Exception paths need nothing here — statement
+    -- rollback unwinds SET LOCAL on its own.
+    PERFORM pg_catalog.set_config('lock_timeout', v_prior_lock_timeout, true);
 END
 $taskq_roles$;

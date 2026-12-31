@@ -28,12 +28,17 @@ that explains each one.
   your app must be too.
 - [ ] **Apply and verify the database roles on deploy day.** After migrations,
   run `taskq roles apply`, then `taskq roles verify` with the same schema,
-  owner, migration, and runtime role options, plus `--exclude-workflows` or
-  `--exclude-leader` when the deployment sets `TASKQ_WORKFLOWS_ENABLED=false`
-  or `TASKQ_LEADER_ENABLED=false`. Verification is read-only and fails closed
-  with the offending role, object, and privilege when a required grant,
-  default privilege, ownership, or membership is missing or a forbidden
-  privilege is present. See [Database roles](database-roles.md#apply-and-verify).
+  owner, migration, and runtime role options, plus `--exclude-workflows` when
+  the deployment sets `TASKQ_WORKFLOWS_ENABLED=false` on workers **and**
+  `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false` on the admin UI, or
+  `--exclude-leader` when non-leader workers set `TASKQ_LEADER_ENABLED=false`.
+  Apply `--exclude-leader` only to the non-leader workers' runtime role: the
+  admin UI reads `maintenance_leader` unconditionally, so it and the dedicated
+  leader need their own runtime role applied without `--exclude-leader`.
+  Verification is read-only and fails closed with the offending role, object,
+  and privilege when a required grant, default privilege, ownership, or
+  membership is missing or a forbidden privilege is present. See
+  [Database roles](database-roles.md#apply-and-verify).
 
 See [Deployment](deployment.md) for DSN setup, [Database roles](database-roles.md)
 for the role baseline, and [Scaling](scaling.md) for the full connection

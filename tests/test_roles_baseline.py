@@ -126,6 +126,19 @@ def test_role_baseline_config_rejects_invalid_schema(schema: str) -> None:
         _config(schema=schema)
 
 
+def test_role_baseline_config_rejects_schema_beyond_postgresql_identifier_limit() -> None:
+    # PostgreSQL truncates identifiers past NAMEDATALEN - 1; the config layer
+    # refuses the name instead of letting a truncated catalog entry answer.
+    with pytest.raises(ValueError, match="at most 63"):
+        _config(schema="t" + "x" * 63)
+
+
+def test_role_baseline_config_accepts_schema_at_postgresql_identifier_limit() -> None:
+    config = _config(schema="t" + "x" * 62)
+
+    assert config.schema == "t" + "x" * 62
+
+
 def test_role_baseline_config_rejects_string_instead_of_role_sequence() -> None:
     with pytest.raises(ValueError, match="iterable of role names"):
         RoleBaselineConfig(

@@ -26,6 +26,9 @@ role, and a runtime role must not also be the owner role or a migration role.
 Role names may contain mixed case, hyphens, dots, and `@` characters. We validate
 them as PostgreSQL identifiers and quote them with `format('%I', ...)` in SQL.
 The `--schema` option defaults to `TASKQ_SCHEMA_NAME`, or `taskq` when unset.
+Schema names are validated as plain SQL identifiers of at most 63 bytes —
+PostgreSQL's `NAMEDATALEN` limit — so a longer name fails validation instead of
+silently addressing a truncated catalog entry.
 
 In the minimal set, the shared owner role is `NOLOGIN` and needs no grants
 beyond ownership of the TaskQ schema and its objects. A migration role needs
@@ -48,8 +51,8 @@ the runtime queries.
 | core tables | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Core tables include `jobs`, `jobs_archive`, `job_attempts`, `job_attempts_archive`, `job_events`, `job_events_prune_state`, `workers`, `queues`, `actor_config`, `batches`, `cron_schedules`, `dead_letter_entries`, `rate_limit_buckets`, `rate_limit_window_entries`, `reservation_slots`, `admin_audit`, and `saml_replay_store`. Never `TRUNCATE`, `REFERENCES`, `TRIGGER`, or `MAINTAIN`. |
 | fence marker tables | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | `queue_retirement_fences`, `queue_assignment_fences`, and `actor_assignment_fences` are core tables because the invoker-rights trigger and fence functions read and write them. |
 | `schema_migrations` | `SELECT` | Runtime reads the ledger for `taskq migrate status` and schema readiness. Writes are forbidden. |
-| `maintenance_leader` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Withhold with `--exclude-leader` when `TASKQ_LEADER_ENABLED=false`. |
-| `wf_*` tables | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | The `wf_*` tables are `wf_edge`, `wf_emit_capacity`, `wf_emit_intent_rotation`, `wf_join_fire`, `wf_node_progress`, `wf_node_stream`, `wf_outbox`, `wf_rootless_sweep_state`, `wf_signals`, `wf_step_cache`, and `wf_step_ledger`. Withhold with `--exclude-workflows` when `TASKQ_WORKFLOWS_ENABLED=false`. |
+| `maintenance_leader` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Withhold with `--exclude-leader` when `TASKQ_LEADER_ENABLED=false`. The admin UI reads `maintenance_leader` unconditionally on `/workers`, `/workers/{id}`, and `/leader`, so the admin UI and the dedicated leader must use a separate runtime role applied without `--exclude-leader`. |
+| `wf_*` tables | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | The `wf_*` tables are `wf_edge`, `wf_emit_capacity`, `wf_emit_intent_rotation`, `wf_join_fire`, `wf_node_progress`, `wf_node_stream`, `wf_outbox`, `wf_rootless_sweep_state`, `wf_signals`, `wf_step_cache`, and `wf_step_ledger`. Withhold with `--exclude-workflows` when workers set `TASKQ_WORKFLOWS_ENABLED=false` **and** the admin UI sets `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false`. |
 | views and materialized views | `SELECT` | TaskQ ships no views today. After the standard post-migration apply, a future view receives `SELECT` only; writes are forbidden. |
 | sequences | `USAGE`, `SELECT` | The bundled migrations create `job_events_id_seq`, `admin_audit_id_seq`, and `wf_node_stream_seq_seq` with `bigserial`. Never `UPDATE`, which would permit `setval()`. |
 | functions, procedures, aggregates | `EXECUTE` | Includes trigger functions and the invoker-rights fence functions such as `notify_job_insert`, `notify_queue_control`, `guard_jobs_queue_not_retiring`, and `fence_not_draining_parked`. Existing `SECURITY DEFINER` routines are refused. |
@@ -81,9 +84,10 @@ runtime role. A runtime role must not hold:
 - `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, or
   `MAINTAIN` on `schema_migrations` or on any view or materialized view;
 - `UPDATE` on any sequence;
-- ownership of the schema, a relation, a function, or a type in the TaskQ
-  schema;
-- membership in the shared owner role or in a migration role;
+- ownership of the schema, a relation, a function, a type, or extended
+  statistics in the TaskQ schema;
+- membership in the shared owner role or in a migration role, directly or
+  through an intermediate role;
 - superuser;
 - `SECURITY DEFINER` routines in the TaskQ schema, which could execute with
   their owner's privileges rather than the runtime role's privileges;
@@ -93,16 +97,32 @@ runtime role. A runtime role must not hold:
 - any privilege on `wf_*` tables or sequences when `--exclude-workflows` is
   set, or on `maintenance_leader` when `--exclude-leader` is set.
 
+No unnamed role may reach TaskQ objects either: `taskq roles apply` revokes
+every `PUBLIC` privilege on the TaskQ schema and on every non-extension
+relation, sequence, function, and type inside it, and `taskq roles verify`
+reports any remaining `PUBLIC` grant or default privilege under the role name
+`PUBLIC`. PostgreSQL grants `PUBLIC` `EXECUTE` on functions and `USAGE` on
+types by default, so the apply-time revocation is what keeps unrelated
+cluster roles out; functions and types created after an apply temporarily
+regain the built-in `PUBLIC` access until the next apply revokes it, and
+verification fails closed in that window.
+
 Existing objects and default privileges are enforced differently, because
 PostgreSQL default privileges are class-wide. For existing objects,
 `taskq roles verify` checks every object-specific rule in the list above. For
 `pg_default_acl`, `taskq roles verify` checks class-wide rules only: no default
 `TRUNCATE`, `REFERENCES`, `TRIGGER`, or `MAINTAIN` on `TABLES`, no default
 `UPDATE` on `SEQUENCES`, and no default privileges on `TABLES` (or, with
-`--exclude-workflows`, on `SEQUENCES`) for a narrowed runtime role. A default
-ACL cannot name `schema_migrations` or a specific view, so those object-specific
-rules apply to existing objects only, and `taskq roles apply` normalizes new
-ones after the migration.
+`--exclude-workflows`, on `SEQUENCES`) for a narrowed runtime role. Forbidden
+default privileges and default `GRANT OPTION`s are checked across **every**
+grantor in `pg_default_acl`, not only the configured owner and migration
+roles: a default granted by an unlisted role is reported with that grantor
+named, because only a DBA can revoke a default TaskQ did not install. Global
+default privileges (the form without `IN SCHEMA`) are outside the
+schema-scoped baseline the same way. A default ACL cannot name
+`schema_migrations` or a specific view, so those object-specific rules apply
+to existing objects only, and `taskq roles apply` normalizes new ones after
+the migration.
 
 ## Shared ownership and default privileges
 
@@ -125,19 +145,26 @@ owner role and for every migration identity, across four object classes:
 The baseline also revokes `TRUNCATE`, `REFERENCES`, `TRIGGER`, and `MAINTAIN`
 from default `TABLES`, and `UPDATE` from default `SEQUENCES`, so adopting a role
 that previously ran `ALTER DEFAULT PRIVILEGES ... GRANT ALL` strips the
-forbidden class-wide defaults too. Global default privileges (the form without
-`IN SCHEMA`) are outside the schema-scoped baseline: `taskq roles verify`
-rejects any forbidden global default and names the grantor so a DBA can revoke
-it once.
+forbidden class-wide defaults too. It revokes schema-scoped `PUBLIC` default
+privileges for the shared owner role and every migration identity, so future
+objects created by a configured grantor do not carry a stored `PUBLIC` entry.
+Global default privileges (the form without `IN SCHEMA`) are outside the
+schema-scoped baseline: `taskq roles verify` rejects any forbidden global
+default and names the grantor so a DBA can revoke it once.
 
 The administrative role that runs `taskq roles apply` needs:
 
 - `ADMIN OPTION` on the shared owner role to grant membership to each migration
   identity (on PostgreSQL 16 and newer, `CREATEROLE` alone does not grant that
   right);
-- membership in the shared owner role and in every migration role, because
-  PostgreSQL requires membership in a target role to run
-  `ALTER DEFAULT PRIVILEGES FOR ROLE` for it;
+- membership in the shared owner role and in every migration role `WITH
+  INHERIT TRUE, SET TRUE`, because PostgreSQL requires membership in a target
+  role to run `ALTER DEFAULT PRIVILEGES FOR ROLE` for it and to `SET ROLE` for
+  ownership transfers. On PostgreSQL 16 and newer a `CREATEROLE` non-superuser
+  that creates a role receives an inert membership (`ADMIN OPTION`,
+  `INHERIT FALSE`, `SET FALSE`) instead, so the bootstrap SQL grants itself
+  `INHERIT TRUE, SET TRUE` on the shared owner role and every migration role
+  when it runs as a non-superuser;
 - `ADMIN OPTION` on a migration role when an existing runtime role is a member
   and apply must revoke that membership;
 - privileges to create the schema if it is missing and to transfer ownership of
@@ -145,8 +172,11 @@ The administrative role that runs `taskq roles apply` needs:
 
 On managed cloud services, use the platform administrator login or grant the
 deployment role those role memberships and admin options. Managed identities
-from Entra ID, AWS IAM, and Vault already exist as database login roles; list
-each one with `--migration-role` or `--runtime-role`. See [Managed identities](managed-identities.md#database-roles-for-managed-identities).
+from Entra ID and AWS IAM already exist as stable database login roles; list
+each one with `--migration-role` or `--runtime-role`. Vault's dynamic database
+secrets instead issue an ephemeral login per lease, which does not exist at
+apply time — configure a stable baseline role and grant it inside Vault's
+creation statements; see [Managed identities](managed-identities.md#database-roles-for-managed-identities).
 
 ### Normalization window for class-wide defaults
 
@@ -171,10 +201,19 @@ deployment as finished.
 
 ### Narrowed deployments
 
-`--exclude-workflows` corresponds to `TASKQ_WORKFLOWS_ENABLED=false`, and
-`--exclude-leader` corresponds to `TASKQ_LEADER_ENABLED=false`. See [Worker
+`--exclude-workflows` corresponds to `TASKQ_WORKFLOWS_ENABLED=false` on workers
+and `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false` on the admin UI (the admin UI
+setting defaults to `true` and must be turned off explicitly, or the admin UI
+keeps querying `wf_*` tables the role cannot read). `--exclude-leader`
+corresponds to `TASKQ_LEADER_ENABLED=false` on non-leader workers. See [Worker
 options](workers.md#dedicated-leader-and-least-privilege-deployments) for the
 worker flags.
+
+An excluded role cannot serve the admin UI: it unconditionally reads
+`maintenance_leader` on `/workers`, `/workers/{id}`, and `/leader` whenever
+leadership is enabled, and `wf_*` tables whenever admin UI workflows stay on.
+Give the admin UI and the dedicated leader their own runtime role, and apply
+and verify the baseline for that role without the exclusion flags.
 
 PostgreSQL cannot filter a default ACL by object name, so a narrowed runtime
 role cannot keep a class-wide `TABLES` default without also receiving new
@@ -205,10 +244,13 @@ unqualified application SQL resolves the TaskQ schema first and extensions in
   always use a fully qualified name when a session overrides `search_path`.
 
 The bootstrap example creates the roles if they are missing, grants database
-`CREATE` to the migration roles, and sets every role's `search_path`. It
-creates login roles without passwords, so authenticate them through your
-cluster's managed identity, IAM, certificate, or DBA-managed password method.
-Run it with the administrative role before `taskq roles apply`.
+`CREATE` to the migration roles, sets every role's `search_path`, and — when
+run by a non-superuser `CREATEROLE` admin — grants that admin `INHERIT TRUE,
+SET TRUE` membership on the shared owner role and every migration role, so
+`taskq roles apply` can act through them. It creates login roles without
+passwords, so authenticate them through your cluster's managed identity, IAM,
+certificate, or DBA-managed password method. Run it with the administrative
+role before `taskq roles apply`.
 
 ### Bootstrap roles and search_path
 
@@ -251,25 +293,33 @@ without a per-deployment ownership transfer script:
   schema owner to the shared owner;
 - it transfers ownership of existing relations (tables, partitioned tables,
   foreign tables, views, materialized views, and sequences), invoker-rights
-  functions, procedures, aggregates, types, and domains that are not already
-  owned by the shared owner, skipping extension-owned objects;
+  functions, procedures, aggregates, types, domains, and extended statistics
+  objects that are not already owned by the shared owner, skipping
+  extension-owned objects;
 - it refuses existing `SECURITY DEFINER` routines before changing ownership,
   so a legacy runtime function cannot become shared-owner privileged code;
   remove the routine or convert it to `SECURITY INVOKER` before applying;
 - it skips `ALTER ... OWNER TO` for objects already owned by the shared owner,
   so a re-run does not take unnecessary `ACCESS EXCLUSIVE` locks;
+- it revokes every `PUBLIC` privilege on the schema and on each non-extension
+  relation, sequence, function, and type, so no unnamed role retains access;
 - it revokes each runtime role's direct grants and re-grants the minimal set,
   including stripping legacy `GRANT ALL` privileges and write grants on
   `schema_migrations` and views;
 - it revokes direct shared owner and listed migration role memberships from
-  runtime roles;
+  runtime roles. Memberships granted through an intermediate role are
+  deliberately left alone — an intermediate role may be a cluster-wide group
+  outside TaskQ's remit — and `taskq roles verify` reports them with the
+  intermediate-role note so a DBA can break the chain manually;
 - it normalizes schema-scoped default privileges and revokes forbidden
   class-wide defaults.
 
 Re-running `taskq roles apply` and `taskq roles verify` is safe. Apply bounds
 DDL lock waits to 30 seconds when the connection has no finite `lock_timeout`,
-and preserves a finite bound already set on the session. If a lock holder
-causes a timeout, address that holder and re-run the idempotent apply. A legacy
+preserves a finite bound already set on the session, and restores the
+session's prior `lock_timeout` before returning, so an enclosing transaction
+or a piped `psql` script keeps its own bound. If a lock holder causes a
+timeout, address that holder and re-run the idempotent apply. A legacy
 runtime role may keep its login and `CONNECT`, but it loses `CREATE`, ownership,
 and every forbidden object and default privilege in the normalized state.
 
@@ -295,9 +345,11 @@ options, and `--migration-role` and `--runtime-role` are repeatable.
 back to `TASKQ_PG_DSN`) and the shared `--pg-credential-provider` and
 `TASKQ_PG_CREDENTIAL_PROVIDER` wiring, so managed-identity authentication works
 the same way as for `taskq migrate`. They close the connection and any resolved
-provider on every exit path, scrub credentials from error messages, and exit `1`
-on invalid identifiers, overlapping roles, connection failures, and privilege
-failures. The `taskq roles sql` command needs no database connection.
+provider on every exit path, scrub credentials from error messages, append the
+server's `CONTEXT` (the PL/pgSQL statement that failed, scrubbed and bounded)
+when asyncpg reports one, and exit `1` on invalid identifiers, overlapping
+roles, connection failures, and privilege failures. The `taskq roles sql`
+command needs no database connection.
 
 We keep every operational command in a standalone script under
 `examples/database_roles/` and embed those exact files below, so this guide

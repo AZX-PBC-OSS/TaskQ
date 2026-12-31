@@ -34,8 +34,8 @@ WITH settings AS (
             'false'
         )::boolean AS exclude_leader
 ),
--- require_schema admits ASCII identifiers. Match PostgreSQL's 63-byte
--- identifier truncation when resolving the catalog row.
+-- require_schema admits ASCII identifiers up to PostgreSQL's 63-byte
+-- NAMEDATALEN limit, so the catalog row resolves with the exact name.
 context AS (
     SELECT
         s.schema_name,
@@ -47,7 +47,7 @@ context AS (
         n.oid AS schema_oid
       FROM settings AS s
       LEFT JOIN pg_catalog.pg_namespace AS n
-        ON n.nspname = left(s.schema_name, 63)
+        ON n.nspname = s.schema_name
 ),
 owner_role AS (
     SELECT
@@ -138,6 +138,8 @@ function_obj AS (
             AND d.deptype = 'e'
      )
 ),
+-- Relation row types are included alongside standalone types. Array-type
+-- privileges derive from their element type and cannot be set directly.
 type_obj AS (
     SELECT
         t.oid,
@@ -155,7 +157,7 @@ type_obj AS (
                  SELECT 1
                    FROM pg_catalog.pg_class AS c
                   WHERE c.oid = t.typrelid
-                    AND c.relkind = 'c'
+                    AND c.relkind IN ('c', 'r', 'p', 'f', 'v', 'm')
              )
          )
      )
@@ -166,6 +168,22 @@ type_obj AS (
               AND d.objid = t.oid
               AND d.deptype = 'e'
        )
+),
+statistic_obj AS (
+    SELECT
+        s.oid,
+        s.stxname,
+        s.stxowner
+      FROM pg_catalog.pg_statistic_ext AS s
+      JOIN context AS ctx
+        ON s.stxnamespace = ctx.schema_oid
+     WHERE NOT EXISTS (
+         SELECT 1
+           FROM pg_catalog.pg_depend AS d
+          WHERE d.classid = 'pg_catalog.pg_statistic_ext'::regclass
+            AND d.objid = s.oid
+            AND d.deptype = 'e'
+     )
 ),
 table_priv(privilege) AS (
     VALUES
@@ -198,14 +216,11 @@ default_acl_entry AS (
         OR d.defaclnamespace = ctx.schema_oid
      CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) AS exploded
 ),
-default_rule AS (
+-- The class-wide default policy is grantor-independent, so forbidden
+-- defaults and grant-option defaults can be evaluated across every grantor
+-- in pg_default_acl, not only the configured owner and migration roles.
+default_policy AS (
     SELECT
-        ctx.schema_name,
-        ctx.schema_oid,
-        rt.role_name,
-        rt.role_oid,
-        g.role_name AS grantor_name,
-        g.role_oid AS grantor_oid,
         rule.objtype,
         rule.privilege,
         CASE
@@ -229,8 +244,6 @@ default_rule AS (
             ELSE false
         END AS is_forbidden
       FROM context AS ctx
-     CROSS JOIN runtime_role AS rt
-     CROSS JOIN grantor_role AS g
      CROSS JOIN (
          VALUES
              ('r', 'SELECT'),
@@ -247,6 +260,25 @@ default_rule AS (
              ('f', 'EXECUTE'),
              ('T', 'USAGE')
      ) AS rule(objtype, privilege)
+),
+-- Only configured grantors are REQUIRED to define defaults, so the missing
+-- check stays scoped to the owner and listed migration roles.
+default_rule AS (
+    SELECT
+        ctx.schema_name,
+        ctx.schema_oid,
+        rt.role_name,
+        rt.role_oid,
+        g.role_name AS grantor_name,
+        g.role_oid AS grantor_oid,
+        p.objtype,
+        p.privilege,
+        p.is_required,
+        p.is_forbidden
+      FROM context AS ctx
+     CROSS JOIN runtime_role AS rt
+     CROSS JOIN grantor_role AS g
+     CROSS JOIN default_policy AS p
      WHERE ctx.schema_oid IS NOT NULL
        AND rt.role_oid IS NOT NULL
        AND g.role_oid IS NOT NULL
@@ -314,62 +346,77 @@ sequence_rule AS (
 ),
 forbidden_default_acl AS (
     SELECT DISTINCT
-        dr.schema_name,
-        dr.role_name,
-        dr.grantor_name,
-        dr.objtype,
-        dr.privilege,
+        ctx.schema_name,
+        rt.role_name,
+        pg_catalog.pg_get_userbyid(e.grantor_oid)::text AS grantor_name,
+        p.objtype,
+        p.privilege,
         e.defaclnamespace
-      FROM default_rule AS dr
+      FROM context AS ctx
+     CROSS JOIN runtime_role AS rt
+      JOIN default_policy AS p
+        ON p.is_forbidden
       JOIN default_acl_entry AS e
-        ON e.grantor_oid = dr.grantor_oid
-       AND e.objtype = dr.objtype
-       AND e.privilege = dr.privilege
-     WHERE dr.is_forbidden
+        ON e.objtype = p.objtype
+       AND e.privilege = p.privilege
+     WHERE rt.role_oid IS NOT NULL
        AND (
-           e.grantee_oid = dr.role_oid
-           OR e.grantee_oid = 0
+           e.grantee_oid = rt.role_oid
            OR EXISTS (
                SELECT 1
-                 FROM pg_catalog.pg_roles AS member_role
-                WHERE member_role.oid = e.grantee_oid
-                  AND pg_catalog.pg_has_role(
-                      dr.role_oid,
-                      member_role.oid,
-                      'MEMBER'
-                  )
+                 FROM runtime_access_role AS ar
+                WHERE ar.role_oid = rt.role_oid
+                  AND ar.access_role_oid = e.grantee_oid
            )
        )
 ),
 forbidden_default_grant_option AS (
     SELECT DISTINCT
-        dr.schema_name,
-        dr.role_name,
-        dr.grantor_name,
-        dr.objtype,
-        dr.privilege,
+        ctx.schema_name,
+        rt.role_name,
+        pg_catalog.pg_get_userbyid(e.grantor_oid)::text AS grantor_name,
+        p.objtype,
+        p.privilege,
         e.defaclnamespace
-      FROM default_rule AS dr
+      FROM context AS ctx
+     CROSS JOIN runtime_role AS rt
+      JOIN default_policy AS p
+        ON p.is_required
       JOIN default_acl_entry AS e
-        ON e.grantor_oid = dr.grantor_oid
-       AND e.objtype = dr.objtype
-       AND e.privilege = dr.privilege
-     WHERE dr.is_required
+        ON e.objtype = p.objtype
+       AND e.privilege = p.privilege
+     WHERE rt.role_oid IS NOT NULL
        AND e.is_grantable
        AND (
-           e.grantee_oid = dr.role_oid
-           OR e.grantee_oid = 0
+           e.grantee_oid = rt.role_oid
            OR EXISTS (
                SELECT 1
-                 FROM pg_catalog.pg_roles AS member_role
-                WHERE member_role.oid = e.grantee_oid
-                  AND pg_catalog.pg_has_role(
-                      dr.role_oid,
-                      member_role.oid,
-                      'MEMBER'
-                  )
+                 FROM runtime_access_role AS ar
+                WHERE ar.role_oid = rt.role_oid
+                  AND ar.access_role_oid = e.grantee_oid
            )
        )
+),
+-- PUBLIC default privileges are reported under their own role name. Any
+-- schema-scoped PUBLIC default is forbidden across all four classes. Global
+-- defaults keep PostgreSQL's built-in PUBLIC EXECUTE on FUNCTIONS and USAGE
+-- on TYPES (present whenever any DBA touched global defaults), so only
+-- TABLES and SEQUENCES are rejected globally.
+public_default_acl AS (
+    SELECT DISTINCT
+        ctx.schema_name,
+        pg_catalog.pg_get_userbyid(e.grantor_oid)::text AS grantor_name,
+        e.objtype,
+        e.privilege,
+        e.defaclnamespace
+      FROM context AS ctx
+      JOIN default_acl_entry AS e
+        ON e.grantee_oid = 0
+       AND (
+           e.defaclnamespace = ctx.schema_oid
+           OR (e.defaclnamespace = 0 AND e.objtype IN ('r', 'S'))
+       )
+     WHERE ctx.schema_oid IS NOT NULL
 ),
 findings AS (
     SELECT
@@ -469,12 +516,15 @@ findings AS (
         )
       FROM migration_role AS m
      CROSS JOIN owner_role AS o
-      JOIN pg_catalog.pg_auth_members AS am
-        ON am.roleid = o.role_oid
-       AND am.member = m.role_oid
      WHERE m.role_oid IS NOT NULL
        AND o.role_oid IS NOT NULL
-       AND NOT (am.inherit_option AND am.set_option)
+       -- PostgreSQL keeps one row per grantor. Effective INHERIT and SET are
+       -- the OR of those grants, so one inert row must not mask another
+       -- grantor's usable membership (the direct-membership check is above).
+       AND NOT (
+           pg_catalog.pg_has_role(m.role_oid, o.role_oid, 'USAGE')
+           AND pg_catalog.pg_has_role(m.role_oid, o.role_oid, 'SET')
+       )
 
     UNION ALL
 
@@ -484,15 +534,49 @@ findings AS (
         o.role_name,
         NULL::text,
         format(
-            'runtime role %s must not be a member of owner role %s',
+            'runtime role %s must not be a member of owner role %s%s',
             rt.role_name,
-            o.role_name
+            o.role_name,
+            CASE WHEN EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_auth_members AS am
+                 WHERE am.roleid = o.role_oid
+                   AND am.member = rt.role_oid
+            ) THEN ''
+                ELSE ' (granted through an intermediate role; revoke that membership manually)'
+            END
         )
       FROM runtime_role AS rt
      CROSS JOIN owner_role AS o
      WHERE rt.role_oid IS NOT NULL
        AND o.role_oid IS NOT NULL
        AND pg_catalog.pg_has_role(rt.role_oid, o.role_oid, 'MEMBER')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_migration_membership',
+        rt.role_name,
+        m.role_name,
+        NULL::text,
+        format(
+            'runtime role %s must not be a member of migration role %s%s',
+            rt.role_name,
+            m.role_name,
+            CASE WHEN EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_auth_members AS am
+                 WHERE am.roleid = m.role_oid
+                   AND am.member = rt.role_oid
+            ) THEN ''
+                ELSE ' (granted through an intermediate role; revoke that membership manually)'
+            END
+        )
+      FROM runtime_role AS rt
+     CROSS JOIN migration_role AS m
+     WHERE rt.role_oid IS NOT NULL
+       AND m.role_oid IS NOT NULL
+       AND pg_catalog.pg_has_role(rt.role_oid, m.role_oid, 'MEMBER')
 
     UNION ALL
 
@@ -645,6 +729,39 @@ findings AS (
       FROM type_obj AS t
      CROSS JOIN context AS c
      WHERE pg_catalog.pg_get_userbyid(t.typowner) IS DISTINCT FROM c.owner_role
+
+    UNION ALL
+
+    SELECT
+        CASE
+            WHEN EXISTS (
+                SELECT 1 FROM runtime_role AS rt WHERE rt.role_oid = st.stxowner
+            ) THEN 'forbidden_ownership'
+            ELSE 'ownership_drift'
+        END,
+        pg_catalog.pg_get_userbyid(st.stxowner)::text,
+        format('%s.%s', c.schema_name, st.stxname),
+        NULL::text,
+        CASE
+            WHEN EXISTS (
+                SELECT 1 FROM runtime_role AS rt WHERE rt.role_oid = st.stxowner
+            ) THEN format(
+                'runtime role %s must not own extended statistics %s.%s',
+                pg_catalog.pg_get_userbyid(st.stxowner),
+                c.schema_name,
+                st.stxname
+            )
+            ELSE format(
+                'extended statistics %s.%s is owned by role %s, expected owner role %s',
+                c.schema_name,
+                st.stxname,
+                pg_catalog.pg_get_userbyid(st.stxowner),
+                COALESCE(c.owner_role, '(unset)')
+            )
+        END
+      FROM statistic_obj AS st
+     CROSS JOIN context AS c
+     WHERE pg_catalog.pg_get_userbyid(st.stxowner) IS DISTINCT FROM c.owner_role
 
     UNION ALL
 
@@ -985,6 +1102,104 @@ findings AS (
     UNION ALL
 
     SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        c.schema_name,
+        'USAGE',
+        format('PUBLIC must not have USAGE on schema %s', c.schema_name)
+      FROM context AS c
+     WHERE c.schema_oid IS NOT NULL
+       AND pg_catalog.has_schema_privilege('public', c.schema_oid, 'USAGE')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        c.schema_name,
+        'CREATE',
+        format('PUBLIC must not have CREATE on schema %s', c.schema_name)
+      FROM context AS c
+     WHERE c.schema_oid IS NOT NULL
+       AND pg_catalog.has_schema_privilege('public', c.schema_oid, 'CREATE')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        format('%s.%s', rel.schema_name, rel.relname),
+        p.privilege,
+        format(
+            'PUBLIC must not have %s on %s %s.%s',
+            p.privilege,
+            CASE WHEN rel.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END,
+            rel.schema_name,
+            rel.relname
+        )
+      FROM relation AS rel
+     CROSS JOIN table_priv AS p
+     WHERE rel.relkind IN ('r', 'p', 'f', 'v', 'm')
+       AND CASE
+           WHEN p.privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+               THEN pg_catalog.has_any_column_privilege('public', rel.oid, p.privilege)
+           ELSE pg_catalog.has_table_privilege('public', rel.oid, p.privilege)
+       END
+
+    UNION ALL
+
+    SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        format('%s.%s', rel.schema_name, rel.relname),
+        p.privilege,
+        format(
+            'PUBLIC must not have %s on sequence %s.%s',
+            p.privilege,
+            rel.schema_name,
+            rel.relname
+        )
+      FROM relation AS rel
+     CROSS JOIN sequence_priv AS p
+     WHERE rel.relkind = 'S'
+       AND pg_catalog.has_sequence_privilege('public', rel.oid, p.privilege)
+
+    UNION ALL
+
+    SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        format('%s.%s(%s)', c.schema_name, f.proname, f.identity_args),
+        'EXECUTE',
+        format(
+            'PUBLIC must not have EXECUTE on function %s.%s(%s)',
+            c.schema_name,
+            f.proname,
+            f.identity_args
+        )
+      FROM function_obj AS f
+     CROSS JOIN context AS c
+     WHERE pg_catalog.has_function_privilege('public', f.oid, 'EXECUTE')
+
+    UNION ALL
+
+    SELECT
+        'forbidden_privilege',
+        'PUBLIC',
+        format('%s.%s', c.schema_name, t.typname),
+        'USAGE',
+        format(
+            'PUBLIC must not have USAGE on type %s.%s',
+            c.schema_name,
+            t.typname
+        )
+      FROM type_obj AS t
+     CROSS JOIN context AS c
+     WHERE pg_catalog.has_type_privilege('public', t.oid, 'USAGE')
+
+    UNION ALL
+
+    SELECT
         'missing_default_privilege',
         dr.role_name,
         format('%s defaults (%s)', dr.grantor_name, CASE dr.objtype
@@ -1080,6 +1295,35 @@ findings AS (
             CASE WHEN dr.defaclnamespace = 0 THEN ' (global default privileges)' ELSE '' END
         )
       FROM forbidden_default_acl AS dr
+
+    UNION ALL
+
+    SELECT
+        'forbidden_default_privilege',
+        'PUBLIC',
+        format('%s defaults (%s)', pd.grantor_name, CASE pd.objtype
+            WHEN 'r' THEN 'TABLES'
+            WHEN 'S' THEN 'SEQUENCES'
+            WHEN 'f' THEN 'FUNCTIONS'
+            WHEN 'T' THEN 'TYPES'
+            ELSE pd.objtype
+        END),
+        pd.privilege,
+        format(
+            'PUBLIC must not have default %s on %s in schema %s for grantor role %s%s',
+            pd.privilege,
+            CASE pd.objtype
+                WHEN 'r' THEN 'TABLES'
+                WHEN 'S' THEN 'SEQUENCES'
+                WHEN 'f' THEN 'FUNCTIONS'
+                WHEN 'T' THEN 'TYPES'
+                ELSE pd.objtype
+            END,
+            pd.schema_name,
+            pd.grantor_name,
+            CASE WHEN pd.defaclnamespace = 0 THEN ' (global default privileges)' ELSE '' END
+        )
+      FROM public_default_acl AS pd
 )
 SELECT
     code,

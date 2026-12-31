@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Final, Literal, NoReturn, TypeAlias
 
+import asyncpg
 import typer
 
 from taskq._cli_common import (
@@ -28,7 +29,7 @@ from taskq._cli_common import (
     load_cli_settings,
 )
 from taskq._json import dumps_str
-from taskq.obs import safe_exception_message
+from taskq.obs._redact_exc import safe_exception_message, scrub_exception_field
 from taskq.roles import (
     RoleBaselineConfig,
     RoleFinding,
@@ -99,8 +100,21 @@ def _fail(message: str) -> NoReturn:
 
 
 def _safe_error(exc: Exception) -> str:
-    """Scrubbed, credential-free text for a failed database operation."""
-    return safe_exception_message(exc) or type(exc).__name__
+    """Scrubbed, credential-free text for a failed database operation.
+
+    The baseline runs as one PL/pgSQL DO block, so the statement that hit a
+    lock timeout, statement timeout, or deadlock exists only in asyncpg's
+    ``CONTEXT`` field — ``str(exc)`` carries just the server message. The
+    context is appended scrubbed and bounded through the shared redactor
+    (credential masking, ``DETAIL:`` dropping, message bound), so the
+    operator sees the blocked DDL without any secret or row payload.
+    """
+    message = safe_exception_message(exc) or type(exc).__name__
+    if isinstance(exc, asyncpg.PostgresError) and exc.context:
+        context = scrub_exception_field("error", exc.context)
+        if isinstance(context, str) and context.strip() and context not in message:
+            message = f"{message}\nCONTEXT: {context}"
+    return message
 
 
 def _baseline_config(
@@ -256,15 +270,15 @@ def roles_apply(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Apply the idempotent least-privilege role baseline to Postgres."""
-    settings = _load_connection_settings(schema, pg_credential_provider)
     config = _baseline_config(
-        schema=settings.schema_name,
+        schema=_resolve_sql_schema(schema),
         owner_role=owner_role,
         migration_roles=migration_role,
         runtime_roles=runtime_role,
         exclude_workflows=exclude_workflows,
         exclude_leader=exclude_leader,
     )
+    settings = _load_connection_settings(config.schema, pg_credential_provider)
     try:
         asyncio.run(_apply_baseline(settings, config, pg_credential_provider))
     except typer.Exit:
@@ -291,15 +305,15 @@ def roles_verify(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Verify the least-privilege role baseline and fail closed on any finding."""
-    settings = _load_connection_settings(schema, pg_credential_provider)
     config = _baseline_config(
-        schema=settings.schema_name,
+        schema=_resolve_sql_schema(schema),
         owner_role=owner_role,
         migration_roles=migration_role,
         runtime_roles=runtime_role,
         exclude_workflows=exclude_workflows,
         exclude_leader=exclude_leader,
     )
+    settings = _load_connection_settings(config.schema, pg_credential_provider)
     try:
         report = asyncio.run(_verify_baseline(settings, config, pg_credential_provider))
     except typer.Exit:
