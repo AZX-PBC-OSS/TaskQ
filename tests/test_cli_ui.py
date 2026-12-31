@@ -634,6 +634,22 @@ def test_ui_serve_hands_its_loaded_settings_to_the_admin_router(
 # (not via TestClient) so ``asyncio.timeout`` can bound the red state.
 
 
+async def _stub_check_live_ok() -> tuple[bool, str]:
+    return True, "ok"
+
+
+def _stub_worker_health_check_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the CLI's imported check_live off the real event-loop probe.
+
+    The CLI lifespan imports check_live by name. Under host CPU preemption its
+    10 ms probe can miss CHECK_LIVE_TIMEOUT_SECS and flip /live to 503, which
+    these wiring and auth tests are not meant to measure.
+    """
+    import taskq.worker.health as worker_health
+
+    monkeypatch.setattr(worker_health, "check_live", _stub_check_live_ok)
+
+
 def _capture_app_for_lifespan(
     monkeypatch: pytest.MonkeyPatch,
     pool: _FakePool,
@@ -652,6 +668,7 @@ def _capture_app_for_lifespan(
 
     import taskq.cli as cli_mod
 
+    _stub_worker_health_check_live(monkeypatch)
     captured: dict[str, object] = {}
 
     def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
@@ -1510,6 +1527,7 @@ def _capture_app(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, object], py
 
     import taskq.cli as cli_mod
 
+    _stub_worker_health_check_live(monkeypatch)
     captured: dict[str, object] = {}
 
     def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
@@ -1547,6 +1565,43 @@ def test_ui_serve_health_live_returns_200(monkeypatch: pytest.MonkeyPatch) -> No
         resp = client.get("/jobs/health/live")
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
+
+
+def test_ui_serve_health_live_returns_503_when_check_live_reports_unresponsive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mounted live route renders the unresponsive payload when check_live fails."""
+    from taskq.cli import _ui_serve
+
+    captured, _ = _capture_app(monkeypatch)
+
+    async def _unresponsive() -> tuple[bool, str]:
+        return False, "event loop probe missed its deadline"
+
+    # Patched before TestClient enters lifespan: the CLI lifespan imports
+    # check_live from this module, so the route calls this verdict.
+    monkeypatch.setattr("taskq.worker.health.check_live", _unresponsive)
+    settings = _dev_settings(monkeypatch)
+
+    _ui_serve(
+        pg_dsn="postgresql://u:p@h:5432/db",
+        schema="taskq",
+        redis_url=None,
+        host="127.0.0.1",
+        port=9999,
+        run_migrate=False,
+        settings=settings,
+    )
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = captured["app"]
+    assert isinstance(app, FastAPI)
+    with TestClient(app) as client:
+        resp = client.get("/jobs/health/live")
+        assert resp.status_code == 503
+        assert resp.json() == {"status": "unresponsive"}
 
 
 def test_ui_serve_health_ready_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
