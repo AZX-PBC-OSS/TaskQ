@@ -49,6 +49,7 @@ from taskq.obs import (
     StrandedReason,
     clear_disabled_schedules_count,
     clear_queue_partition_cache,
+    clear_run_reservations_cache,
     get_logger,
     otel_enabled,
     record_lock_contention,
@@ -268,6 +269,29 @@ def _leader_failover_window_secs(ctx: SweepContext) -> float:
 def _demotion_count(deps: WorkerDeps) -> int:
     flag = getattr(deps, "is_leader", None)
     return int(getattr(flag, "demotion_count", 0))
+
+
+def _same_leadership_term(ctx: SweepContext, demotion_count: int) -> bool:
+    """Whether a completion still belongs to the term that started its read."""
+    return ctx.deps.leading() and _demotion_count(ctx.deps) == demotion_count
+
+
+def _can_publish(
+    ctx: SweepContext,
+    demotion_count: int,
+    *,
+    shutdown: asyncio.Event,
+) -> bool:
+    """Whether a sample read under *demotion_count* may publish its gauges.
+
+    Demotion clears the leader-sampled caches synchronously, so a read that
+    returns afterward must not refill them. Checking the demotion count as
+    well as ``leading()`` also catches a demote-then-re-elect that happens
+    while the read is in flight. Either stop signal closes the same window
+    before the election loop's asynchronous handover. Callers must have no
+    await between this check and every cache write.
+    """
+    return not _retention_stopping(ctx, shutdown) and _same_leadership_term(ctx, demotion_count)
 
 
 def _demotion_edge_and_count(deps: WorkerDeps) -> tuple[asyncio.Event | None, int]:
@@ -631,10 +655,11 @@ def _sampler_read_failed(
 ) -> None:
     """Report a gauge sampler whose read did not complete.
 
-    A sampler failure leaves its gauges frozen or absent, so depth stops
-    rising and age stops growing, the same flat picture a drained queue can
-    paint. No job fails and nothing is retried, so the alertable
-    signal is the sweep-timeout counter: this function increments
+    Leader samplers clear their own gauges to absent before calling this, so a
+    failed read never leaves stale values looking current; a gauge left frozen
+    would make depth stop rising and age stop growing, the same flat picture a
+    drained queue can paint. No job fails and nothing is retried, so the
+    alertable signal is the sweep-timeout counter: this function increments
     ``taskq_maintenance_leader_sweep_timeouts_total{sweep_name=...}`` (the
     ``TaskQSweepTimeouts`` alert) and logs the warning beside it. Every
     failure is counted, not just the deadline family a completed-but-aborted
@@ -657,12 +682,16 @@ async def _sampled_sweep_batch(
     call: Callable[[], Awaitable[int]],
     warn_event: str,
     warn_kind: str,
+    still_leading: Callable[[], bool],
 ) -> tuple[bool, int | None]:
     """Run one committed maintenance batch under the sweep sample discipline.
 
     Duration is sampled on EVERY path (the ``finally``); the row count and the
     success stamp only when the awaited call returned, so a timed-out batch
-    cannot masquerade as an empty one. A tolerated PG error is logged and
+    cannot masquerade as an empty one. The success stamp is additionally
+    fenced by ``still_leading`` (the caller tick's stop and leadership-term
+    check), so a batch finishing after demotion or stop cannot republish the
+    sweep-health gauge ``_demote`` cleared. A tolerated PG error is logged and
     counted (``record_sweep_timeout`` on the deadline family) and reported as
     ``(False, None)``; anything outside the transient set propagates to the
     caller's own backstop.
@@ -688,7 +717,8 @@ async def _sampled_sweep_batch(
         _metric_duration(sweep_name, start)
         if rows is not None:
             _metric_rows(sweep_name, rows)
-            record_sweep_success(sweep_name)
+            if still_leading():
+                record_sweep_success(sweep_name)
     return clean, rows
 
 
@@ -742,6 +772,7 @@ async def _drain_bounded(
             call=call,
             warn_event=warn_event,
             warn_kind=warn_kind,
+            still_leading=is_active,
         )
         if not clean:
             return False
@@ -973,10 +1004,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     # first eligible tick runs — the leader that just took over owes the
     # pass, never an hour of waiting on a predecessor's clock.
     cadence_last_run: dict[str, float] = {}
-    # The election timestamp identifies the leadership term and stays fixed
-    # across renewals. Tracking it also catches a demote/re-elect that happens
-    # entirely between two reads of leading(), where no follower pass appears.
-    cadence_leader_elected_at: datetime | None = None
+    # The election timestamp stays fixed across renewals; the demotion count
+    # distinguishes terms for embedders that drive the flag without a lease
+    # term. Together they catch a demote/re-elect with no follower pass.
+    cadence_leader_token: tuple[datetime | None, int] | None = None
     # Loop-invariant sweep-1 arguments; hoisted so the drain closure below
     # binds outer names, not per-iteration locals.
     cancellation_grace = timedelta(seconds=ctx.deps.settings.cancellation_grace_period)
@@ -2225,7 +2256,8 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             _metric_duration(spec.name, start)
             if rows is not None:
                 _metric_rows(spec.name, rows)
-                record_sweep_success(spec.name, cadence_s=cadence_s)
+                if still_leading():
+                    record_sweep_success(spec.name, cadence_s=cadence_s)
                 if spec.dbg_tick is not None:
                     spec.dbg_tick(rows, start)
         if (
@@ -2255,11 +2287,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         try:
             async with asyncio.timeout(tick_budget):
                 if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
-                    term = ctx.deps.leader_term
-                    elected_at = term.elected_at if term is not None else None
-                    if elected_at != cadence_leader_elected_at:
+                    if tick_token != cadence_leader_token:
                         cadence_last_run.clear()
-                    cadence_leader_elected_at = elected_at
+                    cadence_leader_token = tick_token
                     iteration_clean = True
                     leader_tick_completed = True
                     still_leading = partial(_leader_tick_active, ctx, shutdown, tick_token)
@@ -2317,7 +2347,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # The loop task survives demotion; a later election is a fresh
                     # leadership term and owes the cadence-gated arm's first pass.
                     cadence_last_run.clear()
-                    cadence_leader_elected_at = None
+                    cadence_leader_token = None
                 # A tolerated unexpected error leaves current_spec set; the
                 # process-local tail is loop-wide work, not that finished call.
                 current_spec = None
@@ -3064,10 +3094,13 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.queue_depth", period=ctx.deps.settings.queue_depth_interval)
         if ctx.deps.leading():
-            demotion_count = ctx.deps.is_leader.demotion_count
+            demotion_count = _demotion_count(ctx.deps)
+
+            def can_clear(demotion_count: int = demotion_count) -> bool:
+                return _same_leadership_term(ctx, demotion_count)
 
             def can_publish(demotion_count: int = demotion_count) -> bool:
-                return ctx.deps.leading() and ctx.deps.is_leader.demotion_count == demotion_count
+                return _can_publish(ctx, demotion_count, shutdown=shutdown)
 
             try:
                 async with ctx.deps.dispatcher_pool.acquire(
@@ -3102,6 +3135,11 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 }
                             )
                     except Exception as exc:
+                        # Clear only this sub-read's gauges; the tick's other
+                        # gauges stay as published by their own arms.
+                        if can_clear():
+                            update_queue_paused_cache({})
+                            update_queue_paused_age_cache({})
                         _sampler_read_failed(
                             ctx, "queue_paused", "queue-paused-sampling-failed", exc
                         )
@@ -3112,7 +3150,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # behind its own try (the actor-backlog pattern): a
                     # count this cheap must not cost the tick the four
                     # established gauges above, and a failed read
-                    # reports 0 rather than freezing — a cancel gauge
+                    # goes absent rather than freezing — a cancel gauge
                     # frozen at a stale level reads as "still pending",
                     # the opposite of the truth.
                     try:
@@ -3120,6 +3158,8 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         if can_publish():
                             update_cancel_pending_cache(cancel_pending)
                     except Exception as exc:
+                        if can_clear():
+                            update_cancel_pending_cache(None)
                         _sampler_read_failed(
                             ctx, "cancel_pending", "cancel-pending-sampling-failed", exc
                         )
@@ -3153,7 +3193,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 None if oldest_age_seconds is None else float(oldest_age_seconds),
                             )
                     except Exception as exc:
-                        if can_publish():
+                        if can_clear():
                             update_dead_letter_cache(None, None)
                         _sampler_read_failed(ctx, "dead_letter", "dead-letter-sampling-failed", exc)
                     # The closed-episode prune backlog: what the dlq_prune
@@ -3176,7 +3216,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         # with no prune there is no backlog to claim, so the
                         # series goes absent rather than freezing at the last
                         # level (which would read as an owed backlog).
-                        if can_publish():
+                        if can_clear():
                             update_dead_letter_prune_backlog_cache(None, None)
                     else:
                         try:
@@ -3201,7 +3241,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     None if oldest_due is None else float(oldest_due),
                                 )
                         except Exception as exc:
-                            if can_publish():
+                            if can_clear():
                                 update_dead_letter_prune_backlog_cache(None, None)
                             _sampler_read_failed(
                                 ctx,
@@ -3226,7 +3266,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     disabled_counts.failure_disabled
                                 )
                         except Exception as exc:
-                            if can_publish():
+                            if can_clear():
                                 clear_disabled_schedules_count()
                             _sampler_read_failed(
                                 ctx,
@@ -3272,7 +3312,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             if can_publish():
                                 update_wf_progress_cache(collapsed)
                         except Exception as exc:
-                            if can_publish():
+                            if can_clear():
                                 update_wf_progress_cache({})
                             _sampler_read_failed(
                                 ctx, "wf_progress", "wf-progress-sampling-failed", exc
@@ -3305,8 +3345,16 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     )
             except Exception as exc:
                 # A failure in an earlier queue read bypasses the isolated
-                # samplers below; clear them so stale samples do not look current.
-                if can_publish():
+                # samplers below; clear every gauge this loop owns so stale
+                # samples do not look current.
+                if can_clear():
+                    update_queue_depth_cache({})
+                    update_queue_depth_by_status_cache({})
+                    update_queue_live_workers_cache({})
+                    update_queue_utilization_cache({})
+                    update_queue_paused_cache({})
+                    update_queue_paused_age_cache({})
+                    update_cancel_pending_cache(None)
                     update_dead_letter_cache(None, None)
                     update_dead_letter_prune_backlog_cache(None, None)
                     clear_disabled_schedules_count()
@@ -3893,22 +3941,27 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
             "leader.reservation_slots", period=ctx.deps.settings.reservation_slots_interval
         )
         if ctx.deps.leading():
+            demotion_count = _demotion_count(ctx.deps)
             try:
                 async with ctx.deps.dispatcher_pool.acquire(
                     timeout=ctx.deps.settings.dispatcher_command_timeout
                 ) as conn:
                     rows = await conn.fetch(sql)
                     backlog = await _read_run_hold_sample(ctx, conn) if run_backlog else None
-                cache: dict[str, int] = {row["bucket_name"]: row["count"] for row in rows}
-                update_reservation_slots_cache(cache)
-                if backlog is not None:
-                    live, reclaimable, oldest_age = backlog
-                    update_run_reservations_cache(
-                        live=live,
-                        reclaimable=reclaimable,
-                        oldest_reclaimable_age_seconds=oldest_age,
-                    )
+                if _can_publish(ctx, demotion_count, shutdown=shutdown):
+                    cache: dict[str, int] = {row["bucket_name"]: row["count"] for row in rows}
+                    update_reservation_slots_cache(cache)
+                    if backlog is not None:
+                        live, reclaimable, oldest_age = backlog
+                        update_run_reservations_cache(
+                            live=live,
+                            reclaimable=reclaimable,
+                            oldest_reclaimable_age_seconds=oldest_age,
+                        )
             except Exception as exc:
+                if _same_leadership_term(ctx, demotion_count):
+                    update_reservation_slots_cache({})
+                    clear_run_reservations_cache()
                 _sampler_read_failed(
                     ctx, "reservation_slots", "reservation-slots-sampling-failed", exc
                 )
@@ -4005,34 +4058,44 @@ async def _queue_partition_gauges_loop(ctx: SweepContext, shutdown: asyncio.Even
             if ctx.deps.leading():
                 started = time.monotonic()
                 published_partitions: int | None = None
-                try:
-                    term = ctx.deps.leader_term
-                    elected_at = term.elected_at if term is not None else None
-                    demotion_count = ctx.deps.is_leader.demotion_count
-                    samples = await _queue_partition_load_sample(ctx, sql, shutdown=shutdown)
+                term = ctx.deps.leader_term
+                elected_at = term.elected_at if term is not None else None
+                demotion_count = _demotion_count(ctx.deps)
+
+                def can_clear(
+                    demotion_count: int = demotion_count,
+                    elected_at: datetime | None = elected_at,
+                ) -> bool:
                     current_term = ctx.deps.leader_term
-                    if (
-                        samples is not None
-                        and ctx.deps.is_leader.demotion_count == demotion_count
-                        and ctx.deps.leading()
+                    return (
+                        _same_leadership_term(ctx, demotion_count)
                         and (current_term.elected_at if current_term is not None else None)
                         == elected_at
-                    ):
+                    )
+
+                def can_publish() -> bool:
+                    return not _retention_stopping(ctx, shutdown) and can_clear()
+
+                try:
+                    samples = await _queue_partition_load_sample(ctx, sql, shutdown=shutdown)
+                    if samples is not None and can_publish():
                         update_queue_partition_cache(samples)
                         published_partitions = sum(
                             sample.active_partitions for sample in samples.values()
                         )
-                    else:
-                        # An interrupted pass or one from an old leadership term
-                        # must not publish. Demotion has already cleared the cache.
+                    elif can_clear():
+                        # An interrupted pass in the current term goes absent. A
+                        # stale pass must not clear values published by a new term.
                         clear_queue_partition_cache()
                 except Exception as exc:
                     # No partial aggregate is ever published: the queues a
                     # stopped pass never reached would read as absent beside
                     # the ones it did, which is a claim about the population
                     # this process cannot back. Cleared, not zeroed - the
-                    # gauges go absent, exactly as they do on demotion.
-                    clear_queue_partition_cache()
+                    # gauges go absent, exactly as they do on demotion. The
+                    # term fence keeps an old failure from clearing a new term.
+                    if can_clear():
+                        clear_queue_partition_cache()
                     _sampler_read_failed(
                         ctx, "queue_partitions", "queue-partitions-sampling-failed", exc
                     )
@@ -4113,6 +4176,9 @@ async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             ctx.deps.liveness.tick("leader.queue_caps", period=settings.sweep_interval)
             if ctx.deps.leading():
                 iteration_clean = True
+                still_leading = partial(
+                    _leader_tick_active, ctx, shutdown, _leadership_token(ctx.deps)
+                )
                 try:
                     clean, rows = await _sampled_sweep_batch(
                         ctx,
@@ -4120,6 +4186,7 @@ async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         call=reconcile_batch,
                         warn_event="sweep-queue-caps-failed",
                         warn_kind="sweep_queue_caps_failed",
+                        still_leading=still_leading,
                     )
                     iteration_clean = clean
                     if clean and rows:
@@ -4131,6 +4198,7 @@ async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             warn_event="sweep-queue-caps-failed",
                             warn_kind="sweep_queue_caps_failed",
                             liveness_name="leader.queue_caps",
+                            still_leading=still_leading,
                         )
                 except Exception as exc:
                     # The loop's own backstop (see _transient.py): a
@@ -4239,17 +4307,26 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
         await _sleep_interruptible(shutdown, ctx.deps.settings.stranded_jobs_interval)
         if not ctx.deps.leading():
             continue
+        demotion_count = _demotion_count(ctx.deps)
         try:
-            async with ctx.deps.worker_pool.acquire(
-                timeout=ctx.deps.settings.dispatcher_command_timeout
-            ) as conn:
-                stranded_rows = await fetch_stranded_jobs(
-                    conn,
-                    schema=schema,
-                    worker_liveness_seconds=liveness_secs,
-                    workflows_enabled=ctx.deps.settings.workflows_enabled,
-                )
+            # The worker pool deliberately carries no command_timeout (the
+            # admission acquire contract), so the read's own deadline is
+            # this explicit wrapper: it bounds both the checkout and the
+            # materialized stranded-jobs query, including on pool doubles
+            # that model no command timeout.
+            async with asyncio.timeout(ctx.deps.settings.dispatcher_command_timeout):
+                async with ctx.deps.worker_pool.acquire(
+                    timeout=ctx.deps.settings.dispatcher_command_timeout
+                ) as conn:
+                    stranded_rows = await fetch_stranded_jobs(
+                        conn,
+                        schema=schema,
+                        worker_liveness_seconds=liveness_secs,
+                        workflows_enabled=ctx.deps.settings.workflows_enabled,
+                    )
         except Exception as exc:
+            if _same_leadership_term(ctx, demotion_count):
+                update_stranded_jobs_cache({})
             # error_class/error_message (not the shared helper's error=repr(exc))
             # and the stranded-jobs-query-failed name are a documented log
             # contract (docs/guides/upgrading/breaking-changes.md,
@@ -4288,8 +4365,10 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
 
         # Always publish the gauge, including the empty case: an operator needs
         # to see the condition persist, grow, and clear. A log line at onset
-        # cannot express any of that.
-        update_stranded_jobs_cache(by_reason)
+        # cannot express any of that. A read that outlived its leadership term
+        # must not refill the cache demotion cleared.
+        if _can_publish(ctx, demotion_count, shutdown=shutdown):
+            update_stranded_jobs_cache(by_reason)
 
         now = time.monotonic()
         for actor, cnt in current.items():
@@ -4448,6 +4527,7 @@ async def _ratelimit_buckets_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
             "leader.ratelimit_buckets", period=ctx.deps.settings.reservation_slots_interval
         )
         if ctx.deps.leading() and rl.rate_limits:
+            demotion_count = _demotion_count(ctx.deps)
             try:
                 states = await rl.peek_all(
                     redis_client=ctx.deps.redis_client,
@@ -4459,8 +4539,11 @@ async def _ratelimit_buckets_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     # peek_all raises TimeoutError through it.
                     timeout=ctx.deps.settings.dispatcher_command_timeout,
                 )
-                update_ratelimit_bucket_tokens_cache(_bucket_tokens_by_kind(rl, states))
+                if _can_publish(ctx, demotion_count, shutdown=shutdown):
+                    update_ratelimit_bucket_tokens_cache(_bucket_tokens_by_kind(rl, states))
             except Exception as exc:
+                if _same_leadership_term(ctx, demotion_count):
+                    update_ratelimit_bucket_tokens_cache({})
                 _sampler_read_failed(
                     ctx, "ratelimit_buckets", "ratelimit-buckets-sampling-failed", exc
                 )

@@ -2708,6 +2708,7 @@ class MaintenanceLeader:
                 self._resign_fence = None
             return False
         self._deps.lead(term)
+        assumed_demotion_count = self._demotion_count()
         # The takeover half of stale-auto-disable recovery during a rolling
         # deploy: an old leader's unmarked auto-disable can land
         # after every new pod has booted, so the boot pass has already run
@@ -2739,10 +2740,17 @@ class MaintenanceLeader:
         record_election_attempt(str(self._worker_id), won=True)
         # The lease gauge's elect arm: the server just stamped
         # expires_at = now + leader_lease, so the TTL as of this win is the
-        # full lease. Mirror-armed on every successful renewal below.
-        record_leader_lease_expires_in_seconds(
-            str(self._worker_id), self._deps.settings.resolved_leader_lease
-        )
+        # full lease. Mirror-armed on every successful renewal below. The
+        # recovery pass above can span stop or a watchdog demotion, so publish
+        # only while the term that started it remains active.
+        if (
+            not self._stopping()
+            and self._deps.leading()
+            and self._demotion_count() == assumed_demotion_count
+        ):
+            record_leader_lease_expires_in_seconds(
+                str(self._worker_id), self._deps.settings.resolved_leader_lease
+            )
         log.info(
             "leader-elected",
             kind="leader_elected",
@@ -2818,6 +2826,10 @@ class MaintenanceLeader:
         if self._demotion_count() != gen:
             # A concurrent demotion cleared the term while this renewal was in
             # flight. Its late success must not restore stale leadership state.
+            return False
+        if self._stopping():
+            # Stop can land while the renew write is in flight. Its late success
+            # must not refresh the term or lease gauge before the handover.
             return False
         self._deps.leader_term = renewed
         guard.ok()
@@ -2969,6 +2981,7 @@ class MaintenanceLeader:
                 await self._park_while_not_leading(shutdown, liveness_name="leader.scheduled_wake")
                 continue
             self._deps.liveness.tick("leader.scheduled_wake", period=1.0)
+            demotion_count = self._demotion_count()
             start = time.monotonic()
             rows: int | None = None
             try:
@@ -3037,7 +3050,13 @@ class MaintenanceLeader:
                 _metric_duration("scheduled_to_pending", start)
                 if rows is not None:
                     _metric_rows("scheduled_to_pending", rows)
-                    record_sweep_success("scheduled_to_pending")
+                    if (
+                        not shutdown.is_set()
+                        and not self._deps.shutdown_start_event.is_set()
+                        and self._deps.leading()
+                        and self._demotion_count() == demotion_count
+                    ):
+                        record_sweep_success("scheduled_to_pending")
                     _dbg("scheduled_wake_tick", "scheduled_wake_tick", rows, start)
             await _sleep_interruptible(shutdown, 1.0)
 
@@ -3326,7 +3345,9 @@ class MaintenanceLeader:
                                 # factory wait can never be granted past it.
                                 tick_deadline_at=tick_deadline_at,
                                 is_leader=lambda elected_at=tick_elected_at: (
-                                    self._deps.leading()
+                                    not shutdown.is_set()
+                                    and not self._deps.shutdown_start_event.is_set()
+                                    and self._deps.leading()
                                     and (
                                         self._deps.leader_term.elected_at
                                         if self._deps.leader_term is not None
@@ -3499,7 +3520,13 @@ class MaintenanceLeader:
                 _metric_duration("cron", start)
                 if fired is not None:
                     _metric_rows("cron", fired)
-                    record_sweep_success("cron")
+                    if (
+                        not shutdown.is_set()
+                        and not self._deps.shutdown_start_event.is_set()
+                        and self._deps.leading()
+                        and self._demotion_count() == gen
+                    ):
+                        record_sweep_success("cron")
             # The loop's period, minus whatever the iteration spent PAST the
             # tick's deadline (the unwind share a parked ROLLBACK consumed,
             # cut by the outer scope): repaying it keeps the stamp-to-stamp

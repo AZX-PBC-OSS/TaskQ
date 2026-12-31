@@ -812,6 +812,52 @@ async def test_lease_gauge_is_stamped_on_election_and_each_renewal(
     await task
 
 
+@pytest.mark.parametrize("stop_signal", ["shutdown", "shutdown_started"])
+async def test_renew_term_does_not_republish_lease_after_stop(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+    stop_signal: str,
+) -> None:
+    """A renewal completing after stop must not refresh the term or lease gauge."""
+    import taskq.obs._otel as otel_mod
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    deps_for_callback: WorkerDeps | None = None
+
+    def stop_during_renewal() -> None:
+        if stop_signal == "shutdown":
+            shutdown.set()
+        else:
+            assert deps_for_callback is not None
+            deps_for_callback.shutdown_start_event.set()
+
+    leader_conn = FakeConn(fetchval_result=True, on_fetchval=stop_during_renewal)
+    leader, deps, _backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        monkeypatch=monkeypatch,
+    )
+    deps_for_callback = deps
+    # Direct method callers bind the worker-wide event exactly as run() does.
+    leader._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: exercise the same stop predicate without running the election loop.
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(otel_mod, "_leader_lease_expires_in_seconds_cache", None)
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    renew_sql = build_leader_lease_sql(deps.settings.schema_name)[1]
+
+    should_sleep = await leader._renew_term(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real post-await renewal publication point.
+        term,
+        renew_sql,
+        UnexpectedLoopErrorGuard("test"),
+    )
+
+    assert should_sleep is False
+    assert deps.leader_term is term, "the late renewal replaced the pre-stop term"
+    assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]  # Why: the regression is observable in the gauge's cached value.
+
+
 # ── Election loss does not set is_leader ───────────────────────────
 
 
@@ -6490,6 +6536,49 @@ async def test_assume_leadership_survives_a_failing_takeover_recovery(
         "the takeover recovery is best-effort; a pass that cannot reach "
         "the pool is a degraded maintenance plane, never a lost election"
     )
+
+
+@pytest.mark.parametrize("transition", ["shutdown", "shutdown_started", "demoted"])
+async def test_assume_leadership_fences_lease_after_stop_or_demotion_during_recovery(
+    monkeypatch: Any,
+    transition: str,
+) -> None:
+    """Stop or demotion during takeover recovery must not publish the lease gauge."""
+    import taskq.obs._otel as otel_mod
+
+    spec = CronScheduleSpec(
+        actor="takeover_actor",
+        name="hourly",
+        cron_expr="0 * * * *",
+        timezone="UTC",
+    )
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    leader_with_cron = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        leader._backend,  # type: ignore[arg-type]  # Why: the InMemoryBackend satisfies the Backend protocol at runtime.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        cron_specs=[spec],
+    )
+    leader_with_cron._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct assume callers bind the worker-wide event as run() does.
+
+    async def end_leadership_during_recovery(_deps: Any, _settings: Any, _specs: Any) -> int:
+        if transition == "shutdown":
+            shutdown.set()
+        elif transition == "shutdown_started":
+            deps.shutdown_start_event.set()
+        else:
+            leader_with_cron._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise the real synchronous watchdog demotion and cache clear.
+        return 0
+
+    monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", end_leadership_during_recovery)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(otel_mod, "_leader_lease_expires_in_seconds_cache", None)
+
+    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real post-recovery publication point.
+
+    assert assumed is True, "the election loop owns the subsequent handover"
+    assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]  # Why: the regression is observable in the gauge's cached value.
 
 
 # ── The stop-race resign, the renew-failure ladder, and the fatal FK arm ─

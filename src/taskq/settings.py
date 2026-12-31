@@ -2132,7 +2132,9 @@ class WorkerSettings(TaskQSettings):
         "connections (election, cron, monitor), and the single deadline "
         "wrapped around each period-1 leader-loop iteration (scheduled_wake, "
         "cron): a stalled PG errors the iteration instead of hanging the "
-        "loop past its staleness budget. For leader.sweep (period "
+        "loop past its staleness budget. Each leader.stranded_jobs read "
+        "(period stranded_jobs_interval) is wrapped in the same timeout. "
+        "For leader.sweep (period "
         "sweep_interval) it is the floor of the whole-tick deadline, which "
         "is sized inside the sweep loop's staleness budget when the watchdog "
         "is enabled, so a stalled dependency cannot hang the sweep past its "
@@ -2143,10 +2145,11 @@ class WorkerSettings(TaskQSettings):
         "most this long. Checked at load time when the "
         "watchdog is enabled: timeout + the loop period must be "
         "< max(period x watchdog_tick_grace_factor, watchdog_stale_floor) "
-        "for the period-1 leader loops (scheduled_wake, cron) and for "
-        "leader.sweep (period sweep_interval), so a timeout-capped iteration "
-        "or sweep tick can never false-trip the stale-loop detector on a "
-        "healthy worker. The producer loop is not checked "
+        "for the period-1 leader loops (scheduled_wake, cron), for "
+        "leader.stranded_jobs (period stranded_jobs_interval), and for "
+        "leader.sweep (period sweep_interval), so a timeout-capped iteration, "
+        "sampler read, or sweep tick can never false-trip the stale-loop "
+        "detector on a healthy worker. The producer loop is not checked "
         "(its multi-statement dispatch_batch is not wrapped in a single "
         "asyncio.timeout). For the dispatcher POOL this configured value is "
         "the FLOOR, not the applied bound: the admission-path rate-limit "
@@ -3894,8 +3897,9 @@ class WorkerSettings(TaskQSettings):
             )
 
         # Bounded-loop staleness invariant: the period-1 leader loops
-        # (scheduled_wake, cron) are wrapped in asyncio.timeout, and the
-        # leader sweep tick is bounded inside its own budget by
+        # (scheduled_wake, cron) and the leader.stranded_jobs read are
+        # wrapped in asyncio.timeout, and the leader sweep tick is bounded
+        # inside its own budget by
         # WorkerSettings.leader_sweep_tick_timeout(). Either way a loop's
         # worst-case tick gap is timeout + period. That gap must fit the
         # loop's own budget max(period * watchdog_tick_grace_factor,
@@ -3919,6 +3923,7 @@ class WorkerSettings(TaskQSettings):
             bounded_loops: tuple[tuple[str, float], ...] = (
                 ("period-1 leader loops (scheduled_wake, cron)", 1.0),
                 ("leader.sweep", self.sweep_interval),
+                ("leader.stranded_jobs", self.stranded_jobs_interval),
             )
             for loop_label, period in bounded_loops:
                 budget = max(period * self.watchdog_tick_grace_factor, self.watchdog_stale_floor)

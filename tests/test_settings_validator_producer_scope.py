@@ -2,8 +2,8 @@
 producer loop.
 
 The invariant's model (``timeout + period``) holds only for loops actually
-wrapped in ``asyncio.timeout`` - the scheduled-writer, cron, and leader-sweep
-loops. The producer's multi-statement ``dispatch_batch`` is not wrapped, so
+wrapped in ``asyncio.timeout`` - the scheduled-writer, cron, leader-sweep,
+and stranded-jobs sampler loops. The producer's multi-statement ``dispatch_batch`` is not wrapped, so
 certifying it would make the invariant guarantee something false; the validator checks
 only wrapped loops and its error text names only the loop that failed.
 

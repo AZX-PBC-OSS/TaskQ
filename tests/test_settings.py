@@ -1597,6 +1597,10 @@ def test_dispatcher_command_timeout_default_clears_period_one_loop_budget() -> N
     sweep_budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
     assert s.dispatcher_command_timeout + s.sweep_interval < sweep_budget
     assert s.leader_sweep_tick_timeout() + s.sweep_interval < sweep_budget
+    stranded_budget = max(
+        s.stranded_jobs_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor
+    )
+    assert s.dispatcher_command_timeout + s.stranded_jobs_interval < stranded_budget
 
 
 def test_dispatcher_command_timeout_at_budget_rejected() -> None:
@@ -1719,6 +1723,42 @@ def test_sweep_interval_budget_unchecked_when_watchdog_disabled() -> None:
     )
     assert s.watchdog_enabled is False
     assert s.sweep_interval == 2.0
+    assert s.dispatcher_command_timeout == 8.0
+
+
+def test_dispatcher_command_timeout_stranded_jobs_interval_at_budget_rejected() -> None:
+    """The bounded-loop invariant covers leader.stranded_jobs at its own period."""
+    with pytest.raises(ValidationError, match=r"leader\.stranded_jobs"):
+        _load(
+            TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+            TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+            TASKQ_STRANDED_JOBS_INTERVAL="2.0",
+        )
+
+
+def test_dispatcher_command_timeout_stranded_jobs_interval_below_budget_accepted() -> None:
+    """A stranded-jobs read gap strictly inside its staleness budget is valid."""
+    s = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="1.5",
+    )
+    stranded_budget = max(
+        s.stranded_jobs_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor
+    )
+    assert s.dispatcher_command_timeout + s.stranded_jobs_interval < stranded_budget
+
+
+def test_stranded_jobs_interval_budget_unchecked_when_watchdog_disabled() -> None:
+    """With detector 2 absent, a stranded-jobs interval that would fail the check loads."""
+    s = _load(
+        TASKQ_WATCHDOG_ENABLED="false",
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="2.0",
+    )
+    assert s.watchdog_enabled is False
+    assert s.stranded_jobs_interval == 2.0
     assert s.dispatcher_command_timeout == 8.0
 
 

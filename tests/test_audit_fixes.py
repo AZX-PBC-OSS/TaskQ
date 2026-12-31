@@ -54,6 +54,7 @@ async def test_stranded_jobs_loop_logs_once_per_actor() -> None:
     deps.is_leader.set()
     deps.settings.schema_name = "taskq"
     deps.settings.stranded_jobs_interval = 0.01
+    deps.settings.dispatcher_command_timeout = 1.0
 
     # Row shape mirrors the detector SQL's per-shape breakdown columns.
     fake_conn = _FakeConn(

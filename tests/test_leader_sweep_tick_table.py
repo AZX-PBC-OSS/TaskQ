@@ -1159,15 +1159,19 @@ async def test_wf_step_cache_retention_reruns_on_a_regained_leadership_term(
     )
 
 
+@pytest.mark.parametrize("with_leader_term", [True, False], ids=["lease-term", "flag-only"])
 async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pass(
     monkeypatch: pytest.MonkeyPatch,
+    with_leader_term: bool,
 ) -> None:
     """A demote/re-elect between leader reads still starts a fresh term.
 
     The loop can be asleep or inside another arm while the election machinery
     drops and regains leadership. No follower pass is observable in that
     interleaving; the election timestamp, which renewals preserve, distinguishes
-    the new term without re-arming the prune on every renewal.
+    a lease-backed new term without re-arming the prune on every renewal. An
+    embedder driving the flag directly has no timestamp, so its demotion count
+    must provide the same fresh-term boundary.
     """
     import taskq.workflows._sweep as wf_sweep
 
@@ -1182,7 +1186,8 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
 
     def _leading(deps: WorkerDeps) -> bool:
         if not deps_seen:
-            deps.lead(initial_term)
+            if with_leader_term:
+                deps.lead(initial_term)
             deps_seen.append(deps)
         verdict = real_leading(deps)
         leading_verdicts.append(verdict)
@@ -1212,12 +1217,15 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
         )
         # A renewal replaces the term object but preserves its election fence;
         # it must not be mistaken for a fresh leadership term.
-        deps_seen[0].lead(
-            LeaderTerm(
-                elected_at=initial_term.elected_at,
-                trusted_until=float("inf"),
+        if with_leader_term:
+            deps_seen[0].lead(
+                LeaderTerm(
+                    elected_at=initial_term.elected_at,
+                    trusted_until=float("inf"),
+                )
             )
-        )
+        else:
+            deps_seen[0].is_leader.set()
         passes_before_reelection = _leader_passes(events)
         await wait_for_condition(
             lambda: _leader_passes(events) >= passes_before_reelection + 2,
@@ -1229,12 +1237,15 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
         # No await between the transitions: the sweep loop cannot observe a
         # follower pass, exactly the election-between-reads boundary.
         deps_seen[0].stop_leading()
-        deps_seen[0].lead(
-            LeaderTerm(
-                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
-                trusted_until=float("inf"),
+        if with_leader_term:
+            deps_seen[0].lead(
+                LeaderTerm(
+                    elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                    trusted_until=float("inf"),
+                )
             )
-        )
+        else:
+            deps_seen[0].is_leader.set()
 
         await wait_for_condition(
             lambda: _leader_passes(events) >= passes_before_reelection + 2,
