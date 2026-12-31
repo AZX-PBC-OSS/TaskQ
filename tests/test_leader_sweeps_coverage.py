@@ -1157,6 +1157,49 @@ async def test_queue_caps_loop_backstop_tolerates_then_goes_fatal(
     assert "leader.queue_caps" not in leader._deps.liveness.ages()  # pyright: ignore[reportPrivateUsage]  # Why: the arm's liveness entry must be released on the fatal exit too.
 
 
+async def test_queue_caps_leadership_cut_does_not_reset_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full batch whose drain is cut by re-election leaves the streak intact."""
+    calls = 0
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+
+    async def _fault_around_leadership_cut(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            deps.stop_leading()
+            deps.lead(
+                LeaderTerm(
+                    elected_at=datetime(2025, 1, 1, tzinfo=UTC),
+                    trusted_until=float("inf"),
+                )
+            )
+            return 1, "queue"
+        raise ValueError(f"bug-{calls}")
+
+    monkeypatch.setattr(
+        _leader_sweeps, "reconcile_drifted_queue_caps", _fault_around_leadership_cut
+    )
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._queue_caps_loop(shutdown))  # pyright: ignore[reportPrivateUsage]  # Why: drive the real post-batch leadership fence.
+        try:
+            await wait_for_condition(
+                lambda: (
+                    sum(event.get("event") == "loop-unexpected-error" for event in captured) >= 2
+                ),
+                description="unexpected, leadership-cut, then unexpected queue-cap ticks",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown)
+
+    unexpected = [event for event in captured if event.get("event") == "loop-unexpected-error"]
+    assert [event.get("consecutive") for event in unexpected[:2]] == [1, 2]
+
+
 async def test_queue_caps_drain_ticks_its_own_liveness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

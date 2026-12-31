@@ -370,6 +370,17 @@ _LEADER_ELECT_SQL_TEMPLATE: Final[str] = (
 #: boot lands between the caller's read and its write.
 type LeaderTransition = Literal["elected", "refreshed", "took_over"]
 
+#: What the fenced resign DELETE actually did, read off its command tag:
+#: ``deleted`` the row was handed back, ``confirmed_noop`` the database
+#: answered ``DELETE 0`` (the row is not ours - a successor took it over,
+#: or a prior attempt already resigned it), ``failed`` no trustworthy
+#: confirmation arrived (no term to fence on, no wire to ride, the write
+#: raised, or the command tag was unrecognized). :meth:`MaintenanceLeader.resign` reports only ``deleted`` as
+#: ``True``; the stop-handover paths clear the resign fence on either
+#: confirmed shape - both confirm nothing of ours is left on the row -
+#: and keep it for the heartbeat-cadence retry on ``failed``.
+type _ResignOutcome = Literal["deleted", "confirmed_noop", "failed"]
+
 
 def _emits_scheduled_wake(backend: object) -> bool:
     """Whether *backend*'s ``scheduled_to_pending`` already emitted the wake.
@@ -1879,16 +1890,35 @@ class MaintenanceLeader:
         write carries its own ``leader-resign-failed`` WARN. A caller
         whose policy REPORTS a hand-back must not do so on a ``False``
         here, which is why the trust-spent hand-back WARNs only on
-        a ``True``.
+        a ``True``. The stop-handover paths need more than this bool -
+        a confirmed ``DELETE 0`` no-op is the database confirming the row
+        is not ours, which clears the fence, while an unconfirmed failure
+        keeps it for the retry - so they read
+        :meth:`_resign_outcome` through :meth:`_resign_at_stop`.
+        """
+        return await self._resign_outcome() == "deleted"
+
+    async def _resign_outcome(self) -> _ResignOutcome:
+        """Run the fenced resign DELETE and classify its outcome.
+
+        The classification is the command tag: "DELETE n" with n > 0 is a
+        row handed back ("deleted"), "DELETE 0" is the fence correctly
+        matching nothing ("confirmed_noop" - a successor's row, or the
+        row already resigned), and everything short of an answered
+        delete (no term to fence on, no live conn to ride, the write
+        raising, an unrecognized tag) is "failed": nothing was confirmed
+        either way. The wake broadcast and the ``leader-resigned`` INFO
+        ride only the ``deleted`` arm - a no-op must not send the fleet
+        to re-elect a row that is not vacant.
         """
         term = self._deps.leader_term or self._resign_fence
         if term is None:
-            return False
+            return "failed"
         conn = self._deps.leader_conn
         if conn is None or conn.is_closed():
             conn = self._leader_monitor_conn
         if conn is None or conn.is_closed():
-            return False
+            return "failed"
         _elect, _renew, resign_sql = build_leader_lease_sql(self._deps.settings.schema_name)
         try:
             async with asyncio.timeout(CLOSE_TIMEOUT_SECS):
@@ -1905,36 +1935,47 @@ class MaintenanceLeader:
                 worker_id=str(self._worker_id),
                 error=repr(exc),
             )
-            return False
+            return "failed"
         # The command tag is the truthful delete count: "DELETE 1" is a
         # row handed back, "DELETE 0" is the fence correctly matching
         # nothing (a successor's row, or the row already resigned). A
         # caller reporting the hand-back must read this, not the absence
         # of an error: a fenced no-op is a success-shaped failure.
         parts = tag.split()
-        deleted = len(parts) == 2 and parts[0].upper() == "DELETE" and parts[1] != "0"
-        if not deleted:
+        if len(parts) == 2 and parts[0].upper() == "DELETE" and parts[1].isdigit():
+            if parts[1] != "0":
+                # The broadcast after the delete commits: the DELETE is a
+                # single autocommit statement, so this separate statement
+                # is sent only once the delete's round trip returned - the
+                # commit-gate discipline (never notify inside the tx whose
+                # fact the payload claims), without needing the cron
+                # tick's self-addressed gate, because there is no
+                # surrounding transaction to roll back a committed row out
+                # from under the payload.
+                await self._emit_leader_wake(term)
+                log.info(
+                    "leader-resigned",
+                    kind="leader_resigned",
+                    worker_id=str(self._worker_id),
+                )
+                return "deleted"
             log.info(
                 "leader-resign-noop",
                 kind="leader_resign_noop",
                 worker_id=str(self._worker_id),
                 tag=tag,
             )
-            return False
-        # The broadcast after the delete commits: the DELETE is a single
-        # autocommit statement, so this separate statement is sent only
-        # once the delete's round trip returned - the commit-gate
-        # discipline (never notify inside the tx whose fact the payload
-        # claims), without needing the cron tick's self-addressed gate,
-        # because there is no surrounding transaction to roll back a
-        # committed row out from under the payload.
-        await self._emit_leader_wake(term)
-        log.info(
-            "leader-resigned",
-            kind="leader_resigned",
+            return "confirmed_noop"
+        # An unrecognized command tag confirms nothing either way: the
+        # fence stays and the next tick retries, the same as a failed
+        # write. Logged with the raw tag for diagnosis.
+        log.warning(
+            "leader-resign-failed",
+            kind="leader_resign_failed",
             worker_id=str(self._worker_id),
+            error=f"unrecognized resign command tag: {tag!r}",
         )
-        return True
+        return "failed"
 
     async def _emit_leader_wake(self, term: LeaderTerm) -> None:
         """Broadcast the vacancy on the leadership wake channel, best-effort.
@@ -2008,12 +2049,14 @@ class MaintenanceLeader:
         still open here: the orchestrator closes it only after the
         phases, so the write rides a conn that survives the close.
 
-        Idempotent across the park's retries: once a resign DELETES the
-        row the fence is cleared (there is nothing left of ours to hand
-        back), and a fenced no-op (a successor already holds the row)
-        leaves the fence in place only until the next retry confirms
-        the row is not ours to delete. No retry can ever touch a
-        successor's term: the fence is ``(worker_id, elected_at)``.
+        Idempotent across the park's retries: once the hand-back is
+        confirmed - the row DELETED, or the no-op's own ``DELETE 0``
+        answer, which is the database confirming the row is not ours to
+        hand back (a successor already took it over) - the fence is
+        cleared and the stopping gate parks write-free. Only an
+        unconfirmed resign keeps the fence for the next tick's retry.
+        No retry can ever touch a successor's term: the fence is
+        ``(worker_id, elected_at)``.
         """
         if not (
             self._deps.leading()
@@ -2022,7 +2065,22 @@ class MaintenanceLeader:
         ):
             return
         self._demote()
-        if await self.resign():
+        await self._resign_at_stop()
+
+    async def _resign_at_stop(self) -> None:
+        """Fenced stop hand-back: clear the fence once the delete confirms.
+
+        A landed ``DELETE 1`` and a confirmed ``DELETE 0`` no-op both mean
+        nothing of ours is left on the lease row - the no-op's zero-row
+        answer IS that confirmation - so either clears
+        ``_resign_fence`` and the stopping gate parks write-free. Only an
+        unconfirmed resign (a transport failure, no wire) keeps the fence
+        for the heartbeat-cadence retry: a fence left set on a
+        confirmed-noop row would re-demote and re-issue the fenced DELETE
+        every heartbeat for the rest of the drain. The retry arm is
+        pinned in tests/test_leader.py, beside these no-op pins.
+        """
+        if await self._resign_outcome() != "failed":
             self._resign_fence = None
 
     async def _resign_won_lease(self, elected_at: datetime, attempt_started: float) -> None:
@@ -2044,8 +2102,7 @@ class MaintenanceLeader:
             + self._deps.settings.resolved_leader_lease
             - _LEADER_TRUST_MARGIN_SECS,
         )
-        if await self.resign():
-            self._resign_fence = None
+        await self._resign_at_stop()
 
     async def _hand_back_unassumable_lease(self, *, reason: str) -> None:
         """Give back a lease this pod won but could not assume.
@@ -2154,8 +2211,8 @@ class MaintenanceLeader:
                     # nothing here to wake into - no attempt can run.
                     await shutdown.wait()
                 else:
-                    # The resign could not reach the database; retry it
-                    # on the tick cadence, still fenced, still
+                    # The resign was not confirmed by the database;
+                    # retry it on the tick cadence, still fenced, still
                     # attempt-free. A plain sleep would not observe
                     # final shutdown: ``shutdown_start_event`` is already
                     # set here (it selected this branch), so the wait
@@ -2652,14 +2709,15 @@ class MaintenanceLeader:
             # at the top), before ``lead()`` can set the flag - the
             # lease is never held across the drain. The conns opened
             # here are idle and are closed by run()'s teardown. Clearing
-            # the fence on a landed DELETE mirrors the sibling hand-backs
-            # (``_hand_over_at_stop``, ``_resign_won_lease``): a fence
-            # left set on an already-deleted row would re-arm the
-            # stopping gate's ``_hand_over_at_stop`` retries - a
-            # duplicate ``DELETE`` (``DELETE 0``, ``leader-resign-noop``)
-            # every ``heartbeat_interval`` instead of the write-free park.
-            if await self.resign():
-                self._resign_fence = None
+            # the fence on a confirmed DELETE mirrors the sibling
+            # hand-backs (``_hand_over_at_stop``, ``_resign_won_lease``):
+            # a landed delete and a confirmed no-op (``DELETE 0``,
+            # ``leader-resign-noop``) both confirm the row is not ours, so
+            # either way the fence clears; a fence left set would re-arm
+            # the stopping gate's ``_hand_over_at_stop`` retries - a
+            # duplicate ``DELETE`` every ``heartbeat_interval`` instead of
+            # the write-free park.
+            await self._resign_at_stop()
             return False
         current_lock_conn = self._deps.leader_conn
         if current_lock_conn is not lock_conn:
@@ -2704,8 +2762,7 @@ class MaintenanceLeader:
         # The replacement lock probe can span a stop signal too. Re-check
         # before promotion so a stopping worker never takes the role.
         if self._stopping():
-            if await self.resign():
-                self._resign_fence = None
+            await self._resign_at_stop()
             return False
         self._deps.lead(term)
         assumed_demotion_count = self._demotion_count()

@@ -7584,6 +7584,138 @@ async def test_final_shutdown_interrupts_a_failed_resign_retry(
     assert conn.fetchval_calls == []
 
 
+class _NoopResignConn(FakeConn):
+    """FakeConn whose resign DELETE always answers "DELETE 0".
+
+    The stop-time shape where the row the fence names is already gone -
+    a successor took it over, or a prior attempt resigned it - so every
+    hand-back attempt comes back a confirmed no-op. Plain FakeConn
+    answers "DELETE 1" unconditionally, which reports a hand-back that
+    never happened and would mask exactly the park-once behavior the
+    tests below pin.
+    """
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]  # Why: FakeConn kwargs are keyword-only; forwarding keeps this double a drop-in.
+        self.resign_attempts = 0
+
+    async def execute(self, sql: str, *args: object) -> str:
+        if sql.lstrip().upper().startswith("DELETE FROM") and "maintenance_leader" in sql:
+            self.resign_attempts += 1
+            self.execute_calls.append((sql, args))
+            return "DELETE 0"
+        return await super().execute(sql, *args)
+
+
+async def test_a_confirmed_noop_resign_parks_the_stopping_worker_once(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]  # Why: pytest monkeypatch fixture type is only available with pytest-stub; using Any for test ergonomics.
+) -> None:
+    """A confirmed DELETE 0 at the stop hand-over parks the loop write-free.
+
+    The fence's row is already gone when the stopping worker hands the
+    lease back: the DELETE's own zero-row answer is the database
+    confirming nothing of ours is left to hand back, so the fence clears
+    and the stopping gate parks on ``shutdown.wait()`` for the rest of
+    the drain instead of re-demoting and re-issuing the fenced DELETE on
+    every heartbeat. Only a resign that could NOT be confirmed (a
+    transport failure, no wire) keeps the fence and retries - the
+    sibling pin ``test_a_failed_resign_retries_fenced_until_it_lands``.
+    """
+    conn = _NoopResignConn()
+    leader, deps, _backend, _leader_conn, _, shutdown = await _make_leader(
+        leader_conn=conn,
+        monkeypatch=monkeypatch,
+    )
+    leader._resign_fence = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.shutdown_start_event.set()
+
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]  # Why: the stopping gate is the behavior under test.
+    try:
+        await wait_for_condition(
+            lambda: leader._resign_fence is None,
+            description="the confirmed no-op to clear the resign fence",
+            timeout=2.0,
+        )
+        attempts_at_fence_clear = conn.resign_attempts
+        assert attempts_at_fence_clear >= 1, "sanity: the hand-over issued its DELETE"
+        # The drain keeps the heartbeats ticking after the hand-over; the
+        # park must stay write-free across them - a fence left set on the
+        # no-op row re-demotes and re-deletes on every single one.
+        await asyncio.sleep(10 * deps.settings.heartbeat_interval)
+        assert conn.resign_attempts == attempts_at_fence_clear, (
+            f"the stopping gate re-issued the resign "
+            f"{conn.resign_attempts - attempts_at_fence_clear} time(s) after a confirmed DELETE 0"
+        )
+        assert conn.fetchval_calls == [], (
+            "the parked stopping gate re-entered the election - a stopping "
+            "worker must stay attempt-free"
+        )
+        assert not any("pg_notify" in sql for sql, _ in conn.execute_calls), (
+            "a confirmed no-op must not broadcast the leadership wake"
+        )
+    finally:
+        shutdown.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    assert not deps.is_leader.is_set(), "a stopping worker held leadership across the drain"
+
+
+async def test_a_confirmed_noop_resign_clears_the_won_lease_fence() -> None:
+    """The stop race's hand-back (``_resign_won_lease``) parks once on a no-op.
+
+    A won row a successor took over between the win and the hand-back
+    answers the fenced DELETE with zero rows; that confirmation clears
+    ``_resign_fence`` exactly as a landed DELETE 1 does, so the stopping
+    gate's retries end at the first confirmed attempt.
+    """
+    conn = _NoopResignConn()
+    leader, _deps, _backend, _leader_conn, _, _shutdown = await _make_leader(leader_conn=conn)
+
+    await leader._resign_won_lease(datetime.now(UTC), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: the stop-race hand-back is the behavior under test.
+
+    assert leader._resign_fence is None, (
+        "the fence survived a confirmed DELETE 0 - the stopping gate re-deletes "
+        "the already-gone row every heartbeat"
+    )
+    assert len(_resign_deletes([conn])) == 1, "the confirmed no-op must end the retries"
+
+
+async def test_assume_stop_race_parks_once_on_a_confirmed_noop_resign(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]  # Why: pytest monkeypatch fixture type is only available with pytest-stub; using Any for test ergonomics.
+) -> None:
+    """The assume guard's stopping branch parks once on a confirmed no-op.
+
+    The stop signal lands during the assume's conn opens and the row is
+    already gone (a successor took the won row over): the guard's fenced
+    resign comes back DELETE 0, which confirms the hand-back and clears
+    ``_resign_fence`` like its two sibling hand-backs - the stopping
+    gate's ``_hand_over_at_stop`` then early-returns with no DELETE at
+    all instead of re-issuing the fenced no-op every heartbeat.
+    """
+    conn = _NoopResignConn(fetchval_result=True)
+    leader, deps, _backend, _leader_conn, _pool, _shutdown = await _make_leader(
+        leader_conn=conn,
+        monkeypatch=monkeypatch,
+    )
+    deps.shutdown_start_event.set()
+
+    assumed = await leader._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: the assume guard's stopping branch is the behavior under test.
+
+    assert assumed is False, "a stopping worker must never act on the won row"
+    assert not deps.is_leader.is_set() and deps.leader_term is None, (
+        "the won lease was assumed - a stopping pod held leadership"
+    )
+    assert leader._resign_fence is None, (
+        "the fence survived the guard's confirmed DELETE 0 - the stopping gate "
+        "re-deletes the already-gone row every heartbeat"
+    )
+    assert len(_resign_deletes([conn])) == 1, "the confirmed no-op must end the retries"
+
+
 # ── the cron conn's dirty record dies with the connection it describes ────
 #
 # A tick that fails while its transaction state is unknown records the conn; the

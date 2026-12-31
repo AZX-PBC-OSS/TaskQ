@@ -4209,7 +4209,7 @@ async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # the zombie-tick state the guard exists to end.
                     guard.unexpected(exc)
                 else:
-                    if iteration_clean:
+                    if iteration_clean and still_leading():
                         guard.ok()
             await _sleep_interruptible(shutdown, settings.sweep_interval)
     finally:
