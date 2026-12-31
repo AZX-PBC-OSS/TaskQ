@@ -163,9 +163,9 @@ LIMIT $3::int
 # across all nodes and flows, a rotated ring that dropped only pre-cursor
 # events can also trip this predicate, so a complete replay at a ring
 # boundary may conservatively report partial and resync; the resync is
-# safe and reconciling, and the mode is never full over a pruned-past
-# cursor. Exact per-node drop evidence via a persisted watermark is a
-# future migration, not part of this read. The
+# safe and reconciling. While ring rows remain, the mode is never full
+# over a pruned-past cursor. Exact per-node drop evidence requires a
+# persisted watermark and schema migration, not part of this read. The
 # run-scoped read also takes the newest per-node retained bound among
 # nodes whose stream ring has dropped rows: a shared seq space lets one
 # unrotated node's older event mask another node's rotated ring, while

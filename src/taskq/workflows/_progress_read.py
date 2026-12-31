@@ -73,8 +73,8 @@ __all__ = [
 class ReplayFace:
     """One replay read's outcome.
 
-    * ``mode='full'`` — the cursor has not fallen behind any ring's
-      retained history; an unrotated node whose first event is later is
+    * ``mode='full'`` — no retained ring proves that the cursor fell
+      behind its history; an unrotated node whose first event is later is
       not a gap. The replay tail reconstructs the display.
     * ``mode='partial'``: NAMED conservative loss evidence from a rotated
       node's retained window starts past the cursor's successor over the
@@ -86,11 +86,11 @@ class ReplayFace:
       conservatively report partial and resync; the resync is safe and
       reconciling, never a loss. A late-starting unrotated node stays
       full. The partial tail is served and the state channel's
-      latest-wins rows ride along as the re-sync payload. The silent-gap
-      shape is structurally impossible: a pruned-past cursor always NAMES
-      the mode instead of returning full with zero events. Exact
-      per-node drop evidence via a persisted watermark is a future
-      migration, not part of this branch's read contract.
+      latest-wins rows ride along as the re-sync payload. While retained
+      ring rows provide loss evidence, a pruned-past cursor NAMES the
+      mode instead of returning full with zero events. Exact per-node
+      drop evidence requires a persisted watermark and schema migration,
+      not part of this branch's read contract.
     """
 
     mode: str
@@ -122,8 +122,8 @@ async def progress_sse_face(
     complete run at a ring boundary may therefore report partial; the
     resync payload is safe and reconciling, and there is no silent gap. A
     late-starting unrotated node never marks a complete run partial. Exact
-    per-node drop evidence via a persisted watermark is a future migration,
-    not part of this branch."""
+    per-node drop evidence requires a persisted watermark and schema
+    migration, not part of this branch."""
     assert (flow_id is None) != (node_id is None), "scope: exactly one of flow/node"
     async with pool.acquire() as conn:
         if node_id is not None:

@@ -737,8 +737,8 @@ async def test_run_replay_conservatively_marks_partial_when_only_pre_cursor_even
     rotated node's retained window now starts past the cursor's successor and
     the dropped counter cannot locate the dropped sequence, so the run replay
     conservatively names partial and carries the resync payload while replaying
-    the retained tail. The exact per-node persisted watermark follow-up
-    (GitHub issue #1277) will tighten this expectation to full.
+    the retained tail. A persisted per-node drop watermark could tighten
+    this expectation to full.
     """
     flow = await seed_flow(wf_conn, wf_schema)
     node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
@@ -988,14 +988,11 @@ async def test_midflight_read_side_aggregate_writes_nothing(
     assert raw.value == done
 
 
-async def test_empty_map_aggregate_excludes_the_auto_join_result(
+async def test_empty_map_aggregate_uses_the_auto_join_empty_collect(
     wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
-    """An empty map has no item rows from which to derive the join's name.
-
-    Its completed auto-join still carries the collected empty list, but that
-    row is not a child result and must not become one aggregate input.
-    """
+    """An empty map has no item rows, so its auto-join's collected empty
+    list supplies zero aggregate inputs."""
     flow_id, runner, source = await _map_flow(
         wf_schema,
         wf_pool,
