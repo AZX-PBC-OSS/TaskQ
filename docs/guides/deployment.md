@@ -13,6 +13,8 @@ Before the first production deploy, verify:
 
 - Postgres 18.6 or newer, with a direct DSN for session-scoped work.
 - Migrations applied as a pre-deploy step.
+- Database roles applied with `taskq roles apply` and verified with
+  `taskq roles verify`.
 - `TASKQ_SCHEMA_NAME` identical in every process.
 - `TASKQ_QUEUES` covers every queue producers use.
 - `TASKQ_ADMIN_UI_REQUIRE_AUTH` and a real `auth_dependency` or SSO backend
@@ -118,6 +120,14 @@ declare that no application providers exist. See [Dependency injection](dependen
 Migrations are forward-only and idempotent. Each is recorded in
 `{schema}.schema_migrations` with a SHA-256 checksum, and a re-run is a no-op.
 
+We run migrations under a migration identity and administer grants with the
+`taskq roles` commands. On the first install, we apply the role baseline once
+before migrating to create the shared-owner schema and default privileges. The
+standard order for each migration is `taskq migrate up`, then
+`taskq roles apply`, then `taskq roles verify`, so new objects are normalized
+to the shared owner with minimal runtime grants. See [Database roles](database-roles.md)
+for the role model, default privileges, and executable examples.
+
 There is no down migration. To revert, restore a backup taken before the
 upgrade. Take the backup or confirm a PITR window before every upgrade.
 
@@ -142,6 +152,12 @@ The rolling sequence:
    notes](upgrading/migrations.md#durable-queue-overrides-and-retirement-fence-010061).
 4. Apply `taskq migrate up --phase post` once, by hand or from a manually
    triggered one-off job.
+
+For a narrowed runtime role (`--exclude-workflows` or `--exclude-leader`), run
+`taskq roles apply` and `taskq roles verify` with the same flags after each
+phase before rolling pods, so objects created by that phase carry the narrowed
+grants. Run `taskq roles verify` after the post phase for every deployment. See
+[Database roles](database-roles.md).
 
 Never wire the `post` phase to an init container, a pod lifecycle hook, or any
 step that fires per pod. Those run mid-rollout while old pods still need the
@@ -539,8 +555,12 @@ See [Scaling](scaling.md).
 
 - Terminate TLS at your proxy and keep the admin UI behind authentication.
 - Restrict the worker and admin network paths to Postgres and Redis.
-- Use a dedicated database role with only the grants TaskQ needs. Migration
-  roles need DDL; runtime roles do not.
+- Use separate database roles with only the grants TaskQ needs. We recommend a
+  NOLOGIN shared owner role, one or more migration identities that are members
+  of it, and least-privilege runtime roles. `taskq roles apply` sets up shared
+  ownership, default privileges for future objects, and minimal grants, and
+  `taskq roles verify` fails closed on any missing or forbidden privilege. See
+  [Database roles](database-roles.md).
 - Rotate credentials through a provider and `TASKQ_RELOAD_INTERVAL` rather than
   baking long-lived secrets into the DSN.
 - Keep `TASKQ_HEALTH_TOKEN` set or health ports private.
@@ -553,6 +573,7 @@ See [Managed identities](managed-identities.md) and [Admin UI](admin-ui.md).
 ## Related documentation
 
 - [Production checklist](production-checklist.md)
+- [Database roles](database-roles.md)
 - [Configuration](configuration.md)
 - [Operations](ops.md)
 - [Runbooks](runbooks.md)

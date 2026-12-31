@@ -1603,6 +1603,32 @@ _CREDENTIAL_PROVIDER_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = 
     ("flows retry", ("flows", "retry", str(_DEAD_LETTER_ID), "review")),
     ("wf cache list", ("wf", "cache", "list")),
     ("wf cache evict", ("wf", "cache", "evict", "--all")),
+    (
+        "roles apply",
+        (
+            "roles",
+            "apply",
+            "--owner-role",
+            "taskq_owner",
+            "--migration-role",
+            "taskq_migrate",
+            "--runtime-role",
+            "taskq_runtime",
+        ),
+    ),
+    (
+        "roles verify",
+        (
+            "roles",
+            "verify",
+            "--owner-role",
+            "taskq_owner",
+            "--migration-role",
+            "taskq_migrate",
+            "--runtime-role",
+            "taskq_runtime",
+        ),
+    ),
 )
 
 
@@ -1640,6 +1666,7 @@ def test_every_command_accepts_and_forwards_the_provider_flag(
     monkeypatch.setattr("taskq.cli._job_ops_client", recorder)
     monkeypatch.setattr("taskq.cli._flows_pool", recorder)
     monkeypatch.setattr("taskq._cli_dlq.cli_client", recorder)
+    monkeypatch.setattr("taskq._cli_roles.cli_pg_connection", recorder)
     monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
     flag_ref = f"{_MODULE}:CLOSING_PG_PROVIDER"
 
@@ -2105,6 +2132,8 @@ _PROVIDER_SWEEP_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
         ("flows", "retry"),
         ("wf", "cache", "list"),
         ("wf", "cache", "evict"),
+        ("roles", "apply"),
+        ("roles", "verify"),
     }
 )
 
@@ -2115,8 +2144,9 @@ _LONG_LIVED_ADAPTER_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
 )
 
 #: Leaf commands that take no ``--pg-credential-provider`` by design: the dev
-#: launcher, the three process-local health probes, and the two workgroup
-#: verbs that spawn workers rather than dial Postgres themselves.
+#: launcher, the three process-local health probes, the two workgroup verbs
+#: that spawn workers rather than dial Postgres themselves, and the roles SQL
+#: renderer, whose whole contract is printing SQL without a connection.
 _PROVIDER_EXEMPT_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
     {
         ("dev",),
@@ -2125,6 +2155,7 @@ _PROVIDER_EXEMPT_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
         ("health", "ready"),
         ("workgroup", "start"),
         ("workgroup", "validate"),
+        ("roles", "sql"),
     }
 )
 

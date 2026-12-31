@@ -933,6 +933,9 @@ jobs:
     # (`tests/test_ratelimit_reservation_pg.py`) are the surfaces it assembles;
     # `tests/test_enterprise_dsn_surfaces.py` proves the direct-TLS ALPN
     # handshake and the other enterprise DSN forms on this same major.
+    # `tests/test_roles_baseline_pg.py` and `tests/test_roles_e2e_pg.py` prove
+    # the packaged least-privilege role baseline and its assembled multi-role
+    # lifecycle on the same disposable PostgreSQL major.
     # A new PG 19 module belongs in this list. Each module runs in its own
     # pytest invocation so zero collection fails that module instead of hiding
     # behind the other modules' passing tests.
@@ -972,6 +975,8 @@ jobs:
             tests/test_index_audit.py
             tests/test_slot_pool.py
             tests/test_ratelimit_reservation_pg.py
+            tests/test_roles_baseline_pg.py
+            tests/test_roles_e2e_pg.py
           )
           for module in "${modules[@]}"; do
             uv run --no-sync pytest "${module}" --fail-on-skip -rs
@@ -1005,7 +1010,9 @@ jobs:
     # indexes and constraints, quote-/cast-agnostic expression checks, and the
     # trigger `WHEN` body read from `pg_get_triggerdef`) is sensitive to
     # whatever a currency patch changes about catalogue reporting, and lives
-    # here too, so such a patch reds this lane.
+    # here too, so such a patch reds this lane. The least-privilege role
+    # baseline and assembled end-to-end suites join so the managed-cloud patch
+    # proves the same packaged grant and verification journey.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1040,6 +1047,8 @@ jobs:
             tests/test_dispatch_statement_cache_pg.py
             tests/test_slot_pool.py
             tests/test_ratelimit_reservation_pg.py
+            tests/test_roles_baseline_pg.py
+            tests/test_roles_e2e_pg.py
           )
           for module in "${modules[@]}"; do
             uv run --no-sync pytest "${module}" --fail-on-skip -rs
@@ -1507,6 +1516,7 @@ jobs:
         run: |
           set -euo pipefail
           listing="$(uv run --no-project python -m zipfile -l dist/*.whl)"
+          sdist_listing="$(uv run --no-project python -m tarfile -l dist/*.tar.gz)"
           echo "$listing" | grep "taskq/py.typed"
           echo "$listing" | grep "taskq/migrations/01.00.00_01_pre_initial.sql"
           echo "$listing" | grep "taskq/migrations/_variants/"
@@ -1515,6 +1525,10 @@ jobs:
           # without it silently narrows every accepted-checksum set to the
           # current file only.
           echo "$listing" | grep "taskq/web/templates/"
+          echo "$listing" | grep "taskq/roles/apply_baseline.sql"
+          echo "$listing" | grep "taskq/roles/verify_baseline.sql"
+          echo "$sdist_listing" | grep "src/taskq/roles/apply_baseline.sql"
+          echo "$sdist_listing" | grep "src/taskq/roles/verify_baseline.sql"
 
       - name: Test installation from wheel
         run: |
@@ -1522,6 +1536,13 @@ jobs:
           uv venv test-env
           uv pip install --python test-env/bin/python dist/*.whl
           cd /tmp && "$GITHUB_WORKSPACE/test-env/bin/python" -c "import taskq, taskq.auth; assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
+          cd /tmp
+          apply_sql="$("$GITHUB_WORKSPACE/test-env/bin/taskq" roles sql --mode apply --schema taskq --owner-role taskq_owner --migration-role taskq_migrate --runtime-role taskq_runtime)"
+          test -n "$apply_sql"
+          grep -q 'DO \$taskq_roles\$' <<<"$apply_sql"
+          verify_sql="$("$GITHUB_WORKSPACE/test-env/bin/taskq" roles sql --mode verify --schema taskq --owner-role taskq_owner --migration-role taskq_migrate --runtime-role taskq_runtime)"
+          test -n "$verify_sql"
+          grep -q 'TaskQ role baseline verification failed' <<<"$verify_sql"
 
       - name: Test installation from source distribution
         run: |
@@ -1529,6 +1550,13 @@ jobs:
           uv venv test-src-env
           uv pip install --python test-src-env/bin/python dist/*.tar.gz
           cd /tmp && "$GITHUB_WORKSPACE/test-src-env/bin/python" -c "import taskq, taskq.auth; assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
+          cd /tmp
+          apply_sql="$("$GITHUB_WORKSPACE/test-src-env/bin/taskq" roles sql --mode apply --schema taskq --owner-role taskq_owner --migration-role taskq_migrate --runtime-role taskq_runtime)"
+          test -n "$apply_sql"
+          grep -q 'DO \$taskq_roles\$' <<<"$apply_sql"
+          verify_sql="$("$GITHUB_WORKSPACE/test-src-env/bin/taskq" roles sql --mode verify --schema taskq --owner-role taskq_owner --migration-role taskq_migrate --runtime-role taskq_runtime)"
+          test -n "$verify_sql"
+          grep -q 'TaskQ role baseline verification failed' <<<"$verify_sql"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

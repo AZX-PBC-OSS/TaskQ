@@ -67,6 +67,7 @@ from taskq._cli_common import (
     cli_principal as _cli_principal,
 )
 from taskq._cli_dlq import dlq_app
+from taskq._cli_roles import roles_app
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     close_pool_bounded,
@@ -358,6 +359,10 @@ app.add_typer(flows_app, name="flows")
 # episode, put it back, or close it for good. The group lives in its own
 # module (taskq._cli_dlq) so this file stops growing per new command.
 app.add_typer(dlq_app, name="dlq")
+
+# The least-privilege database role surface: render, apply, and verify the
+# packaged baseline. Like dlq, the group lives in its own module.
+app.add_typer(roles_app, name="roles")
 
 
 def _import_ref(ref: str, *, example: str) -> Any:
