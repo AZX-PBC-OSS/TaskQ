@@ -155,6 +155,13 @@ from taskq.workflows.api._app import (
     WorkflowSymbol,
     compile_workflow_symbol,
 )
+from taskq.workflows.api._childflow import (
+    SpawnClaimFencedError,
+    SpawnParentGuard,
+    SpawnSlotClaim,
+    claim_spawn_slot,
+    enforce_spawn_parent_guard,
+)
 from taskq.workflows.api._ctx import StepContext, build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
@@ -715,6 +722,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
         _required_worker_schema: int | None = None,
         _inherited_reservation_lineage: bool = False,
+        _spawn_guard: SpawnParentGuard | None = None,
+        _spawn_slot: SpawnSlotClaim | None = None,
         _checkout_operation: str | None = None,
     ) -> RunClaim:
         """Create the run: the flow root (its payload carries the input) plus
@@ -775,6 +784,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         the root because the floor is a maximum and cannot say whether
         reservations are part of it, a fact a descendant's spawn still needs
         after retention archives the ancestor that declared the reservation.
+
+        *_spawn_guard* is the spawn's private parent fence: the child create
+        locks the parent root ``FOR SHARE``, verifies the root is live and the
+        parent node's claim is live/unmarked, and refuses with the typed
+        :class:`~taskq.workflows.SpawnRootNotLiveError` or unwinds a stale
+        claim before any child row commits. ``None`` (a direct create) skips
+        the fence.
+
+        *_spawn_slot* is the unkeyed spawn's private cursor claim: after the
+        parent guard and inside the same child-create transaction, the node's
+        slot counter is claimed and its derived ``childflow:...`` run key is
+        used for admission/insertion. ``None`` (a keyed spawn or direct
+        create) leaves run-key resolution to the caller.
 
         *_checkout_operation* names this create's seat in a machinery timeout's
         message, so a spawn's child create and a direct create are told apart
@@ -920,6 +942,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 f"create_flow: key={key!r} and run_key={run_key!r} are both given "
                 "and disagree — the run key is ONE value; pass key= only"
             )
+        if _spawn_slot is not None and (
+            _spawn_guard is None
+            or run_key is not None
+            or _spawn_slot.parent_flow_id != _spawn_guard.parent_flow_id
+            or _spawn_slot.parent_node_id != _spawn_guard.parent_node_id
+            or _spawn_slot.claim_epoch != _spawn_guard.claim_epoch
+        ):
+            raise WorkflowRunError(
+                "create_flow: _spawn_slot is the spawn's private unkeyed cursor "
+                "claim and requires a matching _spawn_guard with no explicit run_key"
+            )
         refuse_reserved_root_metadata(root_metadata_extra)
         effective_max_active_runs = resolve_max_active_runs(
             self.compiled.max_active_runs,
@@ -998,6 +1031,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 ) as conn,
                 machinery_transaction(conn, operation=operation),
             ):
+                if _spawn_guard is not None:
+                    await enforce_spawn_parent_guard(
+                        conn,
+                        schema=self.schema,
+                        guard=_spawn_guard,
+                        child_workflow=self.compiled.name,
+                        lock_node_for_update=_spawn_slot is not None,
+                    )
+                if _spawn_slot is not None:
+                    run_key = await claim_spawn_slot(
+                        conn,
+                        schema=self.schema,
+                        slot=_spawn_slot,
+                    )
                 # The admission window: a capped or identity-deduped workflow
                 # serializes its producers on advisory locks for the rest of this
                 # transaction. An explicit run key whose committed run exists is
@@ -2982,6 +3029,28 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             if machinery_timeout is not None:
                 raise machinery_timeout from machinery_timeout.__cause__
+            # A direct or TaskGroup-grouped spawn fence is control flow, never
+            # an author failure for the retry classifier. An explicit __cause__
+            # stays author code; a deterministic refusal in the same group keeps
+            # its established precedence.
+            fenced = find_embedded_exception(exc, (SpawnClaimFencedError,), follow_cause=False)
+            if fenced is not None and not is_deterministic_authoring_failure(exc):
+                logger.info(
+                    "node.spawn-claim-fenced",
+                    run_id=str(flow_id),
+                    node=row["step_key"],
+                    claim_epoch=fenced.claim_epoch,
+                    reason=fenced.reason,
+                )
+                if ledger_id is not None:
+                    async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
+                        await conn.execute(
+                            self.wsql.ledger_fence_by_id,
+                            ledger_id,
+                            type(fenced).__name__,
+                            ledger_claimed_at,
+                        )
+                return "fenced"
             # THE EMBEDDED CONTROL SIGNAL: a grouped/wrapped
             # deterministic authoring failure keeps its N2 precedence (the
             # ladder's own classification below re-finds it), and otherwise

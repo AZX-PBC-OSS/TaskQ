@@ -165,6 +165,27 @@ def test_duplicate_substep_error_is_a_top_level_workflow_export() -> None:
     assert DuplicateSubstepError is runner_errors.DuplicateSubstepError
 
 
+def test_spawn_root_not_live_error_is_a_top_level_workflow_export() -> None:
+    """``SpawnRootNotLiveError`` (the spawn's cancelled/terminal-root refusal) is
+    a top-level ``taskq.workflows`` export, identical through both the defining
+    module and the ``_childflow`` facade, in ``__all__``, and classified as a
+    deterministic authoring failure so an uncaught refusal spends no retry
+    budget."""
+    import taskq.workflows as wf
+    import taskq.workflows._childflow as facade
+    import taskq.workflows.api._childflow as childflow
+    from taskq.workflows import SpawnRootNotLiveError
+    from taskq.workflows.api._runner_ladder import (
+        _deterministic_classes,  # pyright: ignore[reportPrivateUsage]  # Why: the tuple IS the contract this pin guards.
+    )
+
+    assert "SpawnRootNotLiveError" in wf.__all__
+    assert SpawnRootNotLiveError is childflow.SpawnRootNotLiveError
+    assert facade.SpawnRootNotLiveError is childflow.SpawnRootNotLiveError
+    assert issubclass(SpawnRootNotLiveError, childflow.WorkflowRunError)
+    assert SpawnRootNotLiveError in _deterministic_classes()
+
+
 def test_spawn_key_reserved_error_is_a_top_level_workflow_export() -> None:
     """``SpawnKeyReservedError`` is a top-level ``taskq.workflows`` export by
     the sibling error classes' convention: the guide documents the bare-

@@ -23,6 +23,7 @@ from taskq.workflows.api._childflow import (
     SpawnDepthExceededError,
     SpawnKeyReservedError,
     SpawnResultModelError,
+    SpawnRootNotLiveError,
     SpawnTargetNotAWorkflowError,
 )
 
@@ -40,5 +41,6 @@ __all__ = [
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",
+    "SpawnRootNotLiveError",
     "SpawnTargetNotAWorkflowError",
 ]

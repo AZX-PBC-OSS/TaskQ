@@ -572,6 +572,7 @@ explanation.
         - SpawnDepthExceededError
         - SpawnKeyReservedError
         - SpawnResultModelError
+        - SpawnRootNotLiveError
         - SpawnTargetNotAWorkflowError
         - UnsupportedForkTargetError
         - WorkflowBuildError

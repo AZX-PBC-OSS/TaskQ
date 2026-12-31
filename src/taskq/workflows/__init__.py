@@ -14,6 +14,7 @@ from taskq.workflows._childflow import (
     SpawnDepthExceededError,
     SpawnKeyReservedError,
     SpawnResultModelError,
+    SpawnRootNotLiveError,
     SpawnTargetNotAWorkflowError,
 )
 from taskq.workflows._emit import EmitBackpressure, EmitReservationExceededError
@@ -232,6 +233,7 @@ __all__ = [
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",
+    "SpawnRootNotLiveError",
     "SpawnTargetNotAWorkflowError",
     "Step",
     "StepContext",

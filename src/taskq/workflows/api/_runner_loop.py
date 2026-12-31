@@ -38,6 +38,7 @@ from taskq.workflows._machinery import MachineryTimeoutError, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
+from taskq.workflows.api._childflow import SpawnClaimFencedError
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
@@ -838,6 +839,42 @@ class LoopOps(_LoopHost):
                     )
                     if machinery_timeout is not None:
                         raise machinery_timeout from machinery_timeout.__cause__
+                    # A direct or TaskGroup-grouped spawn fence mirrors the
+                    # hold-mint fence: nothing was written, so fence BOTH of
+                    # this claim's ledger rows and unwind without touching the
+                    # live claim. An explicit __cause__ stays author code; a
+                    # deterministic refusal in the same group keeps precedence.
+                    fenced = find_embedded_exception(
+                        exc, (SpawnClaimFencedError,), follow_cause=False
+                    )
+                    if fenced is not None and not is_deterministic_authoring_failure(exc):
+                        logger.info(
+                            "loop.spawn-claim-fenced",
+                            run_id=str(flow_id),
+                            node=row["step_key"],
+                            claim_epoch=fenced.claim_epoch,
+                            iteration=iteration,
+                            reason=fenced.reason,
+                        )
+                        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
+                            if ledger_id is not None:
+                                await conn.execute(
+                                    self.wsql.ledger_fence_by_id,
+                                    ledger_id,
+                                    type(fenced).__name__,
+                                    ledger_claimed_at,
+                                )
+                            if (
+                                iteration_claim.ledger_id is not None
+                                and iteration_claim.claimed_at is not None
+                            ):
+                                await conn.execute(
+                                    self.wsql.ledger_fence_by_id,
+                                    iteration_claim.ledger_id,
+                                    type(fenced).__name__,
+                                    iteration_claim.claimed_at,
+                                )
+                        return "fenced"
                     # every exception crossing it is a body failure — the
                     # loop's typed failure (the named class, the flow
                     # terminalized in the same tx). The escape-point contract:
