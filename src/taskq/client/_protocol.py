@@ -50,6 +50,7 @@ from taskq.backend._protocol import (
     JobRow,
     QueueName,
     ScheduleConvergenceResult,
+    ScheduleDisabledBy,
     ScheduleRecord,
 )
 from taskq.batch import BatchHandle, BatchSummary, EnqueueItem
@@ -475,8 +476,33 @@ class TaskQClient(Protocol):
         *,
         actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> builtins.list[ScheduleRecord]:
-        """List cron schedules, optionally filtered by actor or enabled status."""
+        """List cron schedules in deterministic ``id ASC`` keyset order.
+
+        Filters compose with literal ``AND``: *actor* matches the actor name
+        exactly (an :class:`~taskq.actor.ActorRef` is stored as its name, and
+        ``""`` is a legal actor), *enabled* matches the stored flag, and
+        *disabled_by* (a :data:`~taskq.ScheduleDisabledBy`) matches the
+        provenance (``"auto"`` or ``"operator"``); ``None`` leaves that filter
+        unfiltered rather than selecting ``IS NULL`` rows.
+
+        *limit* caps the page (``1..10_000``); ``None`` preserves the unbounded
+        read. *cursor* is an exclusive ``id > cursor`` keyset bound given as a
+        :class:`~uuid.UUID` or canonical lowercase hyphenated UUID string.
+        Callers advance with ``cursor=page[-1].id`` and stop on a short page
+        (``len(page) < limit``); an exact multiple costs one trailing empty
+        probe, and a cursor-only call returns the unbounded suffix.
+
+        Arguments are validated eagerly before any storage is touched:
+        wrong-typed *actor*, *enabled*, *disabled_by*, or *cursor* raise
+        :class:`TypeError`; a NUL in *actor*, an unknown *disabled_by*, an
+        invalid *limit* (``bool``, non-``int``, below ``1``, or above
+        ``10_000``), or a malformed or non-canonical *cursor*
+        (``InvalidQueryError``) raise :class:`ValueError`.
+        """
         ...
 
     async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](

@@ -15,8 +15,10 @@ them on both pinned checkers.
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from taskq.backend import Backend
-from taskq.backend._protocol import EnqueueArgs, JobRow
+from taskq.backend._protocol import EnqueueArgs, JobRow, ScheduleDisabledBy, ScheduleRecord
 from taskq.backend.clock import Clock, SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.testing.clock import FakeClock
@@ -31,6 +33,22 @@ def accepts_backend(backend: Backend) -> None:
 async def enqueue_accepts_acquire_timeout(backend: Backend, args: EnqueueArgs) -> JobRow:
     """The protocol's enqueue carries the optional keyword-only checkout bound."""
     return await backend.enqueue(args, acquire_timeout=1.5)
+
+
+async def list_schedules_accepts_pagination_keywords(
+    backend: Backend,
+    *,
+    cursor: UUID | str,
+    disabled_by: ScheduleDisabledBy,
+) -> list[ScheduleRecord]:
+    """The protocol's schedule list carries the keyword-only pagination contract."""
+    return await backend.list_schedules(
+        actor="test_actor",
+        enabled=True,
+        disabled_by=disabled_by,
+        limit=10,
+        cursor=cursor,
+    )
 
 
 def reads_elapsed_time(clock: Clock) -> float:

@@ -24,6 +24,7 @@ from taskq import (
     DeregisterResult,
     JobsClient,
     PayloadFactoryCallable,
+    ScheduleDisabledBy,
     TaskQ,
     TaskQClient,
     actor,
@@ -156,9 +157,29 @@ async def jobs_client_accepts_typed_updates_and_actor_filters(client: JobsClient
     _ = await client.update_schedule(new_uuid(), overlap="skip")
     _ = await client.update_schedule(new_uuid(), overlap=None)
 
-    schedules = await client.list_schedules(actor=produce, enabled=True)
+    schedules = await client.list_schedules(
+        actor=produce,
+        enabled=True,
+        disabled_by="auto",
+        limit=25,
+        cursor=new_uuid(),
+    )
     assert_type(schedules, list[ScheduleRecord])
     _ = await client.list_schedules(actor=produce.name)
+    _ = await client.list_schedules(
+        actor=produce.name,
+        enabled=False,
+        disabled_by="operator",
+        limit=1,
+        cursor=str(new_uuid()),
+    )
+    _ = await client.list_schedules(disabled_by=None, limit=None, cursor=None)
+
+
+def schedule_disabled_by_is_usable_from_taskq() -> ScheduleDisabledBy:
+    """Green face: the public schedule-disabled-by alias accepts its two values."""
+    value: ScheduleDisabledBy = "auto"
+    return value
 
 
 def _accept_factory(factory: PayloadFactoryCallable) -> PayloadFactoryCallable:
@@ -186,7 +207,13 @@ async def taskq_protocol_and_facade_accept_the_same_shapes(
     assert_type(from_protocol, ScheduleHandle)
     _ = await client.create_schedule(produce, "0 * * * *", overlap="skip")
     _ = await client.converge_schedule(produce, "0 * * * *", payload_factory=build_payload)
-    protocol_schedules = await client.list_schedules(actor=produce)
+    protocol_schedules = await client.list_schedules(
+        actor=produce,
+        enabled=False,
+        disabled_by="auto",
+        limit=10,
+        cursor=str(new_uuid()),
+    )
     assert_type(protocol_schedules, list[ScheduleRecord])
 
     from_facade = await facade.create_schedule(produce, "0 * * * *", payload_factory=build_payload)
@@ -194,8 +221,20 @@ async def taskq_protocol_and_facade_accept_the_same_shapes(
     _ = await facade.create_schedule(produce, "0 * * * *", overlap="skip")
     _ = await facade.converge_schedule(produce, "0 * * * *", static_payload=Payload())
     _ = await facade.update_schedule(new_uuid(), static_payload=Payload())
-    facade_schedules = await facade.list_schedules(actor=produce)
+    facade_schedules = await facade.list_schedules(
+        actor=produce,
+        enabled=False,
+        disabled_by="operator",
+        limit=10,
+        cursor=new_uuid(),
+    )
     assert_type(facade_schedules, list[ScheduleRecord])
+    _ = await facade.list_schedules(
+        actor=produce.name,
+        disabled_by="auto",
+        limit=1,
+        cursor=str(new_uuid()),
+    )
 
 
 async def actors_client_accepts_actor_symbols(actors: ActorsClient) -> None:
@@ -291,6 +330,24 @@ async def rejects_a_non_actor_schedule_filter(client: JobsClient) -> None:
     await client.list_schedules(
         actor=42
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): not a ref or a name
+
+
+async def rejects_an_unknown_disabled_by_filter(client: JobsClient) -> None:
+    await client.list_schedules(
+        disabled_by="bogus"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): disabled_by is auto or operator
+
+
+async def rejects_a_non_int_schedule_limit(client: JobsClient) -> None:
+    await client.list_schedules(
+        limit="5"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): limit is an int or None
+
+
+async def rejects_an_invalid_schedule_cursor_type(client: JobsClient) -> None:
+    await client.list_schedules(
+        cursor=123
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): cursor is a UUID or canonical string
 
 
 async def rejects_a_non_payload_update(client: JobsClient) -> None:

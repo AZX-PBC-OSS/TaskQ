@@ -25,6 +25,8 @@ from taskq.backend._protocol import (
     JobRow,
     QueueSummary,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
+    ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
     WorkerFleetSummary,
@@ -521,7 +523,10 @@ class FakeBackend:
         *,
         actor: str | None = None,
         enabled: bool | None = None,
-    ) -> list[object]:
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
+    ) -> list[ScheduleRecord]:
         raise NotImplementedError
 
     async def update_schedule(self, schedule_id: UUID, args: ScheduleUpdateArgs) -> object:

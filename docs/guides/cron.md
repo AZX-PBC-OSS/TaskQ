@@ -596,6 +596,52 @@ await handle.enable()
 await handle.delete()  # remove the schedule row
 ```
 
+### Listing, filtering, and paginating schedules
+
+`list_schedules(*, actor=None, enabled=None, disabled_by=None, limit=None, cursor=None)`
+returns `ScheduleRecord` rows in deterministic `id ASC` order. Filters compose with
+literal `AND`: `actor` matches the actor name (a `str` or an `ActorRef`, and `""` is a
+legal actor), `enabled` matches the stored flag, and `disabled_by` matches the
+provenance (`"auto"` or `"operator"`, typed as `ScheduleDisabledBy`).
+`disabled_by=None` leaves provenance unfiltered rather than selecting `NULL` rows.
+
+`limit=None` keeps the unbounded read; a supplied `limit` must be in `1..10_000`.
+`cursor` is an exclusive `id > cursor` keyset bound, accepted as a `UUID` or a canonical
+lowercase hyphenated UUID string. Advance with `cursor=page[-1].id` and stop at the first
+short page (`len(page) < limit`); an exact multiple returns one trailing empty page. A
+cursor-only call returns the unbounded suffix. The ordering promise is immutable UUID
+order over independent `READ COMMITTED` pages, not UUIDv7 creation-time monotonicity and
+not a cross-page snapshot: concurrent inserts below the cursor are not revisited, and
+deleting the cursor row does not break the walk because the query never looks up the
+cursor row.
+
+Arguments are validated before any storage is touched: wrong-typed `actor`,
+`enabled`, `disabled_by`, or `cursor` raise `TypeError`; a NUL in `actor`, an unknown
+`disabled_by`, an invalid `limit` (`bool`, non-`int`, below `1`, or above `10_000`), or
+a malformed or non-canonical `cursor` (`InvalidQueryError`, a `ValueError`) raise
+`ValueError`. The same contract applies through `TaskQ`, `JobsClient`, and
+`TaskQClient`.
+
+The recovery listing filters auto-disabled rows and pages through them in bounded
+batches:
+
+```python no-exec - not executed: fragment, names bound by an earlier fence
+# Walk auto-disabled schedules in id order, 200 rows at a time.
+cursor = None
+while True:
+    page = await client.list_schedules(
+        enabled=False,
+        disabled_by="auto",
+        limit=200,
+        cursor=cursor,
+    )
+    for schedule in page:
+        ...
+    if len(page) < 200:
+        break
+    cursor = page[-1].id
+```
+
 ### Disable and delete versus an in-flight tick
 
 A disable or delete takes effect for every tick that starts after it commits. A tick

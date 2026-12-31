@@ -484,6 +484,33 @@ class TestFakeBackendMarkSnoozedParity:
         )
 
 
+class TestListSchedulesSignatureParity:
+    """The protocol's schedule list carries the keyword-only pagination
+    contract, and ``FakeBackend`` mirrors its signature and return type."""
+
+    def test_backend_accepts_keyword_only_pagination_arguments(self) -> None:
+        import inspect
+
+        from taskq.backend._protocol import ScheduleRecord
+
+        params = inspect.signature(Backend.list_schedules).parameters
+        for name in ("disabled_by", "limit", "cursor"):
+            assert name in params
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+            assert params[name].default is None
+        assert get_type_hints(Backend.list_schedules)["return"] == list[ScheduleRecord]
+
+    def test_fake_backend_matches_protocol_pagination_shape(self) -> None:
+        from taskq.testing.actor import FakeBackend
+
+        protocol_hints = get_type_hints(Backend.list_schedules)
+        fake_hints = get_type_hints(FakeBackend.list_schedules)
+        for name in ("disabled_by", "limit", "cursor", "return"):
+            assert fake_hints[name] == protocol_hints[name], (
+                f"FakeBackend.list_schedules {name} annotation drifted from the protocol"
+            )
+
+
 # ── subscribe_wake is sync, returns AsyncContextManager[Event] ──────────
 
 

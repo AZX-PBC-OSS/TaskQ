@@ -102,6 +102,17 @@ a definition column: `converge_schedule` updates it without recomputing
 `overlap`-only change never moves timing. See the [Cron scheduling guide's
 overlap section](../guides/cron.md#cron-overlap-suppression).
 
+`list_schedules` accepts keyword-only `actor` (`str | ActorRef | None`), `enabled`
+(`bool | None`), `disabled_by` (`ScheduleDisabledBy | None`, `"auto"` or `"operator"`;
+`None` unfiltered), `limit` (`1..10_000`, `None` unbounded), and `cursor` (`UUID` or a
+canonical lowercase hyphenated UUID string). Filters compose with literal `AND` and rows
+always return in deterministic `id ASC` keyset order. Advance pages with
+`cursor=page[-1].id` and stop on a short page (`len(page) < limit`); an exact multiple
+returns one trailing empty page, and a cursor-only call returns the unbounded suffix.
+Invalid arguments raise `TypeError` or `ValueError` before any storage is touched.
+`ScheduleDisabledBy` is re-exported from `taskq`, `taskq.backend`, and `taskq.cron`. See
+the [listing and pagination section](../guides/cron.md#listing-filtering-and-paginating-schedules).
+
 ::: taskq.client._protocol
 
 ::: taskq.client._taskq

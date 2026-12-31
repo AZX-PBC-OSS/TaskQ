@@ -220,8 +220,22 @@ async def schedule_operations_preserve_their_types(
     )
     assert_type(handle, ScheduleHandle)
 
-    schedules = await client.list_schedules(actor=produce.name, enabled=True)
+    schedules = await client.list_schedules(
+        actor=produce.name,
+        enabled=True,
+        disabled_by="auto",
+        limit=25,
+        cursor=new_uuid(),
+    )
     assert_type(schedules, list[ScheduleRecord])
+    _ = await client.list_schedules(
+        actor=produce,
+        enabled=False,
+        disabled_by="operator",
+        limit=1,
+        cursor=str(new_uuid()),
+    )
+    _ = await client.list_schedules(disabled_by=None, limit=None, cursor=None)
 
     fetched = await client.get_schedule_by_name(produce, "hourly")
     assert_type(fetched, ScheduleRecord | None)
@@ -436,6 +450,24 @@ def rejects_a_shape_with_an_incompatible_operation() -> None:
     accepts_taskq_client(
         ShapeWithIncompatibleEnqueue()
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): enqueue's signature is incompatible
+
+
+async def rejects_an_unknown_disabled_by_filter(client: TaskQClient) -> None:
+    await client.list_schedules(
+        disabled_by="bogus"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): disabled_by is auto or operator
+
+
+async def rejects_a_non_int_schedule_limit(client: TaskQClient) -> None:
+    await client.list_schedules(
+        limit="5"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): limit is an int or None
+
+
+async def rejects_an_invalid_schedule_cursor_type(client: TaskQClient) -> None:
+    await client.list_schedules(
+        cursor=123
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): cursor is a UUID or canonical string
 
 
 async def rejects_a_payload_from_another_actor(client: TaskQClient) -> None:

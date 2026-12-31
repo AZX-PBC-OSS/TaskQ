@@ -33,6 +33,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import (
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
     ScheduleRecord,
     ScheduleUpdateArgs,
 )
@@ -358,6 +359,9 @@ class _FakePgBackend:
         *,
         actor: str | None = None,
         enabled: bool | None = None,
+        disabled_by: ScheduleDisabledBy | None = None,
+        limit: int | None = None,
+        cursor: UUID | str | None = None,
     ) -> list[ScheduleRecord]:
         return list(self._records.values())
 
