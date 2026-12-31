@@ -10,10 +10,13 @@ The contract:
   the parent root: a spawn racing ``cancel_workflow_run`` either refuses typed
   with no child, or commits first and its child is cancelled by the cascade,
   never a live orphan under a cancelled parent.
-* A stale claim (older ``claim_epoch``, non-running or cancel-marked node) is
+* A stale claim (older ``claim_epoch``, missing row or non-running node) is
   fenced out on BOTH unkeyed and keyed spawns without advancing
   ``metadata.spawn_slot_*`` or minting a duplicate child, and both the step and
   loop execution paths unwind it as ``fenced`` without touching the live claim.
+* A still-running claim that carries a cooperative cancel mark refuses the
+  spawn and settles ``cancelled`` (with the peer cause preserved) on both the
+  step and loop paths, without fencing the live claim as stale.
 * The post-commit receipt append is fenced to the executing claim, so a lease
   reclaim between the child create and the receipt append never lets the old
   execution mutate the newer claim's row.
@@ -34,6 +37,7 @@ from taskq._ids import new_uuid
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL, dispatch_batch
 from taskq.backend._protocol import JobId
 from taskq.backend._sweeps import sweep_expired_locks
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
 from taskq.settings import WorkerSettings
 from taskq.worker.run import register_worker
 from taskq.workflows import (
@@ -54,7 +58,10 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows.api import _runner as flow_runner_module
-from taskq.workflows.api._childflow import SpawnClaimFencedError
+from taskq.workflows.api._childflow import (
+    SpawnClaimCancelMarkedError,
+    SpawnClaimFencedError,
+)
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.engine import render_workflow_sql
 
@@ -455,18 +462,93 @@ async def test_spawn_and_cancel_serialize_without_orphan_children(
         )
 
 
+async def test_a_cancel_committed_between_ancestor_read_and_guard_refuses_typed(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preliminary ancestor-chain read passes on a live run; a cancel that
+    commits before the child-create transaction's guard must still refuse typed
+    through the transactional root check, leaving no child and no spawn writes."""
+    suffix = new_uuid().hex[:12]
+    child_name = f"cff_txn_root_child_{suffix}"
+    parent_name = f"cff_txn_root_parent_{suffix}"
+    _register_child(child_name)
+
+    async def wrap(ctx: StepContext) -> int:
+        return 0
+
+    parent_c = _compile_parent(parent_name, wrap)
+    flow_id = (await FlowRunner(parent_c, wf_pool, wf_schema).create_flow()).flow_id
+    node = await _node_row(wf_conn, wf_schema, flow_id, "wrap")
+    node_id = JobId(node["id"])
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $$running$$, claim_epoch = 1 WHERE id = $1',
+        node_id,
+    )
+    ctx = build_step_context(
+        flow_id=flow_id,
+        job_id=node_id,
+        node_key="wrap",
+        attempt=1,
+        claim_epoch=1,
+        pool=wf_pool,
+        wsql=render_workflow_sql(wf_schema),
+        input=None,
+    )
+
+    at_guard = asyncio.Event()
+    release_guard = asyncio.Event()
+    original_guard = flow_runner_module.enforce_spawn_parent_guard
+
+    async def gated_guard(*args: Any, **kwargs: Any) -> None:
+        at_guard.set()
+        await release_guard.wait()
+        await original_guard(*args, **kwargs)
+
+    monkeypatch.setattr(flow_runner_module, "enforce_spawn_parent_guard", gated_guard)
+    spawn_task = asyncio.create_task(ctx.spawn_flow(child_name, result=_Leaf))
+    try:
+        await asyncio.wait_for(at_guard.wait(), timeout=10.0)
+        # The ancestor-chain read has passed; cancel commits on a separate
+        # connection before the child-create transaction's transactional guard.
+        await cancel_workflow_run(
+            wf_pool,
+            schema=wf_schema,
+            flow_id=flow_id,
+            reason="cancel between ancestor read and guard",
+        )
+        release_guard.set()
+        with pytest.raises(SpawnRootNotLiveError, match="cancelled") as refused:
+            await asyncio.wait_for(spawn_task, timeout=10.0)
+        assert refused.value.status == "cancelled"
+        assert await _child_rows(wf_conn, wf_schema, flow_id) == []
+        after = await _node_row(wf_conn, wf_schema, flow_id, "wrap")
+        assert not any(
+            name.startswith(("spawn_slot_", "spawn_cursor_")) for name in after["metadata"]
+        ), after["metadata"]
+        assert "child_flows" not in after["metadata"]
+    finally:
+        release_guard.set()
+        await asyncio.gather(spawn_task, return_exceptions=True)
+
+
 # ── non-live node claims fenced on both spawn paths ─────────────────────
 
 
 @pytest.mark.parametrize("shape", ["not_running", "column_cancel", "metadata_cancel"])
 @pytest.mark.parametrize("key", [None, "site"], ids=["unkeyed", "keyed"])
-async def test_spawn_claim_fence_rejects_a_non_live_parent_node(
+async def test_spawn_claim_refusal_distinguishes_stale_from_cancel_marked(
     shape: str,
     key: str | None,
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
+    """A missing/non-running or older-epoch claim is a stale fence; a running
+    claim at the same epoch that carries a cancel mark is classified separately
+    so its execution can settle cancelled. Both refuse without side effects."""
     suffix = new_uuid().hex[:12]
     child_name = f"cff_fence_child_{suffix}"
     parent_name = f"cff_fence_parent_{suffix}"
@@ -509,12 +591,121 @@ async def test_spawn_claim_fence_rejects_a_non_live_parent_node(
         input=None,
     )
 
-    with pytest.raises(SpawnClaimFencedError):
+    with pytest.raises(SpawnClaimFencedError) as refused:
         await ctx.spawn_flow(child_name, result=_Leaf, key=key)
 
+    if shape == "not_running":
+        assert not isinstance(refused.value, SpawnClaimCancelMarkedError)
+    else:
+        assert isinstance(refused.value, SpawnClaimCancelMarkedError)
     assert await _child_rows(wf_conn, wf_schema, flow_id) == []
     after = await _node_row(wf_conn, wf_schema, flow_id, "wrap")
     assert after["metadata"] == before
+
+
+@pytest.mark.parametrize("kind", ["step", "loop"])
+async def test_a_cancel_marked_live_spawn_claim_settles_cancelled(
+    kind: str,
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    pg_dsn: str,
+) -> None:
+    """A spawn fence on a still-owned node that carries a cooperative cancel
+    mark refuses the spawn and settles the live claim cancelled (preserving the
+    peer cause) on both step and loop paths, never leaving it running as fenced."""
+    suffix = new_uuid().hex[:12]
+    child_name = f"cff_cancelmark_child_{suffix}"
+    parent_name = f"cff_cancelmark_parent_{suffix}"
+    _register_child(child_name)
+    at_body = asyncio.Event()
+    release = asyncio.Event()
+    refusals: list[BaseException] = []
+
+    async def spawn(ctx: StepContext) -> None:
+        at_body.set()
+        await release.wait()
+        try:
+            await ctx.spawn_flow(child_name, result=_Leaf)
+        except BaseException as exc:
+            refusals.append(exc)
+            raise
+
+    if kind == "loop":
+
+        async def wrap_loop(ctx: StepContext, carry: object) -> object:
+            await spawn(ctx)
+            return Done({"ok": True})
+
+        parent_c = _compile_loop_parent(parent_name, wrap_loop)
+    else:
+
+        async def wrap_step(ctx: StepContext) -> int:
+            await spawn(ctx)
+            return 0
+
+        parent_c = _compile_parent(parent_name, wrap_step)
+
+    flow_id = (await FlowRunner(parent_c, wf_pool, wf_schema).create_flow()).flow_id
+    worker_id = await _register_worker(wf_conn, wf_pool, wf_schema, pg_dsn)
+    runner = FlowRunner(parent_c, wf_pool, wf_schema, worker_id=worker_id)
+    claims = [
+        row
+        for row in await _claim(wf_conn, wf_schema, worker_id, lock_lease=timedelta(seconds=30))
+        if row["step_key"] == "wrap"
+    ]
+    assert len(claims) == 1
+    claim = claims[0]
+    task = asyncio.create_task(_run_claimed(runner, claim))
+    try:
+        await asyncio.wait_for(at_body.wait(), timeout=10.0)
+        # The exact committed state a fail_closed peer cascade writes on a
+        # still-running peer while the root failure is withheld: status and
+        # claim stay live, the cooperative cancel mark is stamped.
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET cancel_phase = 1, '
+            "cancel_requested_at = now(), metadata = metadata || "
+            '\'{"cancel_phase": "cooperative", '
+            '"peer_cancel": {"by": "peer_failure"}}\'::jsonb '
+            "WHERE id = $1",
+            claim["id"],
+        )
+        release.set()
+        outcome = await asyncio.wait_for(task, timeout=10.0)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert refusals and all(isinstance(exc, SpawnClaimCancelMarkedError) for exc in refusals), (
+        refusals
+    )
+    row = await wf_conn.fetchrow(
+        f'SELECT status, cancel_phase, error_class FROM "{wf_schema}".jobs WHERE id = $1',
+        claim["id"],
+    )
+    assert row is not None
+    assert (outcome, row["status"], row["error_class"]) == (
+        "cancelled",
+        "cancelled",
+        CANCEL_ORIGIN_PEER_FAILURE,
+    ), (
+        "a live claim stopped by a cooperative cancel must settle cancelled with "
+        f"the peer cause, not be abandoned running as fenced: outcome={outcome!r}, "
+        f"row={dict(row)!r}"
+    )
+    assert int(row["cancel_phase"]) == 1
+    node = await _node_row(wf_conn, wf_schema, flow_id, "wrap")
+    assert not any(
+        name.startswith(("spawn_slot_", "spawn_cursor_")) for name in node["metadata"]
+    ), node["metadata"]
+    assert "child_flows" not in node["metadata"]
+    assert await _child_rows(wf_conn, wf_schema, flow_id) == []
+    ledger_statuses = await wf_conn.fetch(
+        f'SELECT status FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1 AND step_key = $2',
+        flow_id,
+        "wrap",
+    )
+    assert [str(entry["status"]) for entry in ledger_statuses] == ["cancelled"]
 
 
 # ── stale claim unwinds as fenced in step and loop paths ────────────────

@@ -616,10 +616,13 @@ created. Concurrent spawns take distinct slots and mint distinct children. A
 fan-out that must survive resumes should pass `key=`: slot order is the
 scheduler's, your key is yours. Numeric-only keys are refused with
 `SpawnKeyReservedError`, because that spelling is the default slot's. A stale
-claim (an older `claim_epoch`, or a node that is no longer running or carries
-a cancel mark) is fenced out on both unkeyed and keyed spawns: it neither
-advances the slot cursor nor mints a duplicate child, and the stale execution
-unwinds as fenced without touching the live claim.
+claim (an older `claim_epoch`, a missing node row, or a node that is no longer
+running) is fenced out on both unkeyed and keyed spawns: it neither advances
+the slot cursor nor mints a duplicate child, and the stale execution unwinds as
+fenced without touching the live claim. A still-running claim that carries a
+cancel mark also refuses the spawn without side effects, and its execution
+settles cancelled (keeping the peer cause when the cancel came from a peer's
+failure) instead of fencing as stale.
 
 **Depth.** The spawn walks the parent chain, capped at 32 levels by default.
 Past the bound the node fails with `SpawnDepthExceededError` without spending

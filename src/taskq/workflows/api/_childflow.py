@@ -29,18 +29,22 @@ the retried body re-decides off the same terminal child.
 
 The per-claim spawn cursor on the executing node's
 row (``metadata.spawn_slot_{attempt}`` holds the claim's ``claim_epoch``
-beside the counter): every execution, including a re-claim at a refunded
-attempt number (a ``Snooze``, the lost-claim refund), restarts at slot 0,
-so the re-run re-derives the same slots and the arbiter adopts. A loop's
-iterations run on the loop node's own row under one claim, so each iteration
-keeps its own cursor (``spawn_slot_{attempt}.iter{i}``) and its own run keys:
-a resume or a deferral that re-runs iteration k restarts at k's slot 0 and
-adopts k's children. A map item is its OWN job row, so its cursor is already
-per-sibling; the run key carries the item (``{node_key}.item{m}``) because
-its siblings share one ``step_key``. An explicit ``key=`` overrides the slot
-(the author's identity, never scoped to an iteration) and may not be a bare
-decimal string: that spelling is byte-identical to the slot segment, so the
-spawn refuses it.
+beside the counter): every live claim's execution, including a re-claim at a
+refunded attempt number (a ``Snooze``, the lost-claim refund), restarts at
+slot 0, so the re-run re-derives the same slots and the arbiter adopts. A
+stale execution (an older epoch, a missing row, or a node no longer running)
+is fenced before any cursor write, so it neither advances nor re-slots on the
+successor's row; a still-running claim that carries a cancel mark refuses the
+spawn and settles cancelled. A loop's iterations run on the loop node's own
+row under one claim, so each iteration keeps its own cursor
+(``spawn_slot_{attempt}.iter{i}``) and its own run keys: a resume or a
+deferral that re-runs iteration k restarts at k's slot 0 and adopts k's
+children. A map item is its OWN job row, so its cursor is already per-sibling;
+the run key carries the item (``{node_key}.item{m}``) because its siblings
+share one ``step_key``. An explicit ``key=`` overrides the slot (the author's
+identity, never scoped to an iteration) and may not be a bare decimal string:
+that spelling is byte-identical to the slot segment, so the spawn refuses
+it.
 
 The parent's node row
 carries the child's flow id (``metadata.child_flows`` — the idempotent
@@ -91,7 +95,7 @@ from __future__ import annotations
 import re
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol, cast, get_origin
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, cast, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -296,14 +300,17 @@ class SpawnRootNotLiveError(WorkflowRunError):
 
 class SpawnClaimFencedError(Exception):
     """INTERNAL control-flow unwind: the spawn slot claim or the parent-node
-    guard matched no live claim at the executing ``claim_epoch``: the node's
-    lease lapsed and a successor owns it, or the node is no longer running or
-    carries a cancel mark. Nothing was written (no slot cursor advance, no
-    child root, no receipt), so the runner unwinds the stale attempt as
-    ``"fenced"``, mirroring :class:`~taskq.workflows.api._ctx_wait.
-    HoldMintFencedError`. Never a ``WorkflowRunError``: the worker translates
-    that family into body-unresolvable parking, which a stale claim must not
-    reach."""
+    guard matched no live claim at the executing ``claim_epoch``: the node
+    row is missing, its ``claim_epoch`` moved on, or it is no longer running.
+    Nothing was written (no slot cursor advance, no child root, no receipt),
+    so the runner unwinds the stale attempt as ``"fenced"``, mirroring
+    :class:`~taskq.workflows.api._ctx_wait.HoldMintFencedError`. A live claim
+    at this epoch that carries a cooperative cancel mark is refused as
+    :class:`SpawnClaimCancelMarkedError` and settles ``"cancelled"`` instead.
+    Never a ``WorkflowRunError``: the worker translates that family into
+    body-unresolvable parking, which a stale claim must not reach."""
+
+    _action: ClassVar[str] = "was fenced"
 
     def __init__(
         self,
@@ -319,8 +326,43 @@ class SpawnClaimFencedError(Exception):
         self.reason = reason
         super().__init__(
             f"ctx.spawn_flow on node {node_id} of flow {flow_id} at "
-            f"claim_epoch={claim_epoch} was fenced: {reason}"
+            f"claim_epoch={claim_epoch} {self._action}: {reason}"
         )
+
+
+class SpawnClaimCancelMarkedError(SpawnClaimFencedError):
+    """INTERNAL control-flow unwind: the spawning node still runs at the
+    executing ``claim_epoch`` but carries a cooperative cancel mark (the
+    column or ``metadata.cancel_phase``). The spawn refuses without side
+    effects and the runner settles the live claim as ``"cancelled"`` (keeping
+    the peer cause when the cancel came from a peer's failure) rather than
+    fencing it as stale."""
+
+    _action: ClassVar[str] = "was refused"
+
+
+def spawn_claim_fence_leaf(exc: BaseException) -> SpawnClaimFencedError | None:
+    """The spawn-claim fence carried by *exc* when it is a direct fence or a
+    ``BaseExceptionGroup`` made only of fences; ``None`` for a mixed group or
+    any other exception. Explicit ``__cause__`` chains are not followed.
+
+    A group that carries any cancel-marked live-claim leaf returns that leaf,
+    so the runner records the cancellation instead of fencing the group."""
+    if isinstance(exc, SpawnClaimFencedError):
+        return exc
+    if not isinstance(exc, BaseExceptionGroup):
+        return None
+    group = cast("BaseExceptionGroup[BaseException]", exc)
+    if group.split(SpawnClaimFencedError)[1] is not None:
+        return None
+    from taskq.workflows.api._runner_ladder import find_embedded_exception
+
+    cancel_marked = find_embedded_exception(
+        group, (SpawnClaimCancelMarkedError,), follow_cause=False
+    )
+    if cancel_marked is not None:
+        return cancel_marked
+    return find_embedded_exception(group, (SpawnClaimFencedError,), follow_cause=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,8 +429,8 @@ class ChildFailed:
 
 @dataclass(frozen=True, slots=True)
 class ChildCancelled:
-    """The child was CANCELLED (the cascade: the parent's cancel walks
-    the receipts)."""
+    """The child was CANCELLED (the cascade: the parent's cancel walks both
+    the child-root lineage and the parent's receipts)."""
 
     flow_id: str
 
@@ -1268,16 +1310,18 @@ WHERE id = $1
 #:
 #: The statement is FENCED to the executing claim: the row must still be
 #: ``running`` at this exact ``claim_epoch`` and carry neither cancel mark.
-#: A stale writer whose lease lapsed (an older ``claim_epoch`` on the same
-#: row), a non-running row, or a cancel-marked node matches no row, so it
-#: neither advances the cursor nor mints a duplicate child; the stale
-#: execution unwinds as fenced. A live claim keeps slot adoption intact:
-#: its fresh epoch resets the counter to 0 so the re-run re-derives slot 0
-#: and the run-key arbiter adopts its own child. It runs inside the
-#: child-create transaction after the parent guard (``claim_spawn_slot``), so
-#: a fence rolls back the cursor and the child together; the explicit ``key=``
-#: site bypasses this statement, while the parent-node guard applies the same
-#: live-claim fence to both spawn paths.
+#: A stale writer whose lease lapsed (a missing row, an older ``claim_epoch``
+#: on the same row, or a non-running row) matches no row, so it neither
+#: advances the cursor nor mints a duplicate child; the stale execution
+#: unwinds as fenced. A still-running cancel-marked node refuses earlier in
+#: the parent guard (``SpawnClaimCancelMarkedError``), so it never reaches
+#: this statement. A live claim keeps slot adoption intact: its fresh epoch
+#: resets the counter to 0 so the re-run re-derives slot 0 and the run-key
+#: arbiter adopts its own child. It runs inside the child-create transaction
+#: after the parent guard (``claim_spawn_slot``), so a fence rolls back the
+#: cursor and the child together; the explicit ``key=`` site bypasses this
+#: statement, while the parent-node guard applies the same live-claim fence
+#: to both spawn paths.
 _SPAWN_SLOT_CLAIM_SQL = """
 UPDATE {schema}.jobs
 SET metadata = jsonb_set(
@@ -1346,10 +1390,13 @@ async def enforce_spawn_parent_guard(
     terminal and the spawn refuses typed; if this create holds the lock first,
     cancellation waits for the child commit and its cascade's child read then
     observes the child. Either interleaving leaves no live orphan. The node
-    check then fences a stale claim (wrong ``claim_epoch``, not running, or
-    cancel-marked) on both unkeyed and keyed spawns, writing nothing.
-    ``lock_node_for_update`` is set when an unkeyed slot claim will update this
-    same node row later in the transaction."""
+    check then fences a stale claim (a missing row, a wrong ``claim_epoch``,
+    or a node no longer running) on both unkeyed and keyed spawns, writing
+    nothing; a node still running at this epoch that carries a cancel mark
+    refuses with :class:`SpawnClaimCancelMarkedError` so its execution settles
+    cancelled instead of unwinding as stale. ``lock_node_for_update`` is set
+    when an unkeyed slot claim will update this same node row later in the
+    transaction."""
     root = await machinery_statement(
         conn.fetchrow(
             render_sql(_SPAWN_PARENT_ROOT_GUARD_SQL, schema),
@@ -1394,20 +1441,22 @@ async def enforce_spawn_parent_guard(
     node_epoch = int(node["claim_epoch"])
     cancel_phase = int(node["cancel_phase"])
     cancel_marked = bool(node["cancel_marked"])
-    if (
-        node_status != "running"
-        or node_epoch != guard.claim_epoch
-        or cancel_phase != 0
-        or cancel_marked
-    ):
+    if node_status != "running" or node_epoch != guard.claim_epoch:
         raise SpawnClaimFencedError(
             flow_id=guard.parent_flow_id,
             node_id=guard.parent_node_id,
             claim_epoch=guard.claim_epoch,
+            reason=(f"the spawning node is status={node_status!r}, claim_epoch={node_epoch}"),
+        )
+    if cancel_phase != 0 or cancel_marked:
+        raise SpawnClaimCancelMarkedError(
+            flow_id=guard.parent_flow_id,
+            node_id=guard.parent_node_id,
+            claim_epoch=guard.claim_epoch,
             reason=(
-                f"the spawning node is status={node_status!r}, "
-                f"claim_epoch={node_epoch}, cancel_phase={cancel_phase}, "
-                f"metadata_cancel_marked={cancel_marked}"
+                "the live claim is cancel-marked "
+                f"(cancel_phase={cancel_phase}, "
+                f"metadata_cancel_marked={cancel_marked})"
             ),
         )
 
@@ -1446,7 +1495,7 @@ async def claim_spawn_slot(
             claim_epoch=slot.claim_epoch,
             reason=(
                 "the spawn slot claim matched no live claim (the node is "
-                "not running at this claim_epoch, or it carries a cancel mark)"
+                "no longer running at this claim_epoch)"
             ),
         )
     return (

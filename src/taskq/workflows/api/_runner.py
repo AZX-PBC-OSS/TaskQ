@@ -156,11 +156,12 @@ from taskq.workflows.api._app import (
     compile_workflow_symbol,
 )
 from taskq.workflows.api._childflow import (
-    SpawnClaimFencedError,
+    SpawnClaimCancelMarkedError,
     SpawnParentGuard,
     SpawnSlotClaim,
     claim_spawn_slot,
     enforce_spawn_parent_guard,
+    spawn_claim_fence_leaf,
 )
 from taskq.workflows.api._ctx import StepContext, build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
@@ -192,7 +193,11 @@ from taskq.workflows.api._runner_codec import (
     jsonable,
     next_data,
 )
-from taskq.workflows.api._runner_defer import DeferOps
+from taskq.workflows.api._runner_defer import (
+    WORKFLOW_CANCELLED_CLASS,
+    DeferOps,
+    route_defer_terminal,
+)
 from taskq.workflows.api._runner_errors import (
     EmitOutsideChainSourceError,
     SkippedFanOutSourceError,
@@ -3033,11 +3038,35 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # control flow rather than an author failure for the retry
             # classifier. A mixed group keeps its ordinary failure routing;
             # an explicit __cause__ or deterministic refusal keeps precedence.
-            fenced = find_embedded_exception(exc, (SpawnClaimFencedError,), follow_cause=False)
-            fence_only = isinstance(exc, SpawnClaimFencedError) or (
-                isinstance(exc, BaseExceptionGroup) and exc.split(SpawnClaimFencedError)[1] is None
-            )
-            if fence_only and fenced is not None and not is_deterministic_authoring_failure(exc):
+            fenced = spawn_claim_fence_leaf(exc)
+            if fenced is not None and not is_deterministic_authoring_failure(exc):
+                if isinstance(fenced, SpawnClaimCancelMarkedError):
+                    logger.info(
+                        "node.spawn-claim-cancelled",
+                        run_id=str(flow_id),
+                        node=row["step_key"],
+                        claim_epoch=fenced.claim_epoch,
+                        reason=fenced.reason,
+                    )
+                    committed = await route_defer_terminal(
+                        self.pool,
+                        self.wsql,
+                        flow_id=flow_id,
+                        row=row,
+                        worker_id=self._worker_id,
+                        attempt=attempt,
+                        claim_epoch=claim_epoch,
+                        ledger_id=ledger_id,
+                        ledger_claimed_at=ledger_claimed_at,
+                        capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile; the host protocol's compiled is Any-typed.
+                        redact=self._redact_hook(),
+                        project_auto=self._project_auto,
+                        outcome="cancelled",
+                        error_class=WORKFLOW_CANCELLED_CLASS,
+                        error_message="the node was cancelled before its spawn committed",
+                        acquire_timeout=self._acquire_timeout,
+                    )
+                    return "cancelled" if committed == "cancelled" else "fenced"
                 logger.info(
                     "node.spawn-claim-fenced",
                     run_id=str(flow_id),

@@ -38,7 +38,10 @@ from taskq.workflows._machinery import MachineryTimeoutError, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
-from taskq.workflows.api._childflow import SpawnClaimFencedError
+from taskq.workflows.api._childflow import (
+    SpawnClaimCancelMarkedError,
+    spawn_claim_fence_leaf,
+)
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
@@ -842,20 +845,45 @@ class LoopOps(_LoopHost):
                     # A direct spawn fence, or a group made only of spawn
                     # fences, mirrors the hold-mint fence: fence BOTH of this
                     # claim's ledger rows without touching the live claim. A
-                    # mixed group keeps its ordinary failure routing; an
-                    # explicit __cause__ or deterministic refusal keeps precedence.
-                    fenced = find_embedded_exception(
-                        exc, (SpawnClaimFencedError,), follow_cause=False
-                    )
-                    fence_only = isinstance(exc, SpawnClaimFencedError) or (
-                        isinstance(exc, BaseExceptionGroup)
-                        and exc.split(SpawnClaimFencedError)[1] is None
-                    )
-                    if (
-                        fence_only
-                        and fenced is not None
-                        and not is_deterministic_authoring_failure(exc)
-                    ):
+                    # cancel-marked live claim instead settles cancelled through
+                    # the shared terminal door. A mixed group keeps its ordinary
+                    # failure routing; an explicit __cause__ or deterministic
+                    # refusal keeps precedence.
+                    fenced = spawn_claim_fence_leaf(exc)
+                    if fenced is not None and not is_deterministic_authoring_failure(exc):
+                        if isinstance(fenced, SpawnClaimCancelMarkedError):
+                            from taskq.workflows.api._runner_defer import (
+                                WORKFLOW_CANCELLED_CLASS,
+                                route_defer_terminal,
+                            )
+
+                            logger.info(
+                                "loop.spawn-claim-cancelled",
+                                run_id=str(flow_id),
+                                node=row["step_key"],
+                                claim_epoch=fenced.claim_epoch,
+                                iteration=iteration,
+                                reason=fenced.reason,
+                            )
+                            committed = await route_defer_terminal(
+                                self.pool,
+                                self.wsql,
+                                flow_id=flow_id,
+                                row=row,
+                                worker_id=self._worker_id,
+                                attempt=attempt,
+                                claim_epoch=claim_epoch,
+                                ledger_id=ledger_id,
+                                ledger_claimed_at=ledger_claimed_at,
+                                capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile; the host protocol's compiled is Any-typed.
+                                redact=self._redact_hook(),
+                                project_auto=self._project_auto,
+                                outcome="cancelled",
+                                error_class=WORKFLOW_CANCELLED_CLASS,
+                                error_message="the node was cancelled before its spawn committed",
+                                acquire_timeout=self._acquire_timeout,
+                            )
+                            return "cancelled" if committed == "cancelled" else "fenced"
                         logger.info(
                             "loop.spawn-claim-fenced",
                             run_id=str(flow_id),
