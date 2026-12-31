@@ -11,13 +11,16 @@
 --
 -- The statements are idempotent. Roles that already exist, including managed
 -- identity login roles, are left untouched apart from their search_path and
--- the migration roles' database CREATE grant. A non-superuser CREATEROLE
--- session additionally grants itself INHERIT TRUE, SET TRUE membership on
--- the shared owner role and every migration role it still lacks it on (see
--- the step below); superuser sessions are left untouched. On PostgreSQL 16
--- and newer the session also needs ADMIN OPTION on every PRE-EXISTING role
--- it touches — directly or through inheritable membership in a role that
--- holds it — or the read-only preflight below refuses before any mutation.
+-- the migration roles' database CREATE grant. The session must own the
+-- current database or hold CREATE WITH GRANT OPTION on it (or be superuser)
+-- so it can grant database CREATE to the migration roles. A non-superuser
+-- CREATEROLE session additionally grants itself INHERIT TRUE, SET TRUE
+-- membership on the shared owner role and every migration role it still
+-- lacks it on (see the step below); superuser sessions are left untouched. On
+-- PostgreSQL 16 and newer the session also needs ADMIN OPTION on every
+-- PRE-EXISTING role it touches — directly or through inheritable membership
+-- in a role that holds it — or the read-only preflight below refuses before
+-- any mutation.
 -- New login roles are created without passwords; set credentials through
 -- your cluster's managed identity, IAM, certificate, or DBA-managed
 -- password method.
@@ -48,13 +51,15 @@
 \endif
 
 -- Read-only preflight: a non-superuser CREATEROLE session needs the admin
--- rights the later batches exercise. Without them PostgreSQL 16+ aborts
--- partway through, after earlier \gexec batches have already committed, so
--- refuse up front instead. Superuser sessions already hold every right and
--- skip the checks. Each refusal is emitted as a single-quoted DO block whose
--- message is a parameterized RAISE argument, so role names containing %,
--- quotes, backslashes, or dollar signs cannot break the formatting or the
--- quoting.
+-- rights the later batches exercise, including the database grant authority
+-- the migration-role CREATE grant needs; without it PostgreSQL emits only a
+-- no-privileges warning and exits 0. Without the admin rights PostgreSQL
+-- 16+ aborts partway through, after earlier \gexec batches have already
+-- committed, so refuse up front instead. Superuser sessions already hold
+-- every right and skip the checks. Each refusal is emitted as a single-quoted
+-- DO block whose message is a parameterized RAISE argument, so role names
+-- containing %, quotes, backslashes, or dollar signs cannot break the
+-- formatting or the quoting.
 WITH preflight_role(role_name) AS (
     SELECT :'owner_role'
     UNION ALL
@@ -68,6 +73,17 @@ refusal(message) AS (
         current_user
     )
       WHERE NOT (SELECT rolcreaterole FROM pg_catalog.pg_roles WHERE rolname = current_user)
+    UNION ALL
+    SELECT format(
+        'taskq bootstrap requires ownership of database %s or CREATE WITH GRANT OPTION on it, which %s lacks; run as the database owner or grant that privilege and re-run',
+        current_database(),
+        current_user
+    )
+      WHERE NOT pg_catalog.has_database_privilege(
+          current_user,
+          current_database(),
+          'CREATE WITH GRANT OPTION'
+      )
     UNION ALL
     SELECT format(
         'taskq bootstrap cannot manage pre-existing superuser role %s from a non-superuser session',

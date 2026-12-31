@@ -31,13 +31,13 @@ PostgreSQL's `NAMEDATALEN` limit — so a longer name fails validation instead o
 silently addressing a truncated catalog entry.
 
 In the minimal set, the shared owner role is `NOLOGIN` and needs no grants
-beyond ownership of the TaskQ schema and its objects. A migration role needs
-`CONNECT` and `CREATE` on the database, plus membership in the shared owner
-role `WITH INHERIT TRUE, SET TRUE`. The initial migration uses
-`CREATE SCHEMA IF NOT EXISTS`, which requires database `CREATE` even when the
-shared-owner schema already exists. We never grant superuser to a TaskQ role,
-and runtime roles never receive ownership, schema `CREATE`, or membership in
-the owner or migration roles.
+beyond ownership of the TaskQ schema and its objects; never grant it database
+`CREATE`. A migration role needs `CONNECT` and `CREATE` on the database, plus
+membership in the shared owner role `WITH INHERIT TRUE, SET TRUE`. The initial
+migration uses `CREATE SCHEMA IF NOT EXISTS`, which requires database `CREATE`
+even when the shared-owner schema already exists. We never grant superuser to
+a TaskQ role, and runtime roles never receive ownership, schema `CREATE`, or
+membership in the owner or migration roles.
 
 ## Minimal privilege matrix
 
@@ -180,8 +180,13 @@ deployment role those role memberships and admin options. Managed identities
 from Entra ID and AWS IAM already exist as stable database login roles; list
 each one with `--migration-role` or `--runtime-role`. Vault's dynamic database
 secrets instead issue an ephemeral login per lease, which does not exist at
-apply time — configure a stable baseline role and grant it inside Vault's
-creation statements; see [Managed identities](managed-identities.md#database-roles-for-managed-identities).
+apply time — configure a stable baseline role (`taskq_runtime` for applications,
+or a migration role such as `taskq_migrate` for migrations) and grant it inside
+Vault's creation statements. A migration lease must assume that stable
+migration role, which already holds database `CREATE` and membership in the
+shared owner role, rather than the shared owner role itself, which has no
+database grants; see
+[Managed identities](managed-identities.md#database-roles-for-managed-identities).
 
 ### Normalization window for class-wide defaults
 
@@ -252,17 +257,20 @@ The bootstrap example creates the roles if they are missing, grants database
 `CREATE` to the migration roles, sets every role's `search_path`, and — when
 run by a non-superuser `CREATEROLE` admin — grants that admin `INHERIT TRUE,
 SET TRUE` membership on the shared owner role and every migration role, so
-`taskq roles apply` can act through them. On PostgreSQL 16 and newer, such an
-admin also needs `ADMIN OPTION` on every pre-existing role in the three lists
-— directly or through inheritable membership in a role that holds it —
-because `CREATEROLE` alone no longer grants or alters those roles. The
-bootstrap's read-only preflight refuses up front, naming the role, when that
-right is missing, instead of aborting partway through after earlier batches
-committed; run it as the platform administrator or superuser to sidestep the
-requirement. It creates login roles without passwords, so authenticate them
-through your cluster's managed identity, IAM, certificate, or DBA-managed
-password method. Run it with the administrative role before `taskq roles
-apply`.
+`taskq roles apply` can act through them. The session that runs it must own the
+current database or hold `CREATE WITH GRANT OPTION` on it, so the `GRANT CREATE
+ON DATABASE` step can grant database `CREATE` to the migration roles; a
+superuser satisfies both. On PostgreSQL 16 and newer, a non-superuser
+`CREATEROLE` admin also needs `ADMIN OPTION` on every pre-existing role in the
+three lists — directly or through inheritable membership in a role that holds
+it — because `CREATEROLE` alone no longer grants or alters those roles. The
+bootstrap's read-only preflight refuses up front, naming the database when the
+grant authority is missing and the role when `ADMIN OPTION` is missing, instead
+of failing partway through after earlier batches committed; run it as the
+platform administrator or superuser to sidestep both requirements. It creates
+login roles without passwords, so authenticate them through your cluster's
+managed identity, IAM, certificate, or DBA-managed password method. Run it
+with the administrative role before `taskq roles apply`.
 
 ### Bootstrap roles and search_path
 

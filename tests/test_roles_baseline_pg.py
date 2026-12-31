@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
@@ -131,6 +131,106 @@ async def _apply_migrations(
         await apply_pending(conn, schema=schema, phase=phase)
     finally:
         await conn.close()
+
+
+async def _run_bootstrap(
+    role_container: Any,
+    *,
+    user: str,
+    database: str,
+    schema: str,
+    owner_role: str,
+    migration_role: str,
+    runtime_role: str,
+) -> subprocess.CompletedProcess[str]:
+    docker = shutil.which("docker")
+    assert docker is not None
+    bootstrap_sql = await asyncio.to_thread(
+        (_EXAMPLES_DIR / "bootstrap_roles_and_search_path.sql").read_text,
+        encoding="utf-8",
+    )
+    return await asyncio.to_thread(
+        subprocess.run,
+        [
+            docker,
+            "exec",
+            "-i",
+            "-e",
+            f"TASKQ_SCHEMA_NAME={schema}",
+            "-e",
+            f"TASKQ_OWNER_ROLE={owner_role}",
+            "-e",
+            f"TASKQ_MIGRATION_ROLES={migration_role}",
+            "-e",
+            f"TASKQ_RUNTIME_ROLES={runtime_role}",
+            role_container.get_container_id(),
+            "psql",
+            "-U",
+            user,
+            "-d",
+            database,
+            "-v",
+            "ON_ERROR_STOP=1",
+        ],
+        input=bootstrap_sql,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+_SESSION_ROLE_SETTINGS = {
+    "taskq_roles.schema": "session_schema",
+    "taskq_roles.owner_role": "session_owner",
+    "taskq_roles.migration_roles": '["session_migration"]',
+    "taskq_roles.runtime_roles": '["session_runtime"]',
+    "taskq_roles.exclude_workflows": "true",
+    "taskq_roles.exclude_leader": "true",
+}
+_LOCAL_ROLE_SETTINGS = {
+    "taskq_roles.schema": "local_schema",
+    "taskq_roles.owner_role": "local_owner",
+    "taskq_roles.migration_roles": '["local_migration"]',
+    "taskq_roles.runtime_roles": '["local_runtime"]',
+    "taskq_roles.exclude_workflows": "false",
+    "taskq_roles.exclude_leader": "false",
+}
+
+
+async def _set_role_settings(
+    conn: asyncpg.Connection,
+    values: dict[str, str],
+    *,
+    local: bool,
+) -> None:
+    for name, value in values.items():
+        await conn.fetchval(
+            "SELECT pg_catalog.set_config($1, $2, $3)",
+            name,
+            value,
+            local,
+        )
+
+
+async def _assert_role_settings(conn: asyncpg.Connection, expected: dict[str, str]) -> None:
+    for name, value in expected.items():
+        assert await conn.fetchval("SELECT pg_catalog.current_setting($1, true)", name) == value, (
+            name
+        )
+
+
+class _FetchFailingConnection:
+    """Delegating connection that fails its next query fetch."""
+
+    def __init__(self, inner: asyncpg.Connection) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def fetch(self, *args: Any, **kwargs: Any) -> Any:
+        raise asyncpg.PostgresError("simulated verify query failure")
 
 
 async def _has_relation_privilege(
@@ -1409,40 +1509,66 @@ async def test_nested_api_restores_preexisting_role_settings(role_admin_dsn: str
     async with _role_environment(role_admin_dsn) as env:
         config = env.config()
         await _create_minimal_schema(env.admin, env.schema)
-        previous_values = {
-            "taskq_roles.schema": "previous_schema",
-            "taskq_roles.owner_role": "previous_owner",
-            "taskq_roles.migration_roles": '["previous_migration"]',
-            "taskq_roles.runtime_roles": '["previous_runtime"]',
-            "taskq_roles.exclude_workflows": "true",
-            "taskq_roles.exclude_leader": "true",
-        }
-        assert set(previous_values) == {name for name, _ in settings_pairs(config)}
-        for name, value in previous_values.items():
-            await env.admin.fetchval(
-                "SELECT pg_catalog.set_config($1, $2, false)",
-                name,
-                value,
-            )
+        assert (
+            set(_SESSION_ROLE_SETTINGS)
+            == set(_LOCAL_ROLE_SETTINGS)
+            == {name for name, _ in settings_pairs(config)}
+        )
+        await _set_role_settings(env.admin, _SESSION_ROLE_SETTINGS, local=False)
 
-        transaction = env.admin.transaction()
-        await transaction.start()
-        try:
+        async with env.admin.transaction():
+            await _set_role_settings(env.admin, _LOCAL_ROLE_SETTINGS, local=True)
+            await _assert_role_settings(env.admin, _LOCAL_ROLE_SETTINGS)
+
             await apply_role_baseline(env.admin, config)
-            for name, expected in previous_values.items():
-                assert (
-                    await env.admin.fetchval("SELECT pg_catalog.current_setting($1, true)", name)
-                    == expected
-                )
+            await _assert_role_settings(env.admin, _LOCAL_ROLE_SETTINGS)
 
             await verify_role_baseline(env.admin, config)
-            for name, expected in previous_values.items():
-                assert (
-                    await env.admin.fetchval("SELECT pg_catalog.current_setting($1, true)", name)
-                    == expected
-                )
-        finally:
-            await transaction.rollback()
+            await _assert_role_settings(env.admin, _LOCAL_ROLE_SETTINGS)
+
+        # Committing ended the local overrides; the original session values
+        # must still be intact rather than the rendered config or local values.
+        await _assert_role_settings(env.admin, _SESSION_ROLE_SETTINGS)
+
+
+async def test_failed_nested_apply_restores_local_role_settings(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        q = _q(env.schema)
+        await _create_minimal_schema(env.admin, env.schema)
+        await env.admin.execute(
+            f"CREATE FUNCTION {q}.legacy_secdef() RETURNS int "
+            "LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$"
+        )
+        await _set_role_settings(env.admin, _SESSION_ROLE_SETTINGS, local=False)
+
+        async with env.admin.transaction():
+            await _set_role_settings(env.admin, _LOCAL_ROLE_SETTINGS, local=True)
+            with pytest.raises(asyncpg.PostgresError, match="SECURITY DEFINER"):
+                await apply_role_baseline(env.admin, config)
+
+            await _assert_role_settings(env.admin, _LOCAL_ROLE_SETTINGS)
+            assert await env.admin.fetchval("SELECT 1") == 1
+
+        await _assert_role_settings(env.admin, _SESSION_ROLE_SETTINGS)
+
+
+async def test_failed_nested_verify_restores_local_role_settings(role_admin_dsn: str) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        await _create_minimal_schema(env.admin, env.schema)
+        failing_conn = _FetchFailingConnection(env.admin)
+        await _set_role_settings(env.admin, _SESSION_ROLE_SETTINGS, local=False)
+
+        async with env.admin.transaction():
+            await _set_role_settings(env.admin, _LOCAL_ROLE_SETTINGS, local=True)
+            with pytest.raises(asyncpg.PostgresError, match="simulated verify query failure"):
+                await verify_role_baseline(cast(asyncpg.Connection, failing_conn), config)
+
+            await _assert_role_settings(env.admin, _LOCAL_ROLE_SETTINGS)
+            assert await env.admin.fetchval("SELECT 1") == 1
+
+        await _assert_role_settings(env.admin, _SESSION_ROLE_SETTINGS)
 
 
 async def test_verify_rejects_forbidden_global_default_from_unlisted_grantor(
@@ -1786,47 +1912,33 @@ async def test_non_superuser_createrole_admin_bootstraps_and_applies_baseline(
         )
         await admin.execute(str(boot_stmt))
         # A database owned by the CREATEROLE admin is the realistic starting
-        # point: it can grant CREATE on it to the migration identity itself.
+        # point: ownership implies CREATE WITH GRANT OPTION, so it can grant
+        # CREATE on it to the migration identity itself.
         await admin.execute(f'CREATE DATABASE "{database}" OWNER "{boot_admin}"')
+        assert await admin.fetchval(
+            "SELECT pg_catalog.has_database_privilege($1::text, $2::text, "
+            "'CREATE WITH GRANT OPTION')",
+            boot_admin,
+            database,
+        )
         boot_dsn = _dsn_for_role(_dsn_for_database(role_admin_dsn, database), boot_admin)
         migrate_dsn = _dsn_for_role(_dsn_for_database(role_admin_dsn, database), migration)
 
-        docker = shutil.which("docker")
-        assert docker is not None
-        bootstrap_sql = await asyncio.to_thread(
-            (_EXAMPLES_DIR / "bootstrap_roles_and_search_path.sql").read_text,
-            encoding="utf-8",
-        )
-        bootstrap = await asyncio.to_thread(
-            subprocess.run,
-            [
-                docker,
-                "exec",
-                "-i",
-                "-e",
-                f"TASKQ_SCHEMA_NAME={schema}",
-                "-e",
-                f"TASKQ_OWNER_ROLE={owner}",
-                "-e",
-                f"TASKQ_MIGRATION_ROLES={migration}",
-                "-e",
-                f"TASKQ_RUNTIME_ROLES={runtime}",
-                role_container.get_container_id(),
-                "psql",
-                "-U",
-                boot_admin,
-                "-d",
-                database,
-                "-v",
-                "ON_ERROR_STOP=1",
-            ],
-            input=bootstrap_sql,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        bootstrap = await _run_bootstrap(
+            role_container,
+            user=boot_admin,
+            database=database,
+            schema=schema,
+            owner_role=owner,
+            migration_role=migration,
+            runtime_role=runtime,
         )
         assert bootstrap.returncode == 0, bootstrap.stdout + bootstrap.stderr
+        assert await admin.fetchval(
+            "SELECT pg_catalog.has_database_privilege($1::text, $2::text, 'CREATE')",
+            migration,
+            database,
+        )
 
         # The bootstrap creates login roles without passwords (credentials
         # come from the cluster's identity method); the test sets one so the
@@ -2292,6 +2404,15 @@ async def test_bootstrap_refuses_preexisting_role_without_admin_option(
             _ROLE_PASSWORD,
         )
         await admin.execute(str(boot_stmt))
+        # Give the boot admin the database grant authority it needs so the
+        # only missing prerequisite is the ADMIN OPTION checked below.
+        grant_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format("
+            "'GRANT CREATE ON DATABASE %I TO %I WITH GRANT OPTION', "
+            "current_database(), $1::text)",
+            boot_admin,
+        )
+        await admin.execute(str(grant_stmt))
         # A pre-existing shared owner role the CREATEROLE boot admin holds no
         # ADMIN OPTION on: the managed-identity starting point the preflight
         # guards. The migration and runtime roles are left missing.
@@ -2300,40 +2421,14 @@ async def test_bootstrap_refuses_preexisting_role_without_admin_option(
         )
         await admin.execute(str(owner_stmt))
 
-        docker = shutil.which("docker")
-        assert docker is not None
-        bootstrap_sql = await asyncio.to_thread(
-            (_EXAMPLES_DIR / "bootstrap_roles_and_search_path.sql").read_text,
-            encoding="utf-8",
-        )
-        bootstrap = await asyncio.to_thread(
-            subprocess.run,
-            [
-                docker,
-                "exec",
-                "-i",
-                "-e",
-                f"TASKQ_SCHEMA_NAME={schema}",
-                "-e",
-                f"TASKQ_OWNER_ROLE={owner}",
-                "-e",
-                f"TASKQ_MIGRATION_ROLES={migration}",
-                "-e",
-                f"TASKQ_RUNTIME_ROLES={runtime}",
-                role_container.get_container_id(),
-                "psql",
-                "-U",
-                boot_admin,
-                "-d",
-                "taskq",
-                "-v",
-                "ON_ERROR_STOP=1",
-            ],
-            input=bootstrap_sql,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        bootstrap = await _run_bootstrap(
+            role_container,
+            user=boot_admin,
+            database="taskq",
+            schema=schema,
+            owner_role=owner,
+            migration_role=migration,
+            runtime_role=runtime,
         )
 
         assert bootstrap.returncode != 0, bootstrap.stdout
@@ -2347,5 +2442,86 @@ async def test_bootstrap_refuses_preexisting_role_without_admin_option(
                 is None
             ), role
     finally:
+        await _drop_schemas_and_roles(admin, [], [owner, boot_admin, migration, runtime])
+        await admin.close()
+
+
+async def test_bootstrap_refuses_database_without_create_grant_authority(
+    role_admin_dsn: str,
+    role_container: Any,
+) -> None:
+    admin = await asyncpg.connect(role_admin_dsn)
+    suffix = new_base62(10).lower()
+    schema = f"tq_dbpf_{suffix}"
+    boot_admin = f"boot-admin-{suffix}"
+    owner = f"tq-dbpf-owner-{suffix}"
+    migration = f"Svc.DBPFMigrate@corp-{suffix}"
+    runtime = f"Runtime.DBPF@corp-{suffix}"
+    database = f"tq_dbpf_db_{suffix}"
+    try:
+        boot_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format("
+            "'CREATE ROLE %I LOGIN PASSWORD %L CREATEROLE', $1::text, $2::text)",
+            boot_admin,
+            _ROLE_PASSWORD,
+        )
+        await admin.execute(str(boot_stmt))
+        # The database belongs to the cluster administrator, so the CREATEROLE
+        # boot admin has neither ownership nor CREATE WITH GRANT OPTION on it.
+        await admin.execute(f'CREATE DATABASE "{database}"')
+
+        bootstrap = await _run_bootstrap(
+            role_container,
+            user=boot_admin,
+            database=database,
+            schema=schema,
+            owner_role=owner,
+            migration_role=migration,
+            runtime_role=runtime,
+        )
+
+        assert bootstrap.returncode != 0, bootstrap.stdout
+        assert database in bootstrap.stderr, bootstrap.stderr
+        assert "CREATE WITH GRANT OPTION" in bootstrap.stderr, bootstrap.stderr
+        # The refusal fired before any role mutation: none of the roles were
+        # created and the pre-existing migration grant authority was not
+        # exercised with PostgreSQL's silent no-privileges warning.
+        for role in (owner, migration, runtime):
+            assert (
+                await admin.fetchval("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1", role)
+                is None
+            ), role
+
+        # Once the database owner delegates CREATE WITH GRANT OPTION, the
+        # non-owner CREATEROLE admin passes the preflight and the migration
+        # role receives database CREATE.
+        grant_stmt = await admin.fetchval(
+            "SELECT pg_catalog.format("
+            "'GRANT CREATE ON DATABASE %I TO %I WITH GRANT OPTION', $1::text, $2::text)",
+            database,
+            boot_admin,
+        )
+        await admin.execute(str(grant_stmt))
+        bootstrap = await _run_bootstrap(
+            role_container,
+            user=boot_admin,
+            database=database,
+            schema=schema,
+            owner_role=owner,
+            migration_role=migration,
+            runtime_role=runtime,
+        )
+        assert bootstrap.returncode == 0, bootstrap.stdout + bootstrap.stderr
+        assert await admin.fetchval(
+            "SELECT pg_catalog.has_database_privilege($1::text, $2::text, 'CREATE')",
+            migration,
+            database,
+        )
+    finally:
+        if await admin.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", database):
+            drop_database = await admin.fetchval(
+                "SELECT pg_catalog.format('DROP DATABASE IF EXISTS %I', $1::text)", database
+            )
+            await admin.execute(str(drop_database))
         await _drop_schemas_and_roles(admin, [], [owner, boot_admin, migration, runtime])
         await admin.close()
