@@ -11,10 +11,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import subprocess
 from collections.abc import AsyncGenerator, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit, urlunsplit
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import asyncpg
 import pytest
@@ -27,6 +32,8 @@ from taskq.testing.assertions import plain_cli_output
 
 runner = CliRunner()
 
+_TESTS_DIR = Path(__file__).resolve().parent
+_DATABASE_ROLE_EXAMPLES = _TESTS_DIR.parent / "examples" / "database_roles"
 _ROLE_PASSWORD = "tplrole"
 _PROVIDER_REF = f"{__name__}:make_provider"
 
@@ -34,14 +41,19 @@ _PROVIDER_REF = f"{__name__}:make_provider"
 class _ClosingProvider:
     """Test PgCredentialProvider that records fetches and bounded closes."""
 
-    def __init__(self, password: str) -> None:
+    def __init__(self, password: str, username: str | None = None) -> None:
         self._password = password
+        self._username = username
         self.calls = 0
         self.close_calls = 0
 
     async def get_pg_credential(self) -> PgCredential:
         self.calls += 1
-        return PgCredential(password=self._password)
+        return PgCredential(
+            password=self._password,
+            username=self._username,
+            static_username=self._username is not None,
+        )
 
     async def aclose(self) -> None:
         self.close_calls += 1
@@ -53,6 +65,14 @@ _PROVIDER: list[_ClosingProvider] = []
 def make_provider() -> _ClosingProvider:
     """Zero-arg factory resolved by ``--pg-credential-provider``."""
     return _PROVIDER[0]
+
+
+def make_migration_environment_provider() -> _ClosingProvider:
+    return _ClosingProvider(_ROLE_PASSWORD, os.environ["TASKQ_TEST_MIGRATION_USERNAME"])
+
+
+def make_role_admin_environment_provider() -> _ClosingProvider:
+    return _ClosingProvider(_ROLE_PASSWORD, os.environ["TASKQ_TEST_ROLE_ADMIN_USERNAME"])
 
 
 def make_unavailable_provider() -> None:
@@ -437,6 +457,15 @@ async def _create_minimal_schema(conn: asyncpg.Connection, schema: str) -> None:
         await conn.execute(statement)
 
 
+def _dsn_for_role(base_dsn: str, role: str) -> str:
+    parts = urlsplit(base_dsn)
+    host_and_port = parts.netloc.rpartition("@")[2]
+    userinfo = f"{quote(role, safe='')}:{quote(_ROLE_PASSWORD, safe='')}"
+    return urlunsplit(
+        (parts.scheme, f"{userinfo}@{host_and_port}", parts.path, parts.query, parts.fragment)
+    )
+
+
 def _with_sslmode_disable(dsn: str) -> str:
     """The disposable container serves no TLS; provider connections enforce sslmode."""
     parts = urlsplit(dsn)
@@ -502,6 +531,163 @@ async def test_apply_and_verify_round_trip_rerun_and_narrowings(
             )
             assert narrowed_verify.exit_code == 0, narrowed_verify.output
             assert json.loads(narrowed_verify.stdout)["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["TASKQ_ROLES_EXCLUDE_WORKFLOWS", "TASKQ_ROLES_EXCLUDE_LEADER"],
+)
+def test_narrowed_deployment_script_rejects_invalid_exclusion_boolean(
+    variable: str, tmp_path: Path
+) -> None:
+    taskq = tmp_path / "taskq"
+    taskq.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    taskq.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        variable: "1",
+    }
+
+    completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+        ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / "deploy_narrowed_roles.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert f"{variable} must be true or false" in completed.stderr
+
+
+def test_narrowed_deployment_script_allows_both_exclusions_disabled(tmp_path: Path) -> None:
+    taskq = tmp_path / "taskq"
+    taskq.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    taskq.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "TASKQ_ROLES_EXCLUDE_WORKFLOWS": "false",
+        "TASKQ_ROLES_EXCLUDE_LEADER": "false",
+    }
+
+    completed = subprocess.run(  # noqa: S603  # Why: fixed repository script and argv, no untrusted shell input.
+        ["/bin/bash", str(_DATABASE_ROLE_EXAMPLES / "deploy_narrowed_roles.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.integration
+async def test_narrowed_deployment_script_bootstraps_a_fresh_schema_with_separate_identities(
+    role_admin_dsn: str,
+    role_container: Any,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        migration_role = env.migration_roles[0]
+        role_admin = env.migration_roles[1]
+        examples = _DATABASE_ROLE_EXAMPLES
+        child_env = os.environ.copy()
+        child_env.update(
+            {
+                "TASKQ_SCHEMA_NAME": env.schema,
+                "TASKQ_OWNER_ROLE": env.owner_role,
+                "TASKQ_MIGRATION_ROLES": migration_role,
+                "TASKQ_RUNTIME_ROLES": env.runtime_role,
+            }
+        )
+        docker = shutil.which("docker")
+        assert docker is not None
+        container_id = role_container.get_container_id()
+        bootstrap_sql = await asyncio.to_thread(
+            (examples / "bootstrap_roles_and_search_path.sql").read_text, encoding="utf-8"
+        )
+        bootstrap = await asyncio.to_thread(
+            subprocess.run,
+            [
+                docker,
+                "exec",
+                "-i",
+                "-e",
+                f"TASKQ_SCHEMA_NAME={env.schema}",
+                "-e",
+                f"TASKQ_OWNER_ROLE={env.owner_role}",
+                "-e",
+                f"TASKQ_MIGRATION_ROLES={migration_role}",
+                "-e",
+                f"TASKQ_RUNTIME_ROLES={env.runtime_role}",
+                container_id,
+                "psql",
+                "-U",
+                "taskq",
+                "-d",
+                "taskq",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ],
+            input=bootstrap_sql,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert bootstrap.returncode == 0, bootstrap.stdout + bootstrap.stderr
+        await env.admin.execute(
+            f"GRANT CREATE ON DATABASE {_q(urlsplit(env.admin_dsn).path.removeprefix('/'))} "
+            f"TO {_q(role_admin)}"
+        )
+        await env.admin.execute(
+            f"GRANT {_q(env.owner_role)} TO {_q(role_admin)} "
+            "WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+        )
+        await env.admin.execute(
+            f"GRANT {_q(migration_role)} TO {_q(role_admin)} WITH INHERIT TRUE, SET TRUE"
+        )
+        await env.admin.execute("CREATE EXTENSION IF NOT EXISTS btree_gist")
+        child_env.update(
+            {
+                "TASKQ_PG_DSN_DIRECT": _with_sslmode_disable(
+                    _dsn_for_role(env.admin_dsn, migration_role)
+                ),
+                "TASKQ_ROLES_PG_DSN_DIRECT": _with_sslmode_disable(
+                    _dsn_for_role(env.admin_dsn, role_admin)
+                ),
+                "TASKQ_PG_CREDENTIAL_PROVIDER": (
+                    "test_cli_roles:make_migration_environment_provider"
+                ),
+                "TASKQ_ROLES_PG_CREDENTIAL_PROVIDER": (
+                    "test_cli_roles:make_role_admin_environment_provider"
+                ),
+                "TASKQ_TEST_MIGRATION_USERNAME": migration_role,
+                "TASKQ_TEST_ROLE_ADMIN_USERNAME": role_admin,
+                "TASKQ_ROLES_EXCLUDE_WORKFLOWS": "true",
+            }
+        )
+        child_env["PYTHONPATH"] = str(_TESTS_DIR) + (
+            os.pathsep + child_env["PYTHONPATH"] if child_env.get("PYTHONPATH") else ""
+        )
+        script = examples / "deploy_narrowed_roles.sh"
+
+        completed = await asyncio.to_thread(
+            subprocess.run,
+            ["/bin/bash", str(script)],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert await env.admin.fetchval(
+            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", env.schema
+        )
 
 
 @pytest.mark.integration

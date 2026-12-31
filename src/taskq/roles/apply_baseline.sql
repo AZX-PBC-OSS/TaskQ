@@ -148,7 +148,19 @@ BEGIN
     FOREACH v_runtime IN ARRAY v_runtime_roles LOOP
         EXECUTE format('REVOKE %I FROM %I', v_owner, v_runtime);
         FOREACH v_migration IN ARRAY v_migration_roles LOOP
-            EXECUTE format('REVOKE %I FROM %I', v_migration, v_runtime);
+            -- Membership alone authorizes ALTER DEFAULT PRIVILEGES FOR ROLE.
+            -- Require ADMIN OPTION on a migration role only when there is a
+            -- runtime membership to revoke.
+            IF EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_auth_members AS am
+                  JOIN pg_catalog.pg_roles AS granted ON granted.oid = am.roleid
+                  JOIN pg_catalog.pg_roles AS member ON member.oid = am.member
+                 WHERE granted.rolname = v_migration
+                   AND member.rolname = v_runtime
+            ) THEN
+                EXECUTE format('REVOKE %I FROM %I', v_migration, v_runtime);
+            END IF;
         END LOOP;
     END LOOP;
 

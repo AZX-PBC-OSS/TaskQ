@@ -283,6 +283,32 @@ async def test_fresh_schema_apply_and_rerun_are_idempotent(role_admin_dsn: str) 
         assert report_after_rerun.ok, str(report_after_rerun)
 
 
+async def test_role_admin_applies_baseline_with_membership_only_on_migration_roles(
+    role_admin_dsn: str,
+) -> None:
+    async with _role_environment(role_admin_dsn) as env:
+        config = env.config()
+        owner_q = _q(env.owner_role)
+        migration_q = _q(env.migration_role)
+        admin_q = _q(env.second_migration_role)
+        await _apply_migrations(env.admin_dsn, env.schema, env.migration_role, env.password)
+        await env.admin.execute(
+            f"GRANT {owner_q} TO {admin_q} WITH ADMIN OPTION, INHERIT TRUE, SET TRUE"
+        )
+        await env.admin.execute(f"GRANT {migration_q} TO {admin_q} WITH INHERIT TRUE, SET TRUE")
+
+        role_admin = await asyncpg.connect(
+            _dsn_for_role(env.admin_dsn, env.second_migration_role, env.password)
+        )
+        try:
+            await apply_role_baseline(role_admin, config)
+        finally:
+            await role_admin.close()
+
+        report = await verify_role_baseline(env.admin, config)
+        assert report.ok, str(report)
+
+
 async def test_schema_beyond_postgresql_identifier_limit_is_normalized_and_verified(
     role_admin_dsn: str,
 ) -> None:

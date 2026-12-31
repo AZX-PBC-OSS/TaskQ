@@ -25,6 +25,37 @@ provider.
 | `taskq-py[vault]` | `taskq.vault` | Vault database secrets for Postgres and Redis |
 | none | `taskq.auth` | base protocols and factory builders |
 
+## Database roles for managed identities
+
+A credential provider authenticates a process as a database login role; it does
+not grant that role any privileges. We ship the least-privilege role baseline
+and the `taskq roles` command group for the grants, and the two layers meet at
+the role name: the login role your provider authenticates as, which is the DSN
+user or the provider's `username`, must be the migration or runtime role you
+pass to `taskq roles`.
+
+When several services run migrations under their own managed identities, give
+each identity its own migration role and pass every one of them with the
+repeatable `--migration-role` option. `taskq roles apply` makes each migration
+role a member of one shared NOLOGIN owner role and configures default
+privileges for the shared owner and every migration identity. Post-migration
+apply transfers objects created by any identity to the shared owner, so later
+migrations keep working. The administrative role that runs `taskq roles apply` needs
+`ADMIN OPTION` on the shared owner role, membership in every migration role,
+and the privileges to create the schema or transfer existing ownership. It
+also needs `ADMIN OPTION` on a migration role when apply must revoke an
+existing runtime role from that migration role. On managed cloud services, use
+the platform administrator login or grant the deployment role those memberships
+and admin options.
+
+Managed identities usually already exist as database login roles, so the
+bootstrap SQL only creates roles that are missing. `taskq roles apply` and
+`taskq roles verify` take the same `--pg-credential-provider` and
+`TASKQ_PG_CREDENTIAL_PROVIDER` wiring as the other Postgres-backed commands,
+and both use the direct DSN. `taskq roles sql` renders the SQL without
+connecting. See [Database roles](database-roles.md) for the privilege matrix,
+default privileges, `search_path` guidance, and executable deployment examples.
+
 ## Ownership
 
 - **Pre-built objects** passed as `pool=`, `redis_client=`, `notify_conn=`,
@@ -450,6 +481,12 @@ The CLI equivalent is:
 taskq migrate up --pg-credential-provider myapp.auth:make_provider
 ```
 
+When the migration identity shares ownership of the TaskQ schema with other
+identities, run `taskq roles apply` and `taskq roles verify` after the
+migration. These commands accept the same `--pg-credential-provider` option and
+environment fallback, with the role administrator's credentials for apply. See
+[Database roles](database-roles.md#apply-and-verify).
+
 `list_applied` and `apply_pending` take an open connection only.
 
 ## Admin UI
@@ -523,4 +560,6 @@ lifespan and pool wiring. The complete runnable AAD worker and web scaffold is
 - [Configuration](configuration.md): `TASKQ_PG_CREDENTIAL_PROVIDER`,
   `TASKQ_RELOAD_INTERVAL`, and pool settings.
 - [Deployment](deployment.md): providers in containers and workgroups.
+- [Database roles](database-roles.md): least-privilege role grants, shared
+  ownership, and default privileges for migration identities.
 - [CLI](cli.md): the provider flags on every command.

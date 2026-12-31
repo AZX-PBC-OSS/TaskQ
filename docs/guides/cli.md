@@ -40,11 +40,12 @@ Every Postgres-backed command reads:
 | `TASKQ_SCHEMA_NAME` | `taskq` | schema holding the TaskQ tables |
 
 Commands that need session-scoped connections or DDL use the direct DSN:
-`worker` direct roles, `migrate up`, `migrate disable-hypertables`, `ui serve`,
-`doctor`, `taskq actor-config move-queue`, `taskq queue migrate`, and the
-workflow write verbs. Commands that only need short transactions can use the
-pooled DSN: `taskq job cancel/retry/cancel-where`, `taskq dlq *`, and the
-read-only commands.
+`worker` direct roles, `migrate up`, `migrate disable-hypertables`,
+`roles apply`, `roles verify`, `ui serve`, `doctor`,
+`taskq actor-config move-queue`, `taskq queue migrate`, and the workflow write
+verbs. Commands that only need short transactions can use the pooled DSN:
+`taskq job cancel/retry/cancel-where`, `taskq dlq *`, and the read-only
+commands.
 
 Every Postgres-backed command accepts `--pg-credential-provider
 <module:attr>` and falls back to `TASKQ_PG_CREDENTIAL_PROVIDER`. Use it for
@@ -157,6 +158,32 @@ plain tables. See [TimescaleDB](timescaledb.md).
 
 Run migrations before workers claim work. The worker ignores
 `TASKQ_MIGRATE_ON_START` and logs `migrate-on-start-ignored-by-worker`.
+
+## Database roles
+
+`taskq roles` implements the least-privilege role baseline and shared-owner
+pattern described in [Database roles](database-roles.md). All three commands
+take `--owner-role`, repeatable `--migration-role`, repeatable `--runtime-role`,
+`--schema`, `--exclude-workflows`, and `--exclude-leader`.
+
+| Command | Purpose |
+| --- | --- |
+| `taskq roles sql` | Render the apply or verify SQL to stdout without connecting. |
+| `taskq roles apply` | Apply shared ownership, default privileges, and minimal runtime grants. |
+| `taskq roles verify` | Run the read-only catalog check and exit `1` on any finding. |
+
+`roles sql` accepts `--mode apply|verify` (default `apply`). Pipe its output to
+`psql -v ON_ERROR_STOP=1`; verify mode raises when any finding is present.
+
+`roles verify` accepts `--json` to print one document with `ok`, the schema and
+role configuration, and per-finding `code`, `message`, `role`, `object_name`,
+and `privilege` fields. It exits `0` when every check passes and `1` when any
+finding is returned. `roles apply` prints a one-line summary and exits `0` on
+success or `1` on validation, connection, or privilege failure. Both connect
+through `TASKQ_PG_DSN_DIRECT` (falling back to `TASKQ_PG_DSN`) and accept
+`--pg-credential-provider` with `TASKQ_PG_CREDENTIAL_PROVIDER` as the fallback.
+Invalid identifiers and overlapping roles exit `1` before any connection opens,
+and credentials never appear in error output.
 
 ## Inspecting jobs
 

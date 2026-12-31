@@ -26,9 +26,18 @@ that explains each one.
   connection for the life of the stream and is never handed across a process
   fork. The admin and progress routers are built this way; any listener in
   your app must be too.
+- [ ] **Apply and verify the database roles on deploy day.** After migrations,
+  run `taskq roles apply`, then `taskq roles verify` with the same schema,
+  owner, migration, and runtime role options, plus `--exclude-workflows` or
+  `--exclude-leader` when the deployment sets `TASKQ_WORKFLOWS_ENABLED=false`
+  or `TASKQ_LEADER_ENABLED=false`. Verification is read-only and fails closed
+  with the offending role, object, and privilege when a required grant,
+  default privilege, ownership, or membership is missing or a forbidden
+  privilege is present. See [Database roles](database-roles.md#apply-and-verify).
 
-See [Deployment](deployment.md) for DSN setup and [Scaling](scaling.md) for
-the full connection formula.
+See [Deployment](deployment.md) for DSN setup, [Database roles](database-roles.md)
+for the role baseline, and [Scaling](scaling.md) for the full connection
+formula.
 
 ## Boot and configuration checks
 
