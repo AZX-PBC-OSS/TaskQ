@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.13.1...v0.14.0) (2026-12-31)
+
+
+### Features
+
+* **schedules:** add disabled_by filter and keyset pagination to list_schedules ([#1262](https://github.com/AZX-PBC-OSS/TaskQ/issues/1262)) ([c29e337](https://github.com/AZX-PBC-OSS/TaskQ/commit/c29e3378c7eeb942556768528475371e7e420828))
+
+
+### Documentation
+
+* client.md documents the arguments and contract, cron.md gains a ([c29e337](https://github.com/AZX-PBC-OSS/TaskQ/commit/c29e3378c7eeb942556768528475371e7e420828))
+
 ## [0.13.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.13.0...v0.13.1) (2026-12-31)
 
 
