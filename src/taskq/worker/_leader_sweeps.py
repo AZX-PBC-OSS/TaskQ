@@ -15,6 +15,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Final, cast
 
 import asyncpg
@@ -264,6 +265,11 @@ def _leader_failover_window_secs(ctx: SweepContext) -> float:
     )
 
 
+def _demotion_count(deps: WorkerDeps) -> int:
+    flag = getattr(deps, "is_leader", None)
+    return int(getattr(flag, "demotion_count", 0))
+
+
 def _demotion_edge_and_count(deps: WorkerDeps) -> tuple[asyncio.Event | None, int]:
     """Return ``(demoted_event, demotion_count)`` for real ``LeaderFlag`` deps.
 
@@ -274,8 +280,33 @@ def _demotion_edge_and_count(deps: WorkerDeps) -> tuple[asyncio.Event | None, in
     flag = deps.is_leader
     if isinstance(flag, LeaderFlag):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: test stand-ins pass a plain asyncio.Event without the transition counter.
         edge = flag.demoted if not flag.demoted.is_set() else None
-        return edge, flag.demotion_count
-    return None, int(getattr(flag, "demotion_count", 0))
+        return edge, _demotion_count(deps)
+    return None, _demotion_count(deps)
+
+
+def _leadership_token(deps: WorkerDeps) -> tuple[datetime | None, int]:
+    """The leadership term and demotion generation a tick started under.
+
+    Comparing this token detects a demote-then-re-elect that happens
+    entirely between two observations (both ``leading()`` reads see True),
+    while a lease renewal that preserves the election timestamp leaves it
+    unchanged.
+    """
+    term = getattr(deps, "leader_term", None)
+    return (term.elected_at if term is not None else None, _demotion_count(deps))
+
+
+def _leader_tick_active(
+    ctx: SweepContext,
+    shutdown: asyncio.Event,
+    token: tuple[datetime | None, int],
+) -> bool:
+    """Whether leader-only work may still run in the tick that captured *token*."""
+    return (
+        not _retention_stopping(ctx, shutdown)
+        and ctx.deps.leading()
+        and _leadership_token(ctx.deps) == token
+    )
 
 
 def _most_recent_scheduled_fire(cron_expr: str, now_utc: datetime) -> datetime | None:
@@ -325,7 +356,8 @@ def _retention_stopping(ctx: SweepContext, shutdown: asyncio.Event) -> bool:
     routine graceful deploy's drain cut as a demotion and arm retry debt
     for it.
     """
-    return shutdown.is_set() or ctx.deps.shutdown_start_event.is_set()
+    start_event = getattr(ctx.deps, "shutdown_start_event", None)
+    return shutdown.is_set() or (start_event is not None and start_event.is_set())
 
 
 async def _await_scheduled_leader_turn(
@@ -669,6 +701,7 @@ async def _drain_bounded(
     warn_event: str,
     warn_kind: str,
     liveness_name: str = "leader.sweep",
+    still_leading: Callable[[], bool] | None = None,
 ) -> bool:
     """Drain additional committed batches after a non-empty sweep call.
 
@@ -678,14 +711,27 @@ async def _drain_bounded(
     ran), each its own committed batch, the backend applies the batch size
     internally, so the same callable is re-invoked with no extra arguments.
 
-    Returns False when a transient PG error ended the drain early; the
+    ``still_leading`` is the caller tick's stop and leadership fence; when
+    omitted, the drain captures its own leadership token and stop check at
+    entry. Returns False when a transient PG error ended the drain early; the
     caller marks the iteration unclean so the backstop streak is not reset.
     """
+    is_active: Callable[[], bool]
+    if still_leading is None:
+        token = _leadership_token(ctx.deps)
+
+        def _default_is_active() -> bool:
+            return _leader_tick_active(ctx, shutdown, token)
+
+        is_active = _default_is_active
+    else:
+        is_active = still_leading
     for _ in range(ctx.deps.settings.sweep_drain_batches - 1):
-        # Demotion stops the drain at the same batch boundary shutdown does:
+        # Demotion or stop begins at the same batch boundary as shutdown:
         # each batch is committed, so stopping is a pause the successor
-        # resumes from rather than work lost.
-        if shutdown.is_set() or not ctx.deps.leading():
+        # resumes from rather than work lost. The tick's leadership token
+        # fence also catches a demote-then-re-elect that happened mid-batch.
+        if not is_active():
             break
         # Ticking between calls keeps detector 2 from ageing the loop out
         # during a long drain; name and period match the caller's outer tick.
@@ -767,6 +813,122 @@ class _SweepSpec:
     #: Called when the first batch returned rows (the stale-batches
     #: sweep's completion log).
     on_rows: Callable[[int], None] | None = None
+
+
+async def _evict_and_drain_process_local_state(ctx: SweepContext) -> None:
+    """Run the sweep loop's non-leader process-local bookkeeping pass.
+
+    Keyed-primitive eviction and pending reservation reclaim are per-process
+    work, not leader-gated: every worker sweeps its own registry each tick, and
+    the pending set is this process's own evictions. The single awaited leg
+    (the pending reclaim drain) runs inside the sweep loop's tick deadline.
+    """
+    rl = ctx.rate_limit_registry if ctx.rate_limit_registry is not None else rl_registry
+    if rl.has_keyed_reservations:
+        try:
+            # Why max_pending_reclaims: the pending-reclaim set's cap
+            # tracks the operator's keyed-reservation ceiling, the
+            # constant fallback (10 000) would let pending grow far
+            # past a deliberately small setting while the tracked
+            # entries themselves are capped at it.
+            evicted = rl.evict_idle_keyed_reservations(
+                idle_for=_KEYED_IDLE_THRESHOLD,
+                max_pending_reclaims=ctx.deps.settings.max_keyed_reservations,
+            )
+            if evicted:
+                log.debug(
+                    "sweep-evicted-idle-keyed-reservations",
+                    kind="evict_idle_keyed_reservations",
+                    count=evicted,
+                )
+        except Exception as exc:
+            log.warning(
+                "sweep-evict-idle-keyed-reservations-failed",
+                kind="evict_idle_keyed_reservations_failed",
+                worker_id=str(ctx.worker_id),
+                error=repr(exc),
+            )
+    if rl.has_keyed_rate_limits:
+        try:
+            # Why max_pending_reclaims: the same settings-derived bound
+            # the reservation eviction above applies and the rate-limit
+            # opportunistic eviction already applies, the pending set
+            # mirrors the tracked entries, so the constant fallback
+            # (10 000) would let pending grow far past a deliberately
+            # small max_keyed_rate_limits while the tracked entries
+            # themselves are capped at it.
+            evicted = rl.evict_idle_keyed_rate_limits(
+                idle_for=_KEYED_IDLE_THRESHOLD,
+                max_pending_reclaims=ctx.deps.settings.max_keyed_rate_limits,
+            )
+            if evicted:
+                log.debug(
+                    "sweep-evicted-idle-keyed-rate-limits",
+                    kind="evict_idle_keyed_rate_limits",
+                    count=evicted,
+                )
+        except Exception as exc:
+            log.warning(
+                "sweep-evict-idle-keyed-rate-limits-failed",
+                kind="evict_idle_keyed_rate_limits_failed",
+                worker_id=str(ctx.worker_id),
+                error=repr(exc),
+            )
+    if rl.has_partition_reservations:
+        try:
+            # Why its own setting: partition buckets come from
+            # caller-controlled fairness-key cardinality, so their tracked
+            # entries and pending reclaims share a ceiling with neither
+            # keyed reservations nor keyed rate limits. One noisy tenant
+            # population must not be able to evict (or refuse) a user's
+            # declared keyed reservations, and the reverse.
+            evicted = rl.evict_idle_partition_reservations(
+                idle_for=_KEYED_IDLE_THRESHOLD,
+                max_pending_reclaims=ctx.deps.settings.max_partition_reservations,
+            )
+            if evicted:
+                log.debug(
+                    "sweep-evicted-idle-partition-reservations",
+                    kind="evict_idle_partition_reservations",
+                    count=evicted,
+                )
+        except Exception as exc:
+            log.warning(
+                "sweep-evict-idle-partition-reservations-failed",
+                kind="evict_idle_partition_reservations_failed",
+                worker_id=str(ctx.worker_id),
+                error=repr(exc),
+            )
+    # The evictions above drop registry entries only; the evicted
+    # buckets' reservation_slots rows are deleted by the drain, on
+    # this same non-leader-gated path (the pending set is this
+    # process's own evictions, and the keyed machinery only runs on
+    # workers that dispatch jobs). Nothing pending → no connection
+    # acquired. The pool wait is bounded by the dispatcher command
+    # timeout, the loop's convention for every pool acquire here.
+    # The drain records its own failure/duration/rows metrics and
+    # raises on failure; this guard (same shape as the eviction
+    # blocks above) keeps a transient PG blip from tearing down the
+    # sweep loop, the next tick retries with the pending set intact.
+    if rl.has_pending_reservation_reclaims:
+        try:
+            drained = await rl.drain_pending_reservation_reclaims(
+                ctx.deps.dispatcher_pool,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
+            )
+            if drained:
+                log.debug(
+                    "sweep-drained-pending-reservation-reclaims",
+                    kind="drain_pending_reservation_reclaims",
+                    count=drained,
+                )
+        except Exception as exc:
+            log.warning(
+                "sweep-drain-pending-reservation-reclaims-failed",
+                kind="drain_pending_reservation_reclaims_failed",
+                worker_id=str(ctx.worker_id),
+                error=repr(exc),
+            )
 
 
 async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
@@ -1984,7 +2146,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         ),
     )
 
-    async def run_sweep(spec: _SweepSpec) -> bool:
+    async def run_sweep(spec: _SweepSpec, *, still_leading: Callable[[], bool]) -> bool:
         """One leader sweep's tick: call, tolerance, metrics, drain.
 
         Returns True when the iteration stayed clean; False marks it
@@ -2027,6 +2189,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     call=spec.call,
                     warn_event=spec.warn_event,
                     warn_kind=spec.warn_kind,
+                    still_leading=still_leading,
                 )
             ):
                 clean = False
@@ -2076,6 +2239,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 call=spec.call,
                 warn_event=spec.warn_event,
                 warn_kind=spec.warn_kind,
+                still_leading=still_leading,
             )
         ):
             clean = False
@@ -2083,175 +2247,107 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
-        if ctx.deps.leading():
-            term = ctx.deps.leader_term
-            elected_at = term.elected_at if term is not None else None
-            if elected_at != cadence_leader_elected_at:
-                cadence_last_run.clear()
-            cadence_leader_elected_at = elected_at
-            iteration_clean = True
-            try:
-                for spec in specs:
-                    if spec.requires_workflows and not ctx.deps.settings.workflows_enabled:
-                        continue
-                    # The hasattr gates keep the maintenance sweeps off the
-                    # backends that do not implement them (InMemoryBackend):
-                    # a pure attribute probe, the same check per spec the
-                    # hand-unrolled nesting applied per block.
-                    if any(not hasattr(ctx.backend, attr) for attr in spec.gated_on):
-                        continue
-                    # The period gates: the settings-level disable sentinel
-                    # timedelta(0) disables the sweep, and a disabled sweep
-                    # acquires no connection and logs nothing. A
-                    # cadence-gated arm additionally skips until its period
-                    # has elapsed since the previous run.
-                    if spec.period_setting is not None:
-                        period = getattr(ctx.deps.settings, spec.period_setting)
-                        if period <= timedelta(0):
-                            continue
-                        if spec.cadence_gated:
-                            last_run = cadence_last_run.get(spec.name)
-                            if last_run is not None and (
-                                time.monotonic() - last_run < period.total_seconds()
-                            ):
+        tick_token = _leadership_token(ctx.deps)
+        tick_budget = ctx.deps.settings.leader_sweep_tick_timeout()
+        current_spec: str | None = None
+        iteration_clean = True
+        leader_tick_completed = False
+        try:
+            async with asyncio.timeout(tick_budget):
+                if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
+                    term = ctx.deps.leader_term
+                    elected_at = term.elected_at if term is not None else None
+                    if elected_at != cadence_leader_elected_at:
+                        cadence_last_run.clear()
+                    cadence_leader_elected_at = elected_at
+                    iteration_clean = True
+                    leader_tick_completed = True
+                    still_leading = partial(_leader_tick_active, ctx, shutdown, tick_token)
+                    try:
+                        for spec in specs:
+                            if not still_leading():
+                                leader_tick_completed = False
+                                break
+                            # Refresh liveness at every spec boundary, so a
+                            # healthy multi-spec tick never ages out between
+                            # the tick's top stamp and its trailing sleep.
+                            ctx.deps.liveness.tick(
+                                "leader.sweep", period=ctx.deps.settings.sweep_interval
+                            )
+                            if spec.requires_workflows and not ctx.deps.settings.workflows_enabled:
                                 continue
-                    if await run_sweep(spec):
-                        if spec.cadence_gated:
-                            cadence_last_run[spec.name] = time.monotonic()
-                    else:
-                        iteration_clean = False
-                # A fully successful work iteration resets the streak; any
-                # tolerated failure leaves it unclean.
-                if iteration_clean:
-                    guard.ok()
-            except Exception as exc:
-                # Backstop (see _transient.py): a non-transient error here is
-                # a bug, not a PG moment, loud, counted, tolerated briefly,
-                # then deliberately fatal. An unguarded escape goes straight into
-                # MaintenanceLeader.run's TaskGroup and tears down the whole
-                # worker on the first hit.
-                guard.unexpected(exc)
+                            # The hasattr gates keep the maintenance sweeps off the
+                            # backends that do not implement them (InMemoryBackend):
+                            # a pure attribute probe, the same check per spec the
+                            # hand-unrolled nesting applied per block.
+                            if any(not hasattr(ctx.backend, attr) for attr in spec.gated_on):
+                                continue
+                            # The period gates: the settings-level disable sentinel
+                            # timedelta(0) disables the sweep, and a disabled sweep
+                            # acquires no connection and logs nothing. A
+                            # cadence-gated arm additionally skips until its period
+                            # has elapsed since the previous run.
+                            if spec.period_setting is not None:
+                                period = getattr(ctx.deps.settings, spec.period_setting)
+                                if period <= timedelta(0):
+                                    continue
+                                if spec.cadence_gated:
+                                    last_run = cadence_last_run.get(spec.name)
+                                    if last_run is not None and (
+                                        time.monotonic() - last_run < period.total_seconds()
+                                    ):
+                                        continue
+                            current_spec = spec.name
+                            spec_clean = await run_sweep(spec, still_leading=still_leading)
+                            current_spec = None
+                            if spec_clean:
+                                if spec.cadence_gated:
+                                    cadence_last_run[spec.name] = time.monotonic()
+                            else:
+                                iteration_clean = False
+                    except Exception as exc:
+                        # Backstop (see _transient.py): a non-transient error here is
+                        # a bug, not a PG moment, loud, counted, tolerated briefly,
+                        # then deliberately fatal. An unguarded escape goes straight into
+                        # MaintenanceLeader.run's TaskGroup and tears down the whole
+                        # worker on the first hit.
+                        leader_tick_completed = False
+                        guard.unexpected(exc)
+                else:
+                    # The loop task survives demotion; a later election is a fresh
+                    # leadership term and owes the cadence-gated arm's first pass.
+                    cadence_last_run.clear()
+                    cadence_leader_elected_at = None
+                # A tolerated unexpected error leaves current_spec set; the
+                # process-local tail is loop-wide work, not that finished call.
+                current_spec = None
+                await _evict_and_drain_process_local_state(ctx)
+        except TimeoutError:
+            # The tick deadline is a bounded, expected degradation: the next
+            # tick retries, and an unclean iteration must not reset the
+            # unexpected-error backstop's streak.
+            iteration_clean = False
+            leader_tick_completed = False
+            record_sweep_timeout(current_spec or "leader.sweep")
+            log.warning(
+                "leader-sweep-tick-timeout",
+                kind="leader_sweep_tick_timeout",
+                worker_id=str(ctx.worker_id),
+                sweep_name=current_spec,
+                tick_budget=tick_budget,
+                error="the leader sweep tick exceeded its deadline",
+            )
         else:
-            # The loop task survives demotion; a later election is a fresh
-            # leadership term and owes the cadence-gated arm's first pass.
-            cadence_last_run.clear()
-            cadence_leader_elected_at = None
-        # Keyed-primitive eviction is process-local bookkeeping, not
-        # leader-gated: every worker sweeps its own registry each tick (a
-        # non-leader's registry would otherwise receive no periodic
-        # eviction). Always safe to call; with the singleton default this
-        # is a no-op behavior change, N workers idempotently evict the
-        # same shared registry (in a multi-process fleet each process has
-        # its own singleton copy, so every process, leader or not, sweeps
-        # its own copy periodically).
-        # ctx.rate_limit_registry is None for direct SweepContext
-        # constructions → fall back to the module singleton when None.
-        rl = ctx.rate_limit_registry if ctx.rate_limit_registry is not None else rl_registry
-        if rl.has_keyed_reservations:
-            try:
-                # Why max_pending_reclaims: the pending-reclaim set's cap
-                # tracks the operator's keyed-reservation ceiling, the
-                # constant fallback (10 000) would let pending grow far
-                # past a deliberately small setting while the tracked
-                # entries themselves are capped at it.
-                evicted = rl.evict_idle_keyed_reservations(
-                    idle_for=_KEYED_IDLE_THRESHOLD,
-                    max_pending_reclaims=ctx.deps.settings.max_keyed_reservations,
-                )
-                if evicted:
-                    log.debug(
-                        "sweep-evicted-idle-keyed-reservations",
-                        kind="evict_idle_keyed_reservations",
-                        count=evicted,
-                    )
-            except Exception as exc:
-                log.warning(
-                    "sweep-evict-idle-keyed-reservations-failed",
-                    kind="evict_idle_keyed_reservations_failed",
-                    worker_id=str(ctx.worker_id),
-                    error=repr(exc),
-                )
-        if rl.has_keyed_rate_limits:
-            try:
-                # Why max_pending_reclaims: the same settings-derived bound
-                # the reservation eviction above applies and the rate-limit
-                # opportunistic eviction already applies, the pending set
-                # mirrors the tracked entries, so the constant fallback
-                # (10 000) would let pending grow far past a deliberately
-                # small max_keyed_rate_limits while the tracked entries
-                # themselves are capped at it.
-                evicted = rl.evict_idle_keyed_rate_limits(
-                    idle_for=_KEYED_IDLE_THRESHOLD,
-                    max_pending_reclaims=ctx.deps.settings.max_keyed_rate_limits,
-                )
-                if evicted:
-                    log.debug(
-                        "sweep-evicted-idle-keyed-rate-limits",
-                        kind="evict_idle_keyed_rate_limits",
-                        count=evicted,
-                    )
-            except Exception as exc:
-                log.warning(
-                    "sweep-evict-idle-keyed-rate-limits-failed",
-                    kind="evict_idle_keyed_rate_limits_failed",
-                    worker_id=str(ctx.worker_id),
-                    error=repr(exc),
-                )
-        if rl.has_partition_reservations:
-            try:
-                # Why its own setting: partition buckets come from
-                # caller-controlled fairness-key cardinality, so their tracked
-                # entries and pending reclaims share a ceiling with neither
-                # keyed reservations nor keyed rate limits. One noisy tenant
-                # population must not be able to evict (or refuse) a user's
-                # declared keyed reservations, and the reverse.
-                evicted = rl.evict_idle_partition_reservations(
-                    idle_for=_KEYED_IDLE_THRESHOLD,
-                    max_pending_reclaims=ctx.deps.settings.max_partition_reservations,
-                )
-                if evicted:
-                    log.debug(
-                        "sweep-evicted-idle-partition-reservations",
-                        kind="evict_idle_partition_reservations",
-                        count=evicted,
-                    )
-            except Exception as exc:
-                log.warning(
-                    "sweep-evict-idle-partition-reservations-failed",
-                    kind="evict_idle_partition_reservations_failed",
-                    worker_id=str(ctx.worker_id),
-                    error=repr(exc),
-                )
-        # The evictions above drop registry entries only; the evicted
-        # buckets' reservation_slots rows are deleted by the drain, on
-        # this same non-leader-gated path (the pending set is this
-        # process's own evictions, and the keyed machinery only runs on
-        # workers that dispatch jobs). Nothing pending → no connection
-        # acquired. The pool wait is bounded by the dispatcher command
-        # timeout, the loop's convention for every pool acquire here.
-        # The drain records its own failure/duration/rows metrics and
-        # raises on failure; this guard (same shape as the eviction
-        # blocks above) keeps a transient PG blip from tearing down the
-        # sweep loop, the next tick retries with the pending set intact.
-        if rl.has_pending_reservation_reclaims:
-            try:
-                drained = await rl.drain_pending_reservation_reclaims(
-                    ctx.deps.dispatcher_pool,
-                    acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
-                )
-                if drained:
-                    log.debug(
-                        "sweep-drained-pending-reservation-reclaims",
-                        kind="drain_pending_reservation_reclaims",
-                        count=drained,
-                    )
-            except Exception as exc:
-                log.warning(
-                    "sweep-drain-pending-reservation-reclaims-failed",
-                    kind="drain_pending_reservation_reclaims_failed",
-                    worker_id=str(ctx.worker_id),
-                    error=repr(exc),
-                )
+            # A fully successful work iteration resets the streak; any
+            # tolerated failure, stop cut, or deadline leaves it unclean.
+            # Re-check after the process-local tail too: the last spec has no
+            # later spec boundary to notice a leadership cut, and the tail awaits.
+            if (
+                leader_tick_completed
+                and iteration_clean
+                and _leader_tick_active(ctx, shutdown, tick_token)
+            ):
+                guard.ok()
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 

@@ -1594,6 +1594,9 @@ def test_dispatcher_command_timeout_default_clears_period_one_loop_budget() -> N
         f"default dispatcher_command_timeout ({s.dispatcher_command_timeout}) + "
         f"1.0s loop period must be < the tightest staleness budget ({budget})"
     )
+    sweep_budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    assert s.dispatcher_command_timeout + s.sweep_interval < sweep_budget
+    assert s.leader_sweep_tick_timeout() + s.sweep_interval < sweep_budget
 
 
 def test_dispatcher_command_timeout_at_budget_rejected() -> None:
@@ -1653,8 +1656,8 @@ def test_unsatisfiable_budget_errors_against_budget_fields() -> None:
 
 
 def test_producer_loop_not_checked_by_validator() -> None:
-    """The invariant covers only the period-1 leader loops (scheduled_wake,
-    cron), not the producer: the producer's dispatch_batch is a
+    """The invariant covers the bounded leader loops, not the producer:
+    the producer's dispatch_batch is a
     multi-statement transaction not wrapped in asyncio.timeout, so the
     timeout + period model does not hold. A config that would fail the
     producer check if it were checked (but passes the leader check) must
@@ -1682,6 +1685,41 @@ def test_producer_loop_budget_passes_when_timeout_fits() -> None:
         TASKQ_DISPATCHER_COMMAND_TIMEOUT="1.0",
     )
     assert s.dispatcher_command_timeout == 1.0
+
+
+def test_dispatcher_command_timeout_sweep_interval_at_budget_rejected() -> None:
+    """The bounded-loop invariant covers leader.sweep at its own period."""
+    with pytest.raises(ValidationError, match=r"leader\.sweep"):
+        _load(
+            TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+            TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+            TASKQ_SWEEP_INTERVAL="2.0",
+        )
+
+
+def test_dispatcher_command_timeout_sweep_interval_below_budget_accepted() -> None:
+    """A sweep gap strictly inside its staleness budget is valid."""
+    s = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_SWEEP_INTERVAL="1.5",
+    )
+    sweep_budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    assert s.dispatcher_command_timeout + s.sweep_interval < sweep_budget
+    assert s.leader_sweep_tick_timeout() + s.sweep_interval < sweep_budget
+
+
+def test_sweep_interval_budget_unchecked_when_watchdog_disabled() -> None:
+    """With detector 2 absent, a sweep interval that would fail the check loads."""
+    s = _load(
+        TASKQ_WATCHDOG_ENABLED="false",
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_SWEEP_INTERVAL="2.0",
+    )
+    assert s.watchdog_enabled is False
+    assert s.sweep_interval == 2.0
+    assert s.dispatcher_command_timeout == 8.0
 
 
 # ── OIDC/saml sub-config singletons (dotenvmodel cached()) ──────────────

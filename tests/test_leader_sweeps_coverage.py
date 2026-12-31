@@ -38,7 +38,7 @@ from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
 from taskq.worker import _transient as transient_mod
 from taskq.worker._leader_shared import SweepContext
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import LeaderTerm, WorkerDeps
 from tests._leader_sweep_fixtures import (
     FakeConn,
     FakePool,
@@ -1739,3 +1739,73 @@ async def test_sweep_loop_acquire_has_timeout() -> None:
         f"and recovers: {warn_calls}"
     )
     assert pool.acquire_count >= 1
+
+
+# ── _drain_bounded stop and leadership-token fences ───────────────────────
+
+
+async def test_drain_stops_between_batches_when_shutdown_starts() -> None:
+    """The pre-shutdown stop signal ends the drain at the next batch boundary."""
+    calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    ctx = SweepContext(
+        deps=deps,
+        backend=object(),  # type: ignore[arg-type]  # Why: the drain touches only its callable.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    async def _call() -> int:
+        calls.append(1)
+        deps.shutdown_start_event.set()
+        return 5
+
+    clean = await _leader_sweeps._drain_bounded(  # pyright: ignore[reportPrivateUsage]  # Why: the drain's between-batches gate is the surface under test.
+        ctx,
+        asyncio.Event(),
+        sweep_name="expired_locks",
+        call=_call,
+        warn_event="sweep-expired-locks-failed",
+        warn_kind="sweep_expired_locks_failed",
+    )
+
+    assert clean is True, "a stop-paused drain is a pause, not a failure"
+    assert calls == [1], "shutdown_start_event must stop the drain before the next batch"
+
+
+async def test_drain_stops_between_batches_after_demote_then_reelect() -> None:
+    """A demote-then-re-elect mid-drain is caught by the leadership token."""
+    calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.lead(LeaderTerm(elected_at=datetime(2025, 1, 1, tzinfo=UTC), trusted_until=float("inf")))
+    ctx = SweepContext(
+        deps=deps,
+        backend=object(),  # type: ignore[arg-type]  # Why: the drain touches only its callable.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    async def _call() -> int:
+        calls.append(1)
+        deps.stop_leading()
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                trusted_until=float("inf"),
+            )
+        )
+        return 5
+
+    clean = await _leader_sweeps._drain_bounded(  # pyright: ignore[reportPrivateUsage]  # Why: the drain's between-batches gate is the surface under test.
+        ctx,
+        asyncio.Event(),
+        sweep_name="expired_locks",
+        call=_call,
+        warn_event="sweep-expired-locks-failed",
+        warn_kind="sweep_expired_locks_failed",
+    )
+
+    assert clean is True
+    assert calls == [1], (
+        "the drain kept running under a new leadership term after demote-then-re-elect"
+    )

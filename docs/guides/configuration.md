@@ -143,7 +143,7 @@ stop.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TASKQ_DISPATCHER_COMMAND_TIMEOUT` | `5.0` | per-query timeout for dispatcher and leader connections, the deadline around each one-second leader-loop iteration, and the bound on a dispatched workflow attempt's own pool checkouts |
+| `TASKQ_DISPATCHER_COMMAND_TIMEOUT` | `5.0` | per-query timeout for dispatcher and leader connections, the deadline around each one-second leader-loop iteration and the floor of the bounded leader sweep tick deadline, and the bound on a dispatched workflow attempt's own pool checkouts |
 | `TASKQ_SLOT_COMMAND_TIMEOUT` | unset | per-statement timeout for the per-slot pool; unset means unbounded |
 | `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` | `5000.0` | bounded wait for the max-pending advisory lock |
 | `TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS` | `5000.0` | bounded wait for the unique-for lock |
@@ -154,9 +154,15 @@ stop.
 | `TASKQ_DISPATCH_OVERSAMPLE` | `2` | candidate multiplier per actor in the dispatch query |
 
 At default watchdog settings, `TASKQ_DISPATCHER_COMMAND_TIMEOUT` must stay
-below 9 s: the watchdog load check requires `timeout + 1.0 < max(5 x stale
-floor factor, stale floor)`. Raising it requires raising
-`TASKQ_WATCHDOG_STALE_FLOOR` too.
+below 9 s: the watchdog load check requires `timeout + period < max(period x
+watchdog_tick_grace_factor, watchdog_stale_floor)` for the period-1 leader loops
+(`scheduled_wake`, `cron`) and for the leader sweep loop (`leader.sweep`, with
+`period = TASKQ_SWEEP_INTERVAL`). If raising the timeout or lowering
+`TASKQ_SWEEP_INTERVAL` makes that gap reach the budget, adjust
+`TASKQ_WATCHDOG_STALE_FLOOR` or `TASKQ_WATCHDOG_TICK_GRACE_FACTOR` so the
+budget covers it. With the watchdog enabled, the sweep loop bounds its whole
+tick inside that staleness budget (never below this timeout), so slow
+dependencies cannot push the loop past the stale-loop detector.
 
 Lock-budget exhaustion maps to typed errors: `MaxPendingLockTimeoutError`,
 `UniqueForLockTimeoutError`, `IdempotencyKeyLockTimeoutError`. Rate-limit
@@ -384,7 +390,7 @@ The settings loader refuses configurations that would break safety:
 | `lock_lease` covers the failed-beat cascade | a dead worker's jobs must not look running past recovery |
 | `lock_lease` exceeds `watchdog_loop_lag_budget + heartbeat_interval` | a stalled loop must die before its leases expire |
 | `cancellation_grace + cleanup_grace < lock_lease` | a cancelling row must finish inside its lease |
-| `TASKQ_DISPATCHER_COMMAND_TIMEOUT + 1.0 <` the leader-loop staleness budget | a timeout-capped iteration must not trip the stale-loop detector |
+| `TASKQ_DISPATCHER_COMMAND_TIMEOUT + period <` each bounded leader loop's staleness budget (`period` is 1.0 s for `scheduled_wake`/`cron` and `TASKQ_SWEEP_INTERVAL` for `leader.sweep`) | a timeout-capped iteration or sweep tick must not trip the stale-loop detector |
 | `TASKQ_POOL_MIN_SIZE` is not above a pool's ceiling | asyncpg would refuse the pool |
 | a non-zero pool floor with a credential provider | a maintained floor cannot rotate |
 | `TASKQ_PG_DIRECT_TLS` has an explicit strict `sslmode` | avoid a silent STARTTLS fallback |
