@@ -44,6 +44,7 @@ from taskq.auth import (
 from taskq.backend._protocol import parse_retry_kind
 from taskq.client import TaskQ
 from taskq.connections import direct_tls_kwargs, statement_cache_kwargs
+from taskq.obs._redact_exc import safe_exception_message
 from taskq.settings import TaskQSettings
 
 __all__ = [
@@ -341,7 +342,7 @@ def _resolve_cli_provider[ProviderT](
     try:
         return resolve(ref)
     except error_types as exc:
-        typer.echo(f"{option}: {exc}", err=True)
+        typer.echo(f"{option}: {safe_exception_message(exc)}", err=True)
         raise typer.Exit(code=1) from None
 
 
