@@ -183,7 +183,7 @@ __all__ = [
 # inputs) instead of failing loudly.  Purely additive changes an old
 # implementation can ignore without producing incorrect behaviour do not
 # require a bump.  See docs/architecture.md §Backend protocol.
-# v5 (unreleased): mark_succeeded, mark_succeeded_with_conn, and
+# v5: mark_succeeded, mark_succeeded_with_conn, and
 #     mark_cancelled return the JobRow their write produced, or None when
 #     fenced out. A v4 implementation's True would otherwise reach a
 #     lifecycle hook as though it were the terminal row - silent drift.
@@ -199,7 +199,7 @@ __all__ = [
 #     implementation lacks both methods, and a caller gating placements on a
 #     queue's retirement raises AttributeError (loud) rather than silently
 #     placing work into a deliberately closed queue.
-# v4 (unreleased): ScheduleCreateArgs, ScheduleUpdateArgs, and
+# v4: ScheduleCreateArgs, ScheduleUpdateArgs, and
 #     ScheduleRecord gained `overlap`; create_schedule, converge_schedule,
 #     and update_schedule persist and return it, with update's `overlap`
 #     nullable to leave it unchanged. A v3 implementation accepts the same
