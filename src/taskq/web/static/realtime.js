@@ -72,6 +72,9 @@
     // clear a newer session's in-flight guard, overwrite the newer ETag,
     // or render its stale snapshot over fresher state.
     let pollGeneration = 0;
+    let pollRequestGeneration = 0;
+    let activePollController = null;
+    let activePollTimeout = null;
 
     function getBadgeEl() {
         return document.querySelector(".taskq-badge");
@@ -377,6 +380,8 @@
     const TERMINAL_STATUSES = new Set([
         "succeeded", "failed", "cancelled", "crashed", "abandoned",
     ]);
+    // Bound stalled network and response-body reads as well as server work.
+    const POLL_REQUEST_TIMEOUT_MS = 10_000;
 
     function startPolling() {
         if (pollingActive) return;
@@ -399,13 +404,40 @@
             // bumped seq and a fresh ts) renders nothing; a changed snapshot
             // patches the rendered entry in place.
             const requestGeneration = pollGeneration;
+            const requestId = ++pollRequestGeneration;
+            const controller = new AbortController();
+            const isCurrentRequest = function () {
+                return requestGeneration === pollGeneration
+                    && requestId === pollRequestGeneration;
+            };
             let tickEtag = null;
-            fetch(
-                `${BASE}/jobs/api/job/${jobId}/state`,
-                lastEtag !== null ? { headers: { "If-None-Match": lastEtag } } : {},
-            )
+            const requestOptions = { signal: controller.signal };
+            if (lastEtag !== null) {
+                requestOptions.headers = { "If-None-Match": lastEtag };
+            }
+            activePollController = controller;
+            activePollTimeout = setTimeout(function () {
+                if (!isCurrentRequest()) return;
+                // Invalidate this response before aborting. Native fetch rejects
+                // on abort, but the guard must also recover if a fetch/body
+                // implementation ignores the signal and settles later.
+                pollRequestGeneration += 1;
+                pollInFlight = false;
+                activePollController = null;
+                activePollTimeout = null;
+                controller.abort();
+            }, POLL_REQUEST_TIMEOUT_MS);
+            function releaseRequest() {
+                if (isCurrentRequest()) {
+                    clearTimeout(activePollTimeout);
+                    activePollTimeout = null;
+                    activePollController = null;
+                    pollInFlight = false;
+                }
+            }
+            fetch(`${BASE}/jobs/api/job/${jobId}/state`, requestOptions)
                 .then(function (res) {
-                    if (requestGeneration !== pollGeneration) return null;
+                    if (!isCurrentRequest()) return null;
                     if (res.status === 304) return null;
                     // The sequence cursor's exact source: the ETag
                     // header carries the status and the decimal digits
@@ -426,8 +458,8 @@
                     return res.json();
                 })
                 .then(function (body) {
-                    if (requestGeneration !== pollGeneration) return;
-                    pollInFlight = false;
+                    if (!isCurrentRequest()) return;
+                    releaseRequest();
                     if (!pollingActive || body === null) return;
                     if (tickEtag !== null) lastEtag = tickEtag;
                     acceptProgress(
@@ -449,7 +481,7 @@
                     }
                 })
                 .catch(function () {
-                    if (requestGeneration === pollGeneration) pollInFlight = false;
+                    releaseRequest();
                 });
         }, CONFIG.pollIntervalMs);
 
@@ -463,6 +495,15 @@
 
     function stopPolling() {
         pollGeneration += 1;
+        pollRequestGeneration += 1;
+        if (activePollTimeout !== null) {
+            clearTimeout(activePollTimeout);
+            activePollTimeout = null;
+        }
+        if (activePollController !== null) {
+            activePollController.abort();
+            activePollController = null;
+        }
         if (pollingInterval !== null) {
             clearInterval(pollingInterval);
             pollingInterval = null;
