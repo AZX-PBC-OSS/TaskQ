@@ -523,17 +523,20 @@ class JobHandle[R: BaseModel | None]:
         retried inside a 30 s budget, one warning per failure; a
         non-infra error propagates untouched).
 
-        The opening read follows the same contract :meth:`TaskQ.stream`
-        documents, applied uniformly across the Redis, tree, and Postgres
-        polling transports. In single-job mode, a terminal row always yields
-        its terminal event and returns instead of waiting on a channel that
-        will never speak again. A non-terminal row is
-        replayed as the first event only when this handle holds no snapshot
-        for it, its ``progress_seq`` differs from the handle's row, or its
-        status differs; a handle snapshot that already matches the current
-        nonzero sequence and status receives no duplicate opening event, and
-        the live tail starts at the current ``(progress_seq, status)``. A
-        sequence-0 row with no status change therefore yields nothing extra.
+        The opening read applies the "row as it stands when the stream opens"
+        contract :meth:`TaskQ.stream` documents, refined for a handle that
+        already holds a snapshot and applied uniformly across the Redis, tree,
+        and Postgres polling transports. In single-job mode, a terminal row
+        always yields its terminal event and returns instead of waiting on a
+        channel that will never speak again. A non-terminal row is replayed as
+        the first event only when the handle's snapshot differs from it in
+        ``progress_seq`` or status (a bare job id handed to
+        :meth:`TaskQ.progress_stream` holds no snapshot, so it always replays
+        the opening row); a handle snapshot that already matches the current
+        sequence, zero or nonzero, and status receives no duplicate opening
+        event, and the live tail starts at the current
+        ``(progress_seq, status)``. A sequence-0 row with no status change
+        therefore yields nothing extra.
 
         The stream terminates: every poll timeout re-reads the row as a
         safety net (a terminal write whose pub/sub message was dropped,

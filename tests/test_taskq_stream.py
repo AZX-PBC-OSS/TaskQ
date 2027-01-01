@@ -1312,5 +1312,7 @@ def test_parse_progress_event_reports_invalid_json_as_one_error() -> None:
     with structlog.testing.capture_logs() as logs:
         assert parse_progress_event("not json {", job_id=cast(JobId, _JOB_ID)) is None
     entry = next(log for log in logs if log["event"] == "stream-event-deserialise-error")
+    assert entry["error_type"] == "ValidationError"
     assert entry["error_count"] == 1
+    assert entry["locations"] == [""]
     assert "not json" not in repr(entry)

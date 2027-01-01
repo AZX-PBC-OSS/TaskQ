@@ -151,19 +151,18 @@ async def test_progress_stream_in_memory_raises() -> None:
 
 async def test_pg_fallback_yields_state_change_on_status_change() -> None:
     row_running = _row(status="running", progress_seq=0, job_id=_JOB_ID)
-    row_succeeded = _row(status="succeeded", progress_seq=1, job_id=_JOB_ID)
+    row_succeeded = _row(status="succeeded", progress_seq=0, job_id=_JOB_ID)
     backend = _stub_backend(rows=[row_running, row_succeeded])
-    handle = _handle_from_backend(backend, row=_row(status="running", job_id=_JOB_ID))
+    handle = _handle_from_backend(backend, row=_row(status="pending", job_id=_JOB_ID))
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
         events.append(event)
 
-    assert len(events) >= 1
-    final = events[-1]
-    assert final.kind == "state_change"
-    assert final.terminal is True
-    assert final.status == "succeeded"
+    assert [(event.status, event.seq, event.kind, event.terminal) for event in events] == [
+        ("running", 0, "state_change", False),
+        ("succeeded", 0, "state_change", True),
+    ]
 
 
 async def test_pg_fallback_yields_progress_on_seq_change() -> None:
@@ -177,11 +176,12 @@ async def test_pg_fallback_yields_progress_on_seq_change() -> None:
     async for event in handle.progress_stream():
         events.append(event)
 
-    kinds = [e.kind for e in events]
-    assert "progress" in kinds
-    final = events[-1]
-    assert final.terminal is True
-    assert final.kind == "state_change"
+    # The snapshot already names (seq 0, running), so the opening fetch must
+    # not replay it; the live tail starts at the next change.
+    assert [(event.seq, event.kind, event.terminal) for event in events] == [
+        (1, "progress", False),
+        (2, "state_change", True),
+    ]
 
 
 async def test_pg_fallback_stops_on_terminal() -> None:
@@ -196,6 +196,7 @@ async def test_pg_fallback_stops_on_terminal() -> None:
     assert len(events) == 1
     assert events[0].terminal is True
     assert events[0].status == "succeeded"
+    assert events[0].kind == "state_change"
 
 
 async def test_pg_fallback_keeps_a_snapshot_equal_nonzero_row_out_of_the_opening_events(
@@ -2199,18 +2200,55 @@ async def test_tree_stream_subscribes_both_channels_before_reading_the_root() ->
     assert [event.job_id for event in events] == [_CHILD_ID]
 
 
-async def test_tree_stream_skips_a_root_snapshot_equal_to_the_handle_row() -> None:
-    """The tree transport applies the same opening replay rule: a root row equal
-    to the handle's snapshot emits no duplicate opening event, while the tracker
-    is still seeded so the live tail starts at the current sequence."""
-    root_row = _row_for(status="running", progress_seq=4)
+@pytest.mark.parametrize("seq", [0, 4])
+async def test_tree_stream_skips_a_root_snapshot_equal_to_the_handle_row(seq: int) -> None:
+    """The tree transport applies the same opening replay rule at zero and
+    nonzero sequences: a root row equal to the handle's snapshot emits no
+    duplicate opening event, while the tracker is still seeded at the current
+    cursor so the live tail suppresses repeats at or behind it."""
+    root_row = _row_for(status="running", progress_seq=seq)
     backend = _tree_backend(root_rows=[root_row], active_descendants=[False])
     pubsub = _make_pubsub_mock(
         [
             {
                 "type": "message",
                 "data": _progress_event_bytes(
-                    seq=5,
+                    seq=seq, kind="progress", status="running", job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=seq + 1,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub, root_row=root_row)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq, event.terminal) for event in events] == [
+        (_ROOT_ID, seq + 1, True)
+    ]
+
+
+async def test_tree_stream_replays_root_when_only_its_status_moved() -> None:
+    backend = _tree_backend(
+        root_rows=[_row_for(status="running", progress_seq=0)],
+        active_descendants=[False],
+    )
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1,
                     kind="state_change",
                     status="succeeded",
                     terminal=True,
@@ -2219,12 +2257,19 @@ async def test_tree_stream_skips_a_root_snapshot_equal_to_the_handle_row() -> No
             }
         ]
     )
-    handle = _tree_handle(backend, pubsub=pubsub, root_row=root_row)
+    handle = _tree_handle(
+        backend,
+        pubsub=pubsub,
+        root_row=_row_for(status="pending", progress_seq=0),
+    )
 
     async with asyncio.timeout(10):
         events = [event async for event in handle.progress_stream(include_children=True)]
 
-    assert [(event.job_id, event.seq, event.terminal) for event in events] == [(_ROOT_ID, 5, True)]
+    assert [(event.status, event.seq, event.kind, event.terminal) for event in events] == [
+        ("running", 0, "state_change", False),
+        ("succeeded", 1, "state_change", True),
+    ]
 
 
 async def test_tree_stream_delivers_root_and_descendants_at_any_depth() -> None:

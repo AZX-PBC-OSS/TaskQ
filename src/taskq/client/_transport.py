@@ -153,15 +153,19 @@ def _decode_progress_event(
     """
     try:
         parsed: object = _json.loads(raw_str)
-    except Exception:
-        # Pydantic's validator normalises malformed JSON into the same
-        # ValidationError shape (one error, no payload in the log) callers
-        # have always seen. Only the cold malformed path pays this extra
-        # decode; every valid envelope is parsed once.
-        try:
-            ProgressEvent.model_validate_json(raw_str)
-        except Exception as exc:
-            _log_progress_event_error(job_id, exc)
+    except ValueError:
+        # Match model_validate_json's established malformed-JSON log shape
+        # without decoding the same payload a second time.
+        logger.warning(
+            "stream-event-deserialise-error",
+            job_id=str(job_id),
+            error_type=ValidationError.__name__,
+            error_count=1,
+            locations=[""],
+        )
+        return None
+    except Exception as exc:
+        _log_progress_event_error(job_id, exc)
         return None
     try:
         event = ProgressEvent.model_validate(parsed)
@@ -761,7 +765,7 @@ async def pg_poll_event_stream[EventT](
         # A terminal row always yields and ends, including when the caller's
         # snapshot already names that terminal state. Only unchanged
         # non-terminal rows are duplicates.
-        status_changed = row.status != status
+        status_changed = row.status != status or row.status in TERMINAL_STATUSES
         seq = row.progress_seq
         status = row.status
         yield row_to_event(row, status_changed)
@@ -821,9 +825,9 @@ async def progress_event_stream(
     event. A terminal row is always yielded. A non-terminal row is replayed
     only when *snapshot* is ``None`` (a stream opened from a bare job id or
     the facade), when its ``progress_seq`` differs from *snapshot*, or when
-    its status differs; a snapshot that already matches the current nonzero
-    sequence and status gets no duplicate opening event, and the live tail
-    starts at the current ``(progress_seq, status)`` across the single-job,
+    its status differs; a snapshot that already matches the current sequence
+    (zero or nonzero) and status gets no duplicate opening event, and the live
+    tail starts at the current ``(progress_seq, status)`` across the single-job,
     tree, and Postgres polling transports. *missing_is_error* selects the
     facade's ``KeyError`` contract when a row vanishes; the handle's default
     keeps its documented quiet-end behaviour.
@@ -914,8 +918,8 @@ async def progress_event_stream(
         # contract TaskQ.stream documents. Without it a re-attach after a
         # transport cut starved until the actor's next publish, minutes on a
         # slow actor; with it, a caller whose held snapshot already matches a
-        # nonzero current sequence and status does not receive a duplicate
-        # opening event. Overlap with the live tail is deduped downstream
+        # current sequence (zero or nonzero) and status does not receive a
+        # duplicate opening event. Overlap with the live tail is deduped downstream
         # (decode drops seq <= last_seq below, the on-timeout re-read drops
         # unchanged rows).
         if current is not None and (

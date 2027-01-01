@@ -136,7 +136,7 @@ root-tree Redis, and Postgres polling transports:
 - A non-terminal row replays as the first event only when the caller holds no
   snapshot for it, when its `progress_seq` differs from the caller's snapshot, or
   when its status differs. A `JobHandle` whose snapshot already matches the current
-  nonzero sequence and status receives no duplicate opening event.
+  sequence (zero or nonzero) and status receives no duplicate opening event.
 - The live tail starts at the row's current `(progress_seq, status)`, so a snapshot
   that already matches the row waits quietly for the next change, and a sequence-0
   row with no status change yields nothing extra.
@@ -194,9 +194,9 @@ and every stamped descendant's over one Redis subscription. Both channels are
 subscribed before the stream reads the root row it opens with, so an event published
 while the stream opens is queued rather than lost. The root follows the same opening
 replay rule as the single-job stream: a handle snapshot equal to the root's current
-nonzero sequence and status suppresses the duplicate opening event while still seeding
-the live tail at that sequence. A missing root still raises `KeyError`, after the
-subscription is released.
+sequence (zero or nonzero) and status suppresses the duplicate opening event while still
+seeding the live tail at that sequence. A missing root still raises `KeyError`, after
+the subscription is released.
 
 What a tree stream guarantees:
 
