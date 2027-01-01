@@ -1,11 +1,13 @@
 """Unit tests for modified enqueue_batch with failure_policy and finalizer."""
 
+from collections.abc import Generator
 from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
 
+import taskq.obs as obs_mod
 from taskq import actor
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
@@ -15,6 +17,7 @@ from taskq.exceptions import PayloadValidationError, QueueRetiringError, Unknown
 from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.otel import setup_tracer
 from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -99,6 +102,79 @@ class TestBatchRowCreation:
         batch_row = backend._batches.get(handle.batch_id)
         assert batch_row is not None
         assert batch_row.originating_actor is None
+
+    async def test_batch_items_and_finalizer_inherit_or_override_trace_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batch defaults are captured once; explicit item values take precedence."""
+        backend = _make_backend()
+        client = _make_client(backend)
+        setup_tracer(monkeypatch)
+        tracer = obs_mod.get_tracer()
+        item_trace_id = "a" * 32
+        item_span_id = "b" * 16
+        finalizer_trace_id = "c" * 32
+        finalizer_span_id = "d" * 16
+
+        with tracer.start_as_current_span("request") as request_span:
+            context = request_span.get_span_context()
+            handle = await client.enqueue_batch(
+                [
+                    _make_item(1),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=2),
+                        trace_id=item_trace_id,
+                        span_id=item_span_id,
+                    ),
+                ],
+                finalizer=EnqueueItem(
+                    actor_ref=_finalizer_actor,
+                    payload=_FinalizerPayload(batch_id_str="trace-test"),
+                    trace_id=finalizer_trace_id,
+                    span_id=finalizer_span_id,
+                ),
+            )
+
+        inherited = await backend.get(handle.job_handles[0].job_id)
+        overridden = await backend.get(handle.job_handles[1].job_id)
+        assert handle.finalizer_handle is not None
+        finalizer = await backend.get(handle.finalizer_handle.job_id)
+        assert inherited is not None
+        assert overridden is not None
+        assert finalizer is not None
+        assert inherited.trace_id == format(context.trace_id, "032x")
+        assert inherited.span_id == format(context.span_id, "016x")
+        assert (overridden.trace_id, overridden.span_id) == (item_trace_id, item_span_id)
+        assert (finalizer.trace_id, finalizer.span_id) == (
+            finalizer_trace_id,
+            finalizer_span_id,
+        )
+
+    async def test_streaming_batch_keeps_call_trace_context_across_chunks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A generator's later span changes cannot change the batch's defaults."""
+        backend = _make_backend()
+        client = _make_client(backend)
+        setup_tracer(monkeypatch)
+        tracer = obs_mod.get_tracer()
+
+        def items() -> Generator[EnqueueItem[None], None, None]:
+            yield _make_item(1)
+            with tracer.start_as_current_span("later-span"):
+                yield _make_item(2)
+
+        with tracer.start_as_current_span("request") as request_span:
+            context = request_span.get_span_context()
+            handle = await client.enqueue_batch_streaming(items(), chunk_size=1)
+
+        rows = [await backend.get(item.job_id) for item in handle.job_handles]
+        assert all(row is not None for row in rows)
+        assert [(row.trace_id, row.span_id) for row in rows if row is not None] == [
+            (format(context.trace_id, "032x"), format(context.span_id, "016x")),
+            (format(context.trace_id, "032x"), format(context.span_id, "016x")),
+        ]
 
 
 class TestFinalizerEnqueue:

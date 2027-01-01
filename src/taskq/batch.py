@@ -125,6 +125,10 @@ class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 para
     ``metadata`` is merged with the library-injected ``batch_id`` key
     before the row is written; callers MUST not set ``metadata.batch_id``
     manually.
+
+    ``trace_id`` and ``span_id`` override the active span captured by the
+    batch call. If either field is omitted, that field inherits the call's
+    captured trace context.
     """
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True}
@@ -138,6 +142,8 @@ class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 para
     idempotency_key: IdempotencyKey | str | None = None
     idempotency_scope: str | None = None
     identity_key: IdentityKey | None = None
+    trace_id: str | None = None
+    span_id: str | None = None
     metadata: dict[str, object] = Field(default_factory=dict)
     tags: list[str] | None = None
     start_to_close: timedelta | None = None

@@ -77,6 +77,7 @@ from taskq.client._args import (
     build_enqueue_args,
     build_extras_batch_row,
     build_finalizer_args,
+    current_trace_context,
     enqueue_span,
 )
 from taskq.client._backpressure import read_backpressure
@@ -1155,11 +1156,14 @@ class JobsClient:
         # exactly once (the validated model is what gets serialized).
         parent_id = current_parent_id()
         root_job_id = current_root_job_id()
+        trace_id, span_id = current_trace_context()
         args_list = build_batch_args(
             items,
             resolved_batch_id,
             parent_id=parent_id,
             stamp_root_job_id=root_job_id,
+            trace_id=trace_id,
+            span_id=span_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
             allow_queue_override=True,
@@ -1176,6 +1180,8 @@ class JobsClient:
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=parent_id,
                 stamp_root_job_id=root_job_id,
+                trace_id=trace_id,
+                span_id=span_id,
                 item_index=len(items),
                 allow_queue_override=True,
             )
@@ -1392,6 +1398,7 @@ class JobsClient:
         from taskq._ids import new_job_id
 
         resolved_batch_id = UUID(bytes=new_job_id().bytes) if batch_id is None else batch_id
+        ambient_trace_id, ambient_span_id = current_trace_context()
 
         # Peek the iterable, empty raises ValueError.
         it = iter(items)
@@ -1415,6 +1422,8 @@ class JobsClient:
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=current_parent_id(),
                 stamp_root_job_id=current_root_job_id(),
+                trace_id=ambient_trace_id,
+                span_id=ambient_span_id,
                 allow_queue_override=True,
             )
 
@@ -1502,6 +1511,16 @@ class JobsClient:
                         max_pending=effective_mp[ref.name],
                         parent_id=ambient_parent_id,
                         stamp_root_job_id=ambient_root_job_id,
+                        trace_id=(
+                            item.trace_id
+                            if item.trace_id is not None
+                            else ambient_trace_id
+                        ),
+                        span_id=(
+                            item.span_id
+                            if item.span_id is not None
+                            else ambient_span_id
+                        ),
                         # The item's stream-global position: the atomic arm's
                         # generator enumerates the whole stream, so the raised
                         # PayloadValidationError names the caller's item directly.
@@ -1639,6 +1658,8 @@ class JobsClient:
                             resolved_batch_id,
                             parent_id=ambient_parent_id,
                             stamp_root_job_id=ambient_root_job_id,
+                            trace_id=ambient_trace_id,
+                            span_id=ambient_span_id,
                             idempotency_max_bytes=self._idempotency_max_bytes,
                             item_index_base=chunk_offset,
                             allow_queue_override=True,
@@ -1872,6 +1893,7 @@ class JobsClient:
 
         # Auto-generate batch_id if not provided (UUIDv7)
         resolved_batch_id = UUID(bytes=new_job_id().bytes) if batch_id is None else batch_id
+        trace_id, span_id = current_trace_context()
 
         # Build every item's args (one validation pass per item) before any
         # capacity read, so a malformed payload refuses with zero backend I/O.
@@ -1880,6 +1902,8 @@ class JobsClient:
             resolved_batch_id,
             parent_id=current_parent_id(),
             stamp_root_job_id=current_root_job_id(),
+            trace_id=trace_id,
+            span_id=span_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
             allow_queue_override=True,

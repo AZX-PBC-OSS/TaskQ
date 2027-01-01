@@ -109,6 +109,8 @@ EnqueueItem(
     idempotency_key=None,  # at most 1024 UTF-8 bytes by default
     idempotency_scope=None,
     identity_key=None,
+    trace_id=None,  # active OTel span unless this item overrides it
+    span_id=None,
     metadata={},
     tags=None,
     start_to_close=None,  # per-attempt execution timeout
@@ -126,6 +128,8 @@ EnqueueItem(
 | `idempotency_key` | `IdempotencyKey \| str \| None` | `None` | Per-item idempotency token |
 | `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope. A non-empty scope requires `idempotency_key`. |
 | `identity_key` | `IdentityKey \| None` | `None` | Identity string, used by fairness scheduling. A bulk batch does not evaluate `unique_for` with it; a single scalar enqueue does. See [`unique_for` does not apply to bulk batch enqueue](#unique_for-does-not-apply-to-bulk-batch-enqueue). |
+| `trace_id` | `str \| None` | active OTel span | Per-item trace ID; overrides the span captured once when the batch call starts. |
+| `span_id` | `str \| None` | active OTel span | Per-item span ID; overrides the span captured once when the batch call starts. |
 | `metadata` | `dict[str, object]` | `{}` | Per-job metadata. Do not set `batch_id`; the library overwrites it. |
 | `tags` | `list[str] \| None` | `None` | Per-job tags, unioned after the actor's default tags. See [Tags](../jobs-clients.md#tags). |
 | `start_to_close` | `timedelta \| None` | `None` | Per-item per-attempt timeout, with the same meaning as `enqueue()`'s |

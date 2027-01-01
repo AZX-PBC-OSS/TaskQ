@@ -15,6 +15,7 @@ import pytest
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
+import taskq.obs as obs_mod
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, IdentityKey, JobId, JobRow
@@ -40,6 +41,7 @@ from taskq.exceptions import (
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
+from taskq.testing.otel import setup_tracer
 from tests._actor_defaults import SnapshotCountingBackend
 
 _SENTINEL_POOL = object()
@@ -740,6 +742,45 @@ async def test_enqueue_batch_with_connection() -> None:
     assert len(handles.item_handles) == 2
     assert len(backend._jobs) == 2
     assert enqueuer.pending_count == 0
+
+
+async def test_subjob_batch_inherits_and_overrides_trace_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+    setup_tracer(monkeypatch)
+    tracer = obs_mod.get_tracer()
+    explicit_trace_id = "a" * 32
+    explicit_span_id = "b" * 16
+
+    with tracer.start_as_current_span("actor-request") as request_span:
+        context = request_span.get_span_context()
+        batch = await enqueuer.enqueue_batch(
+            [
+                _item(ref, "ambient"),
+                EnqueueItem(
+                    actor_ref=ref,
+                    payload=_Payload(value="explicit"),
+                    trace_id=explicit_trace_id,
+                    span_id=explicit_span_id,
+                ),
+            ]
+        )
+
+    inherited = await backend.get(batch.item_handles[0].job_id)
+    overridden = await backend.get(batch.item_handles[1].job_id)
+    assert inherited is not None
+    assert overridden is not None
+    assert (inherited.trace_id, inherited.span_id) == (
+        format(context.trace_id, "032x"),
+        format(context.span_id, "016x"),
+    )
+    assert (overridden.trace_id, overridden.span_id) == (
+        explicit_trace_id,
+        explicit_span_id,
+    )
 
 
 # ── Autonomous counter increments correctly ──────────────────────────────
