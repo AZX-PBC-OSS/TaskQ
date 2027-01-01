@@ -31,7 +31,9 @@ from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import MagicMock
 
+import anyio.to_thread
 import asyncpg
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -56,6 +58,7 @@ from taskq.web.progress import (
     _event_generator,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _resolve_last_event_id,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _serialize_progress_state,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
+    _SyncYieldDependency,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     create_router,
 )
 from tests._sse_asgi import settled_sse_shutdown_watcher
@@ -782,6 +785,7 @@ async def test_poll_state_read_is_read_only_bounded_and_maps_a_stalled_fetch_to_
     assert transactions == [True], "the state lookup must run in a READ ONLY transaction"
     assert len(executed) == 1
     assert "set_config('statement_timeout'" in executed[0][0]
+    assert executed[0][0] == "SELECT set_config('statement_timeout', $1, true)"
     assert executed[0][1] == ("50ms",), "the server-side bound follows the read timeout"
 
 
@@ -1567,6 +1571,63 @@ async def test_poll_state_bounds_deferred_pool_resolution(
 
 
 @pytest.mark.asyncio
+async def test_a_pre_deadline_pool_resolver_failure_surfaces_as_500() -> None:
+    """A resolver raising before the deadline is a genuine fault, not the
+    retryable postgres_unavailable envelope, and emits no timeout log."""
+
+    async def failing_pool(request: Request) -> Any:
+        raise RuntimeError("resolver failed")
+
+    router = create_router(None, None, resolve_pg_pool=failing_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)  # pyright: ignore[reportArgumentType]  # Why: FastAPI satisfies the ASGI app protocol; pyright's protocol view disagrees.
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(1.0):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 500
+    assert "postgres_unavailable" not in response.text
+    assert [log for log in logs if log["event"] == "progress-pool-resolver-timeout"] == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_request_blocked_in_an_async_pool_resolver_propagates_cancellation() -> (
+    None
+):
+    """Cancelling a request parked in an async pool resolver unwinds as
+    CancelledError without logging a resolver timeout."""
+    entered = asyncio.Event()
+
+    async def pending_pool(request: Request) -> Any:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    router = create_router(None, None, resolve_pg_pool=pending_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    with structlog.testing.capture_logs() as logs:
+        async with _asgi_client(app) as client:
+            request = asyncio.create_task(client.get(f"/jobs/api/job/{_JOB_ID}/state"))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=0.5)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(request, timeout=0.5)
+            finally:
+                if not request.done():
+                    request.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await request
+
+    assert [log for log in logs if log["event"] == "progress-pool-resolver-timeout"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("yield_resolver", [False, True], ids=["return", "yield"])
 async def test_poll_state_bounds_stalled_sync_pool_resolution(
     monkeypatch: pytest.MonkeyPatch,
@@ -1713,6 +1774,78 @@ async def test_a_timed_out_nested_or_overridden_sync_yield_runs_cleanup_after_la
     assert await asyncio.to_thread(exited.wait, 0.5), (
         "the late sync yield entry yielded its pool without running teardown"
     )
+
+
+@pytest.mark.asyncio
+async def test_sync_yield_dependency_exit_does_not_wait_on_a_saturated_default_limiter() -> None:
+    """A synchronous yield dependency's exit runs on its own limiter, so it
+    completes even while the default worker limiter is fully held.
+
+    FastAPI uses a per-exit ``CapacityLimiter(1)`` for blocking context
+    manager cleanup. The progress router's owned sync-yield adapter must keep
+    the same guarantee rather than queueing teardown behind saturated default
+    worker capacity.
+    """
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    original_tokens = limiter.total_tokens
+    limiter.total_tokens = 1
+    hold = threading.Event()
+    acquired = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    exits: list[int] = []
+    holder: asyncio.Task[Any] | None = None
+
+    def auth_dependency() -> Any:
+        try:
+            yield None
+        finally:
+            exits.append(1)
+
+    def _hold_token() -> None:
+        loop.call_soon_threadsafe(acquired.set)
+        hold.wait()
+
+    app = FastAPI()
+    wrapped_dependency = _SyncYieldDependency(auth_dependency)
+
+    @app.get("/x")
+    async def route(
+        value: Annotated[Any, Depends(wrapped_dependency)] = None,
+    ) -> dict[str, str]:
+        nonlocal holder
+        acquired.clear()
+        holder = asyncio.create_task(anyio.to_thread.run_sync(_hold_token))
+        await acquired.wait()
+        return {"ok": "yes"}
+
+    completed_while_saturated = False
+    response: Any = None
+    try:
+        async with _asgi_client(app) as client:
+            request = asyncio.create_task(client.get("/x"))
+            try:
+                await asyncio.wait_for(acquired.wait(), timeout=2.0)
+                async with asyncio.timeout(2.0):
+                    response = await asyncio.shield(request)
+                completed_while_saturated = True
+            except TimeoutError:
+                completed_while_saturated = False
+            finally:
+                hold.set()
+                if holder is not None:
+                    await asyncio.gather(holder, return_exceptions=True)
+                if response is None:
+                    await asyncio.wait_for(asyncio.shield(request), 2.0)
+                    response = request.result()
+    finally:
+        limiter.total_tokens = original_tokens
+
+    assert completed_while_saturated, (
+        "the sync-yield dependency's __exit__ waited on the saturated default "
+        "thread limiter instead of running on a dedicated exit limiter"
+    )
+    assert response.status_code == 200
+    assert exits == [1]
 
 
 @pytest.mark.asyncio

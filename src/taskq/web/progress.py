@@ -945,7 +945,16 @@ class _OwnedSyncManagerEntry:
     ) -> bool:
         result: Any = False
         with anyio.CancelScope(shield=True):
-            result = await anyio.to_thread.run_sync(self._manager.__exit__, exc_type, exc, tb)
+            # Why a fresh limiter per exit: FastAPI gives synchronous
+            # contextmanager exit its own CapacityLimiter(1) so a blocking
+            # __exit__ cannot wait behind saturated default worker capacity.
+            result = await anyio.to_thread.run_sync(
+                self._manager.__exit__,
+                exc_type,
+                exc,
+                tb,
+                limiter=anyio.CapacityLimiter(1),
+            )
         return bool(result)
 
 

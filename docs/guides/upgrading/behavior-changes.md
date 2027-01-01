@@ -7,6 +7,36 @@ the recent additions.
 
 ## Unreleased
 
+### `GET /api/job/{job_id}/state` validates status and sequence and serves archived terminal snapshots
+
+The poll-state endpoint's `ETag` now names both the job status and the
+progress sequence as `"<status>:<progress_seq>"`, and its `If-None-Match`
+check compares that full validator. An unchanged non-terminal row still
+answers `304 Not Modified` with the matching `ETag` and no body. A status
+change that leaves `progress_seq` unchanged now answers `200` with the new
+status and `ETag`, where a sequence-only validator answered `304`. Clients
+that still send a sequence-only `If-None-Match` value never match and fail
+open to a full `200` snapshot, so update stored validators to the
+status-aware form to keep conditional polling.
+
+A terminal row always answers `200` with its full snapshot and `ETag` even
+when `If-None-Match` matches, because the terminal body is the final
+download that ends a polling loop. On a miss in `jobs`, the lookup reads
+`jobs_archive` and returns an archived terminal snapshot as `200` instead
+of the previous `404`; a row present in neither table still answers `404`.
+Any client that treated a poll-state `404` as a retention or purge signal
+must stop relying on the endpoint for that signal. A terminal job remains
+readable from the archive until its archived row is removed by its own
+retention policy, and only a purged job answers `404`.
+
+The read runs under the stream read deadline inside a `READ ONLY`
+transaction with a transaction-local `statement_timeout`, and a deferred
+`resolve_pg_pool` resolver is bounded by the same deadline. A database
+outage, pool checkout timeout, resolver that does not answer, or a read
+that outlives the deadline answers `503` with
+`{"detail": "postgres_unavailable"}` and `Retry-After: 2`; a genuine SQL
+error still surfaces as `500`.
+
 ### `list_schedules` orders deterministically and accepts pagination keywords
 
 `list_schedules` now returns schedules in deterministic `id ASC` order and

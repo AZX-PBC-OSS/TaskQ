@@ -495,12 +495,9 @@
             // already-rendered fingerprint writes nothing. The
             // Last-Event-ID string is the exact cursor source (no Number
             // precision loss).
-            acceptProgress(
-                rawEvent.lastEventId,
-                evt,
-                rawEvent.type === "terminal" || evt.terminal === true,
-            );
-            if (evt.terminal) {
+            const terminal = rawEvent.type === "terminal" || evt.terminal === true;
+            acceptProgress(rawEvent.lastEventId, evt, terminal);
+            if (terminal) {
                 es.close();
                 eventSource = null;
                 stopPolling();

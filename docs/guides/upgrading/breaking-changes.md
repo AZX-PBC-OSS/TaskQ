@@ -7,6 +7,34 @@ breaking change can land in a minor version bump.
 
 ## Unreleased
 
+### Progress polling timeouts and SSE limits are refused eagerly
+
+Invalid timing and stream-limit overrides now raise `ValueError` where they
+were previously accepted or not validated until later use. Correct the value
+at the call site; no environment setting or compatibility flag re-enables the
+old inputs.
+
+- **`TaskQ(poll_timeout=...)`:** the client constructor requires a finite
+  positive number of seconds. Zero, negative, non-finite (`nan`, `inf`, or
+  `-inf`), boolean, non-numeric, and out-of-range values raise `ValueError`
+  naming `poll_timeout` at construction, before any connection is opened.
+  Callers that constructed `TaskQ` with such a value must pass a positive
+  finite number or omit the argument for the 30-second default.
+- **`TaskQ.watch_reclaims(poll_timeout=...)`:** the call-time override follows
+  the same positive finite number contract and is validated when
+  `watch_reclaims()` is called, before the returned async iterator is
+  iterated, rather than when iteration starts. Pass `None` or omit the
+  override to use the client's own `poll_timeout`. This applies to every
+  `TaskQ` instance and to callers of the method directly.
+- **`taskq.web.progress.create_router(sse_heartbeat_interval=..., max_sse_connections=...)`:**
+  `sse_heartbeat_interval` must be a positive `timedelta` (zero, negative,
+  and non-`timedelta` values raise `ValueError`), and `max_sse_connections`
+  must be an integer at least 1 (zero, negative, boolean, fractional,
+  non-numeric, and non-finite values raise `ValueError`). Both are checked
+  before the router is built. Fix the factory call or pass a valid settings
+  value for the stream cap. A positive `sse_heartbeat_interval` above the
+  60-second heartbeat cap is still clamped and logged rather than refused.
+
 ### Incoherent enqueue and dedup options are refused
 
 Several option combinations that previously looked armed but could never take effect
