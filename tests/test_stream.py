@@ -221,39 +221,6 @@ async def test_stream_on_uuid_that_never_exists_raises_key_error() -> None:
             pass
 
 
-# ── poll_timeout storage ─────────────────────────────────────────────────
-
-
-def test_poll_timeout_stored() -> None:
-    """TaskQ(dsn=..., poll_timeout=5.0) stores _poll_timeout == 5.0."""
-    tq = TaskQ(dsn="postgresql://localhost/test", poll_timeout=5.0)
-    assert tq._poll_timeout == 5.0
-
-
-@pytest.mark.parametrize(
-    "invalid",
-    [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None, 10**1000],
-    ids=[
-        "zero-int",
-        "zero-float",
-        "negative-int",
-        "negative-float",
-        "nan",
-        "inf",
-        "true",
-        "false",
-        "string",
-        "none",
-        "past-float-range",
-    ],
-)
-def test_poll_timeout_rejects_invalid_values_at_construction(invalid: Any) -> None:
-    """Zero, negative, non-finite, boolean, and non-numeric poll_timeout
-    values raise ValueError at the constructor boundary."""
-    with pytest.raises(ValueError, match="poll_timeout"):
-        TaskQ(dsn="postgresql://localhost/test", poll_timeout=invalid)
-
-
 # ── Helper ───────────────────────────────────────────────────────────────
 
 

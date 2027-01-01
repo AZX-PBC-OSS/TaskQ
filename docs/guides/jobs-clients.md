@@ -1164,9 +1164,11 @@ async def progress_stream(
 Streams live progress events. With Redis configured it subscribes to the job's
 pub/sub channel and yields in real time; without Redis it polls Postgres every
 500 ms and synthesises events from row differences. It yields until a
-`terminal=True` event, and the first event is the row as it stands when the
-stream opens, so a consumer attaching to a running job does not wait for the next
-publish.
+`terminal=True` event. A terminal row always yields first. A non-terminal row
+replays first only when its sequence or status differs from the handle's snapshot;
+a matching snapshot receives no duplicate opening event, and the live tail starts
+at the current sequence and status. A consumer whose snapshot is behind therefore
+does not wait for the next publish.
 
 `include_children=True` streams the whole fan-out tree rooted at this job: its
 own channel plus the tree channel every descendant publishes to, at any depth.

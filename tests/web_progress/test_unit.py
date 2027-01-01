@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,7 +38,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 
 import structlog.testing
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sse_starlette.event import ServerSentEvent
@@ -48,8 +49,10 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._taskq import orjson_response_class
 from taskq.constants import progress_channel
 from taskq.progress._events import ProgressEvent
+from taskq.web._routing import HeadForGetRoute
 from taskq.web.progress import (
     AdminPoolUnavailableError,
+    _build_progress_router,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _event_generator,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _resolve_last_event_id,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _serialize_progress_state,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
@@ -1002,26 +1005,36 @@ def test_invalid_schema_raises_value_error() -> None:
         ({"sse_heartbeat_interval": timedelta(seconds=-1)}, "sse_heartbeat_interval"),
         ({"sse_heartbeat_interval": 15}, "sse_heartbeat_interval"),
         ({"sse_heartbeat_interval": None}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": True}, "sse_heartbeat_interval"),
         ({"sse_heartbeat_interval": float("nan")}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": float("inf")}, "sse_heartbeat_interval"),
         ({"max_sse_connections": 0}, "max_sse_connections"),
         ({"max_sse_connections": -1}, "max_sse_connections"),
         ({"max_sse_connections": True}, "max_sse_connections"),
+        ({"max_sse_connections": False}, "max_sse_connections"),
         ({"max_sse_connections": 1.5}, "max_sse_connections"),
         ({"max_sse_connections": "5"}, "max_sse_connections"),
         ({"max_sse_connections": float("nan")}, "max_sse_connections"),
+        ({"max_sse_connections": float("inf")}, "max_sse_connections"),
+        ({"max_sse_connections": 10**1000}, "max_sse_connections"),
     ],
     ids=[
         "heartbeat-zero",
         "heartbeat-negative",
         "heartbeat-non-timedelta",
         "heartbeat-none",
-        "heartbeat-non-finite",
+        "heartbeat-boolean",
+        "heartbeat-nan",
+        "heartbeat-inf",
         "connections-zero",
         "connections-negative",
-        "connections-boolean",
+        "connections-true",
+        "connections-false",
         "connections-float",
         "connections-nonnumeric",
-        "connections-non-finite",
+        "connections-nan",
+        "connections-inf",
+        "connections-past-float-range",
     ],
 )
 def test_create_router_validates_stream_budget_parameters_eagerly(
@@ -1032,6 +1045,86 @@ def test_create_router_validates_stream_budget_parameters_eagerly(
     zero-length keepalive loop."""
     with pytest.raises(ValueError, match=field):
         create_router(_StubPool(_pg_row()), None, **factory_kwargs)
+
+
+@pytest.mark.parametrize(
+    ("heartbeat", "max_connections"),
+    [
+        (timedelta(milliseconds=1), 1),
+        (timedelta(seconds=15), 50),
+        (timedelta(seconds=60), 3),
+    ],
+    ids=["minimums", "defaults", "heartbeat-cap"],
+)
+def test_create_router_accepts_valid_stream_budget_parameters(
+    heartbeat: timedelta, max_connections: int
+) -> None:
+    """Positive finite heartbeat intervals and connection limits at least 1
+    keep building the router unchanged."""
+    router = create_router(
+        _StubPool(_pg_row()),
+        None,
+        sse_heartbeat_interval=heartbeat,
+        max_sse_connections=max_connections,
+    )
+
+    assert isinstance(router, APIRouter)
+
+
+def _build_progress_router_with_heartbeat(sse_heartbeat_interval: Any) -> APIRouter:
+    """Build the internal progress router with the given heartbeat for validation tests."""
+    return _build_progress_router(
+        pg_pool=None,
+        redis_client=None,
+        effective_schema=None,
+        auth_dependency=None,
+        authorize_job=None,
+        sse_heartbeat_interval=sse_heartbeat_interval,
+        resolve_pg_pool=None,
+        pool_readiness=None,
+        resolve_schema=None,
+        resolve_redis_client=None,
+        include_in_schema=False,
+        route_class=HeadForGetRoute,
+        resolve_acquire_timeout=lambda _request: 1.0,
+        resolve_session_verifier=lambda _request: None,
+        resolve_sse_budget=lambda _request: asyncio.Semaphore(1),
+        mark_degraded_mode_logged=lambda _request: False,
+        mark_not_reinvocable_logged=lambda _request, _kind: False,
+        frame_http_exception=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        timedelta(0),
+        timedelta(seconds=-1),
+        15,
+        None,
+        True,
+        float("nan"),
+        float("inf"),
+    ],
+    ids=["zero", "negative", "number", "none", "boolean", "nan", "inf"],
+)
+def test_build_progress_router_rejects_invalid_heartbeat_eagerly(invalid: Any) -> None:
+    """The internal router builder validates its heartbeat before creating
+    the router routes, matching the public factory contract."""
+    with pytest.raises(ValueError, match="sse_heartbeat_interval"):
+        _build_progress_router_with_heartbeat(invalid)
+
+
+@pytest.mark.parametrize(
+    "heartbeat",
+    [timedelta(milliseconds=1), timedelta(seconds=15), timedelta(seconds=60)],
+    ids=["minimum", "default", "cap"],
+)
+def test_build_progress_router_accepts_positive_heartbeats(heartbeat: timedelta) -> None:
+    """Positive heartbeat intervals keep building the internal router."""
+    router = _build_progress_router_with_heartbeat(heartbeat)
+
+    assert isinstance(router, APIRouter)
 
 
 # ── Deferred pool resolution ────────────────────────────────────────────
@@ -1124,6 +1217,99 @@ def test_pool_resolver_retains_fastapi_dependency_injection() -> None:
     assert response.json()["progress_seq"] == 9
 
 
+def test_pool_resolver_shares_the_request_dependency_cache_with_auth() -> None:
+    """A principal shared by authentication and tenant pool selection is resolved once."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+    resolutions: list[str] = []
+
+    def principal() -> str:
+        resolutions.append("resolved")
+        return "tenant-principal"
+
+    def authenticate(_principal: Annotated[str, Depends(principal)]) -> None:
+        return None
+
+    def resolve_pool(_principal: Annotated[str, Depends(principal)]) -> Any:
+        return pool
+
+    router = create_router(
+        None,
+        None,
+        resolve_pg_pool=resolve_pool,
+        auth_dependency=authenticate,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 200
+    assert resolutions == ["resolved"]
+
+
+@pytest.mark.asyncio
+async def test_later_route_dependencies_are_outside_the_pool_resolver_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pool deadline covers the resolver graph only, not later dependencies."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def resolve_pool(request: Request) -> Any:
+        return pool
+
+    def resolve_schema(request: Request) -> str:
+        time.sleep(0.15)
+        return _SCHEMA_LABEL
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(
+        None,
+        None,
+        resolve_pg_pool=resolve_pool,
+        resolve_schema=resolve_schema,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(1.0):
+            async with _asgi_client(app) as client:
+                response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+    assert [log for log in logs if log["event"] == "progress-pool-resolver-timeout"] == []
+
+
+@pytest.mark.asyncio
+async def test_poll_state_bounds_a_nested_pool_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled dependency of the resolver obeys the pool read deadline."""
+
+    async def stalled_pool() -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    def resolve_pool(resolved: Annotated[Any, Depends(stalled_pool)] = None) -> Any:
+        return resolved
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(0.5):
+        async with _asgi_client(app) as client:
+            response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+
+
 @pytest.mark.parametrize("async_resolver", [False, True], ids=["sync", "async"])
 def test_pool_resolver_retains_generator_cleanup(async_resolver: bool) -> None:
     """A yield-style resolver still supplies its pool and runs its teardown.
@@ -1179,6 +1365,151 @@ def test_pool_resolver_remains_dependency_overridable() -> None:
     response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
     assert response.status_code == 200
     assert response.json()["progress_seq"] == 9
+
+
+def test_overridden_pool_resolver_receives_the_active_request() -> None:
+    """A zero-parameter original does not hide the request from its override."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def resolve_pool() -> Any:
+        raise AssertionError("the override must replace the original resolver")
+
+    def override_pool(request: Request) -> Any:
+        assert request.url.path == f"/jobs/api/job/{_JOB_ID}/state"
+        return pool
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.dependency_overrides[resolve_pool] = override_pool
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+
+
+def test_overridden_pool_resolver_retains_nested_dependency_injection() -> None:
+    """An override can declare its own nested FastAPI dependency graph."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def configured_pool() -> Any:
+        return pool
+
+    def resolve_pool(request: Request) -> Any:
+        raise AssertionError("the override must replace the original resolver")
+
+    def override_pool(
+        request: Request, resolved: Annotated[Any, Depends(configured_pool)] = None
+    ) -> Any:
+        return resolved
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.dependency_overrides[resolve_pool] = override_pool
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+
+
+@pytest.mark.parametrize("async_resolver", [False, True], ids=["sync", "async"])
+def test_overridden_pool_resolver_retains_generator_cleanup(async_resolver: bool) -> None:
+    """An override keeps FastAPI generator entry and request-scoped teardown."""
+    lifecycle: list[str] = []
+
+    class LifetimeCheckingPool(_StubPool):
+        def acquire(self, *, timeout: float | None = None) -> Any:
+            assert lifecycle == ["enter"]
+            return super().acquire(timeout=timeout)
+
+    pool = LifetimeCheckingPool(_pg_row(progress_seq=9))
+
+    def resolve_pool(request: Request) -> Any:
+        raise AssertionError("the override must replace the original resolver")
+
+    def sync_override(request: Request) -> Any:
+        lifecycle.append("enter")
+        try:
+            yield pool
+        finally:
+            lifecycle.append("exit")
+
+    async def async_override(request: Request) -> Any:
+        lifecycle.append("enter")
+        try:
+            yield pool
+        finally:
+            lifecycle.append("exit")
+
+    override = async_override if async_resolver else sync_override
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.dependency_overrides[resolve_pool] = override
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+    assert lifecycle == ["enter", "exit"]
+
+
+@pytest.mark.asyncio
+async def test_poll_state_bounds_an_overridden_pool_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dependency override keeps the same resolver deadline as the original."""
+
+    def resolve_pool(request: Request) -> Any:
+        raise AssertionError("the override must replace the original resolver")
+
+    async def stalled_override(request: Request) -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.dependency_overrides[resolve_pool] = stalled_override
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(0.5):
+        async with _asgi_client(app) as client:
+            response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_stream_entry_bounds_an_overridden_pool_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stream route shares the state route's bounded pool override path."""
+
+    def resolve_pool(request: Request) -> Any:
+        raise AssertionError("the override must replace the original resolver")
+
+    async def stalled_override(request: Request) -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.dependency_overrides[resolve_pool] = stalled_override
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(0.5):
+        async with _asgi_client(app) as client:
+            response = await client.get(f"/jobs/api/job/{_JOB_ID}/progress/stream")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
 
 
 def test_pool_resolver_reporting_no_pool_answers_the_postgres_outage() -> None:
@@ -1286,6 +1617,105 @@ async def test_poll_state_bounds_stalled_sync_pool_resolution(
 
 
 @pytest.mark.asyncio
+async def test_a_timed_out_sync_yield_resolver_runs_cleanup_after_late_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Abandoning a threadpool entry must not strand its dependency cleanup."""
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    pool = _StubPool(_pg_row())
+
+    def resolve_pool(request: Request) -> Any:
+        entered.set()
+        release.wait()
+        try:
+            yield pool
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(2.0):
+        async with _asgi_client(app) as client:
+            request = asyncio.create_task(client.get(f"/jobs/api/job/{_JOB_ID}/state"))
+            try:
+                await asyncio.to_thread(entered.wait)
+                async with asyncio.timeout(0.5):
+                    response = await request
+            finally:
+                release.set()
+                await request
+
+    assert response.status_code == 503
+    assert await asyncio.to_thread(exited.wait, 0.5), (
+        "the late threadpool entry yielded its pool without running the dependency's cleanup"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["override", "nested"], ids=["override", "nested"])
+async def test_a_timed_out_nested_or_overridden_sync_yield_runs_cleanup_after_late_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+) -> None:
+    """Timed-out synchronous yield overrides and nested dependencies are owned too."""
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    pool = _StubPool(_pg_row())
+
+    def blocking_pool(request: Request) -> Any:
+        entered.set()
+        release.wait()
+        try:
+            yield pool
+        finally:
+            exited.set()
+
+    if shape == "override":
+
+        def original_pool(request: Request) -> Any:
+            raise AssertionError("the override must replace the original resolver")
+
+        router = create_router(None, None, resolve_pg_pool=original_pool)
+        app = FastAPI()
+        app.dependency_overrides[original_pool] = blocking_pool
+    else:
+
+        def resolve_pool(
+            request: Request, resolved: Annotated[Any, Depends(blocking_pool)] = None
+        ) -> Any:
+            return resolved
+
+        router = create_router(None, None, resolve_pg_pool=resolve_pool)
+        app = FastAPI()
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(2.0):
+        async with _asgi_client(app) as client:
+            request = asyncio.create_task(client.get(f"/jobs/api/job/{_JOB_ID}/state"))
+            try:
+                await asyncio.to_thread(entered.wait)
+                async with asyncio.timeout(0.5):
+                    response = await request
+            finally:
+                release.set()
+                await request
+
+    assert response.status_code == 503
+    assert await asyncio.to_thread(exited.wait, 0.5), (
+        "the late sync yield entry yielded its pool without running teardown"
+    )
+
+
+@pytest.mark.asyncio
 async def test_stream_entry_bounds_deferred_pool_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1366,10 +1796,11 @@ def test_schema_resolver_reaches_the_stream_channel_and_snapshot() -> None:
     ]
 
 
-def test_importing_the_progress_module_pulls_in_no_admin_or_jinja2_modules() -> None:
+def test_importing_the_progress_module_pulls_in_no_admin_jinja2_or_ratelimit_modules() -> None:
     """In a fresh interpreter, importing ``taskq.web.progress`` must load zero
-    ``taskq.web.admin*`` modules and zero ``jinja2`` modules so standalone
-    progress embeds stay independent of the admin UI surface."""
+    ``taskq.web.admin*``, ``jinja2``, and ``taskq.ratelimit*`` modules so
+    standalone progress embeds stay independent of the admin UI and rate-limit
+    dependencies."""
     script = (
         "import importlib.util, sys, types\n"
         "spec = importlib.util.find_spec('taskq')\n"
@@ -1386,6 +1817,8 @@ def test_importing_the_progress_module_pulls_in_no_admin_or_jinja2_modules() -> 
         "        or name.startswith('taskq.web.admin.')\n"
         "        or name == 'jinja2'\n"
         "        or name.startswith('jinja2.')\n"
+        "        or name == 'taskq.ratelimit'\n"
+        "        or name.startswith('taskq.ratelimit.')\n"
         "    )\n"
         "preloaded = forbidden_loaded()\n"
         "assert not preloaded, f'preloaded before progress import: {preloaded}'\n"

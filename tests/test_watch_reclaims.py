@@ -156,7 +156,19 @@ async def _wait_for_log(captured: list[dict[str, Any]], event: str) -> None:
 
 @pytest.mark.parametrize(
     "invalid",
-    [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", 10**1000],
+    [
+        0,
+        0.0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "5",
+        10**1000,
+    ],
     ids=[
         "zero-int",
         "zero-float",
@@ -164,6 +176,7 @@ async def _wait_for_log(captured: list[dict[str, Any]], event: str) -> None:
         "negative-float",
         "nan",
         "inf",
+        "negative-inf",
         "true",
         "false",
         "string",
@@ -181,11 +194,16 @@ def test_watch_reclaims_rejects_an_invalid_poll_timeout_override_at_call_time(
         tq.watch_reclaims(after_id=0, poll_timeout=invalid)
 
 
-async def test_watch_reclaims_returns_an_async_generator_with_aclose() -> None:
-    """The eager validation keeps the returned iterator an async generator
-    with ``aclose()`` so ``contextlib.aclosing`` and ``async for`` work."""
+@pytest.mark.parametrize(
+    "poll_timeout", [None, 1, 0.05, 30.0], ids=["default", "int", "small", "float"]
+)
+async def test_watch_reclaims_returns_an_async_generator_with_aclose(
+    poll_timeout: float | None,
+) -> None:
+    """Valid overrides keep the returned iterator an async generator with
+    ``aclose()`` so ``contextlib.aclosing`` and ``async for`` work."""
     tq = _inject_poll_only_tq(_make_backend(), poll_timeout=0.05)
-    gen: Any = tq.watch_reclaims(after_id=0, poll_timeout=0.05)
+    gen: Any = tq.watch_reclaims(after_id=0, poll_timeout=poll_timeout)
     assert hasattr(gen, "aclose")
     await gen.aclose()
 

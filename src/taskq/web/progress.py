@@ -108,29 +108,26 @@ Design notes
 import asyncio
 import inspect
 import math
+import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import (
-    AbstractAsyncContextManager,
-    AbstractContextManager,
-    asynccontextmanager,
-    contextmanager,
-)
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
+import anyio
 import asyncpg
+import fastapi.routing as _fastapi_routing
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.responses import JSONResponse
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
-from starlette.concurrency import run_in_threadpool
 
 from taskq import _json
+from taskq._config_bounds import require_positive_int, require_positive_timedelta
 from taskq._ids import canonical_job_id
 from taskq._json_response import orjson_response_class
 from taskq._redis_client import is_publish_message
@@ -154,10 +151,6 @@ from taskq.progress._tree import (
     MAX_TRACKED_TREE_JOBS,
     RootTreeTracker,
     TreeEnvelopeVerdict,
-)
-from taskq.ratelimit._config_validation import (  # pyright: ignore[reportPrivateUsage]  # Why: the shared positive-int and positive-timedelta validators are the repository's one config-boundary contract; a local copy would drift.
-    require_positive_int,
-    require_positive_timedelta,
 )
 from taskq.settings import TaskQSettings
 from taskq.web import _stream_broker
@@ -800,114 +793,236 @@ def _stream_pg_read_deadline_secs() -> float:
     return _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
 
 
-class _BoundedResolverDependency:
-    """FastAPI dependency adapter that bounds one resolver invocation.
+_POOL_DEADLINE_SCOPE_KEY: Final[str] = "_taskq_progress_pool_deadline"
 
-    ``__wrapped__`` keeps the host resolver's FastAPI signature and nested
-    ``Depends`` graph, while ``__hash__`` and ``__eq__`` keep the original
-    callable as the key ``app.dependency_overrides`` is registered under. The
-    async-generator wrapper bounds resolver entry, including the first step of
-    a yield dependency, then leaves the deadline active only until the pool is
-    yielded so request work and teardown retain FastAPI's normal lifetime. An
-    expired entry deadline becomes pool unavailability; a host-raised
-    ``TimeoutError`` propagates unchanged.
+
+@dataclass(slots=True)
+class _PoolDeadlineState:
+    """An open pool-resolver deadline plus the fields its timeout warning names."""
+
+    timeout: asyncio.Timeout
+    resolver: str
+    deadline_secs: float
+
+
+def _pop_pool_deadline(request: Request) -> _PoolDeadlineState | None:
+    """Remove and return the request's open pool-resolver deadline, if any."""
+    state = request.scope.pop(_POOL_DEADLINE_SCOPE_KEY, None)
+    if state is None:
+        return None
+    if not isinstance(state, _PoolDeadlineState):
+        raise RuntimeError("progress pool deadline state is malformed")
+    return state
+
+
+def _raise_pool_resolver_timeout(
+    state: _PoolDeadlineState, cause: BaseException | None = None
+) -> None:
+    """Log the pool-resolver deadline expiry and raise pool unavailability."""
+    logger.warning(
+        "progress-pool-resolver-timeout",
+        resolver=state.resolver,
+        deadline_secs=state.deadline_secs,
+    )
+    raise AdminPoolUnavailableError(
+        "the PostgreSQL pool resolver did not answer within the read deadline"
+    ) from cause
+
+
+async def _close_pool_deadline(request: Request, exc: BaseException) -> None:
+    """Exit a deadline left open by an unwinding dependency solve.
+
+    A dependency graph that raises before the sibling end dependency resolves
+    leaves the deadline entered. Exiting it here converts an expired
+    cancellation into ``AdminPoolUnavailableError``; an unexpired deadline
+    exits normally so the original exception propagates unchanged.
+    """
+    state = _pop_pool_deadline(request)
+    if state is None:
+        return
+    try:
+        await state.timeout.__aexit__(type(exc), exc, exc.__traceback__)
+    except TimeoutError as timeout_exc:
+        _raise_pool_resolver_timeout(state, timeout_exc)
+
+
+def _is_sync_generator_callable(call: Any) -> bool:
+    """Classify a FastAPI dependency as a synchronous generator dependency."""
+    if not callable(call):
+        return False
+    target = call
+    while isinstance(target, partial):
+        target = target.func
+    candidates: list[Any] = [target]
+    if not inspect.isroutine(target):
+        candidates.append(type(target).__call__)
+    for candidate in candidates:
+        unwrapped = inspect.unwrap(candidate)
+        if inspect.isasyncgenfunction(unwrapped):
+            return False
+        if inspect.isgeneratorfunction(unwrapped):
+            return True
+    return False
+
+
+def _dependant_has_sync_generator(dependant: Any) -> bool:
+    """Return whether any dependency in *dependant* enters a synchronous generator."""
+    for sub_dependant in getattr(dependant, "dependencies", ()) or ():
+        if _is_sync_generator_callable(getattr(sub_dependant, "call", None)):
+            return True
+        if _dependant_has_sync_generator(sub_dependant):
+            return True
+    return False
+
+
+class _OwnedSyncManagerEntry:
+    """Own a synchronous dependency manager's entry and late cleanup.
+
+    FastAPI enters synchronous generator dependencies in a worker thread. If
+    the request deadline cancels the wait before entry completes, the worker
+    eventually returns a resource with no remaining request lifecycle to
+    release it. This owner marks the entry abandoned; if entry later succeeds,
+    the same worker thread runs the manager exit before returning, so a timed
+    out request does not delay its response or strand the resource.
     """
 
+    def __init__(self, manager: Any) -> None:
+        self._manager = manager
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self._entered = False
+
+    async def enter(self) -> Any:
+        try:
+            return await anyio.to_thread.run_sync(self._enter_in_worker, abandon_on_cancel=True)
+        except BaseException:
+            self._abandon_entry()
+            raise
+
+    def _enter_in_worker(self) -> Any:
+        try:
+            value = self._manager.__enter__()
+        except BaseException as exc:
+            with self._lock:
+                abandoned = self._abandoned
+            if abandoned:
+                logger.warning(
+                    "progress-sync-dependency-late-entry-failed",
+                    error_type=type(exc).__name__,
+                )
+                return None
+            raise
+        with self._lock:
+            abandoned = self._abandoned
+            if not abandoned:
+                self._entered = True
+        if abandoned:
+            self._run_abandoned_exit()
+            return None
+        return value
+
+    def _abandon_entry(self) -> None:
+        with self._lock:
+            self._abandoned = True
+            cleanup_in_loop = self._entered
+        if cleanup_in_loop:
+            asyncio.get_running_loop().run_in_executor(None, self._run_abandoned_exit)
+
+    def _run_abandoned_exit(self) -> None:
+        try:
+            self._manager.__exit__(None, None, None)
+        except BaseException as exc:
+            logger.warning(
+                "progress-sync-dependency-late-cleanup-failed",
+                error_type=type(exc).__name__,
+            )
+
+    async def exit(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> bool:
+        result: Any = False
+        with anyio.CancelScope(shield=True):
+            result = await anyio.to_thread.run_sync(self._manager.__exit__, exc_type, exc, tb)
+        return bool(result)
+
+
+class _SyncYieldDependency:
+    """Async-generator adapter that safely owns a synchronous yield dependency."""
+
     __wrapped__: Callable[..., Any]
+    __signature__: inspect.Signature
     __name__: str
 
     def __init__(self, resolver: Callable[..., Any]) -> None:
         self._resolver = resolver
         self.__wrapped__ = resolver
+        self.__signature__ = inspect.signature(resolver)
         self.__name__ = getattr(resolver, "__name__", type(resolver).__name__)
 
-    def __hash__(self) -> int:
-        return hash(self._resolver)
-
-    def __eq__(self, other: object) -> bool:
-        return other is self._resolver or other is self
-
-    def _generator_kind(self) -> Literal["async", "sync"] | None:
-        """Classify the resolver, never an arbitrary value it returns.
-
-        In particular, an asyncpg pool is itself an async context manager whose
-        exit closes it. Only a generator (including one decorated with
-        ``contextmanager`` / ``asynccontextmanager``) makes its result a
-        request-scoped dependency to enter and exit.
-        """
-        target = self._resolver
-        while isinstance(target, partial):
-            target = target.func
-        candidates = [target]
-        if not inspect.isroutine(target):
-            candidates.append(type(target).__call__)
-        for candidate in candidates:
-            unwrapped = inspect.unwrap(candidate)
-            if inspect.isasyncgenfunction(unwrapped):
-                return "async"
-            if inspect.isgeneratorfunction(unwrapped):
-                return "sync"
-        return None
-
-    async def __call__(self, **kwargs: Any) -> Any:
-        timeout_cm = asyncio.timeout(_stream_pg_read_deadline_secs())
-        manager: AbstractAsyncContextManager[Any] | None = None
-        generator_kind = self._generator_kind()
+    async def __call__(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        result = self._resolver(*args, **kwargs)
+        if isinstance(result, AbstractContextManager):
+            manager = cast("Any", result)
+        else:
+            manager = contextmanager(lambda: result)()
+        owner = _OwnedSyncManagerEntry(manager)
+        value = await owner.enter()
         try:
-            async with timeout_cm:
-                result: Any = (
-                    self._resolver(**kwargs)
-                    if is_async_callable(self._resolver)
-                    else await run_in_threadpool(self._resolver, **kwargs)
-                )
-                result = await result if inspect.isawaitable(result) else result
-
-                # Match FastAPI's resolver forms before yielding through the
-                # adapter. A generator or decorated context manager is entered
-                # under the deadline, but its exit remains request-scoped rather
-                # than being squeezed into the database read budget.
-                if generator_kind is not None:
-                    if isinstance(result, AbstractAsyncContextManager):
-                        manager = cast("AbstractAsyncContextManager[Any]", result)
-                    elif isinstance(result, AbstractContextManager):
-                        manager = contextmanager_in_threadpool(
-                            cast("AbstractContextManager[Any]", result)
-                        )
-                    elif generator_kind == "async":
-                        manager = cast(
-                            "AbstractAsyncContextManager[Any]",
-                            asynccontextmanager(lambda: result)(),
-                        )
-                    else:
-                        manager = cast(
-                            "AbstractAsyncContextManager[Any]",
-                            contextmanager_in_threadpool(contextmanager(lambda: result)()),
-                        )
-                resolved = cast(
-                    "Any", await manager.__aenter__() if manager is not None else result
-                )
-        except TimeoutError as exc:
-            if not timeout_cm.expired():
-                raise
-            logger.warning(
-                "progress-pool-resolver-timeout",
-                resolver=self.__name__,
-                deadline_secs=_stream_pg_read_deadline_secs(),
-            )
-            raise AdminPoolUnavailableError(
-                "the PostgreSQL pool resolver did not answer within the read deadline"
-            ) from exc
-
-        if manager is None:
-            yield resolved
-            return
-        try:
-            yield resolved
+            yield value
         except BaseException as exc:
-            if not await manager.__aexit__(type(exc), exc, exc.__traceback__):
+            suppress = await owner.exit(type(exc), exc, exc.__traceback__)
+            if not suppress:
                 raise
         else:
-            await manager.__aexit__(None, None, None)
+            await owner.exit(None, None, None)
+
+
+class _SyncYieldOverrideProvider:
+    """Dependency-overrides provider that preserves FastAPI key semantics."""
+
+    def __init__(self, provider: Any | None, *, has_sync_generator: bool) -> None:
+        self._provider = provider
+        self.has_sync_generator = has_sync_generator
+        self._wrappers: dict[Any, _SyncYieldDependency] = {}
+        self.dependency_overrides = _SyncYieldOverrides(self)
+
+    def real_overrides(self) -> Any:
+        if self._provider is None:
+            return {}
+        return getattr(self._provider, "dependency_overrides", {})
+
+    def wrap(self, call: Any) -> Any:
+        if not _is_sync_generator_callable(call):
+            return call
+        try:
+            wrapped = self._wrappers.get(call)
+        except TypeError:
+            return _SyncYieldDependency(call)
+        if wrapped is None:
+            wrapped = _SyncYieldDependency(call)
+            try:
+                self._wrappers[call] = wrapped
+            except TypeError:
+                return wrapped
+        return wrapped
+
+
+class _SyncYieldOverrides:
+    """FastAPI provider override mapping that wraps synchronous yield dependencies."""
+
+    def __init__(self, provider: _SyncYieldOverrideProvider) -> None:
+        self._provider = provider
+
+    def __bool__(self) -> bool:
+        return self._provider.has_sync_generator or bool(self._provider.real_overrides())
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        real = self._provider.real_overrides()
+        chosen = real.get(key, default) if real else default
+        return self._provider.wrap(chosen)
 
 
 async def _read_live_pg[T](
@@ -1902,12 +2017,17 @@ def create_router(
         ``authorize_job`` does not satisfy or bypass the ``auth_dependency``
         startup gate.
     sse_heartbeat_interval:
-        Cadence for ``': keepalive'`` SSE comments (default 15 s).
+        Cadence for ``': keepalive'`` SSE comments (default 15 s). Must be
+        a positive ``timedelta``; zero, negative, and non-``timedelta``
+        values raise ``ValueError`` before the router is built.
     max_sse_connections:
         Maximum concurrent progress streams this router will serve; further
-        connections get HTTP 429. Defaults to the resolved settings'
-        ``progress_max_sse_connections`` (``TASKQ_PROGRESS_MAX_SSE_CONNECTIONS``,
-        itself defaulting to 50). The cap belongs to the mount: each router
+        connections get HTTP 429. Must be an integer at least 1; zero,
+        negative, boolean, fractional, non-numeric, and non-finite values
+        raise ``ValueError`` before the router is built. Defaults to the
+        resolved settings' ``progress_max_sse_connections``
+        (``TASKQ_PROGRESS_MAX_SSE_CONNECTIONS``, itself defaulting to 50).
+        The cap belongs to the mount: each router
         enforces its own budget, so two routers in one process cannot consume
         each other's permits, and the value each enforces is the one its own
         resolved settings name. Each stream holds a Redis
@@ -1923,11 +2043,12 @@ def create_router(
         credential rotation - resolves the live one from its own state on
         every request rather than serving from the pool this router was
         constructed with, which that rotation has closed. Each is a
-        FastAPI dependency: it may declare ``request: Request``. A resolver
-        that reports no pool (``None``, or the admin state's
-        :class:`~taskq.web.progress.AdminPoolUnavailableError` for a closed
-        client) answers the same ``503 postgres_unavailable`` the database
-        outage does.
+        FastAPI dependency: it may declare ``request: Request`` or nested
+        ``Depends``. The pool resolver's request-time graph is bounded by the
+        stream read deadline. A pool resolver that reports no pool (``None``, or
+        the admin state's :class:`~taskq.web.progress.AdminPoolUnavailableError`
+        for a closed client) or exceeds that deadline answers the same
+        ``503 postgres_unavailable`` the database outage does.
 
         An **already-open** stream follows the resolver too, so a credential
         rotation no longer strands it on a retired handle. Their own shape
@@ -2242,11 +2363,35 @@ def _build_progress_router(
         """Translate pool readiness failures without wrapping FastAPI dependencies."""
 
         def get_route_handler(self) -> Callable[..., Any]:
-            original_handler = super().get_route_handler()
+            route: Any = self
+            # FastAPI builds included routes from an effective route context and
+            # captures that context's dependency-overrides provider in the handler.
+            # Wrap that provider so override lookup still uses the host's resolver key.
+            context_var = getattr(_fastapi_routing, "_effective_route_context_var", None)
+            if context_var is not None:
+                effective = context_var.get()
+                if effective is not None and getattr(effective, "original_route", None) is self:
+                    route = effective
+            dependant = getattr(route, "dependant", None)
+            has_sync_generator = dependant is not None and _dependant_has_sync_generator(dependant)
+            original_provider = getattr(route, "dependency_overrides_provider", None)
+            if has_sync_generator or original_provider is not None:
+                route.dependency_overrides_provider = _SyncYieldOverrideProvider(
+                    original_provider,
+                    has_sync_generator=has_sync_generator,
+                )
+            try:
+                original_handler = super().get_route_handler()
+            finally:
+                route.dependency_overrides_provider = original_provider
 
             async def translate_pool_readiness(request: Request) -> Response:
                 try:
-                    return await original_handler(request)
+                    try:
+                        return await original_handler(request)
+                    except BaseException as exc:
+                        await _close_pool_deadline(request, exc)
+                        raise
                 except AdminPoolUnavailableError as exc:
                     translated = _postgres_unavailable()
                     if frame_http_exception is not None:
@@ -2301,14 +2446,38 @@ def _build_progress_router(
     _resolve_schema: Callable[..., Any] = (
         resolve_schema if resolve_schema is not None else _constructed_schema
     )
-    _bounded_resolve_pool = _BoundedResolverDependency(_resolve_pool)
+    _resolver_name = getattr(_resolve_pool, "__name__", type(_resolve_pool).__name__)
+
+    async def _begin_pool_deadline(request: Request) -> None:
+        # Bracket the resolver graph as sibling dependencies of the outer
+        # route solve, so the deadline covers exactly that graph while the
+        # resolver keeps the request's FastAPI dependency cache, path-parameter
+        # injection, overrides, and generator cleanup semantics.
+        deadline_secs = _stream_pg_read_deadline_secs()
+        timeout_cm = asyncio.timeout(deadline_secs)
+        await timeout_cm.__aenter__()
+        request.scope[_POOL_DEADLINE_SCOPE_KEY] = _PoolDeadlineState(
+            timeout=timeout_cm,
+            resolver=_resolver_name,
+            deadline_secs=deadline_secs,
+        )
+
+    async def _end_pool_deadline(request: Request) -> None:
+        state = _pop_pool_deadline(request)
+        if state is None:
+            return
+        await state.timeout.__aexit__(None, None, None)
+        if state.timeout.expired():
+            _raise_pool_resolver_timeout(state)
 
     def _get_schema(resolved: str = Depends(_resolve_schema)) -> str:
         return require_schema(resolved)
 
     def _get_pool(
         request: Request,
-        pool: asyncpg.Pool | None = Depends(_bounded_resolve_pool),
+        _pool_deadline_begin: None = Depends(_begin_pool_deadline),
+        pool: asyncpg.Pool | None = Depends(_resolve_pool),
+        _pool_deadline_end: None = Depends(_end_pool_deadline),
     ) -> BoundedPool:
         # Every checkout below is bounded (TASKQ_ADMIN_ACQUIRE_TIMEOUT): a
         # pool with nothing to give answers 503 instead of hanging the
