@@ -82,6 +82,7 @@ from taskq._close import (
     close_redis_bounded,
     worst_case_client_close_timeout,
 )
+from taskq._decisions import DecisionPage, Page
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._json_response import orjson_response_class
 from taskq._reaper import reap_cancelled_child
@@ -167,6 +168,15 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
+from taskq.inspection import (
+    DEFAULT_CHILD_LIMIT,
+    DEFAULT_DECISION_LIMIT,
+    DEFAULT_MAX_ANCESTOR_DEPTH,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_NODES,
+    JobTreeView,
+    LineageNode,
+)
 from taskq.obs import safe_exception_message
 from taskq.progress._events import ProgressEvent
 from taskq.types import (
@@ -2875,6 +2885,42 @@ class TaskQ:
         status ('currently executing').  See :class:`JobFilter`.
         """
         return await self._require_open().list(filter)
+
+    async def get_job_tree(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        max_ancestor_depth: int = DEFAULT_MAX_ANCESTOR_DEPTH,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        max_nodes: int = DEFAULT_MAX_NODES,
+    ) -> JobTreeView | None:
+        """Return the bounded lineage tree for *job_id* via :class:`JobInspector`."""
+        return await self._require_open().get_job_tree(
+            job_id,
+            max_ancestor_depth=max_ancestor_depth,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+
+    async def list_children(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | UUID | None = None,
+        limit: int = DEFAULT_CHILD_LIMIT,
+    ) -> Page[LineageNode]:
+        """Return a bounded page of direct child jobs for *job_id*."""
+        return await self._require_open().list_children(job_id, cursor=cursor, limit=limit)
+
+    async def list_decisions(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | None = None,
+        limit: int = DEFAULT_DECISION_LIMIT,
+    ) -> DecisionPage:
+        """Return a bounded page of decision records for *job_id*."""
+        return await self._require_open().list_decisions(job_id, cursor=cursor, limit=limit)
 
     async def backpressure(
         self,

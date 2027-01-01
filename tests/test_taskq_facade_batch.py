@@ -115,6 +115,41 @@ class TestFacadeEnqueueBatchForwarding:
         assert call_kwargs.kwargs.get("finalizer") is finalizer
         assert result is expected_handle
 
+    async def test_facade_job_inspection_methods_delegate(self) -> None:
+        tq, mock_jobs = _make_mock_taskq()
+        job_id = new_uuid()
+        expected_tree = object()
+        expected_children = object()
+        expected_decisions = object()
+        mock_jobs.get_job_tree.return_value = expected_tree
+        mock_jobs.list_children.return_value = expected_children
+        mock_jobs.list_decisions.return_value = expected_decisions
+
+        tree = await tq.get_job_tree(
+            job_id,
+            max_ancestor_depth=3,
+            max_depth=4,
+            max_nodes=5,
+        )
+        children = await tq.list_children(job_id, cursor="cursor", limit=7)
+        decisions = await tq.list_decisions(job_id, cursor="decision-cursor", limit=8)
+
+        assert tree is expected_tree
+        assert children is expected_children
+        assert decisions is expected_decisions
+        mock_jobs.get_job_tree.assert_awaited_once_with(
+            job_id,
+            max_ancestor_depth=3,
+            max_depth=4,
+            max_nodes=5,
+        )
+        mock_jobs.list_children.assert_awaited_once_with(job_id, cursor="cursor", limit=7)
+        mock_jobs.list_decisions.assert_awaited_once_with(
+            job_id,
+            cursor="decision-cursor",
+            limit=8,
+        )
+
 
 class TestFacadeEnqueueBatchStreaming:
     async def test_facade_enqueue_batch_streaming(self) -> None:

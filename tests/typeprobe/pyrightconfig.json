@@ -8,6 +8,7 @@
   // the pinned checkers from [dependency-groups].typeprobe in
   // pyproject.toml (see the gate script for the ty half).
   "include": ["."],
+  "extraPaths": ["../../src"],
   "typeCheckingMode": "strict",
   "pythonVersion": "3.12",
   "venvPath": "../..",

@@ -89,8 +89,8 @@ typed result of `backpressure()` and `SubJobEnqueuer.backpressure()`.
 are not part of `taskq.batch`. See the [Batches
 guide](../guides/jobs/batches.md#lookup_batch).
 
-`JobsClient.get_job_tree()`, `list_children()`, and `list_decisions()`
-delegate to `JobInspector`. The [Job inspection API reference](inspection.md)
+`TaskQ` and `JobsClient` both expose `get_job_tree()`, `list_children()`, and
+`list_decisions()` through `JobInspector`. The [Job inspection API reference](inspection.md)
 renders the inspector contract and its return carriers.
 
 **Cron schedules.** `TaskQ` and `JobsClient` expose `create_schedule`,
