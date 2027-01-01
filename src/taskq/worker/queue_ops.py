@@ -490,7 +490,10 @@ async def unretire_queue(conn: ConnLike, name: str, *, schema: str = "taskq") ->
 # the id correspondence as a join lets PostgreSQL choose a sequential scan of
 # jobs for every batch. The cursor plus the id = ANY restriction keep total
 # work linear in the rows visited; the final remaining read catches rows that
-# arrived behind the cursor while this run was in progress.
+# arrived behind the cursor while this run was in progress. The cursor is a
+# bound parameter, so the batch pins a custom plan: a generic plan cannot
+# fold the NULL check and turns the cursor into a post-scan filter that
+# re-walks the retargeted prefix.
 _RETARGET_BATCH_SQL = """\
 WITH matching AS MATERIALIZED (
     SELECT id
@@ -641,6 +644,9 @@ async def retarget_queue_overrides(
     try:
         while True:
             try:
+                # Both keyset windows bind the optional cursor as a parameter
+                # and run under a custom plan so the cursor stays an index
+                # condition instead of becoming a post-scan filter.
                 if clear:
                     # The staged clear: the window SELECT FOR UPDATE locks
                     # the batch's jobs rows before any advisory lock, the
@@ -663,6 +669,7 @@ async def retarget_queue_overrides(
                         conn,
                         statement_timeout_ms=statement_timeout_ms,
                         statement_count=5,
+                        force_custom_plan=True,
                     ):
                         window = await conn.fetch(clear_window_sql, from_queue, batch_size, cursor)
                         if not window:
@@ -719,7 +726,10 @@ async def retarget_queue_overrides(
                         cursor = cast("UUID", window[-1]["id"])
                 else:
                     async with bounded_batch_gucs(
-                        conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+                        conn,
+                        statement_timeout_ms=statement_timeout_ms,
+                        statement_count=1,
+                        force_custom_plan=True,
                     ):
                         row = await conn.fetchrow(
                             batch_sql, from_queue, target_override, batch_size, cursor

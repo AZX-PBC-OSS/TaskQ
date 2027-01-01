@@ -1982,66 +1982,106 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
     """The window must not turn each committed batch into a full jobs scan."""
     schema = module_pg_schema.schema_name
     conn = clean_pg_conn
-    backend = make_backend(cron_settings(schema))
-    await backend.enqueue_batch(
-        [
-            EnqueueArgs(
-                id=new_job_id(),
-                actor="retarget_actor",
-                queue="origin",
-                queue_override="old",
-                payload={},
-                max_attempts=3,
-                retry_kind="transient",
-                scheduled_at=_DUE,
+    # Background autovacuum can set the visibility map between batches; the
+    # planner then prices an index-only walk of the retarget index against an
+    # index scan of jobs_pkey and may switch paths mid-run. Both paths seek
+    # from the cursor, but the switch moves buffer counts past the ratio
+    # below, so hold autovacuum off and pin the custom plan the retarget
+    # batch itself pins.
+    await conn.execute(
+        f'ALTER TABLE "{schema}".jobs SET (autovacuum_enabled = false)'  # Why: schema is the module fixture identifier; the option is literal.
+    )
+    await conn.execute("SET plan_cache_mode = force_custom_plan")
+    try:
+        backend = make_backend(cron_settings(schema))
+        await backend.enqueue_batch(
+            [
+                EnqueueArgs(
+                    id=new_job_id(),
+                    actor="retarget_actor",
+                    queue="origin",
+                    queue_override="old",
+                    payload={},
+                    max_attempts=3,
+                    retry_kind="transient",
+                    scheduled_at=_DUE,
+                )
+                for _ in range(20_000)
+            ],
+            connection=conn,
+        )
+        await conn.execute(f'ANALYZE "{schema}".jobs')
+
+        matching_buffers: list[int] = []
+        cursor: JobId | None = None
+        for batch_index in range(20):
+            plan_rows = await conn.fetch(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+                + _RETARGET_BATCH_SQL.format(schema=schema),
+                "old",
+                "new",
+                1000,
+                cursor,
             )
-            for _ in range(20_000)
-        ],
-        connection=conn,
-    )
-    await conn.execute(f'ANALYZE "{schema}".jobs')
+            plan = json.loads(plan_rows[0][0])[0]["Plan"]
+            nodes = [plan]
+            scans: list[dict[str, object]] = []
+            matching: dict[str, Any] | None = None
+            while nodes:
+                node = nodes.pop()
+                if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs":
+                    scans.append(node)
+                if node.get("Subplan Name") == "CTE matching":
+                    matching = node
+                nodes.extend(node.get("Plans", []))
 
-    matching_buffers: list[int] = []
-    cursor: JobId | None = None
-    for _ in range(20):
-        plan_rows = await conn.fetch(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _RETARGET_BATCH_SQL.format(schema=schema),
-            "old",
-            "new",
-            1000,
-            cursor,
-        )
-        plan = json.loads(plan_rows[0][0])[0]["Plan"]
-        nodes = [plan]
-        scans: list[dict[str, object]] = []
-        matching: dict[str, object] | None = None
-        while nodes:
-            node = nodes.pop()
-            if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs":
-                scans.append(node)
-            if node.get("Subplan Name") == "CTE matching":
-                matching = node
-            nodes.extend(node.get("Plans", []))
+            assert not scans, (
+                "retargeting must probe the selected ids rather than rescan jobs for every batch; "
+                f"plan={plan!r}"
+            )
+            assert matching is not None
+            matching_nodes: list[dict[str, Any]] = [matching]
+            index_conditions: list[str] = []
+            discarded_rows = 0
+            while matching_nodes:
+                matching_node = matching_nodes.pop()
+                index_cond = matching_node.get("Index Cond")
+                if index_cond is not None:
+                    index_conditions.append(str(index_cond))
+                discarded_rows += int(matching_node.get("Rows Removed by Filter", 0) or 0) * int(
+                    matching_node.get("Actual Loops", 1) or 1
+                )
+                matching_nodes.extend(matching_node.get("Plans", []))
+            if batch_index > 0:
+                assert any("id >" in cond for cond in index_conditions), (
+                    "later retarget windows must seek from the cursor rather than "
+                    f"filtering rows already visited; index conditions={index_conditions!r} "
+                    f"plan={plan!r}"
+                )
+            assert discarded_rows == 0, (
+                "retarget windows must not scan and discard rows; "
+                f"discarded={discarded_rows} plan={plan!r}"
+            )
+            matching_buffers.append(
+                int(matching.get("Shared Hit Blocks", 0))
+                + int(matching.get("Shared Read Blocks", 0))
+            )
+            cursor = await conn.fetchval(
+                f'SELECT id FROM "{schema}".jobs WHERE queue_override = $1 '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
+                "ORDER BY id DESC LIMIT 1",
+                "new",
+            )
+            assert cursor is not None
 
-        assert not scans, (
-            "retargeting must probe the selected ids rather than rescan jobs for every batch; "
-            f"plan={plan!r}"
+        assert matching_buffers[-1] <= matching_buffers[0] * 3, (
+            "later windows are re-walking rows that earlier batches already retargeted; "
+            f"matching buffers per batch={matching_buffers!r}"
         )
-        assert matching is not None
-        matching_buffers.append(
-            int(matching.get("Shared Hit Blocks", 0)) + int(matching.get("Shared Read Blocks", 0))
+    finally:
+        await conn.execute(
+            f'ALTER TABLE "{schema}".jobs RESET (autovacuum_enabled)'  # Why: schema is the module fixture identifier; the option is literal.
         )
-        cursor = await conn.fetchval(
-            f'SELECT id FROM "{schema}".jobs WHERE queue_override = $1 '  # noqa: S608  # Why: schema from module fixture; values are $1-bound.
-            "ORDER BY id DESC LIMIT 1",
-            "new",
-        )
-        assert cursor is not None
-
-    assert matching_buffers[-1] <= matching_buffers[0] * 3, (
-        "later windows are re-walking rows that earlier batches already retargeted; "
-        f"matching buffers per batch={matching_buffers!r}"
-    )
+        await conn.execute("RESET plan_cache_mode")
 
 
 async def test_retarget_midrun_timeout_commits_progress_logs_and_reruns(
