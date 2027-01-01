@@ -51,7 +51,7 @@
             </td>
             <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ s.next_fire_at }}</td>
             <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ s.last_fired_at or "—" }}</td>
-            <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 max-w-[180px] truncate" title="{{ s.last_fire_error or '' }}">{{ s.last_fire_error[:80] if s.last_fire_error else "—" }}</td>
+            <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 max-w-[180px] truncate" title="{{ (s.last_fire_error | mask_credentials) or '' }}">{{ (s.last_fire_error | mask_credentials)[:80] if s.last_fire_error else "—" }}</td>
             <td class="px-4 py-2.5">
                 {% if s.consecutive_failures > 0 %}
                 <span class="px-1.5 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300">{{ s.consecutive_failures }}</span>

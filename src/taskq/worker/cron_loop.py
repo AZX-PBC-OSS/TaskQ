@@ -34,7 +34,7 @@ from taskq._fire_policy import (
 )
 from taskq._fire_policy import ActorFirePolicy as ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
-from taskq._json import loads, sanitize_nul_str
+from taskq._json import loads
 from taskq._sql_render import render as shared_render
 from taskq.backend._protocol import Backend, ConnLike, DstStrategy, EnqueueArgs, IdentityKey
 from taskq.connections import unwrap_physical_conn
@@ -957,20 +957,20 @@ def _compute_fire_failure(
     every statement of the tick has executed; see
     :class:`_BufferedFailureTelemetry`.
 
-    ``error_text`` is NUL-sanitized (see :class:`_FireFailure`) because it
-    is bound as ``text`` by the batched failures UPDATE, and carries the
-    exception's class name as a fallback when the message is empty:
-    ``str(TimeoutError())`` is ``''``, exactly what ``resolve_payload``'s
-    ``wait_for`` raises for a payload factory that never returns, and
-    without the fallback a schedule can be failing (and auto-disabled)
-    with an empty reason in the column, the log event and the exported
-    span status.
+    ``error_text`` uses :func:`safe_exception_message` before it is bound as
+    ``text`` by the batched failures UPDATE. That drops unsafe PostgreSQL
+    detail values and masks credentials before persistence or logging. It
+    carries the exception's class name as a fallback when the safe message is
+    empty: ``str(TimeoutError())`` is ``''``, exactly what ``resolve_payload``'s
+    ``wait_for`` raises for a payload factory that never returns, and without
+    the fallback a schedule can be failing (and auto-disabled) with an empty
+    reason in the column, the log event and the exported span status.
     """
     class_name = type(exc).__name__
     return _FireFailure(
         schedule_id=row["id"],
         row=row,
-        error_text=sanitize_nul_str(str(exc) or class_name),
+        error_text=safe_exception_message(exc) or class_name,
     )
 
 
