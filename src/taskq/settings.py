@@ -2136,9 +2136,11 @@ class WorkerSettings(TaskQSettings):
         "(period stranded_jobs_interval) is wrapped in the same timeout. "
         "For leader.sweep (period "
         "sweep_interval) it is the floor of the whole-tick deadline, which "
-        "is sized inside the sweep loop's staleness budget when the watchdog "
-        "is enabled, so a stalled dependency cannot hang the sweep past its "
-        "liveness budget. "
+        "is always derived from the configured sweep_interval, "
+        "watchdog_tick_grace_factor, and watchdog_stale_floor (reserving "
+        "the trailing sleep and the cancellation unwind inside that "
+        "staleness budget), so a stalled dependency cannot hang the sweep "
+        "past its liveness budget. "
         "It is also the workflow runner's "
         "settlement bound: a dispatched workflow attempt's own claim, ledger, "
         "step-cache, progress, wait, and step-context pool checkouts wait at "
@@ -3733,11 +3735,16 @@ class WorkerSettings(TaskQSettings):
         slow dependency or the sum of many mildly slow ones can outrun the
         loop's detector-2 staleness budget and force-exit a healthy worker.
         The deadline never drops below ``dispatcher_command_timeout`` (the
-        per-query bound the rest of the worker lives under). When the watchdog
-        is enabled, it also sits inside the staleness budget with a safety
-        margin for the trailing sleep: the load-time invariant guarantees
-        timeout + sweep_interval < budget, so this deadline + sweep_interval
-        also stays strictly inside the budget.
+        per-query bound the rest of the worker lives under). It is always
+        derived from the configured ``sweep_interval``,
+        ``watchdog_tick_grace_factor``, and ``watchdog_stale_floor``; when
+        the watchdog is enabled it also sits inside the staleness budget
+        with the trailing sleep AND the cancellation unwind reserved (the
+        awaited cleanup ``asyncio.timeout`` performs when the deadline
+        expires, bounded by ``dispatcher_command_timeout`` — see
+        :meth:`cancellation_unwind_bound`). The load-time invariant
+        guarantees timeout + sweep_interval < budget, so this deadline +
+        unwind + sweep_interval also stays strictly inside the budget.
         """
         staleness_budget = max(
             self.sweep_interval * self.watchdog_tick_grace_factor,
@@ -3745,8 +3752,41 @@ class WorkerSettings(TaskQSettings):
         )
         return max(
             self.dispatcher_command_timeout,
-            staleness_budget - self.sweep_interval - _LEADER_SWEEP_TICK_DEADLINE_MARGIN,
+            staleness_budget
+            - self.sweep_interval
+            - self.dispatcher_command_timeout
+            - _LEADER_SWEEP_TICK_DEADLINE_MARGIN,
         )
+
+    def cancellation_unwind_bound(self, *, deadline: float, period: float) -> float:
+        """Maximum cancellation-unwind allowance for a bounded-loop iteration.
+
+        ``asyncio.timeout`` awaits the body's cleanup (asyncpg's pool
+        release, bounded by the acquire timeout) after the deadline expires,
+        so an iteration's worst-case stamp-to-stamp liveness gap is
+        ``deadline + unwind + period`` (the trailing sleep). This returns
+        the unwind slice that keeps that sum strictly inside the loop's
+        detector-2 staleness budget
+        ``max(period x watchdog_tick_grace_factor, watchdog_stale_floor)``
+        whenever the watchdog is enabled and the configured budget leaves
+        room beyond the deadline and period; the margin reserves scheduling
+        and logging overhead. With the watchdog disabled, no detector
+        consumes the budget, so the full ``dispatcher_command_timeout`` is
+        returned. An already-exhausted budget also returns that full bound
+        rather than cutting the unwind to zero; watchdog-enabled loads reject
+        such a configuration through the bounded-loop invariant below.
+        """
+        # Structural deps stand-ins predating this helper may declare only
+        # dispatcher_command_timeout; the field defaults keep those callers on
+        # the same arithmetic as a default WorkerSettings load.
+        grace_factor = getattr(self, "watchdog_tick_grace_factor", 5.0)
+        stale_floor = getattr(self, "watchdog_stale_floor", 10.0)
+        staleness_budget = max(period * grace_factor, stale_floor)
+        headroom = staleness_budget - (deadline + period)
+        if not getattr(self, "watchdog_enabled", True) or headroom <= 0:
+            return self.dispatcher_command_timeout
+        margin = min(_LEADER_SWEEP_TICK_DEADLINE_MARGIN, headroom / 2.0)
+        return min(self.dispatcher_command_timeout, headroom - margin)
 
     def post_load(self) -> list[ValidationError] | None:
         """Apply DSN resolution and validate cross-field invariants after loading.

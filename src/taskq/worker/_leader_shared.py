@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from typing import Final
 from uuid import UUID
 
 import asyncpg
@@ -113,10 +114,16 @@ async def _park_while_not_leading(  # pyright: ignore[reportUnusedFunction]  # W
     ``liveness_name`` drops the loop's detector-2 registration so a parked
     follower is never mistaken for a stale loop. A set ``is_leader`` with a
     lapsed term waits one election stand-down cadence instead of spinning on an
-    already-set event while the election loop clears the flag.
+    already-set event while the election loop clears the flag. Once shutdown
+    has begun (``shutdown_start_event``), the pod will never lead again, so
+    the park waits directly on the worker-wide ``shutdown`` and returns -
+    parked loops neither spin nor wake on a still-set ``is_leader``.
     """
     if liveness_name is not None:
         deps.liveness.forget(liveness_name)
+    if deps.shutdown_start_event.is_set():
+        await shutdown.wait()
+        return
     if shutdown.is_set():
         return
     if deps.is_leader.is_set():
@@ -1228,11 +1235,14 @@ def _compose_expiry_window_ids_sql(schema: str, floor: datetime | None) -> str:
     oldest-first, ``LIMIT``-terminated), split out so the attempt drain can
     run between the selection and the parent delete. The window carries the
     policy floor; the statements it feeds stay floor-free on the attempt
-    side (see the block comment above).
+    side (see the block comment above). ``finished_at`` rides along because
+    ``jobs_archive_expire_at_idx`` is a single-column index - the id already
+    pays the heap fetch, so the hypertable partition key costs nothing extra
+    and lets the parent delete pin the windowed parents' chunk envelope.
     """
     require_schema(schema)
     sql = (
-        f'SELECT id FROM "{schema}".jobs_archive'
+        f'SELECT id, finished_at FROM "{schema}".jobs_archive'
         " WHERE expire_at < statement_timestamp()"
         " ORDER BY expire_at"
         " LIMIT $1"
@@ -1320,7 +1330,12 @@ def _compose_expiry_attempt_drain_sql(schema: str, *, triple_key: bool) -> str:
     ).format(schema=schema)
 
 
-def _compose_expiry_no_fk_delete_sql(schema: str, floor: datetime | None) -> str:
+def _compose_expiry_no_fk_delete_sql(
+    schema: str,
+    floor: datetime | None,
+    *,
+    finished_at_range: bool = False,
+) -> str:
     """The no-FK batch's parent delete: the windowed ids, re-verified.
 
     The id-keyed delete re-checks the expiry bound at write time (the same
@@ -1328,15 +1343,48 @@ def _compose_expiry_no_fk_delete_sql(schema: str, floor: datetime | None) -> str
     guard, so a parent only leaves ``jobs_archive`` once this transaction's
     drain removed its last attempt - the invariant that keeps an
     interrupted no-FK batch from ever committing a parentless attempt.
+
+    The attempt-free guard probes per windowed parent id, never the
+    attempts population: ``remaining_attempts`` is ``MATERIALIZED`` over
+    ``unnest`` joined to a ``CROSS JOIN LATERAL (... LIMIT 1)`` seek down
+    the table's own leading unique key (the proven shape of
+    :func:`_compose_expiry_attempt_drain_sql`), so the planner cannot fold
+    the guard into a hash anti join whose probe side would sequentially
+    scan every ``job_attempts_archive`` chunk. The probe stays floor-free
+    on ``started_at`` so a cross-floor attempt still blocks its parent's
+    delete.
+
+    ``finished_at_range`` (converted hypertables, whose partition key
+    ``finished_at`` is NOT NULL) replaces the policy-floor conjunct with
+    the windowed parents' ``finished_at`` envelope bound - two scalar
+    inequalities, ``>= $2 AND <= $3``, never the ``= ANY(...)`` array form
+    whose constraint exclusion stops at 100 elements. The envelope drives
+    TimescaleDB's ``ModifyHypertable`` chunk exclusion so the delete
+    touches only the chunks the windowed parents live in instead of every
+    parent chunk on disk; the caller's low bound never drops below the
+    policy floor, preserving the floor's ownership guarantee. Plain tables
+    keep the id-keyed shape (their ``finished_at`` is nullable, their only
+    key the primary key).
     """
     require_schema(schema)
-    floor_pred = _EXPIRY_FLOOR_PRED if floor is not None else ""
+    if finished_at_range:
+        bound_pred = " AND p.finished_at >= $2::timestamptz AND p.finished_at <= $3::timestamptz"
+    else:
+        bound_pred = _EXPIRY_FLOOR_PRED if floor is not None else ""
     return (
+        "WITH remaining_attempts AS MATERIALIZED ("
+        "SELECT k.job_id "
+        "FROM unnest($1::uuid[]) AS k(job_id) "
+        "CROSS JOIN LATERAL ("
+        'SELECT 1 FROM "{schema}".job_attempts_archive ja '
+        "WHERE ja.job_id = k.job_id "
+        "LIMIT 1"
+        ") probe "
+        ") "
         'DELETE FROM "{schema}".jobs_archive p'
         " WHERE p.id = ANY($1::uuid[])"
-        " AND p.expire_at < statement_timestamp()" + floor_pred + " AND NOT EXISTS ("
-        'SELECT 1 FROM "{schema}".job_attempts_archive ja'
-        " WHERE ja.job_id = p.id)"
+        " AND p.expire_at < statement_timestamp()" + bound_pred + " AND NOT EXISTS ("
+        "SELECT 1 FROM remaining_attempts r WHERE r.job_id = p.id)"
         " RETURNING p.id, p.status"
     ).format(schema=schema)
 
@@ -1372,36 +1420,52 @@ def _orphan_attempts_slice_sql(schema: str, *, triple_key: bool, with_floor: boo
     )
 
 
-def _orphan_attempts_parent_probe_sql(schema: str, *, with_floor: bool) -> str:
+def _orphan_attempts_parent_probe_sql(
+    schema: str, *, with_floor: bool, parent_lower_bound: bool = False
+) -> str:
     """Probe jobs_archive for the slice's distinct job ids.
 
     The optional floor repeats the same partition-column bound as the slice so
     an armed TSL policy's aged jobs_archive chunks are excluded and never read
-    even when an above-floor attempt is present.
+    even when an above-floor attempt is present. Without a policy,
+    *parent_lower_bound* applies the slice's earliest ``started_at`` instead:
+    an archived parent finishes no earlier than its attempts start, so older
+    parent chunks cannot contain any of the slice's parents and stay unread.
     """
     require_schema(schema)
-    floor = " AND p.finished_at >= $2::timestamptz" if with_floor else ""
+    # With no policy the caller binds the slice's earliest attempt start;
+    # otherwise it binds the policy floor. Both use the same bind slot.
+    floor = " AND p.finished_at >= $2::timestamptz" if with_floor or parent_lower_bound else ""
     return f'SELECT p.id AS id FROM "{schema}".jobs_archive p WHERE p.id = ANY($1::uuid[]){floor}'
 
 
-def _orphan_attempts_delete_sql(schema: str, *, triple_key: bool, with_floor: bool = False) -> str:
+def _orphan_attempts_delete_sql(
+    schema: str,
+    *,
+    triple_key: bool,
+    with_floor: bool = False,
+    parent_lower_bound: bool = False,
+) -> str:
     """Delete exactly the orphan keys bound by one slice.
 
     The parent-absence predicate is repeated on the DELETE itself so a parent
     that appears between the slice probe and the write (for example a concurrent
-    re-archive) is spared; with an armed policy floor the same partition-column
-    bound carries onto the guard so aged jobs_archive chunks stay unread.
+    re-archive) is spared. The parent probe carries either the armed policy
+    floor or, on a policy-less converted hypertable, the slice's earliest
+    attempt start. The latter is safe because a parent finishes no earlier than
+    its attempts start, and keeps the guard from sequentially scanning every
+    jobs_archive chunk for every bounded slice.
     """
     require_schema(schema)
-    if with_floor and not triple_key:
-        raise ValueError("an attempts floor requires the hypertable triple-key shape")
+    if (with_floor or parent_lower_bound) and not triple_key:
+        raise ValueError("an attempts/parent floor requires the hypertable triple-key shape")
     if triple_key:
         unnest = (
             "unnest($1::uuid[], $2::smallint[], $3::timestamptz[])"
             " AS o(job_id, attempt, started_at)"
         )
         match = "t.job_id = o.job_id AND t.attempt = o.attempt AND t.started_at = o.started_at"
-        floor = " AND p.finished_at >= $4::timestamptz" if with_floor else ""
+        floor = " AND p.finished_at >= $4::timestamptz" if with_floor or parent_lower_bound else ""
     else:
         unnest = "unnest($1::uuid[], $2::smallint[]) AS o(job_id, attempt)"
         match = "t.job_id = o.job_id AND t.attempt = o.attempt"
@@ -1430,6 +1494,25 @@ resumes on the next run instead of rescanning the same prefix. The standalone
 helper drains the full range in bounded slices until the archive is scanned or
 its drain gate stops.
 """
+
+#: The per-batch statement counts the bounded batch helpers declare to
+#: ``bounded_batch_gucs`` (which derives the transaction's cumulative
+#: ``transaction_timeout`` from the count,
+#: ``taskq.backend._txn_gucs._derive_transaction_timeout_ms``). Named once
+#: here so the retention loops' drain-gate liveness periods can derive from
+#: the same single source of truth instead of restating the counts.
+_PRUNE_ARCHIVE_BATCH_STATEMENTS: Final[int] = 2
+_EXPIRY_BATCH_STATEMENTS: Final[int] = 5
+_ORPHAN_SLICE_STATEMENTS: Final[int] = 5
+_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS: Final[int] = 8
+#: The worst-case statement count between two drain-gate ticks of each
+#: retention drain. The prune drain's ``run_batch`` iteration pairs the
+#: catalog selection (outside the bounded transaction) with one
+#: ``_PRUNE_ARCHIVE_BATCH_STATEMENTS`` batch; the archive-expiry drain's
+#: batches and orphan slices each run inside one bounded transaction of at
+#: most ``_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS`` statements.
+_PRUNE_DRAIN_MAX_STATEMENTS: Final[int] = _PRUNE_ARCHIVE_BATCH_STATEMENTS
+_ARCHIVE_EXPIRY_DRAIN_MAX_STATEMENTS: Final[int] = _ORPHAN_SLICE_POLICY_PROBED_STATEMENTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -1622,9 +1705,16 @@ async def _run_orphan_attempts_slice(
             cursor_started_at = progress.cursor_started_at
         with_floor = attempts_floor is not None
         slice_sql = _orphan_attempts_slice_sql(schema, triple_key=triple_key, with_floor=with_floor)
-        parent_probe_sql = _orphan_attempts_parent_probe_sql(schema, with_floor=with_floor)
+        parent_probe_sql = _orphan_attempts_parent_probe_sql(
+            schema,
+            with_floor=with_floor,
+            parent_lower_bound=triple_key,
+        )
         delete_sql = _orphan_attempts_delete_sql(
-            schema, triple_key=triple_key, with_floor=with_floor
+            schema,
+            triple_key=triple_key,
+            with_floor=with_floor,
+            parent_lower_bound=triple_key,
         )
         # One-row bounded lookahead: the extra row proves more keys exist, so
         # an exact multiple of the slice size does not force an empty extra
@@ -1650,8 +1740,14 @@ async def _run_orphan_attempts_slice(
             )
         job_ids = list(dict.fromkeys(row["job_id"] for row in rows))
         probe_args: tuple[object, ...] = (job_ids,)
-        if with_floor:
-            probe_args += (attempts_floor,)
+        if with_floor or triple_key:
+            earliest_start = min(row["started_at"] for row in rows)
+            parent_floor = (
+                max(attempts_floor, earliest_start)
+                if attempts_floor is not None
+                else earliest_start
+            )
+            probe_args += (parent_floor,)
         parent_rows = await conn.fetch(parent_probe_sql, *probe_args)
         present = {row["id"] for row in parent_rows}
         orphan_rows = [row for row in rows if row["job_id"] not in present]
@@ -1663,8 +1759,12 @@ async def _run_orphan_attempts_slice(
                     [row["attempt"] for row in orphan_rows],
                     [row["started_at"] for row in orphan_rows],
                 )
-                if with_floor:
-                    delete_args += (attempts_floor,)
+                earliest_orphan_start = min(row["started_at"] for row in orphan_rows)
+                delete_args += (
+                    max(attempts_floor, earliest_orphan_start)
+                    if attempts_floor is not None
+                    else earliest_orphan_start,
+                )
             else:
                 delete_args = (
                     [row["job_id"] for row in orphan_rows],
@@ -1693,10 +1793,16 @@ async def _run_orphan_attempts_slice(
         statement_timeout_ms=statement_timeout_ms,
         # LOCK + shape + slice + optional parent probe/delete, plus the
         # first automatic slice's two policy reads and second shape read.
-        statement_count=8 if policy_probe is not None else 5,
+        statement_count=_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS
+        if policy_probe is not None
+        else _ORPHAN_SLICE_STATEMENTS,
         sweep_name="archive_expiry",
         sizer=sizer,
-        force_custom_plan=attempts_floor is not None or policy_probe is not None,
+        # The converted-hypertable parent probe and delete carry a
+        # parameterized finished_at lower bound even without a policy floor
+        # (the slice's earliest attempt start). Pin custom planning so the
+        # plancache's generic-plan flip cannot re-expand every parent chunk.
+        force_custom_plan=True,
     )
 
 
@@ -1994,7 +2100,7 @@ async def _run_prune_archive_batch(
         conn,
         work,
         statement_timeout_ms=statement_timeout_ms,
-        statement_count=2,
+        statement_count=_PRUNE_ARCHIVE_BATCH_STATEMENTS,
         sweep_name=sweep_name,
         sizer=sizer,
         ignored_errors=ignored_errors,
@@ -2149,9 +2255,14 @@ class _ArchiveCompatibilityRunner:
         statement_timeout_ms: int,
         sweep_name: str,
         sizer: SweepBatchSizer | None,
-    ) -> _PruneArchiveBatch:
+        drain_gate: Callable[[], bool] | None = None,
+    ) -> _PruneArchiveBatch | None:
         excluded: frozenset[str] = frozenset()
+        first = True
         while True:
+            if not first and drain_gate is not None and not drain_gate():
+                return None
+            first = False
             selection = await _select_archive_sql(
                 conn,
                 schema=self._schema,
@@ -2179,6 +2290,13 @@ class _ArchiveCompatibilityRunner:
             except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
                 if not selection.supported:
                     raise
+                # A compatibility retry is another committed batch, not a
+                # free continuation of the failed one. Honor the drain's
+                # stop/demotion boundary before its catalog re-probe and again
+                # before the retry batch above; None tells the owning arm that
+                # it stopped without proving exhaustion.
+                if drain_gate is not None and not drain_gate():
+                    return None
                 next_excluded = await self._next_excluded(
                     conn,
                     actor=actor,
@@ -2305,7 +2423,10 @@ async def prune_terminal_jobs(
                 statement_timeout_ms=statement_timeout_ms,
                 sweep_name="prune",
                 sizer=sizer,
+                drain_gate=drain_gate,
             )
+            if batch is None:
+                return False
             batch_total = 0
             for row in batch.rows:
                 actor_name: str = row["actor"]
@@ -2395,7 +2516,6 @@ async def _run_expiry_batch(
     schema: str,
     cascade_parent_sql: str,
     no_fk_window_sql: str,
-    no_fk_parent_delete_sql: str,
     size: int,
     floor: datetime | None,
     statement_timeout_ms: int,
@@ -2421,7 +2541,11 @@ async def _run_expiry_batch(
     parents whose attempts this transaction already removed - so one batch
     deletes at most *size* parents and *size* attempt rows, and a parent
     never leaves without its attempts (an aborted batch leaves the parent
-    in place, never a parentless attempt).
+    in place, never a parentless attempt). On the converted-hypertable
+    shape the parent ``DELETE`` additionally pins the windowed parents'
+    ``finished_at`` envelope (see
+    :func:`_compose_expiry_no_fk_delete_sql`) so TimescaleDB excludes every
+    chunk the window does not touch.
     """
 
     async def work() -> _ExpiryBatch:
@@ -2444,15 +2568,39 @@ async def _run_expiry_batch(
         if attempt_shape.has_parent_fk:
             rows = await conn.fetch(cascade_parent_sql, *parent_args)
             return _ExpiryBatch(rows=rows, attempt_shape=attempt_shape)
-        ids = [row["id"] for row in await conn.fetch(no_fk_window_sql, *parent_args)]
+        window_rows = await conn.fetch(no_fk_window_sql, *parent_args)
+        ids = [row["id"] for row in window_rows]
         no_fk_rows: Sequence[asyncpg.Record] = ()
         if ids:
             drain_sql = _compose_expiry_attempt_drain_sql(
                 schema, triple_key=attempt_shape.has_triple_key
             )
             await conn.execute(drain_sql, ids, size)
-            delete_args: tuple[object, ...] = (ids,) if floor is None else (ids, floor)
-            no_fk_rows = await conn.fetch(no_fk_parent_delete_sql, *delete_args)
+            # The parent delete's bind shape follows the key shape the same
+            # probe resolved: the converted hypertable (triple key,
+            # NOT NULL finished_at) pins the windowed parents' finished_at
+            # envelope for chunk exclusion, with the low bound never below
+            # the policy floor; every other shape keeps the plain id-keyed
+            # delete under the floor conjunct.
+            finished: list[datetime] = (
+                [
+                    value
+                    for value in (row["finished_at"] for row in window_rows)
+                    if isinstance(value, datetime)
+                ]
+                if attempt_shape.has_triple_key
+                else []
+            )
+            if attempt_shape.has_triple_key and len(finished) == len(ids):
+                low = min(finished)
+                if floor is not None and floor > low:
+                    low = floor
+                delete_sql = _compose_expiry_no_fk_delete_sql(schema, None, finished_at_range=True)
+                delete_args = (ids, low, max(finished))
+            else:
+                delete_sql = _compose_expiry_no_fk_delete_sql(schema, floor)
+                delete_args = (ids,) if floor is None else (ids, floor)
+            no_fk_rows = await conn.fetch(delete_sql, *delete_args)
         return _ExpiryBatch(rows=no_fk_rows, attempt_shape=attempt_shape)
 
     return await _run_bounded_batch(
@@ -2461,7 +2609,7 @@ async def _run_expiry_batch(
         statement_timeout_ms=statement_timeout_ms,
         # LOCK + shape probe + (the FK shape's one cascade DELETE) or (the
         # no-FK window + attempt drain + guarded parent DELETE).
-        statement_count=5,
+        statement_count=_EXPIRY_BATCH_STATEMENTS,
         sweep_name="archive_expiry",
         sizer=sizer,
         force_custom_plan=force_custom_plan,
@@ -2589,7 +2737,6 @@ async def _archive_expiry_sweep_with_progress(
         )
         cascade_expiry_sql = _compose_expiry_sql(schema, floor)
         no_fk_window_sql = _compose_expiry_window_ids_sql(schema, floor)
-        no_fk_parent_delete_sql = _compose_expiry_no_fk_delete_sql(schema, floor)
         shape: _ArchiveAttemptShape | None = None
 
         attempts = 0
@@ -2608,12 +2755,18 @@ async def _archive_expiry_sweep_with_progress(
                 schema=schema,
                 cascade_parent_sql=cascade_expiry_sql,
                 no_fk_window_sql=no_fk_window_sql,
-                no_fk_parent_delete_sql=no_fk_parent_delete_sql,
                 size=size,
                 floor=floor,
                 statement_timeout_ms=statement_timeout_ms,
                 sizer=sizer,
-                force_custom_plan=floor is not None,
+                # Always custom-planned, the no-floor leg included: the
+                # converted-hypertable parent delete's parameterized
+                # finished_at envelope drives ModifyHypertable chunk
+                # exclusion, which a generic plan (the plancache's flip
+                # after five prepared executions) silently drops. The GUC
+                # capture bounded_batch_gucs already runs per batch, so
+                # pinning the mode adds no round trip.
+                force_custom_plan=True,
             )
             shape = batch.attempt_shape
             rows = batch.rows

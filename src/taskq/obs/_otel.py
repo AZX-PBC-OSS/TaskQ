@@ -4033,7 +4033,13 @@ _sweep_timeouts = _module_counter(
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
         "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
         "queue_paused / dead_letter / cron_disabled), "
-        "labeled by sweep_name. A non-zero rate means work is being aborted "
+        "labeled by sweep_name. The deadline names include the bounded "
+        "batch loops (prune / batch_prune / archive_expiry / cron / "
+        "stranded_jobs / queue_partitions / scheduled_to_pending / "
+        "dlq_prune), the whole-tick fallback leader.sweep (a timeout that "
+        "landed between named sweep phases), and process_local_cleanup (the "
+        "sweep tick's process-local eviction tail, which can time out on a "
+        "follower too). A non-zero rate means work is being aborted "
         "or going unobserved, not completing slowly."
     ),
     unit="1",

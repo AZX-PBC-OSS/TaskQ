@@ -175,6 +175,7 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         leader._deps = stub_deps(SimpleNamespace(is_leader=is_leader))  # type: ignore[attr-defined]  # Why: same - the loop consults only the leadership surface.
         leader._wf_emit_capacity_drain_once = _fake_drain_once  # type: ignore[method-assign]  # Why: the drain-once seam is the loop's own arm; the control asserts the subscription + event discipline, not the SQL.
         shutdown = asyncio.Event()
+        leader._shutdown = shutdown  # type: ignore[attr-defined]  # Why: the loop's stop gate reads the worker-wide event run() binds; a __new__-built instance must carry it too.
 
         # THE RESIDUAL-TASK PROBE: record every task the loop's OWN code
         # creates while it ran, through EITHER creation spelling — the
@@ -278,6 +279,7 @@ class TestWfEmitCapacitySubscriptionLifecycle:
 
         leader._wf_emit_capacity_drain_once = _noop_drain  # type: ignore[method-assign]  # Why: the drain's SQL is a different contract; this control pins the subscription lifecycle.
         shutdown = asyncio.Event()
+        leader._shutdown = shutdown  # type: ignore[attr-defined]  # Why: the loop's stop gate reads the worker-wide event run() binds; a __new__-built instance must carry it too.
         task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))
         try:
             # One scheduler step takes the loop to its follower park.

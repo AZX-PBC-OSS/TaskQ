@@ -309,8 +309,14 @@ spec:
               Sweep batches are being aborted by deadlines or server-side
               cancels — the database cannot finish bounded batches — or a
               gauge sampler's read did not complete. The sweep_name label
-              says which: sweep names are aborted batches; the sampler names
-              (queue_depth, backlog_detection, actor_backlog,
+              says which: the deadline names are the bounded batch loops
+              (prune, batch_prune, archive_expiry, cron, stranded_jobs,
+              queue_partitions, scheduled_to_pending, dlq_prune) plus
+              leader.sweep, the whole-tick fallback for a timeout that
+              landed between named sweep phases, and process_local_cleanup,
+              the sweep tick's process-local eviction tail (which can time
+              out on a follower too — that tail runs on every worker); the
+              sampler names (queue_depth, backlog_detection, actor_backlog,
               reservation_slots, wf_progress, chain_barriers, terminal_hooks,
               cancel_pending, retry_ladder, ratelimit_buckets, queue_paused,
               dead_letter, cron_disabled) are reads that

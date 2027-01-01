@@ -421,8 +421,11 @@ archive_retention_period`. If row `expire_at` stamps fall earlier than the
 registered policy's horizon (for example after lowering
 `TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before re-running `taskq migrate up`
 to update the policy, or writing earlier custom stamps), the sweep deletes those
-parents *and* their attempts together above the floor; rows below the floor
-remain policy-owned on both archive tables.
+parents *and* their attempts together above the floor. Below the floor, parents
+stay policy-owned, and so do attempts whose parents were not row-deleted — with
+the cross-floor exception above preserved: an attempt started below the floor
+whose parent expires above it leaves with that parent rather than waiting for
+the chunk policy.
 
 Restoring the foreign key over such rows would fail after the tables had
 already been swapped back to plain, which leaves a vanilla schema with no

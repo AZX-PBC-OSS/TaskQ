@@ -77,7 +77,6 @@ _LEADER_ONLY_GAUGES: tuple[str, ...] = (
     "taskq.maintenance_leader.lease_expires_in_seconds",
     "taskq.cron.disabled_schedules",
     "taskq.cron.failure_disabled_schedules",
-    "taskq.cron.consecutive_failures",
     "taskq.cron.slots_behind",
     "taskq.wf_progress_nodes_total",
     "taskq.ratelimit.bucket_tokens",
@@ -383,6 +382,120 @@ async def test_demoted_cron_tick_does_not_republish_disabled_schedule_gauges(
     assert fired == 0
     assert _points(reader, "taskq.cron.disabled_schedules") == []
     assert _points(reader, "taskq.cron.failure_disabled_schedules") == []
+
+
+async def test_cron_consecutive_failures_counter_is_commit_truthful_across_demotion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq.cron.consecutive_failures`` is a cumulative, commit-truthful
+    UpDownCounter, deliberately NOT cleared by ``_demote()`` (it is absent
+    from ``_LEADER_ONLY_GAUGES`` on purpose): a pre-seeded level survives
+    demotion, a committed per-event failure delta from a demoted tick still
+    applies, and only the whole-table reconciliation is fenced - a stale
+    term must not overwrite the series the committed deltas built."""
+    from datetime import UTC, datetime
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.worker.cron_loop import tick_cron
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    leading = True
+    schedule_id = new_uuid()
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    is_leader = LeaderFlag()
+    is_leader.set()
+    leader = _leader(is_leader)
+
+    def _series() -> dict[str, float]:
+        return {
+            str(dict(point.attributes or {})["actor"]): float(point.value)
+            for point in _points(reader, "taskq.cron.consecutive_failures")
+        }
+
+    # (a) The pre-seeded level survives the synchronous demotion: the
+    # counter is cumulative state, not a leader-sampled gauge.
+    obs_mod.record_cron_failure("missing_actor", 2)
+    leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: the real synchronous demotion path, cache clears included.
+    assert _series() == {"missing_actor": 2.0}, (
+        "the cumulative consecutive-failures counter must not be reset by demotion"
+    )
+
+    class _DemotingTickConn:
+        def get_server_pid(self) -> int:
+            raise AttributeError("no LISTEN on stub")
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            nonlocal leading
+            if "pg_try_advisory_xact_lock" in sql:
+                return [{"got": True}]
+            if "actor_config" in sql:
+                return []
+            if "consecutive_failures = s.consecutive_failures + 1" in sql:
+                # The failure strike's UPDATE committed: its +1 delta is
+                # commit-truthful and must apply whatever happens next.
+                return [
+                    {
+                        "id": schedule_id,
+                        "consecutive_failures": 3,
+                        "enabled": False,
+                        "auto_disabled": True,
+                    }
+                ]
+            if "AS failure_disabled_count" in sql:
+                # Leadership drops while the tick is still finishing its SQL
+                # phase: the per-event delta below still applies, the
+                # whole-table reconciliation must not.
+                leading = False
+                return [{"disabled_count": 1, "failure_disabled_count": 1}]
+            if "cron_schedules" in sql:
+                return [
+                    {
+                        "server_now": now,
+                        "id": schedule_id,
+                        "actor": "missing_actor",
+                        "cron_expr": "0 * * * *",
+                        "timezone": "UTC",
+                        "dst_strategy": "skip",
+                        "overlap_policy": "allow",
+                        "payload_factory": None,
+                        "metadata": {},
+                        "last_fired_at": None,
+                        "consecutive_failures": 2,
+                        "next_fire_at": now,
+                        "identity_key": None,
+                    }
+                ]
+            return []
+
+        async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+            if "jsonb_object_agg" in sql:
+                # A whole-table level the demoted tick must NOT publish over
+                # the committed per-event series.
+                return {"totals": '{"missing_actor": 99}'}
+            raise AssertionError(f"unexpected fetchrow: {sql}")
+
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": "postgresql://taskq:taskq@localhost:5432/taskq"},
+        validate=False,
+    )
+    await tick_cron(
+        _DemotingTickConn(),  # type: ignore[arg-type]  # Why: minimal asyncpg connection double for the demoted-tick contract.
+        settings,
+        as_backend(FakeBackend()),
+        "taskq",
+        new_uuid(),
+        is_leader=lambda: leading,
+    )
+
+    # (b) The committed per-event delta applied (+1); (c) the demoted tick's
+    # whole-table reconciliation was suppressed - the series reads the
+    # commit-truthful 3, not the table's 99.
+    assert _series() == {"missing_actor": 3.0}, (
+        "the consecutive-failures series must carry the committed per-event "
+        "delta and must not be overwritten by a demoted tick's reconciliation: "
+        f"{_series()}"
+    )
 
 
 async def test_demoted_cron_tick_fences_commit_gauge_emission(
@@ -2658,6 +2771,53 @@ async def test_backend_sweep_batch_gauges_do_not_republish_after_a_checkout_term
     assert is_leader.is_set() and is_leader.demotion_count == 1
     assert _points(reader, "taskq.maintenance_leader.sweep_batch_size") == []
     assert _points(reader, "taskq.maintenance_leader.sweep_batch_size_configured") == []
+
+
+async def test_backend_sweep_batch_gauges_accept_a_plain_leader_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Duck-typed backend deps may coordinate leadership with a plain event;
+    the batch-gauge fence must not require LeaderFlag's generation ledger."""
+    from datetime import timedelta
+
+    import taskq.backend.postgres as postgres_mod
+    from taskq.backend.postgres import PostgresBackend
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    is_leader = asyncio.Event()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+        },
+        validate=False,
+    )
+    pool = _SingleConnPool(object())
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,  # type: ignore[arg-type]  # Why: test double standing in for asyncpg.Pool.
+        heartbeat_pool=pool,  # type: ignore[arg-type]
+        worker_pool=pool,  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,  # type: ignore[arg-type]  # Why: the backend's duck-typed deps contract permits a plain event.
+    )
+    backend = PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
+
+    async def _empty_batch(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(postgres_mod, "sweep_scheduled_to_pending", _empty_batch)
+
+    await backend.scheduled_to_pending()
+
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size")
+    assert _points(reader, "taskq.maintenance_leader.sweep_batch_size_configured")
 
 
 async def test_event_retention_batch_gauges_do_not_republish_after_a_checkout_term_change(

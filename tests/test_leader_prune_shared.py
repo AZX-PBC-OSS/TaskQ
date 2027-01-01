@@ -842,6 +842,48 @@ async def test_expected_archive_compatibility_miss_retries_without_breaker_accou
     assert _unexpected_error_count(unexpected_error_reader, "prune") == 0
 
 
+async def test_archive_compatibility_retry_honors_a_closed_drain_gate() -> None:
+    """A compatibility miss is another batch boundary: once the drain gate
+    closes, the runner must not probe and commit a narrower retry shape."""
+
+    class _WriteMissesOnce(_ScriptedConn):
+        def __init__(self) -> None:
+            super().__init__(
+                candidate_windows={"failed": [[{"id": 1}], [{"id": 1}]]},
+                write_rows={"failed": [{"actor": "email", "status": "failed", "cnt": 1}]},
+                catalog_rows=_old_shape_catalog_rows(),
+            )
+            self.missed = False
+
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if (
+                "current_setting(" not in sql
+                and "ORDER BY finished_at" not in sql
+                and not _is_catalog_probe(sql)
+                and not self.missed
+            ):
+                self.missed = True
+                gate_open[0] = False
+                raise asyncpg.UndefinedColumnError(
+                    'column "budget_paused" of relation "jobs_archive" does not exist'
+                )
+            return await super().fetch(sql, *args)
+
+    gate_open = [True]
+    conn = _WriteMissesOnce()
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        retention_per_status={"failed": timedelta(days=1)},
+        archive_retention=timedelta(days=30),
+        schema="taskq",
+        drain_gate=lambda: gate_open[0],
+    )
+
+    assert result.total_deleted == 0, "a closed gate must stop the compatibility retry"
+    assert result.by_status == {}
+    assert result.exhausted is False
+
+
 def _old_shape_catalog_rows() -> list[dict[str, Any]]:
     optional_without_budget = {"required_worker_schema", "run_epoch", "queue_override"}
     columns = [c for c in COPY_FROM_COLUMNS if c not in optional_without_budget]
@@ -1190,11 +1232,7 @@ async def test_archive_expiry_no_fk_batch_drains_attempts_bounded_before_parents
         async def fetch(self, sql: str, *args: object) -> list[Any]:
             if "ORDER BY expire_at" in sql and "WITH" not in sql:
                 self.parent_phase.append("window")
-            elif (
-                sql.lstrip().upper().startswith("DELETE")
-                and "jobs_archive" in sql
-                and "USING unnest(" not in sql
-            ):
+            elif "remaining_attempts AS MATERIALIZED" in sql:
                 self.parent_phase.append("parent_delete")
             return await super().fetch(sql, *args)
 
@@ -1244,16 +1282,16 @@ async def test_archive_expiry_no_fk_batch_drains_attempts_bounded_before_parents
     assert drain_args[1] == 10, "the drain is row-bounded by the batch size"
 
     delete_calls = [
-        (sql, args)
-        for sql, args in conn.fetch_calls
-        if sql.lstrip().upper().startswith("DELETE")
-        and "jobs_archive" in sql
-        and "USING unnest(" not in sql
+        (sql, args) for sql, args in conn.fetch_calls if "remaining_attempts AS MATERIALIZED" in sql
     ]
     assert len(delete_calls) == 1
     delete_sql, delete_args = delete_calls[0]
     assert "NOT EXISTS" in delete_sql, "the parent delete only removes attempt-free parents"
     assert "expire_at < statement_timestamp()" in delete_sql, "the delete re-verifies expiry"
+    assert "CROSS JOIN LATERAL" in delete_sql, (
+        "the attempt-free guard probes per windowed parent id down the "
+        "leading unique key instead of scanning the attempts population"
+    )
     assert list(delete_args[0]) == [parent_one, parent_two]  # type: ignore[arg-type]
 
 

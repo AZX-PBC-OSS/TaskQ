@@ -276,6 +276,12 @@ class LeaderTerm:
 
     elected_at: datetime
     trusted_until: float
+    takeover_recovery_secs: float = 0.0
+    """Observed pre-promotion cron-recovery duration for this term.
+
+    The retention loops add this actual delay to their failover catch-up
+    window. A fresh term defaults to zero; renewal preserves the value.
+    """
 
 
 _ACTIVE_POOL_CLAIM: ContextVar[tuple[ReloadGate, object] | None] = ContextVar(

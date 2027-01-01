@@ -6357,6 +6357,60 @@ async def test_scheduled_wake_loop_survives_transient_pg_errors() -> None:
         await task
 
 
+async def test_scheduled_wake_cancellation_unwind_stays_inside_staleness_budget() -> None:
+    """A scheduled-wake call whose checkout cleanup awaits after the tick
+    deadline must not age its loop past the staleness budget before the
+    trailing one-second sleep ends."""
+    from taskq.worker._watchdog import LoopLiveness
+
+    command_timeout = 0.9
+    deps = _make_deps(is_leader=True)
+    deps.settings.dispatcher_command_timeout = command_timeout
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 2.0
+    deps.liveness = LoopLiveness(grace_factor=2.0, stale_floor=2.0)
+
+    class _CancelCleanupBackend:
+        calls = 0
+
+        async def scheduled_to_pending(self) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # Model the bounded asyncpg pool-release unwind after the
+                    # iteration deadline cancels the backend call.
+                    await asyncio.sleep(command_timeout)
+            return 0
+
+    backend = _CancelCleanupBackend()
+    leader = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        backend,  # type: ignore[arg-type]  # Why: the loop's only backend call is the sweep under test.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    stale_seen = False
+    try:
+        deadline = asyncio.get_running_loop().time() + 2 * command_timeout + 1.4
+        while asyncio.get_running_loop().time() < deadline:
+            if "leader.scheduled_wake" in deps.liveness.stale():
+                stale_seen = True
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        await _stop_after_tick(task, shutdown, delay=0.0)
+
+    assert backend.calls >= 1
+    assert not stale_seen, (
+        "leader.scheduled_wake aged past its 2.0s budget across the 0.9s "
+        "tick deadline, 0.9s cancellation unwind, and 1.0s trailing sleep"
+    )
+
+
 # ── Gated-loop liveness registration ─────────────────────────────────────
 
 
@@ -6468,7 +6522,7 @@ async def test_assume_leadership_runs_the_cron_takeover_recovery(
     spec_calls: list[object] = []
     captured: dict[str, object] = {}
 
-    async def fake_recovery(deps: Any, settings: Any, specs: Any) -> int:
+    async def fake_recovery(deps: Any, settings: Any, specs: Any, **_kwargs: Any) -> int:
         captured["specs"] = list(specs)
         spec_calls.append(specs)
         return 1
@@ -6505,7 +6559,7 @@ async def test_assume_leadership_without_specs_skips_the_recovery(
 
     called = False
 
-    async def fake_recovery(deps: Any, settings: Any, specs: Any) -> int:
+    async def fake_recovery(deps: Any, settings: Any, specs: Any, **_kwargs: Any) -> int:
         nonlocal called
         called = True
         return 0
@@ -6527,7 +6581,7 @@ async def test_assume_leadership_survives_a_failing_takeover_recovery(
     retries the pass."""
     import taskq.worker.leader as leader_mod
 
-    async def fake_recovery(deps: Any, settings: Any, specs: Any) -> int:
+    async def fake_recovery(deps: Any, settings: Any, specs: Any, **_kwargs: Any) -> int:
         raise OSError("pool down")
 
     monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", fake_recovery)
@@ -6559,7 +6613,9 @@ async def test_assume_leadership_fences_lease_after_stop_or_demotion_during_reco
     monkeypatch: Any,
     transition: str,
 ) -> None:
-    """Stop or demotion during takeover recovery must not publish the lease gauge."""
+    """Stop or demotion during takeover recovery must prevent promotion: the
+    assume returns False, the lease gauge is never published, and the won row
+    is handed back so the election loop owns the handover."""
     import taskq.obs._otel as otel_mod
 
     spec = CronScheduleSpec(
@@ -6578,7 +6634,9 @@ async def test_assume_leadership_fences_lease_after_stop_or_demotion_during_reco
     )
     leader_with_cron._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct assume callers bind the worker-wide event as run() does.
 
-    async def end_leadership_during_recovery(_deps: Any, _settings: Any, _specs: Any) -> int:
+    async def end_leadership_during_recovery(
+        _deps: Any, _settings: Any, _specs: Any, **_kwargs: Any
+    ) -> int:
         if transition == "shutdown":
             shutdown.set()
         elif transition == "shutdown_started":
@@ -6591,10 +6649,234 @@ async def test_assume_leadership_fences_lease_after_stop_or_demotion_during_reco
     monkeypatch.setattr(otel_mod, "_otel_enabled", True)
     monkeypatch.setattr(otel_mod, "_leader_lease_expires_in_seconds_cache", None)
 
-    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real post-recovery publication point.
+    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real pre-promotion gate.
 
-    assert assumed is True, "the election loop owns the subsequent handover"
+    assert assumed is False, "the election loop owns the subsequent handover"
+    assert not deps.is_leader.is_set(), "a stopped or demoted worker must not be promoted"
     assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]  # Why: the regression is observable in the gauge's cached value.
+    assert leader_with_cron._resign_fence is None  # pyright: ignore[reportPrivateUsage]  # Why: the fake leader conn confirms the hand-back, clearing the retry fence.
+
+
+async def test_stop_during_takeover_recovery_prevents_leader_work_and_drops_leadership(
+    monkeypatch: Any,
+) -> None:
+    """When shutdown begins during takeover recovery, no leader-gated loop
+    (scheduled-wake or cron) may execute work and leadership must not remain active."""
+    spec = CronScheduleSpec(
+        actor="takeover_actor",
+        name="hourly",
+        cron_expr="0 * * * *",
+        timezone="UTC",
+    )
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    leader_with_cron = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        leader._backend,  # type: ignore[arg-type]
+        clock=leader._clock,
+        cron_specs=[spec],
+    )
+    leader_with_cron._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]
+
+    scheduled_calls: list[int] = []
+    cron_calls: list[int] = []
+    work_seen = asyncio.Event()
+
+    class _WakeBackend:
+        async def scheduled_to_pending(self) -> int:
+            scheduled_calls.append(1)
+            work_seen.set()
+            return 0
+
+    async def _record_cron_tick(*_args: Any, **_kwargs: Any) -> int:
+        cron_calls.append(1)
+        work_seen.set()
+        return 0
+
+    leader_with_cron._backend = _WakeBackend()  # type: ignore[assignment]
+    monkeypatch.setattr(leader_mod, "tick_cron", _record_cron_tick)
+
+    recovery_started = asyncio.Event()
+    release_recovery = asyncio.Event()
+
+    async def _recovery(_deps: Any, _settings: Any, _specs: Any, *, should_stop: Any = None) -> int:
+        del should_stop  # Why: the stub pins the stop-abort contract at the assume path's gate, not inside the helper.
+        deps.shutdown_start_event.set()
+        recovery_started.set()
+        await release_recovery.wait()
+        return 0
+
+    monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", _recovery)
+    wake_task = asyncio.create_task(leader_with_cron._scheduled_wake_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    cron_task = asyncio.create_task(leader_with_cron._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    assume_task = asyncio.create_task(
+        leader_with_cron._assume_leadership(  # pyright: ignore[reportPrivateUsage]
+            _won_election(), asyncio.get_running_loop().time()
+        )
+    )
+    try:
+        await asyncio.wait_for(recovery_started.wait(), timeout=2.0)
+        # Let any woken leader loops settle past their entry gate while recovery waits.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(work_seen.wait(), timeout=0.3)
+        release_recovery.set()
+        assumed = await asyncio.wait_for(assume_task, timeout=2.0)
+        assert scheduled_calls == [], (
+            "a stopping worker ran scheduled_to_pending during takeover recovery"
+        )
+        assert cron_calls == [], "a stopping worker ran tick_cron during takeover recovery"
+        assert not assumed, "takeover recovery cut by stop must not complete as leader"
+        assert not deps.leading() and not deps.is_leader.is_set(), (
+            "a stopping worker still holds leadership after takeover recovery"
+        )
+    finally:
+        release_recovery.set()
+        shutdown.set()
+        await asyncio.gather(assume_task, wake_task, cron_task, return_exceptions=True)
+
+
+async def test_armed_shutdown_start_parks_leader_work_loops_before_demotion(
+    monkeypatch: Any,
+) -> None:
+    """A pod that already leads must start no new leader work once
+    ``shutdown_start_event`` arms, in the window before the election loop's
+    demotion clears ``leading()``: the cron loop's transaction commits
+    schedule fires (its per-tick lambda only fences post-commit emission),
+    and the scheduled-wake sweep promotes rows fleet-wide."""
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(
+        monkeypatch=monkeypatch,
+        is_leader=True,
+    )
+    leader._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct loop callers bind the worker-wide event as run() does.
+
+    scheduled_calls: list[int] = []
+    cron_calls: list[int] = []
+
+    class _WakeBackend:
+        async def scheduled_to_pending(self) -> int:
+            scheduled_calls.append(1)
+            return 0
+
+    async def _record_cron_tick(*_args: Any, **_kwargs: Any) -> int:
+        cron_calls.append(1)
+        return 0
+
+    leader._backend = _WakeBackend()  # type: ignore[assignment]  # Why: the double records the only backend call the loop's work arm makes.
+    monkeypatch.setattr(leader_mod, "tick_cron", _record_cron_tick)
+
+    # The early stop signal arms while this pod still holds the role: the
+    # election loop's demotion (which clears leading()) has not landed.
+    deps.shutdown_start_event.set()
+    assert deps.leading(), "the pre-demotion window: the role must still be held"
+
+    wake_task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    cron_task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        # Let both loops settle past their entry gates while the pod still
+        # leads under the armed stop signal.
+        await asyncio.sleep(0.1)
+        assert scheduled_calls == [], (
+            "a stopping-but-still-leading worker ran scheduled_to_pending "
+            "in the pre-demotion window"
+        )
+        assert cron_calls == [], (
+            "a stopping-but-still-leading worker committed cron fires in the pre-demotion window"
+        )
+    finally:
+        shutdown.set()
+        await asyncio.gather(wake_task, cron_task)
+
+
+@pytest.mark.parametrize("transition", ["shutdown", "shutdown_started", "demotion"])
+async def test_takeover_recovery_aborts_remaining_specs_on_stop_or_demotion(
+    monkeypatch: Any,
+    transition: str,
+) -> None:
+    """A stop or watchdog demotion mid-recovery aborts the pass before the
+    next spec's write, on every transition the assume path's abort predicate
+    covers: the worker-wide shutdown, the early shutdown-start signal, and a
+    demotion-count turnover."""
+    import taskq.worker._cron_recovery as cron_recovery_mod
+
+    specs = [
+        CronScheduleSpec(
+            actor=f"abort_actor_{letter}",
+            name="hourly",
+            cron_expr="0 * * * *",
+            timezone="UTC",
+        )
+        for letter in "abc"
+    ]
+    visited: list[str] = []
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    leader_with_cron = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        leader._backend,  # type: ignore[arg-type]  # Why: the InMemoryBackend satisfies the Backend protocol at runtime.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        cron_specs=specs,
+    )
+    leader_with_cron._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct assume callers bind the worker-wide event as run() does.
+
+    async def fake_single_recovery(_deps: Any, _settings: Any, spec: Any) -> bool:
+        visited.append(spec.actor)
+        if len(visited) == 1:
+            # The first spec's write is where the transition lands: the
+            # second spec's boundary must never be reached.
+            if transition == "shutdown":
+                shutdown.set()
+            elif transition == "shutdown_started":
+                deps.shutdown_start_event.set()
+            else:
+                leader_with_cron._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise the real synchronous demotion the abort predicate's demotion-count leg observes.
+        return False
+
+    monkeypatch.setattr(cron_recovery_mod, "revert_stale_auto_disable", fake_single_recovery)
+
+    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real abort predicate through the real takeover pass.
+
+    assert visited == ["abort_actor_a"], (
+        f"the recovery pass continued past a {transition} transition: {visited}"
+    )
+    assert assumed is False, "an aborted recovery must not promote the pod"
+
+
+async def test_wf_emit_capacity_drain_loop_tears_down_subscription_on_shutdown_start(
+    monkeypatch: Any,
+) -> None:
+    """Arming ``shutdown_start_event`` tears the capacity subscription down
+    immediately: no further drain attempt runs, and the loop parks write-free
+    until the worker-wide exit."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        monkeypatch=monkeypatch,
+        is_leader=True,
+    )
+    leader._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct loop callers bind the worker-wide event as run() does.
+    drained: list[int] = []
+
+    async def _record_drain() -> None:
+        drained.append(len(drained))
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_attempt", _record_drain)
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: bool(drained),
+            description="the elected pod must run the reconciliation backfill",
+        )
+        # The early stop signal arms while the subscription is live: the
+        # wake must tear it down without waiting for a notification or the
+        # worker-wide exit, and without running another drain.
+        deps.shutdown_start_event.set()
+        await wait_for_condition(
+            lambda: not backend._wf_emit_capacity_subscribers,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the registry is the subscription's delivery face; its emptiness is the teardown under test.
+            description="the capacity subscription must tear down on the shutdown-start signal",
+        )
+        await asyncio.sleep(0.05)
+        assert drained == [0], "a stopping pod ran another capacity drain"
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=2.0)
 
 
 # ── The stop-race resign, the renew-failure ladder, and the fatal FK arm ─

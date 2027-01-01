@@ -453,8 +453,10 @@ between scheduled retention fires wakes immediately on demotion and parks. A
 daily prune or archive-expiry fire missed inside the derived leader failover
 window (resolved leader lease plus heartbeat interval plus twice the
 dispatcher command timeout plus twice the larger of reload factory timeout
-and Postgres connect timeout; 120 s at the defaults) is caught up by the next
-leader and logged at INFO as `prune-fire-catchup` or
+and Postgres connect timeout, plus the observed pre-promotion takeover-recovery
+duration; 120 s at the defaults when no recovery ran) is caught up by the next
+leader and logged at INFO as
+`prune-fire-catchup` or
 `archive-expiry-fire-catchup`. A retention drain cut by a shutdown signal,
 either the graceful shutdown start (rolling deploys and self-isolation arm
 it first, and the worker hands over leadership on it before the final

@@ -212,8 +212,9 @@ and parks.
 When a daily prune or archive-expiry fire falls inside the leader failover
 window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus twice
 `TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus twice the larger of
-`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`; 120 s at the
-defaults), the next leader runs it immediately and emits INFO
+`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`, plus the
+observed pre-promotion takeover-recovery duration; 120 s at the defaults when
+no recovery ran), the next leader runs it immediately and emits INFO
 `prune-fire-catchup` or `archive-expiry-fire-catchup` with `kind`,
 `worker_id`, `scheduled_fire`, and `delay_secs`. Both events are classified as happy path for
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed

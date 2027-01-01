@@ -162,10 +162,11 @@ with `period = TASKQ_SWEEP_INTERVAL`). If raising the timeout or lowering
 `TASKQ_STRANDED_JOBS_INTERVAL` or `TASKQ_SWEEP_INTERVAL` makes that gap reach
 the budget, adjust `TASKQ_WATCHDOG_STALE_FLOOR` or
 `TASKQ_WATCHDOG_TICK_GRACE_FACTOR` so the budget covers it. Each
-`leader.stranded_jobs` read is wrapped in this timeout, and with the watchdog
-enabled the sweep loop bounds its whole tick inside that staleness budget
-(never below this timeout), so slow dependencies cannot push either loop past
-the stale-loop detector.
+`leader.stranded_jobs` read is wrapped in this timeout, and the sweep loop's
+whole-tick deadline is always derived from that staleness budget arithmetic
+(never below this timeout, reserving the trailing sleep and the cancellation
+unwind), so slow dependencies cannot push either loop past the stale-loop
+detector.
 
 Lock-budget exhaustion maps to typed errors: `MaxPendingLockTimeoutError`,
 `UniqueForLockTimeoutError`, `IdempotencyKeyLockTimeoutError`. Rate-limit

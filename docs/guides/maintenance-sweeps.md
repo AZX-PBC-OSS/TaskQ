@@ -293,8 +293,10 @@ checkouts, and no missed-fire warnings. A leader waiting for the next scheduled
 fire wakes immediately on demotion and parks. If a daily fire falls inside the
 leader failover window (resolved leader lease plus heartbeat interval plus
 twice the dispatcher command timeout plus twice the larger of reload factory
-timeout and Postgres connect timeout; 120 s at the defaults), the next leader
-catches it up immediately and logs `prune-fire-catchup` or
+timeout and Postgres connect timeout, plus the observed pre-promotion
+takeover-recovery duration; 120 s at the defaults when no recovery ran), the
+next leader catches it up immediately and logs
+`prune-fire-catchup` or
 `archive-expiry-fire-catchup` at INFO with the scheduled fire time and delay.
 If the most recent daily fire is older than that window, whether because of a
 longer leaderless outage or a routine daytime rolling deploy, the next leader

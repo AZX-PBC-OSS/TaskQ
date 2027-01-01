@@ -15,7 +15,7 @@ land (see :func:`revert_stale_auto_disables`).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import structlog
 
@@ -93,6 +93,8 @@ async def revert_stale_auto_disables(
     deps: WorkerDeps,
     settings: WorkerSettings,
     specs: Sequence[CronScheduleSpec],
+    *,
+    should_stop: Callable[[], bool] | None = None,
 ) -> int:
     """Run :func:`revert_stale_auto_disable` over every declared spec.
 
@@ -120,9 +122,18 @@ async def revert_stale_auto_disables(
     recovery failure: a transient blip reverting one schedule must not
     break the assume path that calls it; the failure is logged and the
     schedule is retried by the next assumption.
+
+    *should_stop* is the takeover caller's abort predicate: when it returns
+    True (or the worker-wide shutdown has begun), the remaining specs are
+    skipped so a multi-spec pass parks mid-loop instead of writing another
+    row a stopping or demoted worker no longer has the authority to write.
+    The boot pass passes nothing (a starting worker has no stop state) and
+    runs the full list.
     """
     reverted = 0
     for spec in specs:
+        if (should_stop is not None and should_stop()) or deps.shutdown_start_event.is_set():
+            break
         try:
             if await revert_stale_auto_disable(deps, settings, spec):
                 reverted += 1

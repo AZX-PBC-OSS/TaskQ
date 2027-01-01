@@ -2306,8 +2306,60 @@ async def test_sweep_tick_timeout_after_spec_error_has_loop_wide_attribution(
     deadline = next(
         event for event in captured if event.get("event") == "leader-sweep-tick-timeout"
     )
-    assert deadline.get("sweep_name") is None, "the failed spec was no longer in flight"
-    assert timeouts == ["leader.sweep"]
+    assert deadline.get("sweep_name") == "process_local_cleanup", (
+        "the process-local tail is its own named phase, not the finished spec's name"
+    )
+    assert timeouts == ["process_local_cleanup"]
+
+
+async def test_sweep_tick_process_local_timeout_on_follower_names_the_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower's process-local eviction tail times out under its own phase
+    name, never a misleading leader.sweep attribution (the tail runs on every
+    worker, so the label names the phase, not the role)."""
+    import structlog.testing
+
+    timeouts: list[str] = []
+    tail_calls: list[int] = []
+    deps = _make_deps(is_leader=False, sweep_interval=0.05)
+    deps.settings.dispatcher_command_timeout = 0.05
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 0.5
+
+    class _UnusedBackend:
+        pass
+
+    async def _hang_once(_ctx: SweepContext) -> None:
+        tail_calls.append(1)
+        if len(tail_calls) == 1:
+            await asyncio.Event().wait()
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", lambda name: timeouts.append(name))
+    monkeypatch.setattr(_leader_sweeps, "_evict_and_drain_process_local_state", _hang_once)
+    ctx = _sweep_context(deps, _UnusedBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") == "leader-sweep-tick-timeout" for event in captured
+                ),
+                description="the follower's process-local tail must hit the tick deadline",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    deadline = next(
+        event for event in captured if event.get("event") == "leader-sweep-tick-timeout"
+    )
+    assert deadline.get("sweep_name") == "process_local_cleanup"
+    assert timeouts == ["process_local_cleanup"], (
+        "a follower's process-local timeout was attributed to leader.sweep"
+    )
 
 
 async def test_sweep_loop_tick_timeout_does_not_reset_unexpected_error_streak(
@@ -2400,7 +2452,10 @@ async def test_sweep_tick_deadline_is_sized_by_the_liveness_budget_not_timeout(
     deps.settings.dispatcher_command_timeout = 0.01
     deps.settings.watchdog_tick_grace_factor = 5.0
     deps.settings.watchdog_stale_floor = 0.5
-    assert deps.settings.leader_sweep_tick_timeout() == pytest.approx(3.5)
+    # budget = max(1.0 x 5, 0.5) = 5.0; the deadline reserves the trailing
+    # sleep, the cancellation unwind (dispatcher_command_timeout), and the
+    # margin: 5.0 - 1.0 - 0.01 - 0.5 = 3.49.
+    assert deps.settings.leader_sweep_tick_timeout() == pytest.approx(3.49)
 
     class _SlowButHealthyBackend:
         async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
@@ -2425,4 +2480,123 @@ async def test_sweep_tick_deadline_is_sized_by_the_liveness_budget_not_timeout(
     assert timeouts == [], (
         "the sweep tick deadline was clamped to the small per-query timeout and "
         "starved a healthy multi-spec tick"
+    )
+
+
+async def test_sweep_loop_cancellation_unwind_stays_inside_staleness_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spec whose cancellation cleanup (mirroring asyncpg pool release,
+    bounded by ``dispatcher_command_timeout``) awaits after the tick deadline
+    must not age ``leader.sweep`` past its detector-2 staleness budget across
+    deadline + unwind + trailing sleep."""
+    from taskq.worker._watchdog import LoopLiveness
+
+    grace, floor, interval = 5.0, 2.0, 0.4
+    command_timeout = 0.6
+    unwind = command_timeout
+    liveness = LoopLiveness(grace_factor=grace, stale_floor=floor)
+    deps = _make_deps(is_leader=True, sweep_interval=interval)
+    deps.settings.dispatcher_command_timeout = command_timeout
+    deps.settings.watchdog_tick_grace_factor = grace
+    deps.settings.watchdog_stale_floor = floor
+    deps.liveness = liveness
+    budget = max(interval * grace, floor)  # 2.0s; 2*0.6 + 0.4 = 1.6s < 2.0s
+    tick_budget = deps.settings.leader_sweep_tick_timeout()
+
+    class _CancelCleanupBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Mirror asyncpg's awaited pool release on cancellation,
+                # bounded by dispatcher_command_timeout.
+                await asyncio.sleep(unwind)
+            return 0  # pragma: no cover
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    ctx = _sweep_context(deps, _CancelCleanupBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    stale_seen = False
+    try:
+        deadline = asyncio.get_running_loop().time() + tick_budget + unwind + interval + 0.4
+        while asyncio.get_running_loop().time() < deadline:
+            if "leader.sweep" in liveness.stale():
+                stale_seen = True
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert not stale_seen, (
+        f"leader.sweep aged past its {budget}s staleness budget after a "
+        f"{tick_budget}s tick deadline + {unwind}s cancellation unwind + "
+        f"{interval}s trailing sleep"
+    )
+
+
+async def test_stranded_jobs_read_unwind_stays_inside_staleness_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stranded-jobs read whose cancellation cleanup (mirroring asyncpg's
+    awaited pool release, bounded by ``dispatcher_command_timeout``) awaits
+    after the read deadline must not age ``leader.stranded_jobs`` past its
+    detector-2 staleness budget across read + unwind + trailing sleep."""
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager
+
+    from taskq.worker._watchdog import LoopLiveness
+
+    grace, floor, interval = 5.0, 2.0, 0.4
+    command_timeout = 0.9
+    unwind = command_timeout
+    liveness = LoopLiveness(grace_factor=grace, stale_floor=floor)
+    deps = _make_deps(is_leader=True)
+    deps.settings.dispatcher_command_timeout = command_timeout
+    deps.settings.watchdog_tick_grace_factor = grace
+    deps.settings.watchdog_stale_floor = floor
+    deps.settings.stranded_jobs_interval = interval
+    deps.liveness = liveness
+    budget = max(interval * grace, floor)  # 2.0s; 0.9 + 0.4 = 1.3s < 2.0s
+
+    class _SlowReleasePool:
+        """Worker-pool double whose checkout hangs and whose release (the
+        awaited cleanup a cancellation runs) sleeps the full command
+        timeout, mirroring asyncpg's Pool release on a cancelled acquire."""
+
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object]:
+            del timeout
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(unwind)
+            yield None  # pragma: no cover
+
+    deps.worker_pool = _SlowReleasePool()  # pyright: ignore[reportAttributeAccessIssue]  # Why: pool double standing in for asyncpg.Pool at the loop's only worker-pool touchpoint.
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._stranded_jobs_loop(ctx, shutdown))
+    stale_seen = False
+    try:
+        # The window covers one full HEAD-shaped stamp-to-stamp gap:
+        # trailing sleep + read deadline + cancellation unwind, plus slack.
+        deadline = asyncio.get_running_loop().time() + interval + command_timeout + unwind + 0.4
+        while asyncio.get_running_loop().time() < deadline:
+            if "leader.stranded_jobs" in liveness.stale():
+                stale_seen = True
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert not stale_seen, (
+        f"leader.stranded_jobs aged past its {budget}s staleness budget after a "
+        f"{interval}s trailing sleep + {command_timeout}s read deadline + "
+        f"{unwind}s cancellation unwind"
     )

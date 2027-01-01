@@ -73,6 +73,7 @@ from taskq.worker import _leader_shared as leader_shared_mod
 from taskq.worker._leader_shared import (
     _compose_expiry_attempt_drain_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production no-FK expiry statements, not a copy.
     _orphan_attempts_delete_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production orphan-slice statements, not a copy.
+    _orphan_attempts_parent_probe_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _orphan_attempts_slice_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
 )
 from taskq.worker.leader import (
@@ -1371,6 +1372,76 @@ async def test_archive_orphan_attempts_keyset_is_index_bounded_on_converted_hype
     assert "Seq Scan on _hyper" not in delete_plan, delete_plan
 
 
+async def test_orphan_delete_without_a_policy_floor_is_chunk_bounded(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """Without a retention floor, the orphan DELETE's parent-absence guard
+    must not walk every jobs_archive chunk for each bounded attempt slice."""
+    await ts_conn.execute(
+        f"SELECT remove_retention_policy('\"{ts_schema}\".jobs_archive', if_exists => true)"
+    )
+    await ts_conn.execute(
+        f"SELECT remove_retention_policy('\"{ts_schema}\".job_attempts_archive', if_exists => true)"
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        SELECT gen_random_uuid(), 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'succeeded', now(), now() + interval '1 hour',
+            d, now(), now() + interval '365 days'
+        FROM generate_series(
+            now() - interval '44 days', now() - interval '1 day', interval '1 day'
+        ) AS g(d), generate_series(1, 20)"""
+    )
+    orphan = new_uuid()
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, now() - interval '1 hour', now(), 'failed')""",
+        orphan,
+    )
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".jobs_archive')
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".job_attempts_archive')
+    parent_chunks = {
+        str(row["chunk_name"])
+        for row in await ts_conn.fetch(
+            "SELECT chunk_name FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive'",
+            ts_schema,
+        )
+    }
+    assert len(parent_chunks) >= 40
+
+    lower_bound = datetime.now(UTC) - timedelta(hours=1)
+    statements = (
+        (
+            _orphan_attempts_parent_probe_sql(
+                ts_schema,
+                with_floor=False,
+                parent_lower_bound=True,
+            ),
+            ([orphan], lower_bound),
+        ),
+        (
+            _orphan_attempts_delete_sql(
+                ts_schema,
+                triple_key=True,
+                parent_lower_bound=True,
+            ),
+            ([orphan], [1], [lower_bound], lower_bound),
+        ),
+    )
+    for sql, args in statements:
+        plan_rows = await ts_conn.fetch(f"EXPLAIN (FORMAT TEXT) {sql}", *args)
+        plan = "\n".join(str(row[0]) for row in plan_rows)
+        touched_parent_chunks = set(re.findall(r"(_hyper_\d+_\d+_chunk)", plan)) & parent_chunks
+        assert len(touched_parent_chunks) <= 2, (
+            f"orphan parent check expanded across "
+            f"{len(touched_parent_chunks)}/{len(parent_chunks)} jobs_archive chunks:\n{plan}"
+        )
+
+
 async def test_archive_expiry_attempt_drain_is_index_bounded_on_converted_hypertable(
     ts_conn: asyncpg.Connection, ts_schema: str
 ) -> None:
@@ -1417,6 +1488,165 @@ async def test_archive_expiry_attempt_drain_is_index_bounded_on_converted_hypert
     assert "Sort" not in join_prefix, f"a Sort above the unnest walk sorts the population:\n{plan}"
     assert window_subtree.count("->  Limit") >= 2, (
         f"the outer limit and the per-parent limit must both bound the walk:\n{plan}"
+    )
+
+
+@pytest.mark.parametrize("with_floor", [True, False], ids=["floored", "no-floor"])
+async def test_no_fk_expiry_parent_delete_is_chunk_bounded_on_converted_hypertable(
+    ts_conn: asyncpg.Connection, ts_schema: str, with_floor: bool
+) -> None:
+    """On a converted hypertable the no-FK expiry parent DELETE must neither
+    scan every ``job_attempts_archive`` chunk per batch nor (without a policy
+    floor) expand across every ``jobs_archive`` chunk, while still deleting
+    cross-floor attempts with their expired parents."""
+    now = datetime.now(UTC)
+    if not with_floor:
+        await ts_conn.execute(
+            f"SELECT remove_retention_policy('\"{ts_schema}\".jobs_archive', if_exists => true)"
+        )
+        await ts_conn.execute(
+            "SELECT remove_retention_policy("
+            f"'\"{ts_schema}\".job_attempts_archive', if_exists => true)"
+        )
+
+    # Seed 44 daily chunks (days -44..-1). On the no-floor leg, only the two
+    # newest chunks carry expired rows so a chunk-bounded delete must touch
+    # only those chunks instead of all 44 parent chunks.
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        SELECT gen_random_uuid(), 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'succeeded', now(), now() + interval '1 hour',
+            d, now(),
+            CASE
+                WHEN $1 OR d >= now() - interval '2 days' THEN now() - interval '1 hour'
+                ELSE now() + interval '365 days'
+            END
+        FROM generate_series(
+            now() - interval '44 days', now() - interval '1 day', interval '1 day'
+        ) AS g(d), generate_series(1, 60)""",
+        with_floor,
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        SELECT id, gs, finished_at, finished_at, 'succeeded'
+        FROM "{ts_schema}".jobs_archive, generate_series(1, 3) AS gs"""
+    )
+
+    # Plant an expired above-floor parent with a cross-floor attempt (started
+    # 10 days earlier, well below the 2-day retention floor) to verify the
+    # chunk-bounded guard still checks and drains cross-floor attempts.
+    cross_floor_id = new_uuid()
+    cross_finished = now - timedelta(hours=6)
+    cross_started = now - timedelta(days=10)
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        VALUES ($1, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            'succeeded', $2, $3, $3, $3, $4)""",
+        cross_floor_id,
+        cross_started,
+        cross_finished,
+        now - timedelta(hours=1),
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'succeeded')""",
+        cross_floor_id,
+        cross_started,
+        cross_finished,
+    )
+
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".jobs_archive')
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".job_attempts_archive')
+
+    chunk_rows = await ts_conn.fetch(
+        """SELECT hypertable_name, chunk_name
+        FROM timescaledb_information.chunks
+        WHERE hypertable_schema = $1
+          AND hypertable_name IN ('jobs_archive', 'job_attempts_archive')""",
+        ts_schema,
+    )
+    parent_chunks = {
+        str(r["chunk_name"]) for r in chunk_rows if r["hypertable_name"] == "jobs_archive"
+    }
+    attempt_chunks = {
+        str(r["chunk_name"]) for r in chunk_rows if r["hypertable_name"] == "job_attempts_archive"
+    }
+    assert len(parent_chunks) >= 40, f"expected >=40 parent chunks, got {len(parent_chunks)}"
+    assert len(attempt_chunks) >= 40, f"expected >=40 attempt chunks, got {len(attempt_chunks)}"
+
+    parent_delete_plans: list[str] = []
+
+    class _PlanCapturingConn:
+        """Thin proxy that runs EXPLAIN on the real parent DELETE inside its live transaction."""
+
+        def __init__(self, inner: asyncpg.Connection) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+            if (
+                "DELETE FROM" in sql
+                and f'"{ts_schema}".jobs_archive' in sql
+                and not parent_delete_plans
+            ):
+                explain_rows = await self._inner.fetch(f"EXPLAIN (FORMAT TEXT) {sql}", *args)
+                parent_delete_plans.append("\n".join(str(r[0]) for r in explain_rows))
+            return await self._inner.fetch(sql, *args)
+
+    result = await archive_expiry_sweep(
+        _PlanCapturingConn(ts_conn),  # type: ignore[arg-type]  # Why: transparent proxy forwarding every ConnLike method to ts_conn.
+        schema=ts_schema,
+        batch_size=200,
+    )
+    assert result.exhausted
+    assert parent_delete_plans, "expected at least one no-FK parent DELETE execution"
+    plan = parent_delete_plans[0]
+
+    seq_scanned_chunks = set(re.findall(r"Seq Scan on (_hyper_\d+_\d+_chunk)", plan))
+    attempt_seq_scans = seq_scanned_chunks & attempt_chunks
+    assert not attempt_seq_scans, (
+        f"parent DELETE sequentially scanned {len(attempt_seq_scans)}/{len(attempt_chunks)} "
+        f"job_attempts_archive chunks:\n{plan}"
+    )
+
+    touched_parent_chunks = set(re.findall(r"(_hyper_\d+_\d+_chunk)", plan)) & parent_chunks
+    assert len(touched_parent_chunks) <= 4, (
+        f"parent DELETE expanded across {len(touched_parent_chunks)}/{len(parent_chunks)} "
+        f"jobs_archive chunks instead of bounding to the windowed parents:\n{plan}"
+    )
+
+    # Row-deletion semantics: the cross-floor parent and its attempt are both
+    # gone, and no deleted parent left behind a parentless attempt.
+    assert (
+        await ts_conn.fetchval(
+            f'SELECT count(*) FROM "{ts_schema}".jobs_archive WHERE id = $1',
+            cross_floor_id,
+        )
+        == 0
+    )
+    assert (
+        await ts_conn.fetchval(
+            f'SELECT count(*) FROM "{ts_schema}".job_attempts_archive WHERE job_id = $1',
+            cross_floor_id,
+        )
+        == 0
+    )
+    orphan_count = await ts_conn.fetchval(
+        f'SELECT count(*) FROM "{ts_schema}".job_attempts_archive ja '
+        f'WHERE NOT EXISTS (SELECT 1 FROM "{ts_schema}".jobs_archive p WHERE p.id = ja.job_id)'
+    )
+    assert orphan_count == 0
+    remaining_parents = await ts_conn.fetchval(f'SELECT count(*) FROM "{ts_schema}".jobs_archive')
+    assert remaining_parents > 2000, (
+        "below-floor (floored) or unexpired (no-floor) parent rows must remain untouched"
     )
 
 

@@ -102,7 +102,7 @@ import random
 import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, Literal, cast
 from uuid import UUID
@@ -166,6 +166,7 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     update_wf_progress_cache,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.settings import WorkerSettings
 from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.worker._cron_recovery import revert_stale_auto_disables
 from taskq.worker._leader_shared import (
@@ -1853,6 +1854,7 @@ class MaintenanceLeader:
             trusted_until=attempt_started
             + self._deps.settings.resolved_leader_lease
             - _LEADER_TRUST_MARGIN_SECS,
+            takeover_recovery_secs=term.takeover_recovery_secs,
         )
 
     async def resign(self) -> bool:
@@ -2724,6 +2726,49 @@ class MaintenanceLeader:
             # the write-free park.
             await self._resign_at_stop()
             return False
+        # The takeover half of stale-auto-disable recovery during a rolling
+        # deploy: an old leader's unmarked auto-disable can land after every
+        # new pod has booted, so the boot pass has already run when it
+        # appears. The new leader inherits the cron table and re-applies the
+        # boot pass's ownership predicates, the last moment the new release
+        # can revert the disable without a restart.
+        #
+        # It runs BEFORE promotion, ahead of the replacement lock probe, so
+        # the loops ``lead()`` wakes and the watchdog are never active during
+        # the pass: a stop or a watchdog demotion that lands mid-recovery
+        # aborts the remaining specs (the ``should_stop`` predicate covers
+        # both stop signals and the demotion-count turnover) and the assume
+        # itself hands the row back at the pre-promotion gate below, instead
+        # of leaving an active leader that keeps writing. A credential
+        # rotation that publishes during the pass is picked up by the
+        # replacement lock probe that follows. Best-effort by contract (the
+        # helper never raises for a per-spec failure), and this call site
+        # additionally isolates the pass from the assume: a recovery that
+        # cannot reach the pool must cost the term nothing, the next
+        # assumption retries.
+        assume_demotion_count = self._demotion_count()
+        takeover_recovery_secs = 0.0
+        if self._cron_specs and not self._stopping():
+            recovery_started = time.monotonic()
+            try:
+                await revert_stale_auto_disables(
+                    self._deps,
+                    self._deps.settings,
+                    self._cron_specs,
+                    should_stop=lambda: (
+                        self._stopping() or self._demotion_count() != assume_demotion_count
+                    ),
+                )
+            except Exception as exc:  # Why: the assume path's own error boundary above treats an exception as assume-failure and hands the lease back; a recovery that cannot run is a degraded maintenance plane, not a lost election.
+                log.warning(
+                    "cron-takeover-recovery-failed",
+                    kind="cron_takeover_recovery_failed",
+                    worker_id=str(self._worker_id),
+                    error=repr(exc),
+                    error_type=type(exc).__name__,
+                )
+            finally:
+                takeover_recovery_secs = time.monotonic() - recovery_started
         current_lock_conn = self._deps.leader_conn
         if current_lock_conn is not lock_conn:
             if current_lock_conn is not None:
@@ -2764,34 +2809,42 @@ class MaintenanceLeader:
                     kind="leader_advisory_lock_unavailable",
                     worker_id=str(self._worker_id),
                 )
-        # The replacement lock probe can span a stop signal too. Re-check
-        # before promotion so a stopping worker never takes the role.
-        if self._stopping():
+        # The replacement lock probe can span a stop signal or a watchdog
+        # demotion too. This is the pre-promotion gate: a stopping worker
+        # never takes the role, and a demoted one hands the row back instead
+        # of promoting into a term the watchdog already ended. No await sits
+        # between this check and ``lead()`` through the gauge and the
+        # elected log, so nothing can change state in between.
+        if self._stopping() or self._demotion_count() != assume_demotion_count:
             await self._resign_at_stop()
+            if not self._stopping():
+                # Demoted while not stopping: this pod continues as a
+                # follower, so retire the dedicated conns this failed assume
+                # opened before they leak on it - the same cleanup the
+                # conn-open error path performs, fenced to the exact conns
+                # this attempt opened so a concurrent rotation's replacement
+                # survives. A stopping worker leaves them to run()'s
+                # teardown.
+                detached_dedicated: list[_DetachedLeaderConn] = []
+                async with self._deps.leader_conn_lock:
+                    slots_to_detach: list[_LeaderConnSlot] = []
+                    if self._cron_conn is opened_cron:
+                        slots_to_detach.append("cron_conn")
+                    if self._leader_monitor_conn is opened_monitor:
+                        slots_to_detach.append("leader_monitor_conn")
+                    if slots_to_detach:
+                        detached_dedicated = self._detach_leader_conns(slots_to_detach)
+                if detached_dedicated:
+                    await self._retire_detached_conns(
+                        detached_dedicated,
+                        mid_run=True,
+                        close_timeout=CLOSE_TIMEOUT_SECS,
+                    )
             return False
-        self._deps.lead(term)
-        assumed_demotion_count = self._demotion_count()
-        # The takeover half of stale-auto-disable recovery during a rolling
-        # deploy: an old leader's unmarked auto-disable can land
-        # after every new pod has booted, so the boot pass has already run
-        # when it appears. The new leader inherits the cron table at this
-        # instant and re-applies the boot pass's ownership predicates, the
-        # last moment the new release can revert the disable without a
-        # restart. Best-effort by contract (the helper never raises for a
-        # per-spec failure), and this call site additionally isolates the
-        # pass from the assume: a recovery that cannot reach the pool must
-        # cost the term nothing, the next assumption retries.
-        if self._cron_specs:
-            try:
-                await revert_stale_auto_disables(self._deps, self._deps.settings, self._cron_specs)
-            except Exception as exc:  # Why: the assume path's own error boundary above treats an exception as assume-failure and hands the lease back; a recovery pass that cannot run is a degraded maintenance plane, not a lost election.
-                log.warning(
-                    "cron-takeover-recovery-failed",
-                    kind="cron_takeover_recovery_failed",
-                    worker_id=str(self._worker_id),
-                    error=repr(exc),
-                    error_type=type(exc).__name__,
-                )
+        # Publish the observed recovery cost with the term it delayed. The
+        # retention loops add this actual elapsed time to their catch-up
+        # window; no schedule-count ceiling can inflate it on a fast pass.
+        self._deps.lead(replace(term, takeover_recovery_secs=takeover_recovery_secs))
         # A completed assume ends any won-but-unassumable episode: this
         # pod has just proven it can lead, so the next failure, whenever
         # it comes, starts a fresh episode with a fresh trust budget.
@@ -2802,17 +2855,10 @@ class MaintenanceLeader:
         record_election_attempt(str(self._worker_id), won=True)
         # The lease gauge's elect arm: the server just stamped
         # expires_at = now + leader_lease, so the TTL as of this win is the
-        # full lease. Mirror-armed on every successful renewal below. The
-        # recovery pass above can span stop or a watchdog demotion, so publish
-        # only while the term that started it remains active.
-        if (
-            not self._stopping()
-            and self._deps.leading()
-            and self._demotion_count() == assumed_demotion_count
-        ):
-            record_leader_lease_expires_in_seconds(
-                str(self._worker_id), self._deps.settings.resolved_leader_lease
-            )
+        # full lease. Mirror-armed on every successful renewal below.
+        record_leader_lease_expires_in_seconds(
+            str(self._worker_id), self._deps.settings.resolved_leader_lease
+        )
         log.info(
             "leader-elected",
             kind="leader_elected",
@@ -3039,12 +3085,22 @@ class MaintenanceLeader:
         warned = False
         guard = UnexpectedLoopErrorGuard("leader.scheduled_wake")
         while not shutdown.is_set():
-            if not self._deps.leading():
+            if self._stopping() or shutdown.is_set() or not self._deps.leading():
+                # The stop gate runs before the park too: once shutdown has
+                # begun this pod will never lead again, so the loop parks
+                # rather than starting one more leader iteration in the
+                # window before the election loop's demotion lands.
                 await self._park_while_not_leading(shutdown, liveness_name="leader.scheduled_wake")
                 continue
             self._deps.liveness.tick("leader.scheduled_wake", period=1.0)
             demotion_count = self._demotion_count()
             start = time.monotonic()
+            tick_deadline = self._deps.settings.dispatcher_command_timeout
+            unwind_bound = WorkerSettings.cancellation_unwind_bound(
+                self._deps.settings,
+                deadline=tick_deadline,
+                period=1.0,
+            )
             rows: int | None = None
             try:
                 # Why one deadline for the whole iteration: a backend
@@ -3055,7 +3111,13 @@ class MaintenanceLeader:
                 # staleness budget for k > 1: a false detector-2 trip of
                 # a healthy leader. asyncio.timeout raises TimeoutError,
                 # which the transient-PG branch below already handles.
-                async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                # The outer scope bounds the awaited checkout-release unwind
+                # after the inner iteration deadline, using the same
+                # staleness-budget arithmetic as the sweep and stranded loops.
+                async with (
+                    asyncio.timeout(tick_deadline + unwind_bound),
+                    asyncio.timeout(tick_deadline),
+                ):
                     # No `now` argument, the sweep's server-side
                     # predicate (scheduled_at <= statement_timestamp(),
                     # the stable bound the partial index serves) is
@@ -3126,6 +3188,17 @@ class MaintenanceLeader:
                     ):
                         record_sweep_success("scheduled_to_pending")
                     _dbg("scheduled_wake_tick", "scheduled_wake_tick", rows, start)
+            # Start the trailing sleep at liveness age zero only when the
+            # configured deadline fits the detector's own budget. An already
+            # over-budget configuration must still trip the watchdog rather
+            # than being hidden by a refresh after every timed-out iteration.
+            watchdog_enabled = getattr(self._deps.settings, "watchdog_enabled", True)
+            staleness_budget = max(
+                self._deps.liveness.grace_factor,
+                self._deps.liveness.stale_floor,
+            )
+            if not watchdog_enabled or tick_deadline + 1.0 < staleness_budget:
+                self._deps.liveness.tick("leader.scheduled_wake", period=1.0)
             await _sleep_interruptible(shutdown, 1.0)
 
     def _terminate_unrepairable_cron_conn(
@@ -3209,7 +3282,11 @@ class MaintenanceLeader:
         # the same deadline (see _CRON_REPAIR_GIVE_UP_AFTER).
         failed_repairs = 0
         while not shutdown.is_set():
-            if not self._deps.leading():
+            if self._stopping() or shutdown.is_set() or not self._deps.leading():
+                # The stop gate runs before the park too: once shutdown has
+                # begun this pod will never lead again, so the loop parks
+                # rather than opening one more tick transaction in the
+                # window before the election loop's demotion lands.
                 await self._park_while_not_leading(shutdown, liveness_name="leader.cron")
                 continue
             self._deps.liveness.tick("leader.cron", period=1.0)
@@ -3387,6 +3464,20 @@ class MaintenanceLeader:
                             dirty_conn = None
                             failed_repairs = 0
                         repair_in_flight = False
+                    if (
+                        self._stopping()
+                        or shutdown.is_set()
+                        or not self._deps.leading()
+                        or self._demotion_count() != gen
+                    ):
+                        # The deferred repair is an await a stop signal or a
+                        # watchdog demotion can span. The transaction below
+                        # commits schedule fires, so it must not open under a
+                        # worker that stopped or a term the iteration no
+                        # longer holds; skip straight to the entry gate,
+                        # which parks. The scope unwinds cleanly - the
+                        # repair completed or the conn was terminated above.
+                        continue
                     # The tick's own scope, ending at the iteration's nominal
                     # tick deadline: the transaction's __aexit__ (the COMMIT
                     # on success, the ROLLBACK on unwind) runs inside it, and
@@ -3664,22 +3755,35 @@ class MaintenanceLeader:
         wakes rather than the next notification or shutdown.
         """
         while not shutdown.is_set():
-            if not self._deps.leading():
+            if self._stopping() or shutdown.is_set() or not self._deps.leading():
+                # The stop gate runs before the park too: once shutdown has
+                # begun this pod will never lead again, so the loop parks
+                # rather than (re)entering the fleet-wide subscription.
                 await self._park_while_not_leading(shutdown)
                 continue
             async with self._backend.subscribe_wf_emit_capacity() as event:
                 # Leadership assumption's reconciliation backfill; the gate
                 # keeps a demotion or shutdown racing subscription entry from
                 # starting fresh work here.
-                if not shutdown.is_set() and self._deps.leading():
+                if not shutdown.is_set() and not self._stopping() and self._deps.leading():
                     await self._wf_emit_capacity_drain_attempt()
-                while not shutdown.is_set():
-                    await self._wait_for_any(event, self._deps.leader_demoted_event, shutdown)
+                # The subscription tears down the moment either stop signal
+                # arms (not only on the worker-wide exit): the drain exists
+                # to accelerate committed notifications, so a stopping pod
+                # holds it only as long as the subscription's own teardown
+                # takes.
+                while not shutdown.is_set() and not self._stopping():
+                    await self._wait_for_any(
+                        event,
+                        self._deps.leader_demoted_event,
+                        self._deps.shutdown_start_event,
+                        shutdown,
+                    )
                     # Re-check before draining: a notification that raced a
                     # demotion must not run a follower drain, and a demotion
-                    # that raced the wait must tear the subscription down
-                    # now rather than on the next notification.
-                    if shutdown.is_set() or not self._deps.leading():
+                    # or stop that raced the wait must tear the subscription
+                    # down now rather than on the next notification.
+                    if shutdown.is_set() or self._stopping() or not self._deps.leading():
                         break
                     event.clear()
                     await self._wf_emit_capacity_drain_attempt()

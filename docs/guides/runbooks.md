@@ -205,6 +205,14 @@ gauges stale or absent with nothing else naming the loss. For example, a dead
 `actor_backlog` read resolves [TaskQQueueDepthHigh](#taskqqueuedepthhigh) at
 the moment the incident is killing the read.
 
+The deadline names are the bounded batch loops — `prune`, `batch_prune`,
+`archive_expiry`, `cron`, `stranded_jobs`, `queue_partitions`,
+`scheduled_to_pending`, and `dlq_prune` — plus `leader.sweep`, the
+whole-tick fallback for a timeout that landed between named sweep phases, and
+`process_local_cleanup`, the sweep tick's process-local eviction tail. A
+`process_local_cleanup` timeout can fire on a follower as well as the leader:
+that tail runs on every worker, so the label names the phase, not the role.
+
 The `dlq_prune` name is the closed-episode prune batch, so a rate under that
 label means closed episodes are accumulating.
 

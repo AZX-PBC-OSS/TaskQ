@@ -2017,13 +2017,16 @@ class PostgresBackend:
         """Capture the leader generation before a sweep's pool checkout.
 
         Backend-only test and embedder deps without a leader flag keep the
-        historical direct-call gauge behavior; real worker deps always carry
-        the flag and its generation ledger.
+        historical direct-call gauge behavior. A plain event has no generation
+        ledger and uses a stable zero; LeaderFlag supplies the real ledger.
         """
         flag = getattr(self._deps, "is_leader", None)
         if flag is None:
             return None
-        return cast("WorkerDeps", self._deps).is_leader.demotion_count
+        # Duck-typed embedder deps may drive a plain asyncio.Event rather
+        # than LeaderFlag; that shape has no generation ledger, so zero is
+        # its stable generation for this publication fence.
+        return int(getattr(flag, "demotion_count", 0))
 
     def _can_publish_leader_sweep_gauges(self, demotion_count: int | None) -> bool:
         """Whether a sweep still owns gauge publication after its checkout."""
@@ -2034,7 +2037,7 @@ class PostgresBackend:
             deps.leading()
             and not deps.shutdown_start_event.is_set()
             and not deps.producer_stop_event.is_set()
-            and deps.is_leader.demotion_count == demotion_count
+            and int(getattr(deps.is_leader, "demotion_count", 0)) == demotion_count
         )
 
     async def _run_bounded_sweep(

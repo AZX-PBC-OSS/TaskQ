@@ -33,10 +33,14 @@ from taskq.backend._sql_fragments import (
     effective_routing_queue_sql,
 )
 from taskq.backend._sweeps import SweepBatchSizer
-from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
+from taskq.backend._txn_gucs import (
+    _derive_transaction_timeout_ms,  # pyright: ignore[reportPrivateUsage]  # Why: the drain-gate liveness period must derive from the exact transaction_timeout arithmetic the bounded batches arm, not a restatement of it.
+    bounded_batch_gucs,
+    is_transaction_timeout,
+)
 from taskq.backend.clock import SystemClock
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
-from taskq.connections import role_reaches_pooler
+from taskq.connections import dispatcher_command_timeout_secs, role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
@@ -98,8 +102,10 @@ from taskq.ratelimit.registry import (
     registry as rl_registry,
 )
 from taskq.worker._leader_shared import (
+    _ARCHIVE_EXPIRY_DRAIN_MAX_STATEMENTS,
     _EK2,
     _EK3,
+    _PRUNE_DRAIN_MAX_STATEMENTS,
     _QUERY_CANCEL_PENDING_SQL_TEMPLATE,
     _QUERY_DEAD_LETTER_PRUNE_BACKLOG_SQL_TEMPLATE,
     _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,
@@ -247,23 +253,27 @@ def _leader_failover_window_secs(ctx: SweepContext) -> float:
 
     Covers lease lapse (``resolved_leader_lease``), the follower election tick
     (``heartbeat_interval``), the election upsert and courtesy advisory-lock
-    probe (two ``dispatcher_command_timeout`` round trips), and the two
-    sequential dedicated connection opens in ``_assume_leadership``
+    probe (two ``dispatcher_command_timeout`` round trips), the two sequential
+    dedicated connection opens in ``_assume_leadership``
     (``leader_monitor_conn`` and ``cron_conn``, each bounded by
     ``reload_factory_timeout`` on factory deployments or
-    ``pg_connect_timeout`` on direct DSN deployments). Sums to 120.0 s at
-    the default settings.
+    ``pg_connect_timeout`` on direct DSN deployments), plus the observed
+    pre-promotion stale-auto-disable recovery duration carried by the
+    leadership term. Sums to 120.0 s at the default settings when no recovery
+    ran.
     """
     settings = ctx.deps.settings
     dedicated_open_timeout = max(
         settings.reload_factory_timeout,
         settings.pg_connect_timeout,
     )
+    term = ctx.deps.leader_term
     return float(
         settings.resolved_leader_lease
         + settings.heartbeat_interval
         + 2.0 * settings.dispatcher_command_timeout
         + 2.0 * dedicated_open_timeout
+        + (term.takeover_recovery_secs if term is not None else 0.0)
     )
 
 
@@ -580,6 +590,26 @@ def _sub_daily(cron_expr: str) -> bool:
     except (ValueError, KeyError):  # pragma: no cover - the loop's own parse fires first
         return False
     return (second - first) < timedelta(hours=24)
+
+
+def _retention_drain_period_secs(ctx: SweepContext, batch_bound_secs: float) -> float:
+    """The drain-gate liveness period covering one full batch-bound of work.
+
+    The gate ticks liveness between batches, so its period must cover the
+    worst-case stamp-to-stamp work between two ticks - the batch bound the
+    caller derives (see ``_prune_loop`` and ``_archive_expiry_loop``). The
+    grace-factor compensation keeps the detector's budget
+    ``max(period x watchdog_tick_grace_factor, watchdog_stale_floor)``
+    above the batch bound for every legal ``watchdog_tick_grace_factor > 0``:
+    at normal factors the period is the batch bound itself, while a small
+    legal factor (0.5, 1.0) widens the period so ``period x grace`` still
+    clears the bound by a second - without rejecting those configurations
+    at load time.
+    """
+    return max(
+        batch_bound_secs,
+        (batch_bound_secs + 1.0) / ctx.deps.settings.watchdog_tick_grace_factor,
+    )
 
 
 def _batch_drain_gate(
@@ -2289,77 +2319,97 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
         tick_token = _leadership_token(ctx.deps)
         tick_budget = ctx.deps.settings.leader_sweep_tick_timeout()
+        # The outer scope bounds the cancellation unwind asyncio.timeout
+        # performs once the tick deadline expires (asyncpg's awaited pool
+        # release): without it a small-floor config's cleanup alone can
+        # outlive the staleness budget. The liveness refresh before the
+        # trailing sleep below then starts the sleep at age zero, so the
+        # stamp-to-stamp gap stays inside the
+        # deadline + unwind + period arithmetic the settings reserve.
+        unwind_bound = ctx.deps.settings.cancellation_unwind_bound(
+            deadline=tick_budget, period=ctx.deps.settings.sweep_interval
+        )
         current_spec: str | None = None
         iteration_clean = True
         leader_tick_completed = False
         try:
-            async with asyncio.timeout(tick_budget):
-                if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
-                    if tick_token != cadence_leader_token:
-                        cadence_last_run.clear()
-                    cadence_leader_token = tick_token
-                    iteration_clean = True
-                    leader_tick_completed = True
-                    still_leading = partial(_leader_tick_active, ctx, shutdown, tick_token)
-                    try:
-                        for spec in specs:
-                            if not still_leading():
-                                leader_tick_completed = False
-                                break
-                            # Refresh liveness at every spec boundary, so a
-                            # healthy multi-spec tick never ages out between
-                            # the tick's top stamp and its trailing sleep.
-                            ctx.deps.liveness.tick(
-                                "leader.sweep", period=ctx.deps.settings.sweep_interval
-                            )
-                            if spec.requires_workflows and not ctx.deps.settings.workflows_enabled:
-                                continue
-                            # The hasattr gates keep the maintenance sweeps off the
-                            # backends that do not implement them (InMemoryBackend):
-                            # a pure attribute probe, the same check per spec the
-                            # hand-unrolled nesting applied per block.
-                            if any(not hasattr(ctx.backend, attr) for attr in spec.gated_on):
-                                continue
-                            # The period gates: the settings-level disable sentinel
-                            # timedelta(0) disables the sweep, and a disabled sweep
-                            # acquires no connection and logs nothing. A
-                            # cadence-gated arm additionally skips until its period
-                            # has elapsed since the previous run.
-                            if spec.period_setting is not None:
-                                period = getattr(ctx.deps.settings, spec.period_setting)
-                                if period <= timedelta(0):
+            async with asyncio.timeout(tick_budget + unwind_bound):
+                async with asyncio.timeout(tick_budget):
+                    if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
+                        if tick_token != cadence_leader_token:
+                            cadence_last_run.clear()
+                        cadence_leader_token = tick_token
+                        iteration_clean = True
+                        leader_tick_completed = True
+                        still_leading = partial(_leader_tick_active, ctx, shutdown, tick_token)
+                        try:
+                            for spec in specs:
+                                if not still_leading():
+                                    leader_tick_completed = False
+                                    break
+                                # Refresh liveness at every spec boundary, so a
+                                # healthy multi-spec tick never ages out between
+                                # the tick's top stamp and its trailing sleep.
+                                ctx.deps.liveness.tick(
+                                    "leader.sweep", period=ctx.deps.settings.sweep_interval
+                                )
+                                if (
+                                    spec.requires_workflows
+                                    and not ctx.deps.settings.workflows_enabled
+                                ):
                                     continue
-                                if spec.cadence_gated:
-                                    last_run = cadence_last_run.get(spec.name)
-                                    if last_run is not None and (
-                                        time.monotonic() - last_run < period.total_seconds()
-                                    ):
+                                # The hasattr gates keep the maintenance sweeps off the
+                                # backends that do not implement them (InMemoryBackend):
+                                # a pure attribute probe, the same check per spec the
+                                # hand-unrolled nesting applied per block.
+                                if any(not hasattr(ctx.backend, attr) for attr in spec.gated_on):
+                                    continue
+                                # The period gates: the settings-level disable sentinel
+                                # timedelta(0) disables the sweep, and a disabled sweep
+                                # acquires no connection and logs nothing. A
+                                # cadence-gated arm additionally skips until its period
+                                # has elapsed since the previous run.
+                                if spec.period_setting is not None:
+                                    period = getattr(ctx.deps.settings, spec.period_setting)
+                                    if period <= timedelta(0):
                                         continue
-                            current_spec = spec.name
-                            spec_clean = await run_sweep(spec, still_leading=still_leading)
-                            current_spec = None
-                            if spec_clean:
-                                if spec.cadence_gated:
-                                    cadence_last_run[spec.name] = time.monotonic()
-                            else:
-                                iteration_clean = False
-                    except Exception as exc:
-                        # Backstop (see _transient.py): a non-transient error here is
-                        # a bug, not a PG moment, loud, counted, tolerated briefly,
-                        # then deliberately fatal. An unguarded escape goes straight into
-                        # MaintenanceLeader.run's TaskGroup and tears down the whole
-                        # worker on the first hit.
-                        leader_tick_completed = False
-                        guard.unexpected(exc)
-                else:
-                    # The loop task survives demotion; a later election is a fresh
-                    # leadership term and owes the cadence-gated arm's first pass.
-                    cadence_last_run.clear()
-                    cadence_leader_token = None
-                # A tolerated unexpected error leaves current_spec set; the
-                # process-local tail is loop-wide work, not that finished call.
-                current_spec = None
-                await _evict_and_drain_process_local_state(ctx)
+                                    if spec.cadence_gated:
+                                        last_run = cadence_last_run.get(spec.name)
+                                        if last_run is not None and (
+                                            time.monotonic() - last_run < period.total_seconds()
+                                        ):
+                                            continue
+                                current_spec = spec.name
+                                spec_clean = await run_sweep(spec, still_leading=still_leading)
+                                current_spec = None
+                                if spec_clean:
+                                    if spec.cadence_gated:
+                                        cadence_last_run[spec.name] = time.monotonic()
+                                else:
+                                    iteration_clean = False
+                        except Exception as exc:
+                            # Backstop (see _transient.py): a non-transient error here is
+                            # a bug, not a PG moment, loud, counted, tolerated briefly,
+                            # then deliberately fatal. An unguarded escape goes straight into
+                            # MaintenanceLeader.run's TaskGroup and tears down the whole
+                            # worker on the first hit.
+                            leader_tick_completed = False
+                            guard.unexpected(exc)
+                    else:
+                        # The loop task survives demotion; a later election is a fresh
+                        # leadership term and owes the cadence-gated arm's first pass.
+                        cadence_last_run.clear()
+                        cadence_leader_token = None
+                    # The process-local tail is its own named phase, not the
+                    # finished spec's name: a timeout during it attributes
+                    # process_local_cleanup on a leader or a follower alike,
+                    # never a follower's timeout dressed as leader.sweep. The
+                    # reset keeps the loop-wide fallback for a timeout that
+                    # lands between named specs or on a future loop-level
+                    # await.
+                    current_spec = "process_local_cleanup"
+                    await _evict_and_drain_process_local_state(ctx)
+                    current_spec = None
         except TimeoutError:
             # The tick deadline is a bounded, expected degradation: the next
             # tick retries, and an unclean iteration must not reset the
@@ -2386,6 +2436,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 and _leader_tick_active(ctx, shutdown, tick_token)
             ):
                 guard.ok()
+        # Start the trailing sleep at liveness age zero: the detector's
+        # stamp-to-stamp gap is then bounded by the work phase alone
+        # (deadline + unwind), never work stacked onto the sleep.
+        ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 
@@ -2537,11 +2591,30 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         window_secs=ctx.deps.settings.sweep_breaker_window_secs,
     )
     statement_timeout_ms = _prune_statement_timeout_ms(ctx.deps.settings.dispatcher_command_timeout)
+    # The worst-case stamp-to-stamp work between two drain-gate ticks: one
+    # archive-compatibility run_batch iteration can pair a catalog selection,
+    # a compatibility re-probe, and transaction start (all outside the bounded
+    # transaction's armed GUCs, each bounded by the dispatcher pool's applied
+    # per-query command_timeout) with the statement-count-derived bounded
+    # transaction. The drain gate runs between those retry batches too.
+    # The applied pool bound re-derives upward from widened admission lock
+    # budgets or a raised event-writer statement budget, hence
+    # dispatcher_command_timeout_secs and not the configured value. The
+    # period and the SQL transaction_timeout derive from one source of truth,
+    # so a legal multi-statement batch can never age the loop past its
+    # detector-2 staleness budget.
+    dispatcher_query_bound = dispatcher_command_timeout_secs(ctx.deps.settings)
+    prune_drain_period_secs = _retention_drain_period_secs(
+        ctx,
+        3.0 * dispatcher_query_bound
+        + _derive_transaction_timeout_ms(statement_timeout_ms, _PRUNE_DRAIN_MAX_STATEMENTS)
+        / 1000.0,
+    )
     drain_gate = _batch_drain_gate(
         ctx,
         shutdown,
         loop_name=loop_name,
-        period_secs=statement_timeout_ms / 1000.0,
+        period_secs=prune_drain_period_secs,
     )
 
     while not shutdown.is_set():
@@ -2676,6 +2749,11 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         and ctx.deps.leading()
                         and ctx.deps.is_leader.demotion_count == demotion_count
                     ):
+                        # The batch lane opens its own worker-pool checkout
+                        # before its first gate tick; refresh so the
+                        # checkout starts from liveness age zero instead of
+                        # stacking onto the final terminal-prune batch.
+                        ctx.deps.liveness.tick(loop_name, period=prune_drain_period_secs)
                         try:
                             batch_count = await ctx.backend.prune_old_batches(
                                 max_cutoff,
@@ -2882,11 +2960,27 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
         window_secs=ctx.deps.settings.sweep_breaker_window_secs,
     )
     statement_timeout_ms = _prune_statement_timeout_ms(ctx.deps.settings.dispatcher_command_timeout)
+    # The worst-case stamp-to-stamp work between two drain-gate ticks: every
+    # batch or orphan slice runs inside one bounded transaction of at most
+    # _ARCHIVE_EXPIRY_DRAIN_MAX_STATEMENTS statements, and its BEGIN first
+    # waits up to the dispatcher pool's applied per-query bound before the
+    # transaction's GUCs are armed. That pool bound can widen above the
+    # configured dispatcher_command_timeout with the admission/event-writer
+    # budgets, so include it alongside the derived transaction bound. The
+    # period and SQL transaction_timeout derive from one source of truth, so
+    # a legal transaction start plus bounded transaction cannot age the loop
+    # past its detector-2 staleness budget.
+    expiry_drain_period_secs = _retention_drain_period_secs(
+        ctx,
+        dispatcher_command_timeout_secs(ctx.deps.settings)
+        + _derive_transaction_timeout_ms(statement_timeout_ms, _ARCHIVE_EXPIRY_DRAIN_MAX_STATEMENTS)
+        / 1000.0,
+    )
     drain_gate = _batch_drain_gate(
         ctx,
         shutdown,
         loop_name=loop_name,
-        period_secs=statement_timeout_ms / 1000.0,
+        period_secs=expiry_drain_period_secs,
     )
 
     while not shutdown.is_set():
@@ -3155,7 +3249,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     liveness_secs = ctx.deps.settings.admin_worker_liveness_seconds
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.queue_depth", period=ctx.deps.settings.queue_depth_interval)
-        if ctx.deps.leading():
+        if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
             demotion_count = _demotion_count(ctx.deps)
 
             def can_clear(demotion_count: int = demotion_count) -> bool:
@@ -4002,7 +4096,7 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
         ctx.deps.liveness.tick(
             "leader.reservation_slots", period=ctx.deps.settings.reservation_slots_interval
         )
-        if ctx.deps.leading():
+        if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
             demotion_count = _demotion_count(ctx.deps)
             try:
                 async with ctx.deps.dispatcher_pool.acquire(
@@ -4048,7 +4142,7 @@ async def _queue_partition_load_sample(
     cursor_queue = ""
     cursor_bucket = ""
     while True:
-        if shutdown is not None and (shutdown.is_set() or not ctx.deps.leading()):
+        if shutdown is not None and (not ctx.deps.leading() or _retention_stopping(ctx, shutdown)):
             return None
         ctx.deps.liveness.tick(
             "leader.queue_partitions", period=settings.reservation_slots_interval
@@ -4117,7 +4211,7 @@ async def _queue_partition_gauges_loop(ctx: SweepContext, shutdown: asyncio.Even
             ctx.deps.liveness.tick(
                 "leader.queue_partitions", period=settings.reservation_slots_interval
             )
-            if ctx.deps.leading():
+            if ctx.deps.leading() and not _retention_stopping(ctx, shutdown):
                 started = time.monotonic()
                 published_partitions: int | None = None
                 term = ctx.deps.leader_term
@@ -4367,25 +4461,42 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
             "leader.stranded_jobs", period=ctx.deps.settings.stranded_jobs_interval
         )
         await _sleep_interruptible(shutdown, ctx.deps.settings.stranded_jobs_interval)
-        if not ctx.deps.leading():
+        # Refresh after the sleep so the read's deadline and its cancellation
+        # unwind start from age zero instead of stacking onto the sleep: the
+        # stamp-to-stamp gap the detector sees is then bounded by
+        # deadline + unwind, the arithmetic WorkerSettings.cancellation_unwind_bound
+        # reserves inside the staleness budget.
+        ctx.deps.liveness.tick(
+            "leader.stranded_jobs", period=ctx.deps.settings.stranded_jobs_interval
+        )
+        if not ctx.deps.leading() or _retention_stopping(ctx, shutdown):
             continue
         demotion_count = _demotion_count(ctx.deps)
+        unwind_bound = ctx.deps.settings.cancellation_unwind_bound(
+            deadline=ctx.deps.settings.dispatcher_command_timeout,
+            period=ctx.deps.settings.stranded_jobs_interval,
+        )
         try:
             # The worker pool deliberately carries no command_timeout (the
             # admission acquire contract), so the read's own deadline is
             # this explicit wrapper: it bounds both the checkout and the
             # materialized stranded-jobs query, including on pool doubles
-            # that model no command timeout.
-            async with asyncio.timeout(ctx.deps.settings.dispatcher_command_timeout):
-                async with ctx.deps.worker_pool.acquire(
-                    timeout=ctx.deps.settings.dispatcher_command_timeout
-                ) as conn:
-                    stranded_rows = await fetch_stranded_jobs(
-                        conn,
-                        schema=schema,
-                        worker_liveness_seconds=liveness_secs,
-                        workflows_enabled=ctx.deps.settings.workflows_enabled,
-                    )
+            # that model no command timeout. The outer scope bounds the
+            # cancellation unwind the inner one awaits after expiry
+            # (asyncpg's pool release), so the read phase cannot outlive
+            # the staleness budget; the shielded release finishes in the
+            # background with no connection leak.
+            async with asyncio.timeout(ctx.deps.settings.dispatcher_command_timeout + unwind_bound):
+                async with asyncio.timeout(ctx.deps.settings.dispatcher_command_timeout):
+                    async with ctx.deps.worker_pool.acquire(
+                        timeout=ctx.deps.settings.dispatcher_command_timeout
+                    ) as conn:
+                        stranded_rows = await fetch_stranded_jobs(
+                            conn,
+                            schema=schema,
+                            worker_liveness_seconds=liveness_secs,
+                            workflows_enabled=ctx.deps.settings.workflows_enabled,
+                        )
         except Exception as exc:
             if _same_leadership_term(ctx, demotion_count):
                 update_stranded_jobs_cache({})
@@ -4588,7 +4699,7 @@ async def _ratelimit_buckets_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
         ctx.deps.liveness.tick(
             "leader.ratelimit_buckets", period=ctx.deps.settings.reservation_slots_interval
         )
-        if ctx.deps.leading() and rl.rate_limits:
+        if ctx.deps.leading() and not _retention_stopping(ctx, shutdown) and rl.rate_limits:
             demotion_count = _demotion_count(ctx.deps)
             try:
                 states = await rl.peek_all(

@@ -85,8 +85,10 @@ and archive-expiry loops with no timers and no missed-fire warnings, and a
 leader waiting between fires parks immediately on demotion. If a daily fire
 falls inside the failover window (resolved leader lease plus heartbeat interval
 plus twice the dispatcher command timeout plus twice the larger of reload
-factory timeout and Postgres connect timeout; 120 s at the defaults), the next
-leader catches it up and logs an INFO `prune-fire-catchup` or
+factory timeout and Postgres connect timeout, plus the observed pre-promotion
+takeover-recovery duration; 120 s at the defaults when no recovery ran), the
+next leader catches it up and logs an INFO
+`prune-fire-catchup` or
 `archive-expiry-fire-catchup` event; a longer leaderless gap waits for the next
 scheduled fire once no retry debt remains. A failed or demotion-cut attempt
 arms the intra-day backoff ladder (60 s doubling, capped at 30 minutes), a
