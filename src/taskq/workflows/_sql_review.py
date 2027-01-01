@@ -303,7 +303,7 @@ def _render_review_sql(schema: str) -> ReviewSql:
     step_target_id_map = f"SELECT j.id\n{step_target_map_from}"
 
     iteration_ledger = (
-        "SELECT l.id, l.step_key, l.map_index, l.attempt, l.status, l.result, "
+        "SELECT l.id, l.step_key, l.map_index, l.attempt, l.status, l.result::text AS result, "
         "l.error_class, l.error_message, l.capture, l.created_at, l.updated_at\n"
         f'FROM "{schema}".wf_step_ledger l\n'
         "WHERE l.job_id = $1::uuid AND l.step_key = $2::text\n"
