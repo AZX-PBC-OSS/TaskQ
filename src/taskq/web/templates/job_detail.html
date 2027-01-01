@@ -420,9 +420,12 @@
         {# data-progress-seq / data-progress-state seed realtime.js's render
            dedup: the server-rendered entry below is the progress the page
            already shows, so a poll that returns the same snapshot writes
-           nothing instead of appending a duplicate (the polling flicker). #}
+           nothing instead of appending a duplicate (the polling flicker).
+           data-progress-status seeds the first conditional poll's ETag
+           validator ("<status>:<progress_seq>"). #}
         <div id="progress-section" data-job-id="{{ job.id }}"
              data-progress-seq="{{ job.progress_seq or 0 }}"
+             data-progress-status="{{ job.status }}"
              data-progress-state='{{ ps | tojson }}'
              class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4">
             <div id="progress-timeline" class="space-y-2">

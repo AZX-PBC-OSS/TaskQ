@@ -1527,7 +1527,8 @@ async def test_rebuilt_bundle_schema_reaches_nested_progress_reads() -> None:
                         "progress_seq": progress_seq,
                         "status": "running",
                     }
-                ]
+                ],
+                "set_config('statement_timeout'": "SELECT 1",
             }
         )
 
@@ -1782,7 +1783,11 @@ def _mount_admin(
 
 def _admin_outage_logs(capture: list[structlog.types.EventDict]) -> list[Any]:
     """Admin Postgres-outage events, whether correctly or incorrectly emitted."""
-    return [e for e in capture if e["event"] == "admin-postgres-unavailable"]
+    return [
+        e
+        for e in capture
+        if e["event"] in ("admin-postgres-unavailable", "progress-state-postgres-unavailable")
+    ]
 
 
 class _AsyncCallableHandler:

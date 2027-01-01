@@ -198,6 +198,72 @@ async def test_pg_fallback_stops_on_terminal() -> None:
     assert events[0].status == "succeeded"
 
 
+async def test_pg_fallback_keeps_a_snapshot_equal_nonzero_row_out_of_the_opening_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The opening replay rule applies to the Postgres fallback too: when the
+    handle's snapshot already matches the live row's nonzero sequence and
+    status, the opening read yields nothing and the live tail starts at the
+    current row instead of emitting a duplicate opening event."""
+    import taskq.client._transport as transport_mod
+
+    monkeypatch.setattr(transport_mod, "PROGRESS_STREAM_PG_POLL_INTERVAL_SECS", 0.001)
+    snapshot = _row(status="running", progress_seq=3, job_id=_JOB_ID)
+    backend = _stub_backend(
+        rows=[
+            _row(status="running", progress_seq=3, job_id=_JOB_ID),
+            _row(status="running", progress_seq=4, job_id=_JOB_ID),
+            _row(status="succeeded", progress_seq=5, job_id=_JOB_ID),
+        ]
+    )
+    handle = _handle_from_backend(backend, row=snapshot)
+
+    async with asyncio.timeout(5):
+        events = [event async for event in handle.progress_stream()]
+
+    assert [(event.seq, event.kind, event.terminal) for event in events] == [
+        (4, "progress", False),
+        (5, "state_change", True),
+    ]
+
+
+async def test_pg_fallback_retries_a_transient_opening_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first row fetch shares the poll transport's failure budget.
+
+    A transient opening outage must not escape before the retry loop, and the
+    successful retry must still suppress a snapshot-equal opening duplicate.
+    """
+    import taskq.client._transport as transport_mod
+
+    monkeypatch.setattr(transport_mod, "PROGRESS_STREAM_PG_POLL_INTERVAL_SECS", 0.001)
+    monkeypatch.setattr(transport_mod, "POLL_INTERVAL_FLOOR_SECS", 0.001)
+    snapshot = _row(status="running", progress_seq=3, job_id=_JOB_ID)
+    backend = AsyncMock(spec=Backend)
+    reads = 0
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise ConnectionError("transient opening outage")
+        if reads == 2:
+            return snapshot
+        return _row(status="succeeded", progress_seq=4, job_id=_JOB_ID)
+
+    backend.get = _get
+    handle = _handle_from_backend(backend, row=snapshot)
+
+    async with asyncio.timeout(5):
+        events = [event async for event in handle.progress_stream()]
+
+    assert reads == 3
+    assert [(event.seq, event.status, event.terminal) for event in events] == [
+        (4, "succeeded", True)
+    ]
+
+
 async def test_pg_fallback_returns_when_job_disappears() -> None:
     """A row that vanishes mid-stream ends the stream without a terminal
     event - and says so: the operator sees which job went missing rather
@@ -505,7 +571,7 @@ async def test_redis_behind_cursor_refetch_does_not_rewind_cursor() -> None:
     """A non-terminal safety-net refetch behind the cursor is suppressed without rewinding."""
     settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
     backend = _stub_backend(rows=[_row(progress_seq=7), _row(progress_seq=5)])
-    row = _row(status="running", progress_seq=7, job_id=_JOB_ID)
+    row = _row(status="running", progress_seq=6, job_id=_JOB_ID)
 
     messages: list[dict[str, object] | None] = [
         {"type": "subscribe", "data": None, "channel": f"taskq:{_SCHEMA_LABEL}:progress:{_JOB_ID}"},
@@ -649,6 +715,48 @@ async def test_redis_terminal_row_still_yields_and_returns() -> None:
     assert events[0].terminal is True
     assert events[0].status == "succeeded"
     assert events[0].kind == "state_change"
+
+
+async def test_redis_no_duplicate_opening_event_when_snapshot_matches_nonzero_seq_and_status() -> (
+    None
+):
+    """The opening replay rule's nonzero case: a handle whose snapshot already
+    matches the current row's nonzero sequence and status receives no duplicate
+    opening event, and the live tail starts at that current sequence."""
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+    snapshot = _row(status="running", progress_seq=3, job_id=_JOB_ID)
+    backend = _stub_backend(rows=[snapshot])
+    row = _row(status="running", progress_seq=3, job_id=_JOB_ID)
+
+    messages = [
+        {"type": "subscribe", "data": None, "channel": f"taskq:{_SCHEMA_LABEL}:progress:{_JOB_ID}"},
+        {
+            "type": "message",
+            "data": _progress_event_bytes(seq=3, kind="progress", status="running"),
+        },
+        {
+            "type": "message",
+            "data": _progress_event_bytes(seq=4, kind="progress", status="running"),
+        },
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=5, kind="state_change", status="succeeded", terminal=True
+            ),
+        },
+    ]
+    pubsub = _make_pubsub_mock(messages)
+
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
+
+    events: list[ProgressEvent] = []
+    async for event in handle.progress_stream():
+        events.append(event)
+
+    assert [event.seq for event in events] == [4, 5]
 
 
 async def test_redis_no_phantom_snapshot_for_a_contentless_row() -> None:
@@ -2089,6 +2197,34 @@ async def test_tree_stream_subscribes_both_channels_before_reading_the_root() ->
     )
     assert order[1] == ("get", _ROOT_ID)
     assert [event.job_id for event in events] == [_CHILD_ID]
+
+
+async def test_tree_stream_skips_a_root_snapshot_equal_to_the_handle_row() -> None:
+    """The tree transport applies the same opening replay rule: a root row equal
+    to the handle's snapshot emits no duplicate opening event, while the tracker
+    is still seeded so the live tail starts at the current sequence."""
+    root_row = _row_for(status="running", progress_seq=4)
+    backend = _tree_backend(root_rows=[root_row], active_descendants=[False])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=5,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            }
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub, root_row=root_row)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq, event.terminal) for event in events] == [(_ROOT_ID, 5, True)]
 
 
 async def test_tree_stream_delivers_root_and_descendants_at_any_depth() -> None:

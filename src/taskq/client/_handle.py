@@ -56,15 +56,18 @@ def _validated_timeout(value: object, *, name: str, allow_zero: bool) -> float:
     the read keeps a mistyped bound from parking a caller — ``nan`` in
     particular compares false against every deadline.
     """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or (value < 0 if allow_zero else value <= 0)
-    ):
-        bound = "non-negative" if allow_zero else "positive"
+    bound = "non-negative" if allow_zero else "positive"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite, {bound} number of seconds, got {value!r}")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} must be a finite, {bound} number of seconds, got {value!r}"
+        ) from exc
+    if not math.isfinite(number) or (number < 0 if allow_zero else number <= 0):
+        raise ValueError(f"{name} must be a finite, {bound} number of seconds, got {value!r}")
+    return number
 
 
 @dataclass(frozen=True, slots=True)
@@ -520,21 +523,21 @@ class JobHandle[R: BaseModel | None]:
         retried inside a 30 s budget, one warning per failure; a
         non-infra error propagates untouched).
 
-        The first event on the Redis path is the row as it stands when
-        the stream is opened — the same contract :meth:`TaskQ.stream`
-        documents: an already-terminal job yields its terminal event and
-        returns instead of waiting on a channel that will never speak
-        again, and a non-terminal row carrying content (progress has
-        moved, or the status moved past the row the handle was
-        constructed with) is replayed as the first event, so a fresh
-        consumer — a re-attach after a transport cut — does not starve
-        until the actor's next publish. A row with nothing to replay
-        (``progress_seq == 0`` and no status change) yields nothing
-        extra.
+        The opening read follows the same contract :meth:`TaskQ.stream`
+        documents, applied uniformly across the Redis, tree, and Postgres
+        polling transports. In single-job mode, a terminal row always yields
+        its terminal event and returns instead of waiting on a channel that
+        will never speak again. A non-terminal row is
+        replayed as the first event only when this handle holds no snapshot
+        for it, its ``progress_seq`` differs from the handle's row, or its
+        status differs; a handle snapshot that already matches the current
+        nonzero sequence and status receives no duplicate opening event, and
+        the live tail starts at the current ``(progress_seq, status)``. A
+        sequence-0 row with no status change therefore yields nothing extra.
 
         The stream terminates: every poll timeout re-reads the row as a
-        safety net (a terminal write whose pub/sub message was dropped —
-        Redis pub/sub is fire-and-forget — still ends the stream), and a
+        safety net (a terminal write whose pub/sub message was dropped,
+        because Redis pub/sub is fire-and-forget, still ends the stream), and a
         ``terminal=True`` event ends it as on the PG path. The one case
         that never terminates on the single-job Redis path is a job id that
         reads back as missing: the stream cannot know the job's state, so it

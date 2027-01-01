@@ -488,7 +488,7 @@ async def test_seeded_progress_snapshot_serves_poll_state_and_replays_before_liv
 
     state = await _get_json(app, f"/jobs/api/job/{job_id}/state")
     assert state.status_code == 200
-    assert state.headers["etag"] == '"3"'
+    assert state.headers["etag"] == '"running:3"'
     assert state.json() == {
         "status": "running",
         "progress_state": seeded_state,

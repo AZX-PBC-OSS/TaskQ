@@ -57,9 +57,23 @@ class _ManualClock:
         return self.now
 
 
+class _NullTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class _RecordingConn:
     def __init__(self, row: dict[str, Any] | None) -> None:
         self._row = row
+
+    def transaction(self, *, readonly: bool = False) -> _NullTransaction:
+        return _NullTransaction()
+
+    async def execute(self, query: str, *args: object) -> str:
+        return "SELECT 1"
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
         _ = (query, args)
@@ -570,7 +584,7 @@ async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
     async with asgi_client(app) as client:
         denied = await client.get(
             f"/jobs/api/job/{job_id}/state",
-            headers={"If-None-Match": '"7"'},
+            headers={"If-None-Match": '"running:7"'},
         )
         assert denied.status_code == 403
         assert denied.json() == {"detail": "job not authorized"}
@@ -579,7 +593,7 @@ async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
         allowed = True
         not_modified = await client.get(
             f"/jobs/api/job/{job_id}/state",
-            headers={"If-None-Match": '"7"'},
+            headers={"If-None-Match": '"running:7"'},
         )
         assert not_modified.status_code == 304
         assert pool.acquire_calls == 1

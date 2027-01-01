@@ -505,7 +505,8 @@ _JOB_DETAIL_CONFIG_RE = re.compile(
 )
 _SECTION_RE = re.compile(
     r'id="progress-section"\s*data-job-id="([0-9a-f-]+)"\s*'
-    r'data-progress-seq="(\d+)"\s*data-progress-state=\'([^\']*)\''
+    r'data-progress-seq="(\d+)"\s*data-progress-status="([^"]*)"\s*'
+    r"data-progress-state='([^']*)'"
 )
 _ROW_RE = re.compile(r'data-job-id="([0-9a-f-]{36})"\s*data-status="([a-z]+)"')
 _NEXT_LINK_RE = re.compile(r'<a href="([^"]+)"[^>]*>\s*Next(?: page)?\s*<')
@@ -624,7 +625,12 @@ def _job_detail_config_island(html: str) -> str:
 def _section(html: str) -> dict[str, str]:
     m = _SECTION_RE.search(html)
     assert m is not None, "the job detail page must carry the progress section seed"
-    return {"job_id": m.group(1), "seq": m.group(2), "state_json": m.group(3)}
+    return {
+        "job_id": m.group(1),
+        "seq": m.group(2),
+        "status": m.group(3),
+        "state_json": m.group(4),
+    }
 
 
 def _rows(html: str) -> list[tuple[str, str]]:
@@ -886,6 +892,7 @@ const section = {
     attrs: {
         "data-job-id": page.jobId,
         "data-progress-seq": page.seq,
+        "data-progress-status": page.status,
         "data-progress-state": page.stateJson,
     },
     getAttribute(k) { return this.attrs[k]; },
@@ -1048,6 +1055,7 @@ async def _served_detail_page(app: FastAPI, job_id: uuid.UUID) -> dict[str, Any]
         "mode": _badge(html)[0],
         "jobId": section["job_id"],
         "seq": section["seq"],
+        "status": section["status"],
         "stateJson": section["state_json"],
         "state": json.loads(section["state_json"]),
         "configIsland": _job_detail_config_island(html),
@@ -1082,6 +1090,7 @@ def _rt_page(
         "mode": app_page["mode"],
         "jobId": app_page["jobId"],
         "seq": app_page["seq"],
+        "status": app_page["status"],
         "stateJson": app_page["stateJson"],
         "configIsland": app_page["configIsland"],
         "flow": flow,
@@ -1323,7 +1332,7 @@ async def test_the_progress_cadence_on_served_bodies_is_calm_and_identical(lab: 
     r304 = await _get(
         lab.ht.app,
         f"/admin/jobs/api/job/{lab.plan.running}/state",
-        headers={"If-None-Match": f'"{base_seq}"'},
+        headers={"If-None-Match": f'"{ht_page["status"]}:{base_seq}"'},
     )
     assert r304.status_code == 304
 
@@ -1351,8 +1360,8 @@ async def test_the_progress_cadence_on_served_bodies_is_calm_and_identical(lab: 
 
     polls = [
         {"status": 304},
-        {"status": 200, "etag": f'"{base_seq + 1}"', "body": ht_body2},
-        {"status": 200, "etag": f'"{base_seq + 2}"', "body": ht_body3},
+        {"status": 200, "etag": f'"{ht_page["status"]}:{base_seq + 1}"', "body": ht_body2},
+        {"status": 200, "etag": f'"{ht_page["status"]}:{base_seq + 2}"', "body": ht_body3},
     ]
     van_log = _run_node(
         _REALTIME_HARNESS, REALTIME_JS, "poll-cadence", _rt_page(van_page, flow="poll", polls=polls)
@@ -1376,11 +1385,11 @@ async def test_the_progress_cadence_on_served_bodies_is_calm_and_identical(lab: 
     # through the meta line's leading span (span7).
     assert "width:div4=55%" in poll3 and "text:span5=55%" in poll3
     assert "text:span7=upload" in poll3
-    assert f'inm:"{base_seq}"' in _seg(ht_log, "poll:2", which="net"), (
+    assert f'inm:"{ht_page["status"]}:{base_seq}"' in _seg(ht_log, "poll:2", which="net"), (
         "the 304 tick must not advance the conditional-GET cursor: poll 2 "
         "still asks about the rendered sequence"
     )
-    assert f'inm:"{base_seq + 1}"' in _seg(ht_log, "poll:3", which="net"), (
+    assert f'inm:"{ht_page["status"]}:{base_seq + 1}"' in _seg(ht_log, "poll:3", which="net"), (
         "the poll must carry the advanced conditional-GET cursor"
     )
 
@@ -1490,7 +1499,7 @@ async def test_the_terminal_body_stops_the_machine_identically(lab: _Lab) -> Non
     ht_body = (await _get(lab.ht.app, f"/admin/jobs/api/job/{lab.plan.late_terminal}/state")).json()
     _diff("terminal body", van_body, ht_body)
     assert ht_body["status"] == "succeeded"
-    etag = f'"{ht_body["progress_seq"]}"'
+    etag = f'"{ht_body["status"]}:{ht_body["progress_seq"]}"'
     state_url = f"/jobs/api/job/{lab.plan.late_terminal}/state"
 
     polls = [{"status": 200, "etag": etag, "body": ht_body}]
@@ -1532,7 +1541,7 @@ async def test_the_empty_progress_terminal_writes_nothing_and_stops_identically(
 
     van_page = await _served_detail_page(lab.vanilla.app, lab.plan.terminal_null)
     ht_page = await _served_detail_page(lab.ht.app, lab.plan.terminal_null)
-    etag = f'"{ht_body["progress_seq"]}"'
+    etag = f'"{ht_body["status"]}:{ht_body["progress_seq"]}"'
 
     polls = [{"status": 200, "etag": etag, "body": ht_body}]
     van_log = _run_node(
@@ -1571,7 +1580,7 @@ async def test_the_bigint_cursor_boundary_renders_identically(lab: _Lab) -> None
     polls = [
         {
             "status": 200,
-            "etag": '"9007199254740992"',
+            "etag": '"running:9007199254740992"',
             "body": {
                 "status": "running",
                 "progress_seq": 9007199254740992,
@@ -1582,7 +1591,7 @@ async def test_the_bigint_cursor_boundary_renders_identically(lab: _Lab) -> None
             # The body's progress_seq parses back as exactly 2^53 (the value
             # the cursor already holds); the ETag carries 2^53 + 1 exactly.
             "status": 200,
-            "etag": '"9007199254740993"',
+            "etag": '"running:9007199254740993"',
             "body": {
                 "status": "running",
                 "progress_seq": 9007199254740992,
@@ -1633,7 +1642,7 @@ async def test_the_state_endpoint_is_engine_identical(lab: _Lab) -> None:
 
     # 304: the client's rendered seq is current (read dynamically — the seq
     # ratchets as other tests re-flush the running job).
-    current = f'"{body["progress_seq"]}"'
+    current = f'"{body["status"]}:{body["progress_seq"]}"'
     van304 = await _get(
         lab.vanilla.app, f"/admin/jobs/api/job/{running}/state", headers={"If-None-Match": current}
     )
@@ -1661,11 +1670,20 @@ async def test_the_state_endpoint_is_engine_identical(lab: _Lab) -> None:
     _diff("terminal 200 body", van_t304.json(), ht_t304.json())
     _diff("terminal body (no header)", van_t.json(), ht_t.json())
 
-    # 404: an archived id — the poll reads `jobs` only, on both engines.
-    archived = lab.plan.archive[2].id
+    # Archived terminal snapshot: the poll reads `jobs` then `jobs_archive`,
+    # so a pruned terminal job answers 200 with its terminal snapshot on
+    # both engines.
+    archived = lab.plan.archive[2]
     for app, label in ((lab.vanilla.app, "vanilla"), (lab.ht.app, "hypertable")):
-        resp = await _get(app, f"/admin/jobs/api/job/{archived}/state")
-        assert resp.status_code == 404, f"{label}: {resp.status_code}"
+        resp = await _get(app, f"/admin/jobs/api/job/{archived.id}/state")
+        assert resp.status_code == 200, f"{label}: {resp.status_code}"
+        assert resp.json()["status"] == archived.status
+        assert resp.headers["etag"] == f'"{archived.status}:0"'
+    _diff(
+        "archived state body",
+        (await _get(lab.vanilla.app, f"/admin/jobs/api/job/{archived.id}/state")).json(),
+        (await _get(lab.ht.app, f"/admin/jobs/api/job/{archived.id}/state")).json(),
+    )
 
     # 503: no broker configured — the documented degrade body.
     van503 = await _get(lab.vanilla.app, f"/admin/jobs/api/job/{running}/progress/stream")
@@ -2134,7 +2152,7 @@ async def test_the_orphaned_attempt_window_surfaces_nowhere(lab: _Lab, ts_dsn: s
     van_page = await _served_detail_page(lab.vanilla.app, lab.plan.running)
     ht_page = await _served_detail_page(lab.ht.app, lab.plan.running)
     body = (await _get(lab.ht.app, f"/admin/jobs/api/job/{lab.plan.running}/state")).json()
-    etag = f'"{body["progress_seq"]}"'
+    etag = f'"{body["status"]}:{body["progress_seq"]}"'
 
     polls = [{"status": 200, "etag": etag, "body": body}]
     van_log = _run_node(

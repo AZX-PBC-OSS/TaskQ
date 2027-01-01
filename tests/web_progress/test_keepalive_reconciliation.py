@@ -138,9 +138,23 @@ class _ScriptedPool:
         return self._last[table]
 
 
+class _NullTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class _ScriptedConn:
     def __init__(self, pool: _ScriptedPool) -> None:
         self._pool = pool
+
+    def transaction(self, *, readonly: bool = False) -> _NullTransaction:
+        return _NullTransaction()
+
+    async def execute(self, query: str, *args: object) -> str:
+        return "SELECT 1"
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
         assert "progress_seq" in query, (

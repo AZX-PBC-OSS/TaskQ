@@ -48,12 +48,36 @@ async def asgi_client(app: Any) -> AsyncGenerator[httpx.AsyncClient, None]:
         yield client
 
 
+class StubTransaction:
+    """Minimal asyncpg transaction duck type recording the readonly flag."""
+
+    def __init__(self, *, readonly: bool = False) -> None:
+        self.readonly = readonly
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class StubConn:
-    def __init__(self, row: dict[str, Any] | None) -> None:
+    def __init__(
+        self,
+        row: dict[str, Any] | None,
+        archived_row: dict[str, Any] | None = None,
+    ) -> None:
         self._row = row
+        self._archived_row = archived_row
+
+    def transaction(self, *, readonly: bool = False) -> StubTransaction:
+        return StubTransaction(readonly=readonly)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
-        return self._row
+        return self._archived_row if "jobs_archive" in query else self._row
+
+    async def execute(self, query: str, *args: object) -> str:
+        return "SELECT 1"
 
 
 class StubAcquireCtx:
@@ -70,11 +94,17 @@ class StubAcquireCtx:
 class StubPool:
     """A PostgreSQL pool double answering one fixed row per checkout."""
 
-    def __init__(self, row: dict[str, Any] | None) -> None:
+    def __init__(
+        self,
+        row: dict[str, Any] | None,
+        *,
+        archived_row: dict[str, Any] | None = None,
+    ) -> None:
         self._row = row
+        self._archived_row = archived_row
 
     def acquire(self, *, timeout: float | None = None) -> StubAcquireCtx:
-        return StubAcquireCtx(StubConn(self._row))
+        return StubAcquireCtx(StubConn(self._row, self._archived_row))
 
 
 def pg_row(

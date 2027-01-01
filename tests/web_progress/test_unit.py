@@ -23,12 +23,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import MagicMock
 
+import asyncpg
 import pytest
 
 pytest.importorskip("fastapi")
@@ -63,6 +65,7 @@ from tests.web_progress.conftest import StubConn as _FakeConn
 from tests.web_progress.conftest import StubPool as _StubPool
 from tests.web_progress.conftest import StubPubSub as _StubPubSub
 from tests.web_progress.conftest import StubRedis as _StubRedis
+from tests.web_progress.conftest import asgi_client as _asgi_client
 from tests.web_progress.conftest import make_progress_event as _make_event
 from tests.web_progress.conftest import mock_request as _mock_request
 from tests.web_progress.conftest import pg_row as _pg_row
@@ -157,11 +160,13 @@ def _make_app(
     schema: str = _SCHEMA_LABEL,
     heartbeat: timedelta = _HEARTBEAT,
     auth_dependency: Any | None = None,
+    archived_row: dict[str, Any] | None = None,
+    pool: Any | None = None,
 ) -> tuple[FastAPI, TestClient]:
     redis_client: _StubRedis | None = _StubRedis(pubsub) if pubsub is not None else None
-    pool = _StubPool(pg_row)
+    effective_pool = pool if pool is not None else _StubPool(pg_row, archived_row=archived_row)
     router = create_router(
-        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the erased Any boundary at redis_client; pyright cannot verify structural compatibility across Any.
+        effective_pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the erased Any boundary at redis_client; pyright cannot verify structural compatibility across Any.
         redis_client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the erased Any boundary at redis_client; pyright cannot verify structural compatibility across Any.
         schema=schema,
         auth_dependency=auth_dependency,
@@ -589,69 +594,86 @@ def test_redis_unavailable_degraded_latch_is_per_router() -> None:
     assert len(matches) == 2, f"exactly one degraded-mode log per router: {logs}"
 
 
-# ── Conditional poll: the state endpoint's ETag is the progress seq ──
+# ── Conditional poll: the state endpoint's ETag covers status and seq ──
 
 
 def test_poll_state_answers_304_when_the_client_state_is_current() -> None:
     """Polling is a first-class mode, so the poll is conditional: a client
-    that already rendered progress_seq N sends ``If-None-Match`` and an
-    unchanged tick is answered 304 with no body at all - the poll cadence
-    never re-downloads data the client already has."""
-    pg_row = _pg_row(progress_seq=7)
+    that already rendered status and progress_seq sends the exact ETag back
+    in ``If-None-Match`` and an unchanged non-terminal tick is answered 304
+    with no body at all - the poll cadence never re-downloads data the
+    client already has."""
+    pg_row = _pg_row(status="running", progress_seq=7)
     _, client = _make_app(pg_row, None)
 
     fresh = client.get(f"/jobs/api/job/{_JOB_ID}/state")
     assert fresh.status_code == 200
-    assert fresh.headers.get("etag") == '"7"', (
-        "the progress sequence doubles as the ETag: it is a monotone "
-        "cursor on exactly the bytes this endpoint returns"
+    assert fresh.headers.get("etag") == '"running:7"', (
+        "the validator names both status and progress sequence so a status "
+        "transition at an unchanged sequence answers fresh"
     )
 
-    current = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"7"'})
+    current = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"running:7"'})
     assert current.status_code == 304
-    assert current.headers.get("etag") == '"7"'
+    assert current.headers.get("etag") == '"running:7"'
     assert current.content == b"", "a 304 must carry no state bytes"
 
-    stale = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"6"'})
+    stale = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"running:6"'})
     assert stale.status_code == 200, (
         "a cursor behind the row's seq means the state moved: full answer"
     )
 
+    legacy = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"7"'})
+    assert legacy.status_code == 200, (
+        "a sequence-only validator from an older client fails open to a full answer"
+    )
+
+
+@pytest.mark.parametrize(
+    ("previous_status", "current_status"),
+    [("scheduled", "pending"), ("pending", "running")],
+    ids=["scheduled-to-pending", "pending-to-running"],
+)
+def test_poll_state_status_transition_at_unchanged_seq_answers_fresh(
+    previous_status: str, current_status: str
+) -> None:
+    """A lifecycle transition that leaves progress_seq unchanged still answers
+    200 with the new status and a new ETag: the validator covers status, not
+    just the sequence cursor.
+    """
+    _, previous = _make_app(_pg_row(status=previous_status, progress_seq=7), None)
+    prior = previous.get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert prior.status_code == 200 and prior.headers.get("etag") == f'"{previous_status}:7"'
+    previous.close()
+
+    _, client = _make_app(_pg_row(status=current_status, progress_seq=7), None)
+    resp = client.get(
+        f"/jobs/api/job/{_JOB_ID}/state",
+        headers={"If-None-Match": prior.headers["etag"]},
+    )
+    assert resp.status_code == 200, (
+        "a status change at an unchanged progress_seq must answer 200, not 304"
+    )
+    assert resp.json()["status"] == current_status
+    assert resp.headers.get("etag") == f'"{current_status}:7"'
+
 
 def test_poll_state_never_304s_a_terminal_row_at_the_same_seq() -> None:
-    """The 304 x terminal gap: the seq does not move on the terminal
-    transition.
-
-    The poll body is ``{status, progress_state, progress_seq}`` and the
-    ETag is the seq alone, but the terminal writes' seq expression is
-    ``GREATEST(progress_seq, $buffer_seq)`` and the consumer passes the
-    seq its progress buffer just flushed, exactly the row's current
-    cursor: the status flips terminal and the cursor stands still. A
-    client that rendered ``{running, seq 7}`` then polls with
-    ``If-None-Match: "7"`` and is answered 304, so it renders RUNNING
-    forever, the poll loop never stops (realtime.js only stops on a
-    DOWNLOADED terminal status).
-
-    The fix: a terminal row always answers 200. The terminal body is the
-    last body a poll client needs, the one download that ends the poll
-    loop, so the cost is one bounded download per job; the seq-matching
-    304 keeps serving the steady non-terminal state (the hot path). A
-    client that already rendered the terminal re-downloads it once more,
-    bounded by the poll loop's own stop.
-    """
-    # The client rendered {running, seq 7} and cached ETag "7".
+    """A terminal row always answers 200, even when ``If-None-Match`` matches
+    its terminal ETag and even though the terminal write leaves the sequence
+    where it was. The terminal body is the last body a poll client needs, the
+    one download that ends the poll loop."""
     running_row = _pg_row(status="running", progress_seq=7)
     _, client = _make_app(running_row, None)
     fresh = client.get(f"/jobs/api/job/{_JOB_ID}/state")
-    assert fresh.status_code == 200 and fresh.headers.get("etag") == '"7"'
+    assert fresh.status_code == 200 and fresh.headers.get("etag") == '"running:7"'
     client.close()
 
-    # The terminal transition leaves the seq at 7 (the terminal write's
-    # greatest keeps the flushed progress cursor): the row's status
-    # moved, the cursor did not.
     terminal_row = _pg_row(status="succeeded", progress_seq=7)
     _, client = _make_app(terminal_row, None)
-    answered = client.get(f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"7"'})
+    answered = client.get(
+        f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"succeeded:7"'}
+    )
     assert answered.status_code == 200, (
         "a terminal row at the client's seq must answer 200: the 304 would "
         "hide the terminal transition behind an unchanged cursor and the "
@@ -662,18 +684,142 @@ def test_poll_state_never_304s_a_terminal_row_at_the_same_seq() -> None:
     )
 
 
+def test_poll_state_serves_an_archived_terminal_snapshot() -> None:
+    """A terminal job pruned to ``jobs_archive`` answers 200 with its
+    terminal snapshot instead of 404, and still always answers 200 when the
+    conditional header matches."""
+    archived_row = _pg_row(status="failed", progress_seq=9, progress_state={"step": 4})
+    _, client = _make_app(None, None, archived_row=archived_row)
+
+    resp = client.get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert resp.status_code == 200
+    assert resp.headers.get("etag") == '"failed:9"'
+    assert resp.json() == {
+        "status": "failed",
+        "progress_state": {"step": 4},
+        "progress_seq": 9,
+    }
+
+    conditional = client.get(
+        f"/jobs/api/job/{_JOB_ID}/state", headers={"If-None-Match": '"failed:9"'}
+    )
+    assert conditional.status_code == 200
+    assert conditional.json()["status"] == "failed"
+
+
 def test_poll_state_200_carries_the_conditional_headers_and_body() -> None:
     """The unconditional answer keeps its body and states the ETag, so a
     client can start conditional polling from its very next tick."""
-    pg_row = _pg_row(progress_seq=9, progress_state={"step": 2})
+    pg_row = _pg_row(status="running", progress_seq=9, progress_state={"step": 2})
     _, client = _make_app(pg_row, None)
 
     resp = client.get(f"/jobs/api/job/{_JOB_ID}/state")
     assert resp.status_code == 200
-    assert resp.headers.get("etag") == '"9"'
+    assert resp.headers.get("etag") == '"running:9"'
     body = resp.json()
     assert body["progress_seq"] == 9
     assert body["progress_state"] == {"step": 2}
+
+
+@pytest.mark.asyncio
+async def test_poll_state_read_is_read_only_bounded_and_maps_a_stalled_fetch_to_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The state read runs in a READ ONLY transaction with a transaction-local
+    statement_timeout, and a fetch that outlives the application deadline
+    maps to the router's 503 postgres_unavailable contract instead of hanging."""
+    transactions: list[bool] = []
+    executed: list[tuple[str, tuple[object, ...]]] = []
+
+    class _StalledConnection:
+        def transaction(self, *, readonly: bool = False) -> Any:
+            transactions.append(readonly)
+
+            class _Txn:
+                async def __aenter__(self) -> None:
+                    return None
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Txn()
+
+        async def execute(self, query: str, *args: object) -> str:
+            executed.append((query, args))
+            return "SELECT 1"
+
+        async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    class _StalledPool:
+        def acquire(self, *, timeout: float | None = None) -> Any:
+            conn = _StalledConnection()
+
+            class _Ctx:
+                async def __aenter__(self) -> _StalledConnection:
+                    return conn
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    app, _ = _make_app(None, None, pool=_StalledPool())
+
+    async with asyncio.timeout(2.0):
+        async with _asgi_client(app) as client:
+            resp = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "postgres_unavailable"}
+    assert resp.headers["retry-after"] == "2"
+    assert transactions == [True], "the state lookup must run in a READ ONLY transaction"
+    assert len(executed) == 1
+    assert "set_config('statement_timeout'" in executed[0][0]
+    assert executed[0][1] == ("50ms",), "the server-side bound follows the read timeout"
+
+
+def test_poll_state_propagates_genuine_sql_errors() -> None:
+    """A genuine SQL error is a defect and surfaces as 500, never as the
+    503 postgres_outage envelope."""
+
+    class _FailingConnection:
+        def transaction(self, *, readonly: bool = False) -> Any:
+            class _Txn:
+                async def __aenter__(self) -> None:
+                    return None
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Txn()
+
+        async def execute(self, query: str, *args: object) -> str:
+            return "SELECT 1"
+
+        async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+            raise asyncpg.exceptions.PostgresSyntaxError('syntax error at or near "SELEC"')
+
+    class _FailingPool:
+        def acquire(self, *, timeout: float | None = None) -> Any:
+            conn = _FailingConnection()
+
+            class _Ctx:
+                async def __aenter__(self) -> _FailingConnection:
+                    return conn
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    _, client = _make_app(None, None, pool=_FailingPool())
+
+    resp = client.get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert resp.status_code == 500
 
 
 # ── Subscribe-before-query ordering ─────────────────────────────
@@ -849,6 +995,45 @@ def test_invalid_schema_raises_value_error() -> None:
         create_router(pool, None, schema="bad schema; DROP TABLE jobs;--")
 
 
+@pytest.mark.parametrize(
+    ("factory_kwargs", "field"),
+    [
+        ({"sse_heartbeat_interval": timedelta(0)}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": timedelta(seconds=-1)}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": 15}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": None}, "sse_heartbeat_interval"),
+        ({"sse_heartbeat_interval": float("nan")}, "sse_heartbeat_interval"),
+        ({"max_sse_connections": 0}, "max_sse_connections"),
+        ({"max_sse_connections": -1}, "max_sse_connections"),
+        ({"max_sse_connections": True}, "max_sse_connections"),
+        ({"max_sse_connections": 1.5}, "max_sse_connections"),
+        ({"max_sse_connections": "5"}, "max_sse_connections"),
+        ({"max_sse_connections": float("nan")}, "max_sse_connections"),
+    ],
+    ids=[
+        "heartbeat-zero",
+        "heartbeat-negative",
+        "heartbeat-non-timedelta",
+        "heartbeat-none",
+        "heartbeat-non-finite",
+        "connections-zero",
+        "connections-negative",
+        "connections-boolean",
+        "connections-float",
+        "connections-nonnumeric",
+        "connections-non-finite",
+    ],
+)
+def test_create_router_validates_stream_budget_parameters_eagerly(
+    factory_kwargs: dict[str, Any], field: str
+) -> None:
+    """Invalid heartbeat intervals and connection limits raise ValueError
+    before the router is built instead of reaching asyncio.Semaphore or a
+    zero-length keepalive loop."""
+    with pytest.raises(ValueError, match=field):
+        create_router(_StubPool(_pg_row()), None, **factory_kwargs)
+
+
 # ── Deferred pool resolution ────────────────────────────────────────────
 #
 # A host may construct the progress router before its pool exists and hand
@@ -882,6 +1067,38 @@ def test_pool_resolver_serves_when_no_pool_was_constructed() -> None:
     assert response.json()["progress_seq"] == 9
 
 
+def test_pool_resolver_does_not_close_the_returned_pool() -> None:
+    """A pool's own async-context-manager interface is not a resolver yield.
+
+    ``asyncpg.Pool.__aexit__`` closes the pool. A plain resolver returning an
+    already-open pool must lend it to the route without entering or closing it.
+    """
+
+    class ContextManagerPool(_StubPool):
+        closed = False
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.closed = True
+
+    pool = ContextManagerPool(_pg_row(progress_seq=9))
+
+    def resolve_pool(request: Request) -> Any:
+        return pool
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+    assert pool.closed is False
+
+
 def test_pool_resolver_retains_fastapi_dependency_injection() -> None:
     """A resolver remains a real FastAPI dependency, not a one-argument callback.
 
@@ -905,6 +1122,43 @@ def test_pool_resolver_retains_fastapi_dependency_injection() -> None:
     response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
     assert response.status_code == 200
     assert response.json()["progress_seq"] == 9
+
+
+@pytest.mark.parametrize("async_resolver", [False, True], ids=["sync", "async"])
+def test_pool_resolver_retains_generator_cleanup(async_resolver: bool) -> None:
+    """A yield-style resolver still supplies its pool and runs its teardown.
+
+    Hosts use generator dependencies for request-scoped credential or pool
+    ownership; bounding the resolver must not turn the generator object into
+    the pool or discard the cleanup half of the dependency.
+    """
+    pool = _StubPool(_pg_row(progress_seq=9))
+    lifecycle: list[str] = []
+
+    def sync_resolve_pool(request: Request) -> Any:
+        lifecycle.append("enter")
+        try:
+            yield pool
+        finally:
+            lifecycle.append("exit")
+
+    async def async_resolve_pool(request: Request) -> Any:
+        lifecycle.append("enter")
+        try:
+            yield pool
+        finally:
+            lifecycle.append("exit")
+
+    resolve_pool = async_resolve_pool if async_resolver else sync_resolve_pool
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+    assert lifecycle == ["enter", "exit"]
 
 
 def test_pool_resolver_remains_dependency_overridable() -> None:
@@ -947,6 +1201,115 @@ def test_pool_resolver_reporting_no_pool_answers_the_postgres_outage() -> None:
         assert response.status_code == 503, path
         assert response.json() == {"detail": "postgres_unavailable"}
         assert response.headers["retry-after"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_poll_state_bounds_deferred_pool_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An async pool resolver is part of the state read's bounded dependency
+    path: a resolver that never answers must produce the same retryable 503
+    as a stalled fetch rather than parking the request before handler entry."""
+
+    async def resolve_pool(request: Request) -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(1.0):
+            async with _asgi_client(app) as client:
+                response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    timeout_logs = [log for log in logs if log["event"] == "progress-pool-resolver-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["resolver"] == "resolve_pool"
+    assert timeout_logs[0]["deadline_secs"] == 0.1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yield_resolver", [False, True], ids=["return", "yield"])
+async def test_poll_state_bounds_stalled_sync_pool_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    yield_resolver: bool,
+) -> None:
+    """A synchronous resolver must not hold the request past the read deadline.
+
+    FastAPI runs synchronous dependencies in a worker thread. The resolver
+    adapter must abandon the caller's wait on deadline rather than deferring
+    cancellation until the worker happens to return, including while entering
+    a yield-style dependency.
+    """
+    entered = threading.Event()
+    release = threading.Event()
+    pool = _StubPool(_pg_row())
+
+    def resolve_pool(request: Request) -> Any:
+        entered.set()
+        release.wait()
+        return pool
+
+    def resolve_yielding_pool(request: Request) -> Any:
+        entered.set()
+        release.wait()
+        yield pool
+
+    resolver = resolve_yielding_pool if yield_resolver else resolve_pool
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolver)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(2.0):
+        async with _asgi_client(app) as client:
+            request = asyncio.create_task(client.get(f"/jobs/api/job/{_JOB_ID}/state"))
+            try:
+                await asyncio.to_thread(entered.wait)
+                async with asyncio.timeout(0.5):
+                    response = await request
+            finally:
+                release.set()
+                await request
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_stream_entry_bounds_deferred_pool_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stream route shares the state route's bounded pool-resolver
+    dependency, so a resolver that never answers is a retryable 503 before
+    Redis setup or any stream allocation."""
+
+    async def resolve_pool(request: Request) -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(progress_mod._stream_broker, "BROKER_READ_GRACE_SECS", 0.05)
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    async with asyncio.timeout(1.0):
+        async with _asgi_client(app) as client:
+            response = await client.get(f"/jobs/api/job/{_JOB_ID}/progress/stream")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
 
 
 def test_pool_resolver_admin_unavailable_error_answers_the_postgres_outage() -> None:

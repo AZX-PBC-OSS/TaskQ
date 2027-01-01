@@ -45,10 +45,19 @@
     // never rendered compare equal to the cursor and be dropped as a
     // duplicate (a frozen timeline, at a scale the progress_seq column's
     // bigint domain admits). Every comparison goes through BigInt; the
-    // wire sources (the SSE Last-Event-ID, the poll state endpoint's
-    // ETag header) already carry the exact decimal digits as strings.
+    // wire sources (the SSE Last-Event-ID and the progress_seq digits
+    // inside the poll state endpoint's status-aware ETag) already carry
+    // the exact decimal digits as strings.
     let lastSeenSeq = "0";
     let haveSeenSeq = false;
+    // The last conditional-poll validator the page holds, kept as the opaque
+    // quoted ETag the server sent ("<status>:<progress_seq>"). It is sent
+    // back verbatim in If-None-Match so a status transition that leaves
+    // progress_seq standing still still changes the validator and answers
+    // 200; the sequence cursor above is derived separately from its digits.
+    // Null until the server has told the page one (the template seeds it
+    // from the server-rendered status and sequence when both are present).
+    let lastEtag = null;
     let lastRenderedFingerprint = null;
     let renderedEntry = null;
     // True while a poll fetch is outstanding. A background tab that the
@@ -58,6 +67,11 @@
     // tab's overdue fires are coalesced to one by the browser - catches
     // up with a single request.
     let pollInFlight = false;
+    // Bumped whenever polling stops. A response that arrives after its
+    // polling session ended (a mode flap, a stream reconnect) must not
+    // clear a newer session's in-flight guard, overwrite the newer ETag,
+    // or render its stale snapshot over fresher state.
+    let pollGeneration = 0;
 
     function getBadgeEl() {
         return document.querySelector(".taskq-badge");
@@ -163,15 +177,19 @@
     // performs zero DOM writes.
     // The exact decimal-sequence gate: the cursor advances only on a
     // strictly greater sequence, compared as BigInt over the exact
-    // digits (see the cursor declaration at the top). Non-decimal cursors
-    // advance nothing, the same drop a malformed frame got under the
-    // Number-based gate. Zero is the empty initial cursor for ordinary
-    // progress, but a terminal row can legitimately still carry seq 0.
+    // digits (see the cursor declaration at the top). It accepts the wire
+    // sources as they arrive: a quoted or bare "<status>:<progress_seq>"
+    // ETag, a plain quoted or bare decimal ETag, and an SSE Last-Event-ID.
+    // Non-decimal cursors advance nothing, the same drop a malformed frame
+    // got under the Number-based gate. Zero is the empty initial cursor for
+    // ordinary progress, but a terminal row can legitimately still carry
+    // seq 0.
     function parseSeq(raw, allowZero = false) {
         let text = typeof raw === "string" ? raw : String(raw ?? "");
         if (/^".*"$/.test(text)) text = text.slice(1, -1);
-        if (!/^\d+$/.test(text)) return null;
-        const normalized = text.replace(/^0+(?=\d)/, "");
+        const match = /^(?:[A-Za-z_]+:)?(\d+)$/.exec(text);
+        if (!match) return null;
+        const normalized = match[1].replace(/^0+(?=\d)/, "");
         return normalized === "0" && !allowZero ? null : normalized;
     }
 
@@ -372,27 +390,26 @@
             if (!pollingActive) return;
             if (pollInFlight) return;
             pollInFlight = true;
-            // Conditional GET: the request carries the progress sequence
-            // the page already rendered, so a tick whose data is
-            // unchanged is answered 304 and downloads no state at all.
-            // The fingerprint gate inside acceptProgress is the second
-            // half of the same contract server-side: an identical
-            // snapshot (a re-flushed state with a bumped seq and a fresh
-            // ts) renders nothing; a changed snapshot patches the
-            // rendered entry in place.
+            // Conditional GET: the request carries the opaque ETag the
+            // page last received (or the template seeded), so a tick whose
+            // status and progress sequence are unchanged is answered 304
+            // and downloads no state at all. The fingerprint gate inside
+            // acceptProgress is the second half of the same contract
+            // server-side: an identical snapshot (a re-flushed state with a
+            // bumped seq and a fresh ts) renders nothing; a changed snapshot
+            // patches the rendered entry in place.
+            const requestGeneration = pollGeneration;
             let tickEtag = null;
             fetch(
                 `${BASE}/jobs/api/job/${jobId}/state`,
-                haveSeenSeq
-                    ? { headers: { "If-None-Match": `"${lastSeenSeq}"` } }
-                    : {},
+                lastEtag !== null ? { headers: { "If-None-Match": lastEtag } } : {},
             )
                 .then(function (res) {
-                    pollInFlight = false;
+                    if (requestGeneration !== pollGeneration) return null;
                     if (res.status === 304) return null;
                     // The sequence cursor's exact source: the ETag
-                    // header carries the same decimal digits the
-                    // server compares, quoted, at any magnitude.
+                    // header carries the status and the decimal digits
+                    // the server compares, quoted, at any magnitude.
                     // body.progress_seq is a JS number (a double):
                     // above 2^53 it loses digits, so it is the
                     // fallback only, for a response with no ETag -
@@ -409,8 +426,10 @@
                     return res.json();
                 })
                 .then(function (body) {
+                    if (requestGeneration !== pollGeneration) return;
                     pollInFlight = false;
                     if (!pollingActive || body === null) return;
+                    if (tickEtag !== null) lastEtag = tickEtag;
                     acceptProgress(
                         tickEtag ?? body.progress_seq,
                         body.progress_state ?? {},
@@ -430,7 +449,7 @@
                     }
                 })
                 .catch(function () {
-                    pollInFlight = false;
+                    if (requestGeneration === pollGeneration) pollInFlight = false;
                 });
         }, CONFIG.pollIntervalMs);
 
@@ -443,6 +462,7 @@
     }
 
     function stopPolling() {
+        pollGeneration += 1;
         if (pollingInterval !== null) {
             clearInterval(pollingInterval);
             pollingInterval = null;
@@ -566,14 +586,20 @@
         const mode = badge.getAttribute("data-mode");
         const jobId = section.getAttribute("data-job-id");
 
-        // Seed the dedup cursor from the server-rendered snapshot: the
-        // template already shows this progress, so a poll that returns
-        // the same state (the common idle case) must write nothing at
-        // all, not even once. The attribute is the exact decimal string.
-        const initialSeq = parseSeq(section.getAttribute("data-progress-seq"));
+        // Seed the dedup cursor and the conditional-poll validator from the
+        // server-rendered snapshot: the template already shows this progress,
+        // so a poll that returns the same state (the common idle case) must
+        // write nothing at all, not even once. The sequence attribute is the
+        // exact decimal string; the status attribute, when present, lets the
+        // first poll carry the exact server ETag shape.
+        const initialSeq = parseSeq(section.getAttribute("data-progress-seq"), true);
         if (initialSeq !== null) {
             lastSeenSeq = initialSeq;
             haveSeenSeq = true;
+            const initialStatus = section.getAttribute("data-progress-status");
+            if (initialStatus) {
+                lastEtag = `"${initialStatus}:${initialSeq}"`;
+            }
         }
         try {
             lastRenderedFingerprint = progressFingerprint(

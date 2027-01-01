@@ -164,7 +164,7 @@ asyncio.run(main())
 | `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for a TaskQ-built or provider-backed Redis client |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Factory for the LISTEN connection behind `watch_reclaims()`, for deployments with no DSN |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-built LISTEN connection you own and can share |
-| `poll_timeout` | `float` | `30.0` | Longest gap between transport wakeups before job state is re-fetched. On Postgres alone, `stream()` polls every `min(poll_timeout, 0.5)` seconds, never below 0.1 s and jittered by 20%. |
+| `poll_timeout` | `float` | `30.0` | Longest gap between transport wakeups before job state is re-fetched. Must be a finite positive number of seconds; zero, negative, non-finite, boolean, and non-numeric values raise `ValueError` at construction. The `watch_reclaims(poll_timeout=...)` override is validated the same way at call time. On Postgres alone, `stream()` polls every `min(poll_timeout, 0.5)` seconds, never below 0.1 s and jittered by 20%. |
 | `reclaim_event_visibility_delay` | `timedelta \| None` | 2 s | Margin `watch_reclaims()` and `watch_events()` assume between a `job_events` INSERT and its COMMIT. It must match the worker fleet's margin. |
 | `reload_interval` | `float \| None` | `None` | Seconds between credential-reload rebuilds. This is a constructor argument only; `settings.reload_interval` is ignored here. Requires a factory or provider and a positive finite value. |
 | `reload_schedule` | `ReloadSchedule \| None` | `None` | A `taskq.auth.ReloadSchedule` the provider shorthand's factory records credentials on. Requires `pg_provider` and conflicts with `reload_interval`. |

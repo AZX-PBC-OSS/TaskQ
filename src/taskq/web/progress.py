@@ -106,20 +106,29 @@ Design notes
 """
 
 import asyncio
+import inspect
 import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+)
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.responses import JSONResponse
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
+from starlette.concurrency import run_in_threadpool
 
 from taskq import _json
 from taskq._ids import canonical_job_id
@@ -145,6 +154,10 @@ from taskq.progress._tree import (
     MAX_TRACKED_TREE_JOBS,
     RootTreeTracker,
     TreeEnvelopeVerdict,
+)
+from taskq.ratelimit._config_validation import (  # pyright: ignore[reportPrivateUsage]  # Why: the shared positive-int and positive-timedelta validators are the repository's one config-boundary contract; a local copy would drift.
+    require_positive_int,
+    require_positive_timedelta,
 )
 from taskq.settings import TaskQSettings
 from taskq.web import _stream_broker
@@ -777,6 +790,126 @@ class _Unavailable:
     __slots__ = ()
 
 
+def _stream_pg_read_deadline_secs() -> float:
+    """The one app-level deadline for PostgreSQL reads and live pool resolution.
+
+    The statement timeout bounds the server; this also covers a wedged socket
+    and a host resolver that never answers, plus the same grace the broker read
+    allows.
+    """
+    return _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
+
+
+class _BoundedResolverDependency:
+    """FastAPI dependency adapter that bounds one resolver invocation.
+
+    ``__wrapped__`` keeps the host resolver's FastAPI signature and nested
+    ``Depends`` graph, while ``__hash__`` and ``__eq__`` keep the original
+    callable as the key ``app.dependency_overrides`` is registered under. The
+    async-generator wrapper bounds resolver entry, including the first step of
+    a yield dependency, then leaves the deadline active only until the pool is
+    yielded so request work and teardown retain FastAPI's normal lifetime. An
+    expired entry deadline becomes pool unavailability; a host-raised
+    ``TimeoutError`` propagates unchanged.
+    """
+
+    __wrapped__: Callable[..., Any]
+    __name__: str
+
+    def __init__(self, resolver: Callable[..., Any]) -> None:
+        self._resolver = resolver
+        self.__wrapped__ = resolver
+        self.__name__ = getattr(resolver, "__name__", type(resolver).__name__)
+
+    def __hash__(self) -> int:
+        return hash(self._resolver)
+
+    def __eq__(self, other: object) -> bool:
+        return other is self._resolver or other is self
+
+    def _generator_kind(self) -> Literal["async", "sync"] | None:
+        """Classify the resolver, never an arbitrary value it returns.
+
+        In particular, an asyncpg pool is itself an async context manager whose
+        exit closes it. Only a generator (including one decorated with
+        ``contextmanager`` / ``asynccontextmanager``) makes its result a
+        request-scoped dependency to enter and exit.
+        """
+        target = self._resolver
+        while isinstance(target, partial):
+            target = target.func
+        candidates = [target]
+        if not inspect.isroutine(target):
+            candidates.append(type(target).__call__)
+        for candidate in candidates:
+            unwrapped = inspect.unwrap(candidate)
+            if inspect.isasyncgenfunction(unwrapped):
+                return "async"
+            if inspect.isgeneratorfunction(unwrapped):
+                return "sync"
+        return None
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        timeout_cm = asyncio.timeout(_stream_pg_read_deadline_secs())
+        manager: AbstractAsyncContextManager[Any] | None = None
+        generator_kind = self._generator_kind()
+        try:
+            async with timeout_cm:
+                result: Any = (
+                    self._resolver(**kwargs)
+                    if is_async_callable(self._resolver)
+                    else await run_in_threadpool(self._resolver, **kwargs)
+                )
+                result = await result if inspect.isawaitable(result) else result
+
+                # Match FastAPI's resolver forms before yielding through the
+                # adapter. A generator or decorated context manager is entered
+                # under the deadline, but its exit remains request-scoped rather
+                # than being squeezed into the database read budget.
+                if generator_kind is not None:
+                    if isinstance(result, AbstractAsyncContextManager):
+                        manager = cast("AbstractAsyncContextManager[Any]", result)
+                    elif isinstance(result, AbstractContextManager):
+                        manager = contextmanager_in_threadpool(
+                            cast("AbstractContextManager[Any]", result)
+                        )
+                    elif generator_kind == "async":
+                        manager = cast(
+                            "AbstractAsyncContextManager[Any]",
+                            asynccontextmanager(lambda: result)(),
+                        )
+                    else:
+                        manager = cast(
+                            "AbstractAsyncContextManager[Any]",
+                            contextmanager_in_threadpool(contextmanager(lambda: result)()),
+                        )
+                resolved = cast(
+                    "Any", await manager.__aenter__() if manager is not None else result
+                )
+        except TimeoutError as exc:
+            if not timeout_cm.expired():
+                raise
+            logger.warning(
+                "progress-pool-resolver-timeout",
+                resolver=self.__name__,
+                deadline_secs=_stream_pg_read_deadline_secs(),
+            )
+            raise AdminPoolUnavailableError(
+                "the PostgreSQL pool resolver did not answer within the read deadline"
+            ) from exc
+
+        if manager is None:
+            yield resolved
+            return
+        try:
+            yield resolved
+        except BaseException as exc:
+            if not await manager.__aexit__(type(exc), exc, exc.__traceback__):
+                raise
+        else:
+            await manager.__aexit__(None, None, None)
+
+
 async def _read_live_pg[T](
     resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]],
     read: Callable[[BoundedPool], Awaitable[T]],
@@ -806,9 +939,7 @@ async def _read_live_pg[T](
         # The app-level deadline covers live pool resolution as well as a
         # wedged socket the statement's own server-side timeout cannot reach;
         # the grace matches the broker read.
-        async with asyncio.timeout(
-            _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
-        ):
+        async with asyncio.timeout(_stream_pg_read_deadline_secs()):
             pg_pool = await resolve_pg_pool()
             if pg_pool is None:
                 logger.warning(unavailable_event, **log_fields, error_type="no_live_pool")
@@ -832,18 +963,48 @@ async def _read_live_pg[T](
 
 @dataclass(frozen=True, slots=True)
 class _DurableProgressSql:
-    """The job row projection a stream reconciles against, live table then archive.
+    """The job row projection shared by stream reconciliation and poll state, live table then archive.
 
     Both statements carry the same ``progress_state, progress_seq, status``
     projection and both are rendered from the schema the route resolved through
     ``require_schema``, so the table names are identifiers this module
     validated, never request text. Pairing them keeps a caller from wiring one
-    table without the other: a job pruned to the archive mid-stream is exactly
-    the case the second statement exists for.
+    table without the other: a job pruned to the archive mid-stream or before
+    a poll is exactly the case the second statement exists for.
     """
 
     live: str
     archived: str
+
+
+async def _load_progress_row(
+    pg_pool: BoundedPool,
+    sql: _DurableProgressSql,
+    job_id: UUID,
+) -> Mapping[str, Any] | None:
+    """Read the job's durable progress row from ``jobs``, else ``jobs_archive``.
+
+    One bounded, read-only lookup shared by the poll-state endpoint and the
+    single-job stream's keepalive reconciliation: the live table is read first
+    and the archive only on a miss, so a live job does not pay for an archive
+    lookup and a pruned terminal job still answers. The transaction is
+    ``READ ONLY`` and carries a transaction-local ``statement_timeout`` equal to the stream's
+    server-side bound, so neither statement can outlive its budget or write.
+    The caller wraps this in :func:`_read_live_pg`, which owns the application
+    deadline and the outage classification.
+    """
+    async with pg_pool.acquire() as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        async with conn.transaction(readonly=True):
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true)",
+                f"{max(1, int(_STREAM_PG_READ_TIMEOUT_SECS * 1000))}ms",
+            )
+            row = await conn.fetchrow(sql.live, job_id)
+            if row is None:
+                row = await conn.fetchrow(sql.archived, job_id)
+            # Why the cast: asyncpg's Record is a mapping at runtime but its
+            # stubs do not declare the Mapping protocol.
+            return cast("Mapping[str, Any] | None", row)
 
 
 async def _durable_progress_row(
@@ -865,17 +1026,12 @@ async def _durable_progress_row(
     (the row is in neither table).
 
     The live table is read first and the archive only on a miss, so a
-    streaming job costs one statement and a pruned terminal job still answers.
+    streaming job does not pay for an archive lookup and a pruned terminal job
+    still answers.
     """
 
     async def _read(pg_pool: BoundedPool) -> Mapping[str, Any] | None:
-        async with pg_pool.acquire() as conn:
-            row = await conn.fetchrow(sql.live, job_id)
-            if row is None:
-                row = await conn.fetchrow(sql.archived, job_id)
-            # Why the cast: asyncpg's Record is a mapping at runtime but its
-            # stubs do not declare the Mapping protocol.
-            return cast("Mapping[str, Any] | None", row)
+        return await _load_progress_row(pg_pool, sql, job_id)
 
     row = await _read_live_pg(
         resolve_pg_pool,
@@ -1834,6 +1990,16 @@ def create_router(
         from inside the route so a host's more specific exception handler
         cannot answer an admin request before the admin's boundary.
     """
+    sse_heartbeat_interval = require_positive_timedelta(
+        sse_heartbeat_interval,
+        field="progress create_router 'sse_heartbeat_interval'",
+    )
+    if max_sse_connections is not None:
+        max_sse_connections = require_positive_int(
+            max_sse_connections,
+            field="progress create_router 'max_sse_connections'",
+        )
+
     settings_to_resolve = settings
     if isinstance(settings, Mapping) and (
         schema is not None or max_sse_connections is not None or client is not None
@@ -1905,6 +2071,10 @@ def create_router(
 
     if max_sse_connections is None:
         max_sse_connections = resolved_settings.progress_max_sse_connections
+    max_sse_connections = require_positive_int(
+        max_sse_connections,
+        field="progress create_router 'max_sse_connections'",
+    )
     # One budget per router, not one per process: the cap comes from this
     # mount's resolved settings, so two mounts are two configurations and a
     # saturated one-permit mount must not refuse another mount's first
@@ -2056,6 +2226,10 @@ def _build_progress_router(
     also supplies ``frame_http_exception`` for pool-readiness errors translated
     after its route wrapper has unwound; standalone routes need no such hook.
     """
+    sse_heartbeat_interval = require_positive_timedelta(
+        sse_heartbeat_interval,
+        field="progress router 'sse_heartbeat_interval'",
+    )
     router_kwargs: dict[str, Any] = {
         "tags": ["progress"],
         "route_class": route_class,
@@ -2127,13 +2301,14 @@ def _build_progress_router(
     _resolve_schema: Callable[..., Any] = (
         resolve_schema if resolve_schema is not None else _constructed_schema
     )
+    _bounded_resolve_pool = _BoundedResolverDependency(_resolve_pool)
 
     def _get_schema(resolved: str = Depends(_resolve_schema)) -> str:
         return require_schema(resolved)
 
     def _get_pool(
         request: Request,
-        pool: asyncpg.Pool | None = Depends(_resolve_pool),
+        pool: asyncpg.Pool | None = Depends(_bounded_resolve_pool),
     ) -> BoundedPool:
         # Every checkout below is bounded (TASKQ_ADMIN_ACQUIRE_TIMEOUT): a
         # pool with nothing to give answers 503 instead of hanging the
@@ -2467,9 +2642,7 @@ def _build_progress_router(
             # wedged async resolver strands the subscription and the slot
             # before any generator's cleanup owner exists.
             try:
-                async with asyncio.timeout(
-                    _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
-                ):
+                async with asyncio.timeout(_stream_pg_read_deadline_secs()):
                     opening_pool = await resolve_stream_pool()
                     if opening_pool is None:
                         raise _postgres_unavailable()
@@ -2605,24 +2778,32 @@ def _build_progress_router(
         """Return the current progress state for a job (polling fallback).
 
         Polling is a first-class mode of the admin UI, so the poll is
-        conditional: a client that already rendered the current state
-        sends ``If-None-Match`` with the progress sequence it has (the
-        seq doubles as the ETag), and an unchanged tick is answered
-        ``304`` with no body at all - the poll cadence never re-downloads
-        data the client already has.
+        conditional: the response carries an ``ETag`` naming both the job's
+        status and its progress sequence (``"<status>:<progress_seq>"``), and
+        a client that already rendered that state sends it back in
+        ``If-None-Match``. An unchanged non-terminal tick is answered ``304``
+        with no body at all, while a status transition that leaves
+        ``progress_seq`` standing still still answers ``200`` because the
+        status is part of the validator. Terminal rows (live or archived)
+        always answer ``200`` so the terminal body is the one download that
+        ends a polling client's loop.
+
+        The lookup reads ``jobs`` first and ``jobs_archive`` on a miss under
+        the stream read deadline, inside a ``READ ONLY`` transaction with a
+        transaction-local ``statement_timeout``.
 
         Response body::
 
             {"status": <str>, "progress_state": <dict | null>, "progress_seq": <int>}
 
-        HTTP 304, ``If-None-Match`` matches the current progress_seq: the
+        HTTP 304, ``If-None-Match`` matches the current non-terminal ETag: the
         client's rendered state is current, nothing to download.
         HTTP 403, job not authorized.
-        HTTP 404, job not found (or host authorizer chose 404).
+        HTTP 404, job not found in ``jobs`` or ``jobs_archive`` (or host
+        authorizer chose 404).
         HTTP 500, job authorization failed unexpectedly.
-        HTTP 503, PostgreSQL pool unavailable (for example, ``resolve_pg_pool``
-        returned ``None`` before handler entry or pool acquisition timed out)
-        or job authorization timed out.
+        HTTP 503, PostgreSQL pool unavailable, the read timed out, or job
+        authorization timed out.
         """
         if authorize_job is not None:
             await _authorize_job_request(
@@ -2632,32 +2813,35 @@ def _build_progress_router(
                 endpoint="job_state",
             )
 
-        progress_sql = _PROGRESS_SQL.format(schema=schema)
-        async with pg_pool.acquire() as conn:
-            row = await conn.fetchrow(progress_sql, job_id)
+        sql = _DurableProgressSql(
+            live=_PROGRESS_SQL.format(schema=schema),
+            archived=_ARCHIVED_PROGRESS_SQL.format(schema=schema),
+        )
 
+        async def _resolve_pool() -> BoundedPool | None:
+            return pg_pool
+
+        row = await _read_live_pg(
+            _resolve_pool,
+            lambda pool: _load_progress_row(pool, sql, job_id),
+            unavailable_event="progress-state-postgres-unavailable",
+            log_fields={"job_id": str(job_id)},
+        )
+        if isinstance(row, _Unavailable):
+            raise _postgres_unavailable()
         if row is None:
             raise HTTPException(status_code=404, detail="job not found")
 
-        # The progress sequence is a monotonically increasing write cursor
-        # on the progress bytes this endpoint returns, so it is the ETag
-        # for the progress state: a seq the client already rendered means
-        # every progress field (including the fingerprint the client
-        # derives from it) is unchanged.
-        #
-        # The terminal rows are the exception: the terminal writes' seq
-        # expression is greatest(progress_seq, $buffer_seq) and the
-        # consumer passes the seq its progress buffer just flushed,
-        # exactly the row's current cursor, so the status flips terminal
-        # and the cursor stands still. A 304 there would hide the
-        # terminal transition behind an unchanged cursor, and a polling-only
-        # client (which stops only on a downloaded terminal status)
-        # would render running forever. A terminal row therefore always
-        # answers 200: the terminal body is the last body a poll client
-        # needs, the one download that ends the poll loop, so the cost is
-        # one bounded download per job and the seq-matching 304 keeps
-        # serving the steady non-terminal state.
-        etag = f'"{row["progress_seq"]}"'
+        # The validator covers both fields of the progress body: the progress
+        # sequence is a monotonically increasing write cursor and the status
+        # can transition (scheduled -> pending -> running -> terminal) while
+        # the cursor stands still, so a sequence-only validator would answer
+        # 304 across a status change and leave a polling client rendering the
+        # old status forever. The terminal rows remain the exception to the
+        # 304 path: a terminal body is the last body a poll client needs, the
+        # one download that ends the poll loop, so a terminal row always
+        # answers 200.
+        etag = f'"{row["status"]}:{row["progress_seq"]}"'
         is_terminal = row["status"] in TERMINAL_STATUSES
         if not is_terminal and request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag})

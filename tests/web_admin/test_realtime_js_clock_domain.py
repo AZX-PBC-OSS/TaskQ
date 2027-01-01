@@ -78,9 +78,10 @@ const jobDetailConfig = {
 };
 
 const sseScenario = scenario === "sse-replay-and-stale";
+const staleSessionScenario = scenario === "stale-session-poll";
 
 const badge = {
-    attrs: { "data-mode": sseScenario ? "realtime" : "polling" },
+    attrs: { "data-mode": sseScenario || staleSessionScenario ? "realtime" : "polling" },
     textContent: "",
     setAttribute(k, v) { this.attrs[k] = v; },
     getAttribute(k) { return this.attrs[k]; },
@@ -168,14 +169,59 @@ const POLL_SCRIPT = {
         { notModified: true },
         { notModified: true },
     ],
+    // The response headers have arrived, but its JSON body is still downloading.
+    "body-in-flight-overlap": [
+        {
+            holdBody: true,
+            body: { status: "running", progress_seq: 40, progress_state: { percent: 90, step: "almost" } },
+        },
+        { notModified: true },
+        { notModified: true },
+    ],
 };
 
 let pollCount = 0;
+let staleSessionCall = 0;
+let releaseStalePoll = null;
+
+function stateResponse(status, body) {
+    return {
+        status: status,
+        json: function () { return body; },
+        headers: {
+            get: function (name) {
+                if (name.toLowerCase() !== "etag") return null;
+                if (status === 304) return null;
+                return `"${body.status}:${body.progress_seq}"`;
+            },
+        },
+    };
+}
 
 global.fetch = function (url, opts) {
     net.push(`fetch:${url}`);
     if (opts && opts.headers && opts.headers["If-None-Match"] !== undefined) {
         net.push(`inm:${opts.headers["If-None-Match"]}`);
+    }
+    if (staleSessionScenario) {
+        const call = staleSessionCall;
+        staleSessionCall += 1;
+        if (call === 0) {
+            const oldBody = {
+                status: "running",
+                progress_seq: 40,
+                progress_state: { percent: 10, step: "old" },
+            };
+            return new Promise(function (resolve) {
+                releaseStalePoll = function () { resolve(stateResponse(200, oldBody)); };
+            });
+        }
+        const body = {
+            status: "running",
+            progress_seq: 41,
+            progress_state: { percent: 20, step: "new" },
+        };
+        return Promise.resolve(stateResponse(200, body));
     }
     const script = POLL_SCRIPT[scenario];
     const scripted = script[pollCount] ?? script[script.length - 1];
@@ -184,13 +230,23 @@ global.fetch = function (url, opts) {
         const body = scripted.body;
         return new Promise(function (resolve) {
             held.push(function () {
-                resolve({ status: 200, json: function () { return body; } });
+                resolve(stateResponse(200, body));
             });
         });
     }
+    if (scripted.holdBody) {
+        const body = scripted.body;
+        const response = stateResponse(200, body);
+        response.json = function () {
+            return new Promise(function (resolve) {
+                held.push(function () { resolve(body); });
+            });
+        };
+        return Promise.resolve(response);
+    }
     const status = scripted.notModified ? 304 : 200;
     const body = scripted.notModified ? {} : scripted;
-    return Promise.resolve({ status: status, json: function () { return body; } });
+    return Promise.resolve(stateResponse(status, body));
 };
 
 global.EventSource = class {
@@ -201,6 +257,9 @@ global.EventSource = class {
         net.push(`sse-open:${url}`);
     }
     addEventListener(name, fn) { this.handlers[name] = fn; }
+    emit(name) {
+        if (this.handlers[name]) this.handlers[name]({});
+    }
 };
 
 global.setInterval = function (fn, ms) {
@@ -268,7 +327,7 @@ function fireSse(evt) {
         fireSse(evt42);
         await settle();
         out.localTime = new Date(evt41.ts).toLocaleTimeString();
-    } else if (scenario === "in-flight-overlap") {
+    } else if (scenario === "in-flight-overlap" || scenario === "body-in-flight-overlap") {
         mark("tick1");
         await firePoll();
         mark("tick2");
@@ -277,6 +336,20 @@ function fireSse(evt) {
         for (const release of held) release();
         await settle();
         mark("tick3");
+        await firePoll();
+    } else if (staleSessionScenario) {
+        mark("poll1");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("stop");
+        global.lastEventSource.emit("open");
+        mark("poll2");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("release");
+        releaseStalePoll();
+        await settle();
+        mark("poll3");
         await firePoll();
     } else {
         mark("tick1");
@@ -351,7 +424,7 @@ def test_a_suspended_tab_resumes_with_one_catchup_poll_and_one_render() -> None:
     # The overdue fire: one request, the stale-seq's own catch-up.
     assert net["resume"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"40"',
+        'inm:"running:40"',
     ], f"the resumed tab must issue exactly one conditional catch-up GET: {net['resume']}"
 
     # It patches the rendered entry in place, exactly the nodes the fresh
@@ -374,7 +447,7 @@ def test_a_suspended_tab_resumes_with_one_catchup_poll_and_one_render() -> None:
     # The next fire after the catch-up is a 304 that writes nothing.
     assert net["resume-next"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"41"',
+        'inm:"running:41"',
     ], f"the catch-up must advance the conditional-GET cursor: {net['resume-next']}"
     assert dom["resume-next"] == [], (
         f"a 304 after the catch-up must write nothing: {dom['resume-next']}"
@@ -408,7 +481,7 @@ def test_an_outstanding_poll_never_stacks_a_second_one() -> None:
     # and a 304 writes nothing.
     assert net["tick3"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"40"',
+        'inm:"running:40"',
     ], f"the late render must advance the conditional-GET cursor: {net['tick3']}"
     assert dom["tick3"] == [], f"a 304 after the late render must write nothing: {dom['tick3']}"
 
@@ -424,6 +497,45 @@ def test_an_outstanding_poll_never_stacks_a_second_one() -> None:
         "fetch:/jobs/api/job/j1/state",
         "fetch:/jobs/api/job/j1/state",
     ], f"exactly two conditional GETs run the whole scenario: {log['net']}"
+
+
+@requires_node
+def test_a_poll_whose_body_is_still_downloading_never_stacks_a_second_one() -> None:
+    """A fetch remains in flight while its JSON body downloads. Clearing the
+    guard when headers arrive would let the next tick overlap a request whose
+    state and validator have not been consumed yet."""
+    log = _drive("body-in-flight-overlap")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["tick1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["tick2"] == [], f"the body is still in flight: {net['tick2']}"
+    assert len([e for e in dom["release"] if e.startswith("timeline-append:")]) == 1
+    assert net["tick3"] == [
+        "fetch:/jobs/api/job/j1/state",
+        'inm:"running:40"',
+    ]
+    assert dom["tick3"] == []
+
+
+@requires_node
+def test_a_late_poll_from_a_stopped_session_cannot_overwrite_newer_state() -> None:
+    """A response that arrives after its polling session stopped (a stream
+    reconnect stopped the poller, then the stream dropped again and a newer
+    polling session ran) must not touch the newer session's in-flight guard,
+    ETag cursor, or DOM. Without the session generation check, the late old
+    response would overwrite the newer ETag with its stale sequence."""
+    log = _drive("stale-session-poll")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert any(e.startswith("timeline-append:") for e in dom["poll2"]), (
+        f"the second polling session must render the newer snapshot: {dom['poll2']}"
+    )
+    assert dom["release"] == [], (
+        f"the late response from the stopped session must write nothing: {dom['release']}"
+    )
+    assert net["poll3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"'], (
+        f"the late response must not regress the ETag cursor: {net['poll3']}"
+    )
 
 
 @requires_node

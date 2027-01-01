@@ -121,7 +121,10 @@ from taskq.client._event_cursor import (
     RetentionGapGate,
     maybe_probe_visibility_risk,
 )
-from taskq.client._handle import JobHandle
+from taskq.client._handle import (
+    JobHandle,
+    _validated_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the client's one timeout validator lives with JobHandle's read-back waits; a second copy would drift.
+)
 from taskq.client._jobs import JobsClient
 from taskq.client._redis_health import ping_redis_bounded
 from taskq.client._transport import progress_event_stream
@@ -1088,7 +1091,9 @@ class TaskQ:
         this to share a dedicated LISTEN conn across callers.
     poll_timeout:
         Maximum seconds to wait between transport wakeups before re-fetching
-        job state. Defaults to ``30.0``. :meth:`stream` on Postgres alone
+        job state. Defaults to ``30.0``. Must be a finite positive number of
+        seconds; zero, negative, non-finite, boolean, and non-numeric values
+        raise ``ValueError`` at construction. :meth:`stream` on Postgres alone
         has no wakeups and polls every ``min(poll_timeout, 0.5)`` seconds
         (never below 0.1 s, jittered ±20%).
     reload_interval:
@@ -1206,6 +1211,9 @@ class TaskQ:
         # it is a misconfiguration rather than a no-op, and a Redis decision
         # (the opt-out, or deferring the owned open) beside an argument that
         # contradicts it is refused by name.
+        validated_poll_timeout = _validated_timeout(
+            poll_timeout, name="TaskQ 'poll_timeout'", allow_zero=False
+        )
         if not isinstance(close_pg_provider, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime boundary guard; untyped truthy values must not silently transfer ownership.
             raise TypeError(
                 f"TaskQ 'close_pg_provider' must be a bool, got {type(close_pg_provider).__name__}"
@@ -1553,7 +1561,7 @@ class TaskQ:
         self._owned_redis: redis_async.Redis | None = None  # type: ignore[type-arg]  # Why: erasure boundary, redis_async is under TYPE_CHECKING and redis-py stubs expose Redis as an unparameterised generic.
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
-        self._poll_timeout = poll_timeout
+        self._poll_timeout = validated_poll_timeout
         # Passed through as the constructed PostgresBackend's default for
         # poll_reclaim_events, poll_job_events, and latest_event_id. Must match the worker
         # fleet's margin: correctness depends on writer transaction duration,
@@ -3715,7 +3723,7 @@ class TaskQ:
             async for event in feed:
                 yield event
 
-    async def watch_reclaims(
+    def watch_reclaims(
         self,
         after_id: int = 0,
         *,
@@ -3831,6 +3839,10 @@ class TaskQ:
 
         Raises
         ------
+        ValueError
+            *poll_timeout* is given and is not a finite positive number of
+            seconds (zero, negative, non-finite, boolean, or non-numeric);
+            validated eagerly at call time before iteration begins.
         RuntimeError
             Called before ``tq.open()`` or outside an ``async with`` block.
         EventRetentionGapError
@@ -3839,38 +3851,45 @@ class TaskQ:
             of silently skipping to live. See
             :class:`~taskq.exceptions.EventRetentionGapError`.
         """
-        client = self._require_open()
-        timeout = poll_timeout if poll_timeout is not None else self._poll_timeout
-
-        has_listen_source = (
-            self._dsn is not None
-            or self._pg_conn_factory is not None
-            or self._listen_conn is not None
+        timeout = (
+            _validated_timeout(poll_timeout, name="watch_reclaims 'poll_timeout'", allow_zero=False)
+            if poll_timeout is not None
+            else self._poll_timeout
         )
-        if client.redis_client is None and has_listen_source:
-            gen: AsyncGenerator[EventRow, None] = _watch_reclaims_pg(
-                self._dsn,
-                self._schema,
-                client,
-                timeout,
-                after_id=after_id,
-                pg_conn_factory=self._pg_conn_factory,
-                listen_conn=self._listen_conn,
-                direct_tls=self._pg_direct_tls,
-                connect_timeout=self._pg_connect_timeout,
-                keepalive=self._pg_tcp_keepalive,
-                visibility_delay=(
-                    self._reclaim_event_visibility_delay
-                    if self._reclaim_event_visibility_delay is not None
-                    else RECLAIM_EVENT_VISIBILITY_DELAY
-                ),
-            )
-        else:
-            gen = _watch_reclaims_poll(client, timeout, after_id=after_id)
 
-        async with contextlib.aclosing(gen) as agen:
-            async for evt in agen:
-                yield evt
+        async def _stream() -> AsyncGenerator[EventRow, None]:
+            client = self._require_open()
+            has_listen_source = (
+                self._dsn is not None
+                or self._pg_conn_factory is not None
+                or self._listen_conn is not None
+            )
+            if client.redis_client is None and has_listen_source:
+                gen: AsyncGenerator[EventRow, None] = _watch_reclaims_pg(
+                    self._dsn,
+                    self._schema,
+                    client,
+                    timeout,
+                    after_id=after_id,
+                    pg_conn_factory=self._pg_conn_factory,
+                    listen_conn=self._listen_conn,
+                    direct_tls=self._pg_direct_tls,
+                    connect_timeout=self._pg_connect_timeout,
+                    keepalive=self._pg_tcp_keepalive,
+                    visibility_delay=(
+                        self._reclaim_event_visibility_delay
+                        if self._reclaim_event_visibility_delay is not None
+                        else RECLAIM_EVENT_VISIBILITY_DELAY
+                    ),
+                )
+            else:
+                gen = _watch_reclaims_poll(client, timeout, after_id=after_id)
+
+            async with contextlib.aclosing(gen) as agen:
+                async for evt in agen:
+                    yield evt
+
+        return _stream()
 
     def watch_events(
         self,
