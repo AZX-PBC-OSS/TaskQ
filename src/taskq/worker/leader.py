@@ -248,8 +248,28 @@ type _DetachedLeaderConn = tuple[asyncpg.Connection, _LeaderConnSlot]
 #: trusting its own term. The local window opens at the instant the renewal
 #: attempt starts while the server's expiry is written after the round trip,
 #: so this margin plus that round trip is the gap in which no process acts as
-#: leader, the gap that makes the two windows unable to overlap.
+#: leader, the gap that makes the two windows unable to overlap. The effective
+#: margin is capped at half the lease (see :func:`_leader_trusted_until`) so a
+#: lease at the allowed 1.0 s minimum keeps a positive trust window.
 _LEADER_TRUST_MARGIN_SECS: Final[float] = 1.0
+
+
+def _leader_trusted_until(attempt_started: float, lease: float) -> float:
+    """Monotonic instant at which a term won at *attempt_started* stops being trusted.
+
+    The server's ``expires_at`` is stamped after the election round trip while
+    this local window opens when the attempt started, leaving the margin plus
+    that round trip as the gap in which neither the old nor a successor process
+    acts as leader. At the allowed minimum lease (1.0 s) a flat 1.0 s margin
+    would close the window the instant the attempt started and make a validly
+    configured leader resign in a tight loop, so the margin is capped at half
+    the lease. Any allowed lease therefore gets a positive window, while leases
+    of 2.0 s and above keep the full 1.0 s margin unchanged (40 s default lease
+    -> 39 s window; 1.0 s lease -> 0.5 s window).
+    """
+    margin = min(_LEADER_TRUST_MARGIN_SECS, lease * 0.5)
+    return attempt_started + lease - margin
+
 
 #: How many heartbeat intervals the recorded holder's ``last_seen_at`` ping may
 #: be silent before its row is takeable. This is the horizon for a holder from
@@ -1840,20 +1860,19 @@ class MaintenanceLeader:
             max(term.trusted_until - attempt_started, 0.0),
             float(self._deps.settings.dispatcher_command_timeout),
         )
+        lease = self._deps.settings.resolved_leader_lease
         async with asyncio.timeout(budget):
             expires_at = await conn.fetchval(
                 renew_sql,
                 self._worker_id,
                 term.elected_at,
-                self._deps.settings.resolved_leader_lease,
+                lease,
             )
         if expires_at is None:
             return None
         return LeaderTerm(
             elected_at=term.elected_at,
-            trusted_until=attempt_started
-            + self._deps.settings.resolved_leader_lease
-            - _LEADER_TRUST_MARGIN_SECS,
+            trusted_until=_leader_trusted_until(attempt_started, lease),
             takeover_recovery_secs=term.takeover_recovery_secs,
         )
 
@@ -2105,9 +2124,9 @@ class MaintenanceLeader:
         """
         self._resign_fence = LeaderTerm(
             elected_at=elected_at,
-            trusted_until=attempt_started
-            + self._deps.settings.resolved_leader_lease
-            - _LEADER_TRUST_MARGIN_SECS,
+            trusted_until=_leader_trusted_until(
+                attempt_started, self._deps.settings.resolved_leader_lease
+            ),
         )
         await self._resign_at_stop()
 
@@ -2645,9 +2664,9 @@ class MaintenanceLeader:
         """
         term = LeaderTerm(
             elected_at=election.elected_at,
-            trusted_until=attempt_started
-            + self._deps.settings.resolved_leader_lease
-            - _LEADER_TRUST_MARGIN_SECS,
+            trusted_until=_leader_trusted_until(
+                attempt_started, self._deps.settings.resolved_leader_lease
+            ),
         )
         # Captured the moment the row is won, before the conn opens that
         # complete the assume: even a won-then-unassumable election leaves

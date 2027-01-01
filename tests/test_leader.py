@@ -45,6 +45,7 @@ from taskq.worker.leader import (
     LeaderElection,
     MaintenanceLeader,
     _build_retention_per_status,
+    _leader_trusted_until,
     _schedule_utc_to_cron,
     build_leader_lease_sql,
     prune_terminal_jobs,
@@ -5289,6 +5290,24 @@ async def test_step_down_stops_leading_before_the_lock_can_be_released(
 # ── The trust window narrows leading() on this process's own clock ───────
 
 
+async def test_trusted_until_keeps_a_positive_window_at_the_minimum_lease() -> None:
+    """The trust margin is capped at half the lease so the allowed 1.0 s
+    minimum still gets a positive window, while leases of 2.0 s and above keep
+    the full margin unchanged."""
+    started = 100.0
+    assert _leader_trusted_until(started, 1.0) == pytest.approx(started + 0.5)
+    assert _leader_trusted_until(started, 2.0) == pytest.approx(
+        started + 2.0 - _LEADER_TRUST_MARGIN_SECS
+    )
+    assert _leader_trusted_until(started, 40.0) == pytest.approx(
+        started + 40.0 - _LEADER_TRUST_MARGIN_SECS
+    )
+    for lease in (1.0, 1.25, 1.5, 2.0, 40.0):
+        assert _leader_trusted_until(started, lease) > started, (
+            f"lease {lease} produced a zero-width trust window"
+        )
+
+
 async def test_leading_narrows_false_once_the_trust_window_closes() -> None:
     """``leading()`` answers by the monotonic deadline, not the event.
 
@@ -5451,10 +5470,10 @@ async def test_persistent_dedicated_conn_failure_hands_the_won_lease_back(
     anchor survives the resign (a still-broken pod buying a fresh window
     per re-win is exactly the unbounded hold being fixed).
 
-    ``leader_lease`` is pinned to the 1 s floor, so the trust window
-    (lease - the 1 s margin) is spent the moment the first failed assume
-    anchors it: the first failed cycle keeps the row (the blip budget,
-    pinned separately below), the second hands it back.
+    ``leader_lease`` is pinned to the 1 s floor, whose proportional margin
+    leaves a 0.5 s trust window. The first failed assume anchors that window
+    and keeps the row (the blip budget pinned separately below); once the
+    window is spent the next re-win hands the row straight back.
     """
     import taskq.worker.leader as leader_mod
 

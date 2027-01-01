@@ -2347,10 +2347,12 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 if not still_leading():
                                     leader_tick_completed = False
                                     break
-                                # Refresh liveness at every spec boundary, so a
-                                # healthy multi-spec tick never ages out between
-                                # the tick's top stamp and its trailing sleep.
-                                ctx.deps.liveness.tick(
+                                # Refresh the in-flight iteration's liveness at
+                                # every spec boundary, so a healthy multi-spec tick
+                                # never ages out between the top tick and the trailing
+                                # sleep while iteration accounting stays one tick per
+                                # loop iteration.
+                                ctx.deps.liveness.refresh(
                                     "leader.sweep", period=ctx.deps.settings.sweep_interval
                                 )
                                 if (
@@ -2438,8 +2440,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 guard.ok()
         # Start the trailing sleep at liveness age zero: the detector's
         # stamp-to-stamp gap is then bounded by the work phase alone
-        # (deadline + unwind), never work stacked onto the sleep.
-        ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
+        # (deadline + unwind), never work stacked onto the sleep. This is a
+        # refresh of the in-flight iteration, not a new tick, so the next
+        # top-of-iteration tick still counts one iteration per loop cycle.
+        ctx.deps.liveness.refresh("leader.sweep", period=ctx.deps.settings.sweep_interval)
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 

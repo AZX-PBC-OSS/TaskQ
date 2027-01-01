@@ -121,6 +121,22 @@ def test_liveness_ages_feed_observability() -> None:
     assert ages == {"heartbeat": 2.0}
 
 
+def test_liveness_refresh_resets_staleness_without_restarting_the_loop() -> None:
+    """``refresh`` updates the in-flight stamp and period with ``tick``'s
+    storage and locking, so a long iteration stays fresh without adding a
+    new iteration."""
+    t, clock = _clock()
+    liveness = LoopLiveness(grace_factor=1.0, stale_floor=0.0, clock=clock)
+    liveness.tick("leader.sweep", period=10.0)
+    t[0] += 9.0
+    liveness.refresh("leader.sweep", period=10.0)
+    t[0] += 9.0
+    assert liveness.ages() == {"leader.sweep": 9.0}
+    assert liveness.stale() == []
+    t[0] += 2.0
+    assert liveness.stale() == ["leader.sweep"]
+
+
 # ── Detector 2: stale loop tick ──────────────────────────────────────
 
 
