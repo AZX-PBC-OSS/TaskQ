@@ -129,8 +129,17 @@ async for event in handle.progress_stream():
 ```
 
 `progress_stream()` yields `ProgressEvent` objects and stops when a `terminal=True`
-event arrives. The first event is the row as it stands when the stream opens, so a
-consumer attaching to a running job does not wait for the actor's next publish.
+event arrives. The opening replay rule is the same across the single-job Redis,
+root-tree Redis, and Postgres polling transports:
+
+- A terminal row always yields its terminal event first.
+- A non-terminal row replays as the first event only when the caller holds no
+  snapshot for it, when its `progress_seq` differs from the caller's snapshot, or
+  when its status differs. A `JobHandle` whose snapshot already matches the current
+  sequence (zero or nonzero) and status receives no duplicate opening event.
+- The live tail starts at the row's current `(progress_seq, status)`, so a snapshot
+  that already matches the row waits quietly for the next change, and a sequence-0
+  row with no status change yields nothing extra.
 
 **Failure budget.** A blip shorter than the transport's budget is retried silently
 (with a warning per failed poll): on the Postgres transport that is every fetch, and on
@@ -162,8 +171,9 @@ Without it, the method polls Postgres every 500 ms. `NotImplementedError` is rai
 against `InMemoryBackend`, and for `include_children=True` without Redis.
 
 `TaskQ.progress_stream(job_id, *, include_children=False)` reaches the same transport
-from the client facade: same events, same opening snapshot, same failure budget, no
-handle required.
+from the client facade: same events, same opening replay rule, same failure budget, no
+handle required. The facade holds no snapshot, so its opening read replays the row as
+it stands when the stream opens.
 
 ### Streaming a fan-out tree
 
@@ -182,8 +192,11 @@ async for event in handle.progress_stream(include_children=True):
 client facade. `job_id` is the tree's root; the stream carries the root's own events
 and every stamped descendant's over one Redis subscription. Both channels are
 subscribed before the stream reads the root row it opens with, so an event published
-while the stream opens is queued rather than lost. A missing root still raises
-`KeyError`, after the subscription is released.
+while the stream opens is queued rather than lost. The root follows the same opening
+replay rule as the single-job stream: a handle snapshot equal to the root's current
+sequence (zero or nonzero) and status suppresses the duplicate opening event while still
+seeding the live tail at that sequence. A missing root still raises `KeyError`, after
+the subscription is released.
 
 What a tree stream guarantees:
 
@@ -463,9 +476,9 @@ single-job stream, and tree mode does the same through its reconciliation read.
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. Outside dev the factory raises `RuntimeError` when omitted, unless `progress_require_auth` is false on the resolved settings. Serving without auth always warns. |
 | `authorize_job` | `JobAuthorizer \| None` | `None` | Async per-job authorization hook, `(Request, UUID) -> bool`. Validated at construction (must be an `async def` callable, including bound methods, `functools.partial`, or a callable object with `async def __call__`). Runs at handler entry on both endpoints before any Redis or Postgres work, and re-runs on live streams on a heartbeat cadence. Does not replace `auth_dependency`. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async session re-check before every streamed event and at every keepalive; a `False` or raising result ends the stream. When omitted, the router derives it from the attribute taskq's `create_auth_dependency` / `token_auth` attach; a custom dependency without it warns `progress-stream-no-session-verifier` and streams authenticate once at subscribe. |
-| `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Keepalive interval. It is also the session and per-job re-check cadence, capped at 60 s, so a revoked grant ends a quiet stream within 60 s. |
-| `max_sse_connections` | `int \| None` | The settings' `progress_max_sse_connections` (default 50) | Concurrent streams this router serves; further connections get 429. Each standalone progress router or admin app owns its own budget. |
-| `resolve_pg_pool` | `Callable[..., asyncpg.Pool \| Awaitable[...] \| None] \| None` | `None` | Per-request pool resolver used instead of `pg_pool`. A FastAPI dependency with zero parameters or `request: Request`. Reporting no pool (`None`, or `AdminPoolUnavailableError`) answers `503` with `Retry-After: 2`. Rejected with `client=`. |
+| `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Keepalive interval; must be a positive `timedelta`, validated before the router is built. It is also the session and per-job re-check cadence, capped at 60 s, so a revoked grant ends a quiet stream within 60 s. |
+| `max_sse_connections` | `int \| None` | The settings' `progress_max_sse_connections` (default 50) | Concurrent streams this router serves; further connections get 429. Must be an integer at least 1, validated before the router is built. Each standalone progress router or admin app owns its own budget. |
+| `resolve_pg_pool` | `Callable[..., asyncpg.Pool \| Awaitable[...] \| None] \| None` | `None` | Per-request pool resolver used instead of `pg_pool`. A FastAPI dependency (it may declare `request: Request` or nested `Depends`). Its invocation is bounded by the stream read deadline. Reporting no pool (`None`, or `AdminPoolUnavailableError`) or exceeding that deadline answers `503` with `Retry-After: 2`. Rejected with `client=`. |
 | `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Cheap synchronous liveness check for an already-started stream. Rejected with `client=`. |
 | `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver, so replacing a mounted bundle moves nested reads onto the replacement's schema. Rejected with `client=`. |
 | `resolve_redis_client` | `Callable[..., Any] \| None` | `None` | Per-request Redis resolver following the same rotation pattern as `resolve_pg_pool`. Rejected with `client=`. |
@@ -553,8 +566,10 @@ Both routes run in two phases:
 
 1. **FastAPI dependency resolution.** `auth_dependency`, `resolve_pg_pool`,
    `resolve_redis_client` (stream only), and `resolve_schema` resolve before the handler
-   body. A deferred `resolve_pg_pool` returning `None`, or raising
-   `AdminPoolUnavailableError`, fails safely with `503 {"detail":
+   body. `resolve_pg_pool` keeps its FastAPI signature, nested dependencies, and
+   `dependency_overrides` key, and its call is bounded by the stream read deadline. A
+   deferred `resolve_pg_pool` returning `None`, raising `AdminPoolUnavailableError`, or
+   not answering within that deadline fails safely with `503 {"detail":
    "postgres_unavailable"}` and `Retry-After: 2` before `authorize_job` runs.
 2. **Handler-body authorization and resource acquisition.** `await authorize_job(request,
    job_id)` runs before any handler-body resource work or job data access:
@@ -562,7 +577,7 @@ Both routes run in two phases:
      (including tree mode's `400` for any cursor), before SSE slot acquisition, before
      `pubsub()` and `subscribe()`, and before any Postgres checkout.
    - **Poll state:** before any Postgres checkout and before `If-None-Match` / `304`
-     evaluation, so unauthorized callers cannot inspect `progress_seq` ETags.
+     evaluation, so unauthorized callers cannot inspect status-and-sequence ETags.
 
 ### Fail-closed error contract
 
@@ -660,7 +675,30 @@ GET /api/job/{job_id}/state
 }
 ```
 
-Poll at whatever interval suits your UI and use `progress_seq` to detect staleness.
+The response carries an `ETag` that names both the status and the progress sequence:
+`"<status>:<progress_seq>"`. Poll conditionally by sending the last ETag back in
+`If-None-Match`:
+
+- An unchanged non-terminal row answers `304 Not Modified` with the matching `ETag`
+  and an empty body; do not download the snapshot again.
+- A status change that leaves `progress_seq` unchanged (`scheduled` to `pending`, or
+  `pending` to `running`) changes the validator and therefore answers `200` with the
+  new status and new ETag. A sequence-only `If-None-Match` from an older client fails
+  open to a full `200` answer.
+- A terminal row always answers `200` with the full snapshot and `ETag`, even when
+  `If-None-Match` matches, because the terminal body is the final download that ends a
+  polling loop.
+- The lookup reads `jobs` first and `jobs_archive` on a miss, so a terminal job pruned
+  to retention still answers `200` with its archived terminal snapshot. A row present in
+  neither table answers `404`.
+
+The read runs under the stream read deadline inside a `READ ONLY` transaction with a
+transaction-local `statement_timeout`; the invocation of a deferred `resolve_pg_pool`
+resolver is bounded by the same deadline. A database outage, checkout timeout, a
+resolver that does not answer, or a read that outlives the deadline answers `503` with
+`{"detail": "postgres_unavailable"}` and `Retry-After: 2`; an incomplete read is logged
+as `progress-state-postgres-unavailable`, and a resolver deadline is logged as
+`progress-pool-resolver-timeout`. A genuine SQL error still surfaces as a `500`.
 
 ## Gotchas & best practices
 

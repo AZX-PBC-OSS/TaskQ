@@ -708,10 +708,16 @@ The server re-checks Redis every 5 seconds and caches the verdict per app. The
 job detail page re-checks client-side every 30 seconds through
 `GET /admin/sse/mode`.
 
-A polling page stays fully functional. The job-detail driver skips DOM writes
-when a tick changes nothing, patches only changed values, never scrolls the
-viewport, and sends `If-None-Match` so an unchanged tick is a `304` with no
-body.
+A polling page stays fully functional. The job-detail driver seeds its
+conditional-poll validator from the server-rendered status and progress sequence,
+skips DOM writes when a tick changes nothing, patches only changed values, never
+scrolls the viewport, and sends `If-None-Match` so an unchanged non-terminal tick
+is a `304` with no body. The endpoint's ETag names both status and
+`progress_seq` (`"<status>:<progress_seq>"`), so lifecycle transitions answer
+`200` with the new status; terminal rows always answer `200` with the full
+snapshot, including archived terminal jobs, and database outages, a pool
+resolver that does not answer within the read deadline, or read timeouts answer
+`503` with `Retry-After: 2`.
 
 When a background htmx refresh fails (for example, a `503` from a read timeout
 or a lost connection), htmx discards the non-`2xx` response and leaves the last

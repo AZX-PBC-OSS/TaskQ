@@ -154,6 +154,60 @@ async def _wait_for_log(captured: list[dict[str, Any]], event: str) -> None:
 # ── Poll-only transport (unit, no Docker) ──────────────────────────
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        0,
+        0.0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "5",
+        10**1000,
+    ],
+    ids=[
+        "zero-int",
+        "zero-float",
+        "negative-int",
+        "negative-float",
+        "nan",
+        "inf",
+        "negative-inf",
+        "true",
+        "false",
+        "string",
+        "past-float-range",
+    ],
+)
+def test_watch_reclaims_rejects_an_invalid_poll_timeout_override_at_call_time(
+    invalid: Any,
+) -> None:
+    """The poll_timeout override is validated eagerly when watch_reclaims()
+    is called, before the async generator is iterated."""
+    tq = _inject_poll_only_tq(_make_backend())
+
+    with pytest.raises(ValueError, match="poll_timeout"):
+        tq.watch_reclaims(after_id=0, poll_timeout=invalid)
+
+
+@pytest.mark.parametrize(
+    "poll_timeout", [None, 1, 0.05, 30.0], ids=["default", "int", "small", "float"]
+)
+async def test_watch_reclaims_returns_an_async_generator_with_aclose(
+    poll_timeout: float | None,
+) -> None:
+    """Valid overrides keep the returned iterator an async generator with
+    ``aclose()`` so ``contextlib.aclosing`` and ``async for`` work."""
+    tq = _inject_poll_only_tq(_make_backend(), poll_timeout=0.05)
+    gen: Any = tq.watch_reclaims(after_id=0, poll_timeout=poll_timeout)
+    assert hasattr(gen, "aclose")
+    await gen.aclose()
+
+
 async def test_watch_reclaims_poll_only_yields_ascending() -> None:
     """No DSN/listen source: watch_reclaims() falls back to the plain
     poll loop and yields crash-reclaim events in ascending event_id

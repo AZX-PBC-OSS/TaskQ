@@ -68,8 +68,8 @@ requires_node = pytest.mark.skipif(
 # Virtual-clock harness. Everything the module can observe is scripted:
 # the page's config island, the badge mode, the section attributes, fetch
 # bodies per URL (the server's ETag contract modelled once: an
-# If-None-Match equal to the row's progress_seq is answered 304 with no
-# body), a manually driven
+# If-None-Match equal to the row's status-aware validator is answered 304
+# with no body), a manually driven
 # EventSource whose handlers the scenario fires, and an advance() that
 # runs due timers in order. stats is the pin's liveness counter set.
 _HARNESS = r"""
@@ -257,17 +257,28 @@ global.fetch = (url, opts) => {
         return respChain({ status: 304, json: () => null });
     }
     const body = rule ? rule.body : {};
-    // The endpoint's ETag contract: the row's progress_seq doubles as the
-    // ETag, and a request whose If-None-Match matches the row is answered
-    // 304 with no body at all.
+    // The endpoint's ETag contract: the validator names both status and
+    // progress_seq ("<status>:<progress_seq>"), and a request whose
+    // If-None-Match matches an unchanged non-terminal row is answered 304
+    // with no body at all.
     if (
         inm !== undefined &&
         body.progress_seq !== undefined &&
-        inm === `"${body.progress_seq}"`
+        body.status !== undefined &&
+        inm === `"${body.status}:${body.progress_seq}"`
     ) {
         return respChain({ status: 304, json: () => null });
     }
-    return respChain({ status: 200, json: () => body });
+    return respChain({
+        status: 200,
+        json: () => body,
+        headers: {
+            get: (name) =>
+                name.toLowerCase() === "etag" && body.status !== undefined && body.progress_seq !== undefined
+                    ? `"${body.status}:${body.progress_seq}"`
+                    : null,
+        },
+    });
 };
 
 function advance(ms) {
@@ -359,7 +370,7 @@ def test_pin_sustained_empty_polls_wake_at_exactly_the_poll_interval() -> None:
     assert stats["mode"] == "polling-degraded"
     assert len(stats["stateFetches"]) == 120  # 120 s at the 1 s cadence: no hotter wake
     assert stats["stateFetches"][0]["inm"] is None  # the first tick learns the cursor
-    assert all(f["inm"] == '"3"' for f in stats["stateFetches"][1:]), (
+    assert all(f["inm"] == '"running:3"' for f in stats["stateFetches"][1:]), (
         "every tick after the first carries the cursor as If-None-Match"
     )
     assert stats["intervalsCreated"] == 1  # no re-arm, no leak

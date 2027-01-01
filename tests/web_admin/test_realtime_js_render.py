@@ -14,8 +14,8 @@ so the contract these pins hold is what a polling page owes its operator:
 3. the driver never steals the viewport: no scrollIntoView anywhere, so an
    append or patch never jumps the scroll position;
 4. the poll cadence does not re-download unchanged data: the poll carries
-   ``If-None-Match`` with the progress sequence the page already rendered
-   and an unchanged tick is answered 304 with no body at all;
+   ``If-None-Match`` with the status-aware validator for the snapshot the
+   page already rendered, and an unchanged tick is answered 304 with no body;
 5. the badge states the mode calmly: a dropped stream does not flip it to
    ``polling-degraded`` (EventSource reconnects on its own; polling keeps
    the data fresh meanwhile; the periodic probe owns badge transitions).
@@ -123,8 +123,15 @@ const SCENARIOS = {
         seed: { seq: 0, state: {} },
         polls: [
             { status: "running", progress_seq: 9007199254740992, progress_state: { percent: 50, step: "stage", detail: "half" } },
-            { status: "running", progress_seq: 9007199254740992, etag: "9007199254740993", progress_state: { percent: 75, step: "stage", detail: "more" } },
+            { status: "running", progress_seq: 9007199254740992, etag: "running:9007199254740993", progress_state: { percent: 75, step: "stage", detail: "more" } },
         ],
+    },
+    // The server-rendered snapshot is already current: the section's seed
+    // attributes provide the exact ETag shape, so even the very first poll
+    // is conditional and is answered 304 with zero DOM writes.
+    "boot-seeded-not-modified": {
+        seed: { seq: 2, status: "running", state: { percent: 50, step: "stage", detail: "half" } },
+        polls: [{ notModified: true }],
     },
     // The data monster: a progress_state whose data is nested 10000 deep.
     // The fingerprint machinery (canonicalize + JSON.stringify) must not
@@ -175,6 +182,7 @@ const section = {
     attrs: {
         "data-job-id": "j1",
         "data-progress-seq": String(config ? config.seed.seq : 0),
+        "data-progress-status": config ? (config.seed.status ?? "running") : "running",
         "data-progress-state": config ? JSON.stringify(config.seed.state) : "{}",
     },
     getAttribute(k) { return this.attrs[k]; },
@@ -260,13 +268,13 @@ global.fetch = async (url, opts) => {
     } else if (url.endsWith("/sse/mode")) {
         body = { realtime: sseScenario };
     }
-    // The state endpoint sets an ETag on every answer: the exact decimal
-    // progress_seq, the cursor's precision-safe source. A scenario can
-    // override it (``etag``) to stage the double-precision collision -
-    // body.progress_seq mangled by JSON parsing, ETag exact.
+    // The state endpoint sets an ETag on every answer: the status and the
+    // exact decimal progress_seq, the cursor's precision-safe source. A
+    // scenario can override it (``etag``) to stage the double-precision
+    // collision - body.progress_seq mangled by JSON parsing, ETag exact.
     const responseEtag = status === 304 || !body || body.progress_seq === undefined
         ? null
-        : `"${body.progress_seq}"`;
+        : `"${body.status}:${body.progress_seq}"`;
     return {
         status,
         json: () => Promise.resolve(body),
@@ -409,7 +417,11 @@ def test_repeated_identical_polls_produce_zero_dom_mutations_and_zero_layout() -
     assert any(entry.startswith("timeline-append:") for entry in first), (
         f"the first poll renders the entry once: {first}"
     )
-    for tick, expected_inm in ((2, '"2"'), (3, '"3"'), (4, '"4"')):
+    for tick, expected_inm in (
+        (2, '"running:2"'),
+        (3, '"running:3"'),
+        (4, '"running:4"'),
+    ):
         assert segments[tick] == [], (
             f"a repeated identical poll must perform zero DOM mutations "
             f"(and therefore zero layout), tick {tick} wrote {segments[tick]}"
@@ -443,6 +455,22 @@ def test_poll_matching_the_server_rendered_state_writes_nothing_at_all() -> None
 
 
 @requires_node
+def test_a_boot_seeded_page_polls_conditionally_from_the_first_tick() -> None:
+    """The template's server-rendered status and sequence seed the exact
+    conditional-poll validator, so the very first poll already carries the
+    full status-aware ETag and a current row is answered 304 with no DOM
+    writes at all."""
+    out = _drive("boot-seeded-not-modified")
+    dom_segments, net_segments = _segments(out["dom"]), _segments(out["net"])
+
+    assert net_segments[1] == [
+        "fetch:/jobs/api/job/j1/state",
+        'inm:"running:2"',
+    ], f"the first poll must carry the seeded status-aware ETag: {net_segments[1]}"
+    assert dom_segments[1] == [], f"a 304 tick writes nothing: {dom_segments[1]}"
+
+
+@requires_node
 def test_a_changed_field_patches_exactly_its_own_nodes() -> None:
     """A changed field must patch the nodes that display it and touch
     nothing else: no rebuild, no fresh entry, the unchanged detail node
@@ -472,9 +500,9 @@ def test_a_changed_field_patches_exactly_its_own_nodes() -> None:
 def test_unchanged_poll_ticks_download_nothing_and_render_nothing() -> None:
     """The poll cadence must not re-download or re-render data the page
     already has: once the page has rendered a progress sequence, every
-    poll carries ``If-None-Match`` with that sequence, an unchanged tick
-    is answered 304 (no state bytes to parse), and the tick performs zero
-    DOM mutations."""
+    poll carries ``If-None-Match`` with that status-aware validator, an
+    unchanged tick is answered 304 (no state bytes to parse), and the tick
+    performs zero DOM mutations."""
     out = _drive("unchanged-cadence")
     dom, net = out["dom"], out["net"]
     dom_segments, net_segments = _segments(dom), _segments(net)
@@ -483,11 +511,11 @@ def test_unchanged_poll_ticks_download_nothing_and_render_nothing() -> None:
     assert any(entry.startswith("timeline-append:") for entry in first), (
         f"the first poll renders the entry and learns the sequence: {first}"
     )
-    # The page sends its cursor from the second poll on.
-    assert net_segments[2] == ["fetch:/jobs/api/job/j1/state", 'inm:"2"'], (
+    # The page sends its validator from the second poll on.
+    assert net_segments[2] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:2"'], (
         f"the poll must carry the rendered sequence as If-None-Match: {net_segments[2]}"
     )
-    assert net_segments[3] == ["fetch:/jobs/api/job/j1/state", 'inm:"2"'], (
+    assert net_segments[3] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:2"'], (
         f"the poll must carry the rendered sequence as If-None-Match: {net_segments[3]}"
     )
     for tick in (2, 3):

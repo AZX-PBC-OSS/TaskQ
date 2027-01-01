@@ -221,15 +221,6 @@ async def test_stream_on_uuid_that_never_exists_raises_key_error() -> None:
             pass
 
 
-# ── poll_timeout storage ─────────────────────────────────────────────────
-
-
-def test_poll_timeout_stored() -> None:
-    """TaskQ(dsn=..., poll_timeout=5.0) stores _poll_timeout == 5.0."""
-    tq = TaskQ(dsn="postgresql://localhost/test", poll_timeout=5.0)
-    assert tq._poll_timeout == 5.0
-
-
 # ── Helper ───────────────────────────────────────────────────────────────
 
 

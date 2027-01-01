@@ -49,10 +49,24 @@ def _pg_row(*, status: str = "running", progress_seq: int = 5) -> dict[str, Any]
     }
 
 
+class _NullTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        return False
+
+
 class _Conn:
     def __init__(self, row: dict[str, Any] | None, queries: list[str]) -> None:
         self._row = row
         self._queries = queries
+
+    def transaction(self, *, readonly: bool = False) -> _NullTransaction:
+        return _NullTransaction()
+
+    async def execute(self, query: str, *args: object) -> str:
+        return "SELECT 1"
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
         self._queries.append(query)

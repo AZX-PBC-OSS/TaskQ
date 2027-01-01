@@ -165,6 +165,60 @@ def test_row_to_event_preserves_fields() -> None:
     assert event.terminal is False
 
 
+# ── TaskQ constructor poll_timeout validation ─────────────────────
+
+
+@pytest.mark.parametrize(
+    ("poll_timeout", "expected"),
+    [(1, 1.0), (5.0, 5.0), (0.001, 0.001), (30, 30.0)],
+    ids=["int", "float", "small-positive", "default-sized-int"],
+)
+def test_poll_timeout_accepts_positive_finite_values_at_construction(
+    poll_timeout: int | float, expected: float
+) -> None:
+    """Positive finite numbers are accepted and stored as the poll timeout."""
+    tq = TaskQ(dsn="postgresql://localhost/test", poll_timeout=poll_timeout)
+    assert tq._poll_timeout == expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        0,
+        0.0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "5",
+        None,
+        10**1000,
+    ],
+    ids=[
+        "zero-int",
+        "zero-float",
+        "negative-int",
+        "negative-float",
+        "nan",
+        "inf",
+        "negative-inf",
+        "true",
+        "false",
+        "string",
+        "none",
+        "past-float-range",
+    ],
+)
+def test_poll_timeout_rejects_invalid_values_at_construction(invalid: Any) -> None:
+    """Zero, negative, non-finite, boolean, and non-numeric poll_timeout
+    values raise ValueError at the constructor boundary."""
+    with pytest.raises(ValueError, match="poll_timeout"):
+        TaskQ(dsn="postgresql://localhost/test", poll_timeout=invalid)
+
+
 # ── stream on terminal job ───────────────────────────────────────
 
 
@@ -1258,5 +1312,7 @@ def test_parse_progress_event_reports_invalid_json_as_one_error() -> None:
     with structlog.testing.capture_logs() as logs:
         assert parse_progress_event("not json {", job_id=cast(JobId, _JOB_ID)) is None
     entry = next(log for log in logs if log["event"] == "stream-event-deserialise-error")
+    assert entry["error_type"] == "ValidationError"
     assert entry["error_count"] == 1
+    assert entry["locations"] == [""]
     assert "not json" not in repr(entry)

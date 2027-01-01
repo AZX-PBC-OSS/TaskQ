@@ -78,9 +78,14 @@ const jobDetailConfig = {
 };
 
 const sseScenario = scenario === "sse-replay-and-stale";
+const staleSessionScenario = scenario === "stale-session-poll";
+const terminalScenario = scenario === "sse-terminal-without-payload-flag";
+const oldReleaseScenario = scenario === "old-response-released-during-newer-hold";
+const realtimeMode =
+    sseScenario || staleSessionScenario || terminalScenario || oldReleaseScenario;
 
 const badge = {
-    attrs: { "data-mode": sseScenario ? "realtime" : "polling" },
+    attrs: { "data-mode": realtimeMode ? "realtime" : "polling" },
     textContent: "",
     setAttribute(k, v) { this.attrs[k] = v; },
     getAttribute(k) { return this.attrs[k]; },
@@ -168,39 +173,155 @@ const POLL_SCRIPT = {
         { notModified: true },
         { notModified: true },
     ],
+    // The response headers have arrived, but its JSON body is still downloading.
+    "body-in-flight-overlap": [
+        {
+            holdBody: true,
+            body: { status: "running", progress_seq: 40, progress_state: { percent: 90, step: "almost" } },
+        },
+        { notModified: true },
+        { notModified: true },
+    ],
+    // A rejected fetch clears the in-flight guard so the next tick renders.
+    "fetch-rejection-recovers": [
+        { reject: true },
+        { status: "running", progress_seq: 40, progress_state: { percent: 90, step: "almost" } },
+        { notModified: true },
+    ],
+    // A rejected JSON body clears the in-flight guard without consuming the
+    // response's validator, so the next tick recovers.
+    "body-rejection-recovers": [
+        {
+            rejectBody: true,
+            body: { status: "running", progress_seq: 40, progress_state: { percent: 90, step: "almost" } },
+        },
+        { status: "running", progress_seq: 41, progress_state: { percent: 95, step: "final" } },
+        { notModified: true },
+    ],
+    // A 503 leaves the last validator and rendered state in place; the next
+    // successful tick still sends the pre-503 ETag and renders the update.
+    "503-then-recovery": [
+        { status: "running", progress_seq: 40, progress_state: { percent: 10, step: "stage", detail: "first" } },
+        { httpStatus: 503, body: { detail: "postgres_unavailable" } },
+        { status: "running", progress_seq: 41, progress_state: { percent: 20, step: "stage", detail: "first" } },
+        { notModified: true },
+    ],
+    // An old session's response released while a newer session's request is
+    // still held must not clear the newer in-flight guard or regress state.
+    "old-response-released-during-newer-hold": [
+        {
+            hold: true,
+            body: { status: "running", progress_seq: 40, progress_state: { percent: 10, step: "old-step", detail: "old-detail" } },
+        },
+        {
+            hold: true,
+            body: { status: "running", progress_seq: 41, progress_state: { percent: 20, step: "new-step", detail: "new-detail" } },
+        },
+        { notModified: true },
+    ],
+    "sse-terminal-without-payload-flag": [
+        { status: "running", progress_seq: 41, progress_state: { percent: 50, step: "before-terminal" } },
+    ],
 };
 
 let pollCount = 0;
+let staleSessionCall = 0;
+let releaseStalePoll = null;
+
+function stateResponse(status, body) {
+    return {
+        status: status,
+        json: function () { return body; },
+        headers: {
+            get: function (name) {
+                if (name.toLowerCase() !== "etag") return null;
+                if (status === 304) return null;
+                if (!body || body.status === undefined || body.progress_seq === undefined) return null;
+                return `"${body.status}:${body.progress_seq}"`;
+            },
+        },
+    };
+}
 
 global.fetch = function (url, opts) {
     net.push(`fetch:${url}`);
     if (opts && opts.headers && opts.headers["If-None-Match"] !== undefined) {
         net.push(`inm:${opts.headers["If-None-Match"]}`);
     }
+    if (staleSessionScenario) {
+        const call = staleSessionCall;
+        staleSessionCall += 1;
+        if (call === 0) {
+            const oldBody = {
+                status: "running",
+                progress_seq: 40,
+                progress_state: { percent: 10, step: "old" },
+            };
+            return new Promise(function (resolve) {
+                releaseStalePoll = function () { resolve(stateResponse(200, oldBody)); };
+            });
+        }
+        const body = {
+            status: "running",
+            progress_seq: 41,
+            progress_state: { percent: 20, step: "new" },
+        };
+        return Promise.resolve(stateResponse(200, body));
+    }
     const script = POLL_SCRIPT[scenario];
     const scripted = script[pollCount] ?? script[script.length - 1];
     pollCount += 1;
+    if (scripted.reject) {
+        return Promise.reject(new Error("scripted fetch rejection"));
+    }
     if (scripted.hold) {
         const body = scripted.body;
         return new Promise(function (resolve) {
             held.push(function () {
-                resolve({ status: 200, json: function () { return body; } });
+                resolve(stateResponse(200, body));
             });
         });
     }
-    const status = scripted.notModified ? 304 : 200;
-    const body = scripted.notModified ? {} : scripted;
-    return Promise.resolve({ status: status, json: function () { return body; } });
+    if (scripted.holdBody) {
+        const body = scripted.body;
+        const response = stateResponse(200, body);
+        response.json = function () {
+            return new Promise(function (resolve) {
+                held.push(function () { resolve(body); });
+            });
+        };
+        return Promise.resolve(response);
+    }
+    if (scripted.rejectBody) {
+        const response = stateResponse(200, scripted.body);
+        response.json = function () {
+            return Promise.reject(new Error("scripted body rejection"));
+        };
+        return Promise.resolve(response);
+    }
+    const status = scripted.httpStatus ?? (scripted.notModified ? 304 : 200);
+    const body = scripted.notModified
+        ? {}
+        : (scripted.body !== undefined ? scripted.body : scripted);
+    return Promise.resolve(stateResponse(status, body));
 };
 
 global.EventSource = class {
     constructor(url) {
         this.url = url;
         this.handlers = {};
+        this.closed = false;
         global.lastEventSource = this;
         net.push(`sse-open:${url}`);
     }
     addEventListener(name, fn) { this.handlers[name] = fn; }
+    close() {
+        this.closed = true;
+        net.push("sse-close");
+    }
+    emit(name) {
+        if (this.handlers[name]) this.handlers[name]({});
+    }
 };
 
 global.setInterval = function (fn, ms) {
@@ -215,10 +336,12 @@ global.clearInterval = function (id) {
 };
 
 async function settle() {
-    // Two turns so the fetch's whole .then/.catch chain drains before the
-    // next segment is cut.
-    await null;
-    await null;
+    // Several turns so the fetch's whole .then/.catch chain, including
+    // rejection propagation across chained handlers, drains before the next
+    // segment is cut.
+    for (let i = 0; i < 6; i += 1) {
+        await null;
+    }
 }
 
 async function firePoll() {
@@ -268,7 +391,7 @@ function fireSse(evt) {
         fireSse(evt42);
         await settle();
         out.localTime = new Date(evt41.ts).toLocaleTimeString();
-    } else if (scenario === "in-flight-overlap") {
+    } else if (scenario === "in-flight-overlap" || scenario === "body-in-flight-overlap") {
         mark("tick1");
         await firePoll();
         mark("tick2");
@@ -278,6 +401,73 @@ function fireSse(evt) {
         await settle();
         mark("tick3");
         await firePoll();
+    } else if (staleSessionScenario) {
+        mark("poll1");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("stop");
+        global.lastEventSource.emit("open");
+        mark("poll2");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("release");
+        releaseStalePoll();
+        await settle();
+        mark("poll3");
+        await firePoll();
+    } else if (oldReleaseScenario) {
+        mark("poll1");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("stop");
+        global.lastEventSource.emit("open");
+        mark("poll2");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("release-old");
+        held[0]();
+        await settle();
+        await settle();
+        mark("held-newer");
+        await firePoll();
+        mark("release-new");
+        held[1]();
+        await settle();
+        await settle();
+        mark("after-new");
+        await firePoll();
+    } else if (terminalScenario) {
+        mark("poll1");
+        global.lastEventSource.emit("error");
+        await firePoll();
+        mark("terminal");
+        global.lastEventSource.handlers.terminal({
+            type: "terminal",
+            data: JSON.stringify({
+                job_id: "j1",
+                actor: "w",
+                ts: "2026-01-01T00:00:05Z",
+                seq: 42,
+                status: "succeeded",
+                step: "finished",
+                percent: 100,
+                detail: "done",
+            }),
+            lastEventId: "42",
+        });
+        await settle();
+        mark("after");
+        await firePoll();
+    } else if (
+        scenario === "fetch-rejection-recovers" ||
+        scenario === "body-rejection-recovers" ||
+        scenario === "503-then-recovery"
+    ) {
+        const ticks = POLL_SCRIPT[scenario].length;
+        for (let i = 1; i <= ticks; i += 1) {
+            mark(`tick${i}`);
+            await firePoll();
+        }
     } else {
         mark("tick1");
         await firePoll();
@@ -287,6 +477,7 @@ function fireSse(evt) {
         await firePoll();
     }
 
+    out.sseClosed = Boolean(global.lastEventSource && global.lastEventSource.closed);
     process.stdout.write(JSON.stringify(out));
 })().catch(function (err) {
     console.error(err);
@@ -351,7 +542,7 @@ def test_a_suspended_tab_resumes_with_one_catchup_poll_and_one_render() -> None:
     # The overdue fire: one request, the stale-seq's own catch-up.
     assert net["resume"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"40"',
+        'inm:"running:40"',
     ], f"the resumed tab must issue exactly one conditional catch-up GET: {net['resume']}"
 
     # It patches the rendered entry in place, exactly the nodes the fresh
@@ -374,7 +565,7 @@ def test_a_suspended_tab_resumes_with_one_catchup_poll_and_one_render() -> None:
     # The next fire after the catch-up is a 304 that writes nothing.
     assert net["resume-next"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"41"',
+        'inm:"running:41"',
     ], f"the catch-up must advance the conditional-GET cursor: {net['resume-next']}"
     assert dom["resume-next"] == [], (
         f"a 304 after the catch-up must write nothing: {dom['resume-next']}"
@@ -408,7 +599,7 @@ def test_an_outstanding_poll_never_stacks_a_second_one() -> None:
     # and a 304 writes nothing.
     assert net["tick3"] == [
         "fetch:/jobs/api/job/j1/state",
-        'inm:"40"',
+        'inm:"running:40"',
     ], f"the late render must advance the conditional-GET cursor: {net['tick3']}"
     assert dom["tick3"] == [], f"a 304 after the late render must write nothing: {dom['tick3']}"
 
@@ -424,6 +615,156 @@ def test_an_outstanding_poll_never_stacks_a_second_one() -> None:
         "fetch:/jobs/api/job/j1/state",
         "fetch:/jobs/api/job/j1/state",
     ], f"exactly two conditional GETs run the whole scenario: {log['net']}"
+
+
+@requires_node
+def test_a_poll_whose_body_is_still_downloading_never_stacks_a_second_one() -> None:
+    """A fetch remains in flight while its JSON body downloads. Clearing the
+    guard when headers arrive would let the next tick overlap a request whose
+    state and validator have not been consumed yet."""
+    log = _drive("body-in-flight-overlap")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["tick1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["tick2"] == [], f"the body is still in flight: {net['tick2']}"
+    assert len([e for e in dom["release"] if e.startswith("timeline-append:")]) == 1
+    assert net["tick3"] == [
+        "fetch:/jobs/api/job/j1/state",
+        'inm:"running:40"',
+    ]
+    assert dom["tick3"] == []
+
+
+@requires_node
+def test_a_late_poll_from_a_stopped_session_cannot_overwrite_newer_state() -> None:
+    """A response that arrives after its polling session stopped (a stream
+    reconnect stopped the poller, then the stream dropped again and a newer
+    polling session ran) must not touch the newer session's in-flight guard,
+    ETag cursor, or DOM. Without the session generation check, the late old
+    response would overwrite the newer ETag with its stale sequence."""
+    log = _drive("stale-session-poll")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert any(e.startswith("timeline-append:") for e in dom["poll2"]), (
+        f"the second polling session must render the newer snapshot: {dom['poll2']}"
+    )
+    assert dom["release"] == [], (
+        f"the late response from the stopped session must write nothing: {dom['release']}"
+    )
+    assert net["poll3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"'], (
+        f"the late response must not regress the ETag cursor: {net['poll3']}"
+    )
+
+
+@requires_node
+def test_a_rejected_fetch_clears_the_in_flight_guard_and_the_next_tick_recovers() -> None:
+    """A fetch rejection is not fatal to polling: it clears the in-flight
+    guard so the next tick issues a fresh request and renders normally."""
+    log = _drive("fetch-rejection-recovers")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["tick1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert dom["tick1"] == []
+    assert net["tick2"] == ["fetch:/jobs/api/job/j1/state"], (
+        f"a rejected poll must clear the in-flight guard: {net['tick2']}"
+    )
+    assert any(e.startswith("timeline-append:") for e in dom["tick2"]), (
+        f"the tick after a rejected poll must render: {dom['tick2']}"
+    )
+    assert net["tick3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:40"']
+    assert dom["tick3"] == []
+
+
+@requires_node
+def test_a_rejected_json_body_clears_the_in_flight_guard_and_the_next_tick_recovers() -> None:
+    """A JSON body rejection clears the in-flight guard without consuming the
+    response's validator, so the next tick recovers and renders."""
+    log = _drive("body-rejection-recovers")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["tick1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert dom["tick1"] == []
+    assert net["tick2"] == ["fetch:/jobs/api/job/j1/state"], (
+        f"a body rejection must clear the in-flight guard: {net['tick2']}"
+    )
+    assert any(e.startswith("timeline-append:") for e in dom["tick2"]), (
+        f"the tick after a rejected body must render: {dom['tick2']}"
+    )
+    assert net["tick3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"']
+    assert dom["tick3"] == []
+
+
+@requires_node
+def test_a_503_poll_retains_the_validator_and_state_and_a_later_tick_recovers() -> None:
+    """A 503 response leaves the last ETag and rendered state in place; the
+    successful tick after it still sends the pre-503 validator and renders."""
+    log = _drive("503-then-recovery")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert any(e.startswith("timeline-append:") for e in dom["tick1"])
+    assert net["tick2"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:40"']
+    assert dom["tick2"] == []
+    assert net["tick3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:40"'], (
+        f"a 503 must retain the last validator for the next poll: {net['tick3']}"
+    )
+    assert dom["tick3"] == ["width:div4=20%", "text:span5=20%"], (
+        f"the successful tick after a 503 must render the new state: {dom['tick3']}"
+    )
+    assert net["tick4"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"']
+    assert dom["tick4"] == []
+
+
+@requires_node
+def test_releasing_an_old_response_while_a_newer_request_is_held_keeps_the_newer_session() -> None:
+    """Releasing a stopped session's response while the newer session's poll
+    is still held must not clear the newer in-flight guard, regress the ETag
+    or rendered state, or stop the newer response from rendering."""
+    log = _drive("old-response-released-during-newer-hold")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["poll1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["poll2"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["release-old"] == []
+    assert dom["release-old"] == [], (
+        f"the stopped session's late response must write nothing: {dom['release-old']}"
+    )
+    assert net["held-newer"] == [], (
+        "releasing the old response must not clear the newer poll's in-flight "
+        f"guard: {net['held-newer']}"
+    )
+    assert dom["held-newer"] == []
+    assert any(e.startswith("timeline-append:") for e in dom["release-new"]), (
+        f"the newer request must still render after the old release: {dom['release-new']}"
+    )
+    assert "text:span7=new-step" in dom["release-new"]
+    assert "text:span8=new-detail" in dom["release-new"]
+    assert net["after-new"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"'], (
+        f"the newer render must advance the ETag cursor without regression: {net['after-new']}"
+    )
+    assert dom["after-new"] == []
+
+
+@requires_node
+def test_a_terminal_event_without_a_payload_flag_closes_the_stream_and_stops_polling() -> None:
+    """An SSE terminal event whose payload omits terminal, with no done frame
+    after it, still closes the stream and stops polling (the revocation and
+    session-recheck path)."""
+    log = _drive("sse-terminal-without-payload-flag")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["poll1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["terminal"] == ["sse-close"], (
+        f"a terminal event must close the EventSource: {net['terminal']}"
+    )
+    assert log["sseClosed"] is True
+    assert "width:div4=100%" in dom["terminal"], (
+        f"the terminal snapshot must render: {dom['terminal']}"
+    )
+    assert net["after"] == [], (
+        f"a terminal event must stop polling so no later tick restarts it: {net['after']}"
+    )
+    assert dom["after"] == []
+    assert [e for e in log["net"] if e.startswith("fetch:")] == ["fetch:/jobs/api/job/j1/state"]
 
 
 @requires_node

@@ -115,20 +115,9 @@ def _is_terminal(event: Any) -> bool:
     return bool(getattr(event, "terminal", None))
 
 
-def parse_progress_event(raw_str: str, *, job_id: JobId) -> ProgressEvent | None:
-    """Parse one published progress message, or ``None`` when it is not one.
-
-    A message on a job's channel that does not deserialise is discarded so
-    the stream carries on - the next publish or the safety-net re-fetch
-    still delivers the state - but never silently: a publisher emitting
-    garbage on the channel is a defect an operator has to be able to see,
-    so every discard is logged with the job it belonged to. Both Redis
-    streams (``TaskQ.stream`` and ``JobHandle.progress_stream``) go
-    through here so neither can drop a message without a trace.
-    """
-    try:
-        return ProgressEvent.model_validate_json(raw_str)
-    except ValidationError as exc:
+def _log_progress_event_error(job_id: JobId, exc: Exception) -> None:
+    """Log one discarded channel message without leaking its payload."""
+    if isinstance(exc, ValidationError):
         # The failing locations and their count, never the error's repr: a
         # pydantic ValidationError embeds input_value, which is the message
         # payload itself - a user's progress detail or data field - and
@@ -140,14 +129,66 @@ def parse_progress_event(raw_str: str, *, job_id: JobId) -> ProgressEvent | None
             error_count=exc.error_count(),
             locations=sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()}),
         )
-        return None
-    except Exception as exc:
+        return
+    logger.warning(
+        "stream-event-deserialise-error",
+        job_id=str(job_id),
+        error_type=type(exc).__name__,
+    )
+
+
+def _decode_progress_event(
+    raw_str: str, *, job_id: JobId
+) -> tuple[ProgressEvent, dict[str, object]] | None:
+    """Parse one published progress message once, returning the model and raw envelope.
+
+    The JSON text is decoded exactly once and validated from that parsed
+    mapping, so callers that also need the envelope's raw string ids (the
+    tree stream's canonical-lineage check) do not pay a second parse. A
+    message on a job's channel that does not deserialise is discarded so the
+    stream carries on - the next publish or the safety-net re-fetch still
+    delivers the state - but never silently: a publisher emitting garbage on
+    the channel is a defect an operator has to be able to see, so every
+    discard is logged with the job it belonged to.
+    """
+    try:
+        parsed: object = _json.loads(raw_str)
+    except ValueError:
+        # Match model_validate_json's established malformed-JSON log shape
+        # without decoding the same payload a second time.
         logger.warning(
             "stream-event-deserialise-error",
             job_id=str(job_id),
-            error_type=type(exc).__name__,
+            error_type=ValidationError.__name__,
+            error_count=1,
+            locations=[""],
         )
         return None
+    except Exception as exc:
+        _log_progress_event_error(job_id, exc)
+        return None
+    try:
+        event = ProgressEvent.model_validate(parsed)
+    except Exception as exc:
+        _log_progress_event_error(job_id, exc)
+        return None
+    envelope = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+    return event, envelope
+
+
+def parse_progress_event(raw_str: str, *, job_id: JobId) -> ProgressEvent | None:
+    """Parse one published progress message, or ``None`` when it is not one.
+
+    A message on a job's channel that does not deserialise is discarded so
+    the stream carries on - the next publish or the safety-net re-fetch
+    still delivers the state - but never silently: a publisher emitting
+    garbage on the channel is a defect an operator has to be able to see,
+    so every discard is logged with the job it belonged to. Both Redis
+    streams (``TaskQ.stream`` and ``JobHandle.progress_stream``) go
+    through here so neither can drop a message without a trace.
+    """
+    decoded = _decode_progress_event(raw_str, job_id=job_id)
+    return None if decoded is None else decoded[0]
 
 
 async def redis_event_stream[EventT](
@@ -719,9 +760,12 @@ async def pg_poll_event_stream[EventT](
         if row is None:
             logger.warning("progress-stream-job-missing", job_id=str(job_id))
             return
-        if row.progress_seq == seq and row.status == status:
+        if row.progress_seq == seq and row.status == status and row.status not in TERMINAL_STATUSES:
             continue
-        status_changed = row.status != status
+        # A terminal row always yields and ends, including when the caller's
+        # snapshot already names that terminal state. Only unchanged
+        # non-terminal rows are duplicates.
+        status_changed = row.status != status or row.status in TERMINAL_STATUSES
         seq = row.progress_seq
         status = row.status
         yield row_to_event(row, status_changed)
@@ -778,12 +822,15 @@ async def progress_event_stream(
     *snapshot* is the row the caller already holds for *job_id* - a
     :class:`~taskq.client.JobHandle` passes its last observed row - and it
     decides whether the opening row read is replayed as the stream's first
-    event. ``None`` means the caller holds no row for the job (a stream opened
-    from a bare job id): the opening read is then always the first event, the
-    same "the row as it stands when the stream opens" contract
-    :meth:`TaskQ.stream` documents and the Postgres fallback already keeps.
-    *missing_is_error* selects the facade's ``KeyError`` contract when a row
-    vanishes; the handle's default keeps its documented quiet-end behaviour.
+    event. A terminal row is always yielded. A non-terminal row is replayed
+    only when *snapshot* is ``None`` (a stream opened from a bare job id or
+    the facade), when its ``progress_seq`` differs from *snapshot*, or when
+    its status differs; a snapshot that already matches the current sequence
+    (zero or nonzero) and status gets no duplicate opening event, and the live
+    tail starts at the current ``(progress_seq, status)`` across the single-job,
+    tree, and Postgres polling transports. *missing_is_error* selects the
+    facade's ``KeyError`` contract when a row vanishes; the handle's default
+    keeps its documented quiet-end behaviour.
 
     *resolve_redis_client* supplies the live Redis client, resolved per
     read cycle: the owning ``JobsClient``'s current handle, so a
@@ -864,27 +911,26 @@ async def progress_event_stream(
         if current is not None and current.status in TERMINAL_STATUSES:
             yield row_to_progress_event(current, status_changed=True)
             return
-        # Native replay for a fresh consumer: a non-terminal row that
-        # carries content — progress has moved (progress_seq > 0), or the
-        # status moved past the row the caller holds — is yielded as the
-        # first event, the same "the row as it stands when the stream is
-        # opened" contract TaskQ.stream documents. Without it a re-attach
-        # after a transport cut starved until the actor's next publish,
-        # minutes on a slow actor. A seq-0 row unchanged from a caller that
-        # already holds it yields nothing: that consumer already has the
-        # state, and a phantom first event would double-deliver it. Overlap
-        # with the live tail is deduped downstream (decode drops
-        # seq <= last_seq below, the on-timeout re-read drops unchanged
-        # rows).
+        # Opening replay: a non-terminal row is yielded as the first event
+        # only when the caller holds no row (snapshot is None), when its
+        # progress_seq differs from the caller's row, or when its status
+        # differs - the same "the row as it stands when the stream is opened"
+        # contract TaskQ.stream documents. Without it a re-attach after a
+        # transport cut starved until the actor's next publish, minutes on a
+        # slow actor; with it, a caller whose held snapshot already matches a
+        # current sequence (zero or nonzero) and status does not receive a
+        # duplicate opening event. Overlap with the live tail is deduped downstream
+        # (decode drops seq <= last_seq below, the on-timeout re-read drops
+        # unchanged rows).
         if current is not None and (
-            current.progress_seq > 0 or snapshot is None or current.status != snapshot.status
+            snapshot is None
+            or current.progress_seq != snapshot.progress_seq
+            or current.status != snapshot.status
         ):
-            # The same discriminator the admission condition above uses: a
-            # replay whose status moved past the caller's row is a
-            # state_change, matching the PG fallback's first event (its
-            # last_status seeds None, so its first event is always
-            # kind="state_change"); progress-only movement stays
-            # kind="progress" for a caller that already holds the row.
+            # A replay whose status moved past the caller's row is a
+            # state_change, matching the PG fallback's first event; progress-only
+            # movement stays kind="progress" for a caller that already holds the
+            # row.
             yield row_to_progress_event(
                 current,
                 status_changed=snapshot is None or current.status != snapshot.status,
@@ -911,9 +957,11 @@ async def progress_event_stream(
                 yield event
         return
 
-    # Opening read for facade callers (missing_is_error=True) on PG fallback so
-    # an unknown id raises KeyError promptly and a live row replays once without
-    # waiting for the first poll interval.
+    # The facade keeps its immediate opening read so an unknown id raises
+    # KeyError without waiting for the first poll. A handle instead seeds the
+    # poll cursor from its snapshot: the first fetch applies the same replay
+    # rule inside the poll transport's failure budget, and an unchanged
+    # non-terminal row is suppressed while a terminal row always yields.
     last_seq = -1
     last_status: JobStatus | None = None
     if missing_is_error:
@@ -925,6 +973,9 @@ async def progress_event_stream(
             return
         last_seq = current.progress_seq
         last_status = current.status
+    elif snapshot is not None:
+        last_seq = snapshot.progress_seq
+        last_status = snapshot.status
 
     # aclosing: same upstream-close contract as the Redis path above.
     async with contextlib.aclosing(
@@ -1119,16 +1170,14 @@ async def _tree_progress_event_stream(
         return admit_root_row(await read_root())
 
     async def decode(raw_str: str) -> ProgressEvent | None:
-        event = parse_progress_event(raw_str, job_id=root_job_id)
-        if event is None:
+        decoded = _decode_progress_event(raw_str, job_id=root_job_id)
+        if decoded is None:
             return None
+        event, envelope_map = decoded
         # Check the raw wire id strings rather than Pydantic's coerced UUIDs so
         # non-canonical renderings (uppercase, hyphenless) follow the same
-        # canonical-marker rule on both Python and SSE.
-        raw_envelope: object = _json.loads(raw_str)
-        envelope_map = (
-            cast("dict[str, object]", raw_envelope) if isinstance(raw_envelope, dict) else {}
-        )
+        # canonical-marker rule on both Python and SSE. The mapping comes from
+        # the same single JSON decode that produced the event.
         raw_job_id = envelope_map.get("job_id")
         raw_root_id = envelope_map.get("root_job_id")
         verdict = tracker.admit(
@@ -1209,7 +1258,15 @@ async def _tree_progress_event_stream(
                 "include_children to follow this job alone."
             )
         event = admit_root_row(row)
-        if event is None or event.terminal or event.seq > 0 or event.kind == "state_change":
+        if event is None:
+            return None
+        if event.terminal:
+            return event
+        if (
+            snapshot is None
+            or row.progress_seq != snapshot.progress_seq
+            or row.status != snapshot.status
+        ):
             return event
         return None
 

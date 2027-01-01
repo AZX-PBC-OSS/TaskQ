@@ -1670,10 +1670,10 @@ async def test_admin_sse_mode_response_agrees_across_engines(lab: _Lab) -> None:
 
 async def test_progress_poll_state_on_converted_schema(lab: _Lab) -> None:
     """The per-job poll-state endpoint: identical bodies for a running
-    job (its progress snapshot), a 304 for an unchanged ETag, a 404 for
-    an archived id (the poll reads ``jobs`` only — the archive is not
-    consulted, on either engine), and the documented 503 degrade with no
-    Redis."""
+    job (its progress snapshot), a 304 for an unchanged status-aware ETag,
+    the archived terminal snapshot for a pruned id (both engines read
+    ``jobs`` then ``jobs_archive``), and the documented 503 degrade with
+    no Redis."""
     running = lab.plan.census["running"]
 
     van_state = await _json(lab.vanilla.app, f"/admin/jobs/api/job/{running}/state")
@@ -1685,7 +1685,7 @@ async def test_progress_poll_state_on_converted_schema(lab: _Lab) -> None:
         "progress_seq": 7,
     }
 
-    etag = f'"{ht_state["progress_seq"]}"'
+    etag = f'"{ht_state["status"]}:{ht_state["progress_seq"]}"'
     for app in (lab.vanilla.app, lab.ht.app):
         resp = await _get(
             app, f"/admin/jobs/api/job/{running}/state", headers={"If-None-Match": etag}
@@ -1696,7 +1696,9 @@ async def test_progress_poll_state_on_converted_schema(lab: _Lab) -> None:
     archived = lab.plan.archive[2]
     for app, label in ((lab.vanilla.app, "vanilla"), (lab.ht.app, "hypertable")):
         resp = await _get(app, f"/admin/jobs/api/job/{archived.id}/state")
-        assert resp.status_code == 404, f"{label}: {resp.status_code}"
+        assert resp.status_code == 200, f"{label}: {resp.status_code}"
+        assert resp.json()["status"] == archived.status
+        assert resp.headers["etag"] == f'"{archived.status}:0"'
 
     van_503 = await _get(lab.vanilla.app, f"/admin/jobs/api/job/{running}/progress/stream")
     ht_503 = await _get(lab.ht.app, f"/admin/jobs/api/job/{running}/progress/stream")
