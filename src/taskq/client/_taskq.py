@@ -240,6 +240,19 @@ _ENQUEUE_LOCK_BUDGET_FIELDS: Final[tuple[str, ...]] = (
 budgets, listed once so the env overlay, the pool-bound derivation, and
 the clamp below cannot drift onto different spellings."""
 
+
+def _validate_capability_probe_timeout(value: object) -> float:
+    """Return a finite positive capability-probe timeout or fail at construction."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("capability_probe_timeout must be a finite positive number")
+    try:
+        seconds = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("capability_probe_timeout must be a finite positive number") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("capability_probe_timeout must be a finite positive number")
+    return seconds
+
 _POOL_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
     "pg_direct_tls",
     "pg_is_pooled",
@@ -1091,6 +1104,12 @@ class TaskQ:
         job state. Defaults to ``30.0``. :meth:`stream` on Postgres alone
         has no wakeups and polls every ``min(poll_timeout, 0.5)`` seconds
         (never below 0.1 s, jittered ±20%).
+    capability_probe_timeout:
+        Optional positive finite seconds bound for the PostgreSQL capability
+        probe during :meth:`open` and credential-pool replacement. When omitted,
+        TaskQ-owned pools use their configured command timeout and caller-owned
+        pools use the 10-second default. This probe-only override does not change
+        any pool's statement timeout.
     reload_interval:
         Seconds between automatic :meth:`reload_credentials` rebuilds of
         every factory-built resource (``pool_factory`` / ``pg_provider`` /
@@ -1194,6 +1213,7 @@ class TaskQ:
         pg_conn_factory: "ConnFactory | None" = None,
         listen_conn: "asyncpg.Connection | None" = None,
         poll_timeout: float = 30.0,
+        capability_probe_timeout: float | None = None,
         reclaim_event_visibility_delay: timedelta | None = None,
         reload_interval: float | None = None,
         reload_schedule: "ReloadSchedule | None" = None,
@@ -1533,6 +1553,11 @@ class TaskQ:
         # with the same budget the open applied. None for a caller-owned
         # pool, whose timeout is its owner's choice.
         self._pool_command_timeout: float | None = None
+        self._capability_probe_timeout_override = (
+            None
+            if capability_probe_timeout is None
+            else _validate_capability_probe_timeout(capability_probe_timeout)
+        )
         self._redis_url = effective_redis_url
         self._redis_protocol: RedisProtocol | None = effective_redis_protocol
         # The opt-out decision itself, kept because ``redis_configured`` answers
@@ -1758,16 +1783,11 @@ class TaskQ:
                 # when the operator declared one, is asked outright. It is
                 # nevertheless a bounded startup wait, including for a saturated
                 # caller-owned pool.
-                probe_timeout = (
-                    pool_command_timeout
-                    if pool_command_timeout is not None
-                    else _CLIENT_POOL_COMMAND_TIMEOUT_SECS
-                )
                 self._pool_command_timeout = pool_command_timeout
                 pg_capabilities = await self._probe_pg_floor(
                     pool,
                     prefer_sql=settings.pg_is_pooled,
-                    probe_timeout=probe_timeout,
+                    probe_timeout=self._capability_probe_timeout(),
                     operation="open",
                 )
                 deps = _ClientDeps(
@@ -2446,10 +2466,13 @@ class TaskQ:
     def _capability_probe_timeout(self) -> float:
         """The bound one capability probe waits for its checkout.
 
-        The same budget the pool was built with, so a widened operator
-        budget does not leave the probe capped below it; a caller-owned
-        pool states no timeout of its own, and the client's floor applies.
+        An explicit probe-only override wins. Otherwise use the same budget
+        the pool was built with, so a widened operator budget does not leave
+        the probe capped below it; a caller-owned pool states no timeout of
+        its own, and the client's floor applies.
         """
+        if self._capability_probe_timeout_override is not None:
+            return self._capability_probe_timeout_override
         return (
             self._pool_command_timeout
             if self._pool_command_timeout is not None
