@@ -41,6 +41,10 @@ from typing import TYPE_CHECKING, Any, Concatenate, Literal
 import asyncpg
 
 from taskq.web._pool import BoundedPool
+from taskq.web._statement_timeout import (
+    STATEMENT_TIMEOUT_SQL,
+    set_statement_timeout,
+)
 
 if TYPE_CHECKING:
     from asyncpg.pool import PoolConnectionProxy
@@ -59,6 +63,7 @@ __all__ = [
 #: wrong (a missing index, a hypertable pruned to the wrong chunks) rather than
 #: a backlog that needs draining in batches.
 _STATEMENT_TIMEOUT: str = "2000ms"
+_SET_STATEMENT_TIMEOUT = STATEMENT_TIMEOUT_SQL
 
 #: Aggregate deadline across one page's whole read sequence. Intentionally
 #: tighter than the sum of every statement's 2 s bound, so several slow
@@ -72,7 +77,6 @@ PAGE_READ_DEADLINE_S: float = 6.0
 #: headroom for cancellation and timeout reporting after it.
 SINGLE_READ_DEADLINE_S: float = 2.5
 
-_SET_STATEMENT_TIMEOUT: str = "SELECT set_config('statement_timeout', $1, true)"
 _READ_CONTEXT_ATTR: str = "_taskq_bounded_read_context"
 
 type BoundedReadTimeoutKind = Literal["statement", "deadline"]
@@ -155,7 +159,7 @@ async def _statement[T](conn: PoolConnectionProxy, run: Callable[[], Awaitable[T
     session bound - including when a cancelled statement aborts the transaction.
     """
     async with conn.transaction(readonly=True):
-        await conn.execute(_SET_STATEMENT_TIMEOUT, _STATEMENT_TIMEOUT)
+        await set_statement_timeout(conn, _STATEMENT_TIMEOUT)
         return await run()
 
 
