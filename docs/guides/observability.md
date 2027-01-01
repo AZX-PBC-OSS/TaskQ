@@ -256,7 +256,7 @@ by queue.
 |---|---|---|
 | `taskq_cron_disabled_schedules` | gauge | all disabled schedules |
 | `taskq_cron_failure_disabled_schedules` | gauge | failure-count auto-disables |
-| `taskq_cron_consecutive_failures` | gauge | strikes per schedule |
+| `taskq_cron_consecutive_failures` | up-down counter | outstanding failures per actor |
 | `taskq_cron_lock_contention_total` | counter | ticks that could not take the lock |
 | `taskq_cron_budget_deferrals_total` | counter | fires deferred by the tick budget |
 | `taskq_cron_skipped_slots_total` | counter | dropped fire slots |
