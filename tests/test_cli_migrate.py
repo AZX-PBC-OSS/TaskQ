@@ -25,6 +25,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _configured_test_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most migrate CLI tests exercise a configured target and patch its connection."""
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://user:password@localhost/taskq")
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+
+
 class _FakeConn:
     """Stands in for the asyncpg connection returned by asyncpg.connect.
 
@@ -367,6 +375,19 @@ def test_migrate_status_preserves_status_output_when_invalid_index_check_fails(
 
 
 # ── migrate up ─────────────────────────────────────────────────────────────
+
+
+def test_migrate_up_skips_cleanly_without_configured_dsn(monkeypatch: Any) -> None:
+    """The shared-entrypoint no-TaskQ case exits without dialing the default."""
+    monkeypatch.setattr(cli_mod, "load_cli_settings", lambda *_args, **_kwargs: TaskQSettings())
+    connect = AsyncMock()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", connect)
+
+    result = runner.invoke(app, ["migrate", "up"])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "No PostgreSQL DSN configured; skipping migrations" in plain_cli_output(result.output)
+    connect.assert_not_awaited()
 
 
 def test_migrate_up_no_pending_migrations(monkeypatch: Any) -> None:
@@ -1491,7 +1512,7 @@ async def test_timescale_disable_hypertables_uses_role_reaches_pooler_for_scratc
 def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without_capture_logs() -> (
     None
 ):
-    """In a fresh unconfigured CLI process, ``taskq migrate up`` configures
+    """In a fresh configured CLI process, ``taskq migrate up`` configures
     structured logging at INFO by default so ``migration-advisory-lock-waiting``,
     ``migration-concurrent-index-started``, and
     ``migration-concurrent-index-completed`` reach stderr while keeping stdout
@@ -1502,6 +1523,7 @@ def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without
 
     src_dir = str(_REPO_ROOT / "src")
     env = clean_cli_subprocess_env(_REPO_ROOT)
+    env["TASKQ_PG_DSN"] = "postgresql://user:password@localhost/taskq"
     script = """
 import logging
 import sys
