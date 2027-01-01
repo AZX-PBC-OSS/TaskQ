@@ -483,7 +483,11 @@ enabling it also sets the socket mode to `0600`.
 - Move blocking work off the event loop.
 - If trips happen under legitimate load, raise `TASKQ_WATCHDOG_LOOP_LAG_BUDGET`
   or `TASKQ_WATCHDOG_STALE_FLOOR` rather than disabling the watchdog. Keep the
-  staleness budget above `TASKQ_DISPATCHER_COMMAND_TIMEOUT`.
+  configured loop's staleness budget above the command timeout plus its loop
+  period: `TASKQ_DISPATCHER_COMMAND_TIMEOUT + period` must be less than
+  `max(period × TASKQ_WATCHDOG_TICK_GRACE_FACTOR, TASKQ_WATCHDOG_STALE_FLOOR)`.
+  See the [configuration reference](configuration/reference.md#validation-rules)
+  for the startup validation rule.
 - Make sure the supervisor restarts on any non-zero exit.
 
 ## Logs look healthy but nothing runs
