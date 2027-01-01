@@ -775,6 +775,7 @@ class _RetargetConn:
                     "prev_transaction_timeout": "0",
                     "prev_transaction_timeout_ms": 0,
                     "applied_statement_timeout_ms": 1750,
+                    "prev_plan_cache_mode": "auto",
                 }
             ]
         if "ORDER BY id" in query and "actor, queue" in query and "LIMIT $2" in query:
@@ -900,6 +901,14 @@ async def test_retarget_batches_reports_counts_and_wakes_the_target() -> None:
     assert batch_calls[1][1][3] == first_cursor
     assert "SET queue_override = $2" in batch_sql[0]
     assert "SET queue = " not in batch_sql[0], "retargeting must preserve the placement label"
+    guc_captures = [
+        query for query, _args in conn.statements if "current_setting('statement_timeout')" in query
+    ]
+    assert len(guc_captures) == 2, "each retarget batch must capture and bound its batch GUCs"
+    assert all(
+        "set_config('plan_cache_mode', 'force_custom_plan', true)" in query
+        for query in guc_captures
+    ), f"retarget batches must pin force_custom_plan; captured={guc_captures!r}"
     assert len(conn.wakes) == 1
     wake_sql, wake_args = conn.wakes[0]
     assert "pg_notify" in wake_sql
@@ -986,6 +995,14 @@ async def test_retarget_clear_sets_null_and_broadcasts_wake() -> None:
     assert "queue_override = $2" in update_sql, "the epq-safe re-check keeps the source pin"
     assert update_args[1] == "old"
     assert len(update_args[0]) == 2, "the update addresses exactly the window's ids"
+    guc_captures = [
+        query for query, _args in conn.statements if "current_setting('statement_timeout')" in query
+    ]
+    assert len(guc_captures) == 1, "the clear batch must capture and bound its batch GUCs"
+    assert all(
+        "set_config('plan_cache_mode', 'force_custom_plan', true)" in query
+        for query in guc_captures
+    ), f"clear batches must pin force_custom_plan; captured={guc_captures!r}"
     assert len(conn.wakes) == 1
     wake_sql, wake_args = conn.wakes[0]
     assert "pg_notify" in wake_sql and "pg_notify($1, '')" in wake_sql

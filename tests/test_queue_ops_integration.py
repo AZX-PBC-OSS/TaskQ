@@ -1988,11 +1988,11 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
     # from the cursor, but the switch moves buffer counts past the ratio
     # below, so hold autovacuum off and pin the custom plan the retarget
     # batch itself pins.
-    await conn.execute(
-        f'ALTER TABLE "{schema}".jobs SET (autovacuum_enabled = false)'  # Why: schema is the module fixture identifier; the option is literal.
-    )
-    await conn.execute("SET plan_cache_mode = force_custom_plan")
     try:
+        await conn.execute(
+            f'ALTER TABLE "{schema}".jobs SET (autovacuum_enabled = false)'  # Why: schema is the module fixture identifier; the option is literal.
+        )
+        await conn.execute("SET plan_cache_mode = force_custom_plan")
         backend = make_backend(cron_settings(schema))
         await backend.enqueue_batch(
             [
@@ -2058,6 +2058,9 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
                     f"filtering rows already visited; index conditions={index_conditions!r} "
                     f"plan={plan!r}"
                 )
+            # Every seeded row starts as old and batches retarget in id order,
+            # so the remaining old rows all lie beyond the cursor and a valid
+            # cursor-seeking plan discards none of the rows it scans.
             assert discarded_rows == 0, (
                 "retarget windows must not scan and discard rows; "
                 f"discarded={discarded_rows} plan={plan!r}"
@@ -2078,10 +2081,13 @@ async def test_retarget_batch_update_uses_an_index_for_the_selected_window(
             f"matching buffers per batch={matching_buffers!r}"
         )
     finally:
-        await conn.execute(
-            f'ALTER TABLE "{schema}".jobs RESET (autovacuum_enabled)'  # Why: schema is the module fixture identifier; the option is literal.
-        )
-        await conn.execute("RESET plan_cache_mode")
+        # Guard each restore so a failure in one cannot skip the other.
+        with contextlib.suppress(Exception):
+            await conn.execute(
+                f'ALTER TABLE "{schema}".jobs RESET (autovacuum_enabled)'  # Why: schema is the module fixture identifier; the option is literal.
+            )
+        with contextlib.suppress(Exception):
+            await conn.execute("RESET plan_cache_mode")
 
 
 async def test_retarget_midrun_timeout_commits_progress_logs_and_reruns(
