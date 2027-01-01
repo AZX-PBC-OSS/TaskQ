@@ -243,8 +243,9 @@ def _leader_failover_window_secs(ctx: SweepContext) -> float:
     """Worst-case single-leader failover bound derived from ``leader.py``.
 
     Covers lease lapse (``resolved_leader_lease``), the follower election tick
-    (``heartbeat_interval``), the election upsert and courtesy advisory-lock
-    probe (two ``dispatcher_command_timeout`` round trips), and the two
+    (``heartbeat_interval``), the election upsert, courtesy advisory-lock probe,
+    and the possible replacement-lock probe after a concurrent credential
+    rotation (three ``dispatcher_command_timeout`` round trips), and the two
     sequential dedicated connection opens in ``_assume_leadership``
     (``leader_monitor_conn`` and ``cron_conn``, each bounded by
     ``reload_factory_timeout`` on factory deployments or
@@ -259,7 +260,7 @@ def _leader_failover_window_secs(ctx: SweepContext) -> float:
     return float(
         settings.resolved_leader_lease
         + settings.heartbeat_interval
-        + 2.0 * settings.dispatcher_command_timeout
+        + 3.0 * settings.dispatcher_command_timeout
         + 2.0 * dedicated_open_timeout
     )
 

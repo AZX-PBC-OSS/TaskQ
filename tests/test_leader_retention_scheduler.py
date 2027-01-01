@@ -295,8 +295,8 @@ class _FailFirstBatchConn(_FakeConnForPrune):
 
 
 def test_failover_window_derives_from_leader_promotion_bounds() -> None:
-    """The derived catch-up window bounds lease lapse, election poll, both
-    dispatcher-bounded round trips, and both sequential dedicated conn opens."""
+    """The derived catch-up window bounds lease lapse, election poll, all
+    three dispatcher-bounded round trips, and both sequential dedicated conn opens."""
     default_settings = _scheduler_settings()
     default_pool = FakePool()
     default_deps = WorkerDeps(
@@ -313,7 +313,7 @@ def test_failover_window_derives_from_leader_promotion_bounds() -> None:
         clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
         worker_id=new_uuid(),
     )
-    assert sweeps_mod._leader_failover_window_secs(ctx) == 120.0  # pyright: ignore[reportPrivateUsage]
+    assert sweeps_mod._leader_failover_window_secs(ctx) == 125.0  # pyright: ignore[reportPrivateUsage]
 
     dsn_dominant = _scheduler_settings(
         leader_lease=20.0,
@@ -325,7 +325,7 @@ def test_failover_window_derives_from_leader_promotion_bounds() -> None:
     default_deps.settings = dsn_dominant
     # resolved_leader_lease floors at 4 * heartbeat_interval = 40.0;
     # dedicated open uses max(reload_factory_timeout=5.0, pg_connect_timeout=15.0).
-    assert sweeps_mod._leader_failover_window_secs(ctx) == 40.0 + 10.0 + 8.0 + 30.0  # pyright: ignore[reportPrivateUsage]
+    assert sweeps_mod._leader_failover_window_secs(ctx) == 40.0 + 10.0 + 12.0 + 30.0  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
