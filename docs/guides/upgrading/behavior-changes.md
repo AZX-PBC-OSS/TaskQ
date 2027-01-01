@@ -212,8 +212,9 @@ and parks.
 When a daily prune or archive-expiry fire falls inside the leader failover
 window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus twice
 `TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus twice the larger of
-`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`; 120 s at the
-defaults), the next leader runs it immediately and emits INFO
+`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`, plus the
+observed pre-promotion takeover-recovery duration; 120 s at the defaults when
+no recovery ran), the next leader runs it immediately and emits INFO
 `prune-fire-catchup` or `archive-expiry-fire-catchup` with `kind`,
 `worker_id`, `scheduled_fire`, and `delay_secs`. Both events are classified as happy path for
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
@@ -238,6 +239,14 @@ completion fence. The INFO shutdown cuts are classified as happy path for
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
 at `warning` and `off`. Update log alerts or dashboards that matched the
 removed event names.
+
+With the watchdog enabled, the configuration-load staleness invariant
+`dispatcher_command_timeout + period < max(period * watchdog_tick_grace_factor,
+watchdog_stale_floor)` now also covers `leader.sweep` (`period =
+TASKQ_SWEEP_INTERVAL`) and `leader.stranded_jobs` (`period =
+TASKQ_STRANDED_JOBS_INTERVAL`); configs that load today can be rejected at
+startup. See [breaking changes](breaking-changes.md#configuration-that-no-longer-loads)
+for the defaults that now fail and the remedy.
 
 ### Credential reload rotates leader connections in place without demotion
 

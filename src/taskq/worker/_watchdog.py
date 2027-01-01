@@ -589,8 +589,10 @@ class LoopLiveness:
     Interval-driven loops call :meth:`tick` once per iteration with
     their period; the staleness budget is ``period * grace_factor`` with
     a 10s floor so tiny test intervals cannot false-trip under load.
-    Loops that never tick are not tracked (not started, or event-driven
-    and therefore out of scope for this detector).
+    Long iterations refresh their in-flight stamp with :meth:`refresh` at
+    internal boundaries without starting a new iteration. Loops that never
+    tick are not tracked (not started, or event-driven and therefore out of
+    scope for this detector).
     """
 
     def __init__(
@@ -607,6 +609,21 @@ class LoopLiveness:
         self._lock = threading.Lock()
 
     def tick(self, name: str, *, period: float) -> None:
+        """Record a new iteration of *name* with its configured *period*."""
+        self._stamp(name, period=period)
+
+    def refresh(self, name: str, *, period: float) -> None:
+        """Refresh the liveness stamp of an in-flight iteration.
+
+        Updates the last-seen time and period for *name* using the same
+        locking and storage as :meth:`tick`, without defining a new
+        iteration. Long-running loops call this between phases so detector 2
+        does not age the loop out mid-iteration, while iteration accounting
+        (``tick`` once per loop iteration) stays exact.
+        """
+        self._stamp(name, period=period)
+
+    def _stamp(self, name: str, *, period: float) -> None:
         with self._lock:
             self._ticks[name] = self._clock()
             self._periods[name] = period

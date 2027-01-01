@@ -2098,6 +2098,11 @@ class CallerOwnedPoolSettings(TaskQSettings):
         return ()
 
 
+#: Safety margin inside the sweep loop's staleness budget after the trailing
+#: sleep is reserved, covering scheduling and logging overhead.
+_LEADER_SWEEP_TICK_DEADLINE_MARGIN: Final[float] = 0.5
+
+
 class WorkerSettings(TaskQSettings):
     """Worker-specific configuration with three-pool sizing and liveness invariants.
 
@@ -2127,14 +2132,25 @@ class WorkerSettings(TaskQSettings):
         "connections (election, cron, monitor), and the single deadline "
         "wrapped around each period-1 leader-loop iteration (scheduled_wake, "
         "cron): a stalled PG errors the iteration instead of hanging the "
-        "loop past its staleness budget. It is also the workflow runner's "
+        "loop past its staleness budget. Each leader.stranded_jobs read "
+        "(period stranded_jobs_interval) is wrapped in the same timeout. "
+        "For leader.sweep (period "
+        "sweep_interval) it is the floor of the whole-tick deadline, which "
+        "is always derived from the configured sweep_interval, "
+        "watchdog_tick_grace_factor, and watchdog_stale_floor (reserving "
+        "the trailing sleep and the cancellation unwind inside that "
+        "staleness budget), so a stalled dependency cannot hang the sweep "
+        "past its liveness budget. "
+        "It is also the workflow runner's "
         "settlement bound: a dispatched workflow attempt's own claim, ledger, "
         "step-cache, progress, wait, and step-context pool checkouts wait at "
         "most this long. Checked at load time when the "
-        "watchdog is enabled: timeout + the 1.0s leader-loop period must be "
+        "watchdog is enabled: timeout + the loop period must be "
         "< max(period x watchdog_tick_grace_factor, watchdog_stale_floor) "
-        "for the period-1 leader loops (scheduled_wake, cron), so a "
-        "timeout-capped iteration can never false-trip the stale-loop "
+        "for the period-1 leader loops (scheduled_wake, cron), for "
+        "leader.stranded_jobs (period stranded_jobs_interval), and for "
+        "leader.sweep (period sweep_interval), so a timeout-capped iteration, "
+        "sampler read, or sweep tick can never false-trip the stale-loop "
         "detector on a healthy worker. The producer loop is not checked "
         "(its multi-statement dispatch_batch is not wrapped in a single "
         "asyncio.timeout). For the dispatcher POOL this configured value is "
@@ -3712,6 +3728,70 @@ class WorkerSettings(TaskQSettings):
         """
         return max(self.leader_lease, 4 * self.heartbeat_interval)
 
+    def leader_sweep_tick_timeout(self) -> float:
+        """Whole-tick deadline for the leader sweep loop, in seconds.
+
+        The sweep tick runs many leader-only specs in sequence, so a single
+        slow dependency or the sum of many mildly slow ones can outrun the
+        loop's detector-2 staleness budget and force-exit a healthy worker.
+        The deadline never drops below ``dispatcher_command_timeout`` (the
+        per-query bound the rest of the worker lives under). It is always
+        derived from the configured ``sweep_interval``,
+        ``watchdog_tick_grace_factor``, and ``watchdog_stale_floor``; when
+        the watchdog is enabled it also sits inside the staleness budget
+        with the trailing sleep AND the cancellation unwind reserved (the
+        awaited pool-release cleanup ``asyncio.timeout`` performs after the
+        deadline expires, whose allowance
+        :meth:`cancellation_unwind_bound` derives). The load-time invariant
+        guarantees timeout + sweep_interval < budget, so this deadline +
+        unwind + sweep_interval also stays strictly inside the budget.
+        """
+        staleness_budget = max(
+            self.sweep_interval * self.watchdog_tick_grace_factor,
+            self.watchdog_stale_floor,
+        )
+        return max(
+            self.dispatcher_command_timeout,
+            staleness_budget
+            - self.sweep_interval
+            - self.dispatcher_command_timeout
+            - _LEADER_SWEEP_TICK_DEADLINE_MARGIN,
+        )
+
+    def cancellation_unwind_bound(self, *, deadline: float, period: float) -> float:
+        """Maximum cancellation-unwind allowance for a bounded-loop iteration.
+
+        ``asyncio.timeout`` awaits the body's cleanup after the deadline
+        expires (asyncpg's awaited pool release: the sweep family's bounded
+        checkouts release via ``_bounded_release`` under the
+        ``_POOL_RELEASE_RESET_TIMEOUT_SECS`` reset bound, while direct
+        ``worker_pool.acquire`` readers such as the stranded-jobs read pass
+        ``dispatcher_command_timeout`` as their acquire bound), so an
+        iteration's worst-case stamp-to-stamp liveness gap is
+        ``deadline + unwind + period`` (the trailing sleep). This returns
+        the unwind slice that keeps that sum strictly inside the loop's
+        detector-2 staleness budget
+        ``max(period x watchdog_tick_grace_factor, watchdog_stale_floor)``
+        whenever the watchdog is enabled and the configured budget leaves
+        room beyond the deadline and period; the margin reserves scheduling
+        and logging overhead. With the watchdog disabled, no detector
+        consumes the budget, so the full ``dispatcher_command_timeout`` is
+        returned. An already-exhausted budget also returns that full bound
+        rather than cutting the unwind to zero; watchdog-enabled loads reject
+        such a configuration through the bounded-loop invariant below.
+        """
+        # Structural deps stand-ins predating this helper may declare only
+        # dispatcher_command_timeout; the field defaults keep those callers on
+        # the same arithmetic as a default WorkerSettings load.
+        grace_factor = getattr(self, "watchdog_tick_grace_factor", 5.0)
+        stale_floor = getattr(self, "watchdog_stale_floor", 10.0)
+        staleness_budget = max(period * grace_factor, stale_floor)
+        headroom = staleness_budget - (deadline + period)
+        if not getattr(self, "watchdog_enabled", True) or headroom <= 0:
+            return self.dispatcher_command_timeout
+        margin = min(_LEADER_SWEEP_TICK_DEADLINE_MARGIN, headroom / 2.0)
+        return min(self.dispatcher_command_timeout, headroom - margin)
+
     def post_load(self) -> list[ValidationError] | None:
         """Apply DSN resolution and validate cross-field invariants after loading.
 
@@ -3861,7 +3941,10 @@ class WorkerSettings(TaskQSettings):
             )
 
         # Bounded-loop staleness invariant: the period-1 leader loops
-        # (scheduled_wake, cron) are wrapped in asyncio.timeout, so their
+        # (scheduled_wake, cron) and the leader.stranded_jobs read are
+        # wrapped in asyncio.timeout, and the leader sweep tick is bounded
+        # inside its own budget by
+        # WorkerSettings.leader_sweep_tick_timeout(). Either way a loop's
         # worst-case tick gap is timeout + period. That gap must fit the
         # loop's own budget max(period * watchdog_tick_grace_factor,
         # watchdog_stale_floor) or detector 2 force-exits a healthy worker
@@ -3881,38 +3964,42 @@ class WorkerSettings(TaskQSettings):
         # gap is k * timeout + period for k statements, which the invariant
         # cannot express without knowing k at settings-load time.
         if self.watchdog_enabled:
-            loop_label = "leader loops"
-            period = 1.0
-            budget = max(period * self.watchdog_tick_grace_factor, self.watchdog_stale_floor)
-            if budget <= period + 1.0:
-                # 1.0 = dispatcher_command_timeout's own ge= minimum: no
-                # legal timeout can satisfy the gap, so the budget side
-                # is what the operator must change.
-                errors.append(
-                    ValidationError(
-                        field_name="watchdog_stale_floor",
-                        value=self.watchdog_stale_floor,
-                        error_msg=(
-                            f"the {loop_label} staleness budget max({period} x "
-                            f"watchdog_tick_grace_factor, watchdog_stale_floor) "
-                            f"({budget}) must exceed dispatcher_command_timeout's "
-                            f"1.0s minimum + the {period}s loop period"
-                        ),
+            bounded_loops: tuple[tuple[str, float], ...] = (
+                ("period-1 leader loops (scheduled_wake, cron)", 1.0),
+                ("leader.sweep", self.sweep_interval),
+                ("leader.stranded_jobs", self.stranded_jobs_interval),
+            )
+            for loop_label, period in bounded_loops:
+                budget = max(period * self.watchdog_tick_grace_factor, self.watchdog_stale_floor)
+                if budget <= period + 1.0:
+                    # 1.0 = dispatcher_command_timeout's own ge= minimum: no
+                    # legal timeout can satisfy the gap, so the budget side
+                    # is what the operator must change.
+                    errors.append(
+                        ValidationError(
+                            field_name="watchdog_stale_floor",
+                            value=self.watchdog_stale_floor,
+                            error_msg=(
+                                f"the {loop_label} staleness budget max({period} x "
+                                f"watchdog_tick_grace_factor, watchdog_stale_floor) "
+                                f"({budget}) must exceed dispatcher_command_timeout's "
+                                f"1.0s minimum + the {period}s loop period"
+                            ),
+                        )
                     )
-                )
-            elif self.dispatcher_command_timeout + period >= budget:
-                errors.append(
-                    ValidationError(
-                        field_name="dispatcher_command_timeout",
-                        value=self.dispatcher_command_timeout,
-                        error_msg=(
-                            f"dispatcher_command_timeout ({self.dispatcher_command_timeout}) "
-                            f"+ {period}s {loop_label} period must be < the loop's "
-                            f"staleness budget max(period x watchdog_tick_grace_factor, "
-                            f"watchdog_stale_floor) ({budget})"
-                        ),
+                elif self.dispatcher_command_timeout + period >= budget:
+                    errors.append(
+                        ValidationError(
+                            field_name="dispatcher_command_timeout",
+                            value=self.dispatcher_command_timeout,
+                            error_msg=(
+                                f"dispatcher_command_timeout ({self.dispatcher_command_timeout}) "
+                                f"+ {period}s {loop_label} period must be < the loop's "
+                                f"staleness budget max(period x watchdog_tick_grace_factor, "
+                                f"watchdog_stale_floor) ({budget})"
+                            ),
+                        )
                     )
-                )
 
         # Lag-watchdog lease invariant: a stalled event loop must die (the
         # terminal lag watchdog trips at watchdog_loop_lag_budget) before

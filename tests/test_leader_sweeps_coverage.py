@@ -38,7 +38,7 @@ from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
 from taskq.worker import _transient as transient_mod
 from taskq.worker._leader_shared import SweepContext
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import LeaderTerm, WorkerDeps
 from tests._leader_sweep_fixtures import (
     FakeConn,
     FakePool,
@@ -1157,6 +1157,49 @@ async def test_queue_caps_loop_backstop_tolerates_then_goes_fatal(
     assert "leader.queue_caps" not in leader._deps.liveness.ages()  # pyright: ignore[reportPrivateUsage]  # Why: the arm's liveness entry must be released on the fatal exit too.
 
 
+async def test_queue_caps_leadership_cut_does_not_reset_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full batch whose drain is cut by re-election leaves the streak intact."""
+    calls = 0
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+
+    async def _fault_around_leadership_cut(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            deps.stop_leading()
+            deps.lead(
+                LeaderTerm(
+                    elected_at=datetime(2025, 1, 1, tzinfo=UTC),
+                    trusted_until=float("inf"),
+                )
+            )
+            return 1, "queue"
+        raise ValueError(f"bug-{calls}")
+
+    monkeypatch.setattr(
+        _leader_sweeps, "reconcile_drifted_queue_caps", _fault_around_leadership_cut
+    )
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._queue_caps_loop(shutdown))  # pyright: ignore[reportPrivateUsage]  # Why: drive the real post-batch leadership fence.
+        try:
+            await wait_for_condition(
+                lambda: (
+                    sum(event.get("event") == "loop-unexpected-error" for event in captured) >= 2
+                ),
+                description="unexpected, leadership-cut, then unexpected queue-cap ticks",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown)
+
+    unexpected = [event for event in captured if event.get("event") == "loop-unexpected-error"]
+    assert [event.get("consecutive") for event in unexpected[:2]] == [1, 2]
+
+
 async def test_queue_caps_drain_ticks_its_own_liveness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1219,6 +1262,34 @@ async def test_queue_caps_loop_is_leader_gated_and_forgets_its_liveness(
     assert "leader.queue_caps" not in deps.liveness.ages(), (
         "a loop that ticked must forget its detector-2 entry when it exits"
     )
+
+
+async def test_queue_caps_loop_does_not_start_a_batch_after_shutdown_begins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The early stop signal closes the initial-batch gate even before the
+    election loop has asynchronously cleared the leadership flag."""
+    calls: list[int] = []
+
+    async def _reconcile(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        calls.append(1)
+        return 0, ""
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _reconcile)
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.shutdown_start_event.set()
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: "leader.queue_caps" in deps.liveness.ages(),
+            description="the stopping queue-cap loop must reach its first tick",
+        )
+    finally:
+        await _stop_loop(task, shutdown)
+
+    assert calls == []
 
 
 async def test_queue_caps_loop_invalid_schema_logs_error_disabled() -> None:
@@ -1739,3 +1810,73 @@ async def test_sweep_loop_acquire_has_timeout() -> None:
         f"and recovers: {warn_calls}"
     )
     assert pool.acquire_count >= 1
+
+
+# ── _drain_bounded stop and leadership-token fences ───────────────────────
+
+
+async def test_drain_stops_between_batches_when_shutdown_starts() -> None:
+    """The pre-shutdown stop signal ends the drain at the next batch boundary."""
+    calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    ctx = SweepContext(
+        deps=deps,
+        backend=object(),  # type: ignore[arg-type]  # Why: the drain touches only its callable.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    async def _call() -> int:
+        calls.append(1)
+        deps.shutdown_start_event.set()
+        return 5
+
+    clean = await _leader_sweeps._drain_bounded(  # pyright: ignore[reportPrivateUsage]  # Why: the drain's between-batches gate is the surface under test.
+        ctx,
+        asyncio.Event(),
+        sweep_name="expired_locks",
+        call=_call,
+        warn_event="sweep-expired-locks-failed",
+        warn_kind="sweep_expired_locks_failed",
+    )
+
+    assert clean is True, "a stop-paused drain is a pause, not a failure"
+    assert calls == [1], "shutdown_start_event must stop the drain before the next batch"
+
+
+async def test_drain_stops_between_batches_after_demote_then_reelect() -> None:
+    """A demote-then-re-elect mid-drain is caught by the leadership token."""
+    calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.lead(LeaderTerm(elected_at=datetime(2025, 1, 1, tzinfo=UTC), trusted_until=float("inf")))
+    ctx = SweepContext(
+        deps=deps,
+        backend=object(),  # type: ignore[arg-type]  # Why: the drain touches only its callable.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    async def _call() -> int:
+        calls.append(1)
+        deps.stop_leading()
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                trusted_until=float("inf"),
+            )
+        )
+        return 5
+
+    clean = await _leader_sweeps._drain_bounded(  # pyright: ignore[reportPrivateUsage]  # Why: the drain's between-batches gate is the surface under test.
+        ctx,
+        asyncio.Event(),
+        sweep_name="expired_locks",
+        call=_call,
+        warn_event="sweep-expired-locks-failed",
+        warn_kind="sweep_expired_locks_failed",
+    )
+
+    assert clean is True
+    assert calls == [1], (
+        "the drain kept running under a new leadership term after demote-then-re-elect"
+    )

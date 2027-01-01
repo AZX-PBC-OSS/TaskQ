@@ -39,8 +39,12 @@ What to choose:
 
 Two facts about the matrix:
 
-- `timescale-apache` and `vanilla` differ only in the hypertables. Retention
-  behavior, guarantees, and the prune watermark are identical.
+- `timescale-apache` and `vanilla` run the same row-level expiry clock
+  (`expire_at`) and the same prune watermark, and both delete expired parents
+  together with their archived attempts in bounded batches. The structural
+  difference is the dropped `job_attempts_archive` foreign key on the
+  converted schema, which is why the expiry sweep deletes those attempts
+  explicitly and runs a bounded orphan-attempt cleanup pass.
 - The mode summaries in `taskq doctor` and this table come from the same code,
   so they change together.
 
@@ -183,9 +187,14 @@ policy's `drop_after`. Two consequences:
   everything.
 - **The sweeps still run above the policy floor.** Each sweep reads the registered
   policy's `drop_after` horizon through `retention_policy_floor` and bounds its
-  DELETE with it, so it does not re-delete rows the policy owns. The check
-  fails open to "no floor" on vanilla or any error, which reverts to the
-  unguarded sweep.
+  DELETE with it, so it does not re-delete rows the policy owns. The floor check
+  fails open to "no floor" on vanilla or any probe error, which reverts the
+  parent sweep to the unguarded range. The automatic orphan-attempt cleanup is
+  stricter: it preserves probe ambiguity (including an unavailable
+  `pg_extension` check) and skips its automatic orphan deletes with an
+  unchanged cursor when the answer cannot be established, rather than scanning
+  policy-owned chunks. That ambiguity no longer blocks the archive-expiry day
+  latch.
 
 A policy registered under TSL survives a later downgrade to Apache, and then
 fails on every background run. Rows older than the dead policy's horizon are
@@ -253,14 +262,24 @@ The disable path:
 3. Copies rows into a restore table in one atomic `CREATE TABLE ... AS SELECT`,
    exercising the read path and decompressing compressed chunks before any name
    changes (for `job_events`, also reading `max(id)` from the restore table for
-   sequence anchoring). In autocommit mode, these bulk row copies run outside
+   sequence anchoring). The leftover-heap drop and this copy run as one
+   transaction under the archive copy-window advisory lock, serialized against
+   the maintenance orphan-cleanup slices' restore-heap discovery window (see
+   the copy window below). The `{table}__hypertable_trash` copy is not staged
+   here: it appears at step 4's rename, which does not take the copy-window
+   advisory lock and is serialized against cleanup slices by the root table
+   lock instead (see below). In
+   autocommit mode, these bulk row copies run outside
    every `ACCESS EXCLUSIVE` lock; inside a caller-owned transaction, locks
    taken by earlier table swaps remain held until the outer transaction ends.
 4. Runs the short metadata swap in one transaction (a savepoint inside a
    caller-owned transaction): parent-first `ACCESS EXCLUSIVE` pre-lock of the
    direct outbound foreign-key parents and the hypertable plus its inheritance
    descendants (without `ONLY`), the instant rename of the hypertable to
-   `{table}__hypertable_trash`, deterministic FK-first name cleanup, moving a
+   `{table}__hypertable_trash` (its `ACCESS EXCLUSIVE` lock on the root also
+   conflicts with a cleanup slice's root `ACCESS SHARE` lock, serializing the
+   trash's appearance without the copy-window advisory lock), deterministic
+   FK-first name cleanup, moving a
    vanilla table built by the bundled migrations into the freed name still
    empty, the metadata-only post-move statements (the enum retype on the
    empty moved-in `jobs_archive`), and the `job_events` sequence anchor past
@@ -337,36 +356,144 @@ Transaction ownership determines lock lifetime:
 ### Parentless archive attempts
 
 A converted schema has no `job_attempts_archive` to `jobs_archive` foreign key,
-because no table may reference a hypertable. Three shapes can leave a
-parentless attempt behind:
+because no table may reference a hypertable. The expiry sweep handles that
+schema explicitly:
 
-- **Apache mode or policy-less row-exact expiry.** Under `timescale-apache`
-  (which registers no chunk-drop policy), when no scheduled retention policy is
-  active, or when the policy-floor probe fails open, the row-level
-  `archive_expiry_sweep` owns retention. It deletes expired rows from
-  `jobs_archive` by each row's `expire_at` and does not delete from
-  `job_attempts_archive`, so those attempts stay behind.
+- **Parent-linked attempt deletion.** Whenever no validated foreign key is
+  present (absent, or left `NOT VALID` by an earlier failed disable), an
+  expiry batch first windows expired parents (bounded by the batch size), then
+  deletes at most one batch of their `job_attempts_archive` rows, a
+  row-bounded drain keyed by the windowed parent ids, seeking each parent's
+  attempts down the table's own unique key, with **no** `started_at` floor
+  filter, and finally deletes only the parents whose attempts are already
+  gone. `batch_size` therefore bounds attempt rows as tightly as parent rows:
+  a parent with a long retry history (the schema permits 32,767 attempts per
+  job) cannot turn one bounded parent batch into an oversized attempt-row
+  transaction. Because a parent leaves `jobs_archive` only after its attempts
+  do, an aborted batch leaves the parent in place and a crash after commit
+  removes both sides; no commit can leave a parentless attempt. Every
+  committed batch's attempt deletes stay committed, so a statement-timeout
+  abort costs one bounded batch instead of
+  wedging the same oversized one forever. This covers Apache, policy-less,
+  and TSL deployments, including a cross-floor attempt
+  (`attempt.started_at < floor <= parent.finished_at`) whose parent expires
+  above the policy floor: the attempt leaves with its parent instead of
+  becoming an orphan.
+- **Bounded automatic orphan-backlog cleanup.** After parent expiry on a
+  schema without a validated foreign key, the sweep keyset-scans
+  `job_attempts_archive` along its existing
+  unique key (`(job_id, attempt)` on plain tables, `(job_id, attempt,
+  started_at)` on hypertables), probes `jobs_archive` per bounded slice, and
+  deletes pre-existing parentless attempts under the batch timeout, breaker,
+  drain gate, and a per-run attempt cap. Each slice fetches at most
+  `batch_size + 1` rows, processes only the first `batch_size`, and uses the
+  extra row to prove more keys exist, so an exact boundary reaches end of range
+  without an extra empty slice. The cursor advances only past committed slice
+  rows and resets on pass completion, validated-FK-present shape, key-shape change, and
+  policy floor activation, removal, or widening; an active floor horizon that
+  moves forward keeps the cursor. The DELETE re-checks parent absence itself,
+  and that re-check spans every extant crash-recovery copy of `jobs_archive`
+  (`jobs_archive__hypertable_trash`, `jobs_archive__restore`) - the same
+  population the disable's census spans - so an attempt whose parent survives
+  only in a copy is spared until convergence absorbs the parent. A parent
+  re-archived from the live table is serialized, not merely re-checked: each
+  cleanup slice holds a second per-schema advisory lock, the archive writer
+  window, exclusively from before its first read through commit, and each
+  ordinary prune archive writer batch takes that lock shared as the first
+  statement of its bounded batch transaction. A normal prune re-archive
+  therefore either commits before the slice's window opens, so the guarded
+  DELETE sees the parent and spares the attempt, or waits for the slice to
+  commit; it can never commit between the slice's probe and its DELETE. The
+  contract is cooperative: direct-SQL writers and archive writers from older
+  versions do not take the writer-window advisory lock (the same boundary the
+  recovery-copy staging window carries), and against them the DELETE's own
+  snapshot check still spares a parent already committed when the statement
+  runs but cannot see one committing during it. The copy population is
+  likewise stable under concurrency, not a point-in-time guess, through two
+  mechanisms. Each slice and the disable's restore-heap staging share one
+  per-schema advisory copy-window lock, so a `jobs_archive__restore` heap
+  cannot be staged between a slice's parent-population discovery and its
+  guarded DELETE - staging waits for the in-flight slice, and slices after
+  it see the heap through their own discovery. The `jobs_archive__hypertable_trash`
+  appears through the metadata swap's `ALTER TABLE ... RENAME`, which does
+  not take that advisory lock; the slice's root `ACCESS SHARE` table lock
+  on `jobs_archive`, held from before the shape read through commit,
+  conflicts with the rename's `ACCESS EXCLUSIVE` lock, so the rename either
+  commits before the slice takes its table lock (the shape read sees the
+  trash) or waits for the slice to commit. The copy window does not block
+  archive writers: staging takes only the copy-window lock, and every
+  cleanup slice takes the copy-window lock first and the writer-window lock
+  second, both before any table lock.
+  A copy that crash convergence or the disable's row return
+  absorbs away mid-window instead is not serialized by either mechanism: it
+  drops the relation after the shape read, so the slice's guarded DELETE
+  fails loudly on the rendered reference, the undefined-table error
+  propagates through the batch failure arms and breaker accounting, and the
+  next pass performs a fresh shape read (there is no same-batch retry); no
+  slice ever deletes against a stale population. A slice that contends with
+  an active disable, or with an archive writer batch, waits at most its
+  statement timeout, then the batch fails loudly and the pass retries; it is
+  never reported as a successful empty scan. The copies are unindexed, so
+  every orphan-bearing slice that reaches the guarded DELETE scans each
+  extant copy; a healthy slice with no orphan candidates never reaches that
+  DELETE and stays probe-cheap, while a copy-parented attempt falls through
+  to the exact guard, which spares it. An
+  armed TSL retention policy bounds this automatic scan to `started_at >= floor`
+  so aged chunks stay the chunk policy's work; a clean no-policy answer runs
+  full-range; an ambiguous policy probe skips the automatic orphan phase with
+  zero orphan deletes and an unchanged cursor. The leader archive-expiry loop
+  owns one in-process cursor for its process lifetime, so a capped automatic
+  pass resumes from the last committed key on the next run and advances across
+  days while the parent-expiry day latch stays independent: only the
+  expired-parent cap or a drain-gate stop (including during the orphan phase)
+  leaves the day incomplete. A new leader process or loop starts from the
+  initial cursor; durable cross-failover cursor state would need a migration,
+  so the reset is best effort. Automatic cap, ambiguity, incomplete, and
+  cleanup summaries are logged under the orphan event names. The standalone
+  `taskq.worker.leader.cleanup_orphan_archive_attempts(conn, schema=...)` helper
+  targets the same keyset cleanup full-range, ignoring any policy floor and
+  draining resumed bounded slices until the archive is scanned or `drain_gate`
+  stops, summing deletes across slices; each call starts from the beginning
+  because it persists no cursor across invocations. Logs report completion or
+  incomplete state, and the helper returns the total count it deleted. When
+  the orphan phase runs on an autocommit connection, each bounded slice
+  forces READ COMMITTED on its own transaction instead of inheriting a
+  session, database, or role default isolation, so a parent committed while
+  the slice waits on an advisory window stays visible. Inside a caller-owned
+  transaction the caller owns isolation and both entry points require READ
+  COMMITTED: a stable snapshot can hide a parent restored by convergence, so
+  the phase refuses it before deletion rather than risking a false orphan
+  delete.
 - **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
   `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
   (partitioned on `started_at`) derive the same chunk interval and retention
-  horizon from `TASKQ_ARCHIVE_RETENTION_PERIOD`. Because an attempt never
-  starts after its job finishes, its chunk becomes drop-eligible no later than
-  the parent's. The two retention policies run on independent background
-  schedules, however, so `jobs_archive`'s policy can drop an aged chunk before
+  horizon from `TASKQ_ARCHIVE_RETENTION_PERIOD`. An attempt's `started_at` and
+  its parent's `finished_at` sit within the job's own lifetime (a
+  deadline-exceeded or abandoned synthetic attempt is even stamped moments
+  after its parent finished), so the two tables' matching chunks age past the
+  same horizon within that bounded skew, in either order. The two retention
+  policies run on independent background schedules, however, so
+  `jobs_archive`'s policy can drop an aged chunk before
   `job_attempts_archive`'s next run drops its matching chunk. Waiting for both
   policies to run clears that transient without manual deletes.
-- **Mismatch between row `expire_at` stamps and the policy's `drop_after`
-  horizon (non-self-healing).** With an armed TSL retention policy,
-  `archive_expiry_sweep` restricts itself to rows at or above the policy's
-  `now - drop_after` floor, while new archive rows receive
-  `expire_at = clock_timestamp() + archive_retention_period`. If row
-  `expire_at` values fall earlier than the registered policy's horizon (for
-  example, after lowering `TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before
-  re-running `taskq migrate up` to update the policy, or writing earlier custom
-  `expire_at` timestamps), the sweep deletes those `jobs_archive` rows above
-  the policy floor and leaves their attempts behind. Reconcile the retention
-  settings and registered policies in addition to cleaning up the existing
-  parentless rows so the sweep does not recreate them.
+- **Pre-existing or direct-SQL orphan backlog.** Rows written while the foreign
+  key was absent by an older release or direct SQL can still be parentless.
+  The automatic cleanup removes the ones the active policy does not own; the
+  standalone helper removes the rest full-range. Until they are gone,
+  `disable-hypertables` refuses as described below.
+
+With an armed TSL retention policy, `archive_expiry_sweep` restricts its
+parent-row work to rows at or above the policy's `now - drop_after` floor, while
+new archive rows receive `expire_at = clock_timestamp() +
+archive_retention_period`. If row `expire_at` stamps fall earlier than the
+registered policy's horizon (for example after lowering
+`TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before re-running `taskq migrate up`
+to update the policy, or writing earlier custom stamps), the sweep deletes those
+parents *and* their attempts together above the floor. Below the floor, parents
+stay policy-owned, and so do attempts whose parents were not row-deleted, with
+the cross-floor exception above preserved: an attempt started below the floor
+whose parent expires above it leaves with that parent rather than waiting for
+the chunk policy.
 
 Restoring the foreign key over such rows would fail after the tables had
 already been swapped back to plain, which leaves a vanilla schema with no
@@ -396,7 +523,33 @@ The printed statements delete from every relation that holds a parentless key,
 against the union of every parent relation that exists at that moment.
 
 Export the rows you want to keep first, then run every printed statement and
-re-run the command. The refusal never deletes anything itself. With no crash
+re-run the command. When the refusal names only the live
+`job_attempts_archive`, `cleanup_orphan_archive_attempts` is a bounded,
+full-range alternative to its printed DELETE. The helper does not clean
+crash-recovery copies, so every printed statement remains required when those
+copies are present. While any copy is present, the helper and the automatic
+orphan phase judge parent existence against that same union of extant parent
+relations, so they delete no attempt whose parent a copy still holds; the
+copy-side rows themselves stay the printed statements' work. That union is
+race-proof for appearing copies through two mechanisms: a restore heap cannot
+be staged inside a cleanup slice's discovery-to-delete window because the
+disable's staging and every cleanup slice share one per-schema advisory
+copy-window lock (staging waits for the in-flight slice, and slices after the
+staging discover the heap themselves), while the `jobs_archive__hypertable_trash`
+appears through the metadata swap's rename, whose `ACCESS EXCLUSIVE` lock
+conflicts with the slice's root `ACCESS SHARE` table lock. A copy absorbed
+away mid-window is not covered by either mechanism: the slice's guarded
+DELETE fails loudly on the rendered reference, the error surfaces through
+the batch failure arms and breaker accounting, and the next pass re-reads
+the shape fresh rather than retrying in the same batch. Parent visibility
+against ordinary re-archive is serialized
+separately: prune archive writer batches take a per-schema archive
+writer-window lock shared as the first statement of each batch transaction,
+and every cleanup slice holds it exclusively across its discovery-to-delete
+window, so a normal writer batch commits before the slice's window or waits
+for the slice to commit; direct-SQL and older-version writers do not take
+that cooperative lock. The refusal
+never deletes anything itself. With no crash
 copies, the cleanup looks like this:
 
 ```sql
@@ -444,7 +597,34 @@ their rows and nothing is lost; the row-level sweeps continue to run.
 Two more details to know:
 
 - **The copy window.** Workers keep running; the migration lock serializes
-  migrators only. A row committed between the restore-table copy and the rename
+  migrators only. Two narrow cooperative windows apply. The staging
+  transaction and every maintenance orphan-cleanup slice share the
+  per-schema archive copy-window advisory lock, which protects the restore
+  heap's appearance: staging can wait behind cleanup slices already holding
+  or queued for the lock, and a cleanup slice that reaches the copy window
+  while a disable is staging waits at most its statement budget, fails
+  loudly through its batch breaker, and retries on its next pass - it is
+  never reported as a successful empty scan. The `jobs_archive__hypertable_trash`
+  is produced by the metadata swap's rename, which does not take the
+  copy-window lock; the slice's root `ACCESS SHARE` table lock on
+  `jobs_archive` conflicts with the rename's `ACCESS EXCLUSIVE` lock, so the
+  trash appears either before the slice's shape read or after its commit.
+  Staging takes only the copy window and does not block ordinary archive
+  writers. A copy absorbed away by crash convergence or the disable's row
+  return mid-slice is not serialized by either window: the guarded DELETE
+  fails loudly on the rendered reference and the next pass re-reads the
+  shape fresh. While recovery copies are unindexed, any orphan-bearing slice
+  that reaches the guarded DELETE scans each extant copy; a healthy slice
+  skips that scan. The archive writer window is separate: ordinary prune
+  archive writer batches take it shared as the first statement of their
+  batch transaction, while each cleanup slice holds it exclusively from
+  before its first read through commit, so a normal re-archive either commits
+  before a slice's window or waits for the slice to commit; direct-SQL and
+  older-version writers do not take this cooperative lock. A cleanup slice
+  acquires the copy window first and the writer window second, both before
+  any table lock. Each cleanup slice forces READ COMMITTED on its own
+  transaction when it owns it; a stable-snapshot caller transaction is
+  refused. A row committed between the restore-table copy and the rename
   lands in the trash and comes back. The swap refuses loudly if a hypertable's
   widened uniqueness admits rows the vanilla primary key cannot hold.
 - **The event id sequence.** The restored sequence is anchored forward past

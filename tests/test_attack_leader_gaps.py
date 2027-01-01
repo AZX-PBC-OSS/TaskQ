@@ -750,13 +750,15 @@ async def test_demoted_leader_stops_pruning_mid_drain(pg_dsn: str) -> None:
 
         # The drain outruns any external demotion, so the demotion is
         # delivered through the seam the drain itself consults: the first
-        # gate call admits batch 1, the second is the demotion instant,
-        # and the underlying gate must then refuse everything further.
+        # two gate calls admit batch 1 (the drain's pre-batch check and the
+        # post-catalog-read re-check inside the batch), the third is the
+        # demotion instant, and the underlying gate must then refuse
+        # everything further.
         gate_calls = {"n": 0}
 
         def demote_after_first_batch() -> bool:
             gate_calls["n"] += 1
-            if gate_calls["n"] == 2:
+            if gate_calls["n"] == 3:
                 is_leader.clear()
             return gate()
 
@@ -780,12 +782,12 @@ async def test_demoted_leader_stops_pruning_mid_drain(pg_dsn: str) -> None:
                 f"expected exactly one committed batch before the demotion, got "
                 f"{pruned_before_demotion} ({result.by_status})"
             )
-            assert gate_calls["n"] == len(_TERMINAL_STATUSES) + 1, (
+            assert gate_calls["n"] == len(_TERMINAL_STATUSES) + 2, (
                 f"the drain consulted its gate {gate_calls['n']} times: expected "
-                "two calls for the pruned status (admit, then the demotion "
-                "refusal) plus one refused visit per remaining status - a "
-                "drain that keeps admitting batches past the demotion lands "
-                "elsewhere in this count"
+                "three calls for the pruned status (the pre-batch admit, the "
+                "post-catalog-read re-check, then the demotion refusal) plus one "
+                "refused visit per remaining status - a drain that keeps admitting "
+                "batches past the demotion lands elsewhere in this count"
             )
             remaining = await fleet.fetch(
                 'SELECT count(*) AS n FROM "{schema}".jobs WHERE status::text = ANY('

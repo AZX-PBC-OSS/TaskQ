@@ -223,13 +223,13 @@ async def test_archive_expiry_loop_lock_loss_emits_contention_with_lock_name(
     lock_name = schema_lock_name("archive_expiry", schema)
 
     sweep_calls: list[object] = []
-    original_sweep = _leader_sweeps.archive_expiry_sweep
+    original_sweep = _leader_sweeps._archive_expiry_sweep_with_progress  # pyright: ignore[reportPrivateUsage]  # Why: spy on the loop's production sweep seam.
 
     async def _spy_sweep(*args: object, **kwargs: object) -> object:
         sweep_calls.append(args)
         return await original_sweep(*args, **kwargs)  # pyright: ignore[reportAny]  # Why: passthrough spy; the return type is whatever the real sweep returns and is never read here.
 
-    monkeypatch.setattr(_leader_sweeps, "archive_expiry_sweep", _spy_sweep)
+    monkeypatch.setattr(_leader_sweeps, "_archive_expiry_sweep_with_progress", _spy_sweep)
 
     holder = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:

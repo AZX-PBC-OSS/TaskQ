@@ -23,16 +23,27 @@ from taskq._json import dumps_str
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.constants import schema_lock_name
 from taskq.settings import TaskQSettings
+from taskq.timescale import (  # pyright: ignore[reportPrivateUsage]  # Why: the race regression must drive the production recovery-copy staging window, not a hand-rolled CTAS that could drift from the coordination the disable actually runs.
+    _stage_recovery_copy,
+)
 from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]  # Why: the rendered expiry statement is the unit under test; re-deriving it here would let the pin drift from the SQL the sweep actually runs.
+    _ARCHIVE_PARENT_RECOVERY_COPIES,
     _EXPIRY_CTE_SQL,
+    _archive_attempt_shape,
+    _archive_expiry_sweep_with_progress,
+    _ArchiveAttemptShape,
     _compose_expiry_sql,
+    _orphan_attempts_delete_sql,
+    _OrphanScanProgress,
 )
 from taskq.worker.leader import (
     PruneResult,
     _load_actor_retention_overrides,
     archive_expiry_sweep,
+    cleanup_orphan_archive_attempts,
     prune_terminal_jobs,
 )
+from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
 
@@ -338,6 +349,7 @@ async def test_archive_move(pg_conn: asyncpg.Connection, settings: TaskQSettings
 
     assert result.total_deleted == 50
     assert result.archived == 50
+    assert result.exhausted is True
 
     archive_count = await _count(pg_conn, "jobs_archive", schema=schema)
     assert archive_count == 50
@@ -593,10 +605,171 @@ async def test_batch_drain(pg_conn: asyncpg.Connection, settings: TaskQSettings)
     )
 
     assert result.total_deleted == 2500
+    assert result.exhausted is True
     archive_count = await _count(pg_conn, "jobs_archive", schema=schema)
     assert archive_count == 2500
     jobs_remaining = await _count(pg_conn, "jobs", where="status = 'succeeded'", schema=schema)
     assert jobs_remaining == 0
+
+
+def _prune_arm_retention(
+    actor: str | None,
+) -> tuple[dict[str, timedelta], dict[str, timedelta] | None]:
+    if actor is None:
+        return {"succeeded": timedelta(days=30)}, None
+    return {"succeeded": timedelta(days=365)}, {actor: timedelta(days=30)}
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+async def test_prune_continues_past_skip_locked_short_batch(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    actor: str | None,
+) -> None:
+    """A concurrent row lock makes a full candidate window write short; the
+    arm must keep draining for both the fleet-wide and per-actor paths."""
+    import taskq.worker._leader_shared as leader_shared_mod
+
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    old = datetime.now(UTC) - timedelta(days=31)
+    locked_jid = await _seed_terminal_job(
+        pg_conn,
+        schema=schema,
+        status="succeeded",
+        finished_at=old - timedelta(minutes=2),
+        actor="email",
+    )
+    second_jid = await _seed_terminal_job(
+        pg_conn,
+        schema=schema,
+        status="succeeded",
+        finished_at=old - timedelta(minutes=1),
+        actor="email",
+    )
+    third_jid = await _seed_terminal_job(
+        pg_conn, schema=schema, status="succeeded", finished_at=old, actor="email"
+    )
+    retention_per_status, actor_overrides = _prune_arm_retention(actor)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 5)
+
+    lock_conn = await asyncpg.connect(str(settings.pg_dsn))
+    lock_tx = lock_conn.transaction()
+    await lock_tx.start()
+    try:
+        await lock_conn.fetchrow(
+            f"SELECT id FROM {schema}.jobs WHERE id = $1 FOR UPDATE",  # noqa: S608
+            locked_jid,
+        )
+        result = await prune_terminal_jobs(
+            pg_conn,
+            retention_per_status=retention_per_status,
+            archive_retention=timedelta(days=365),
+            batch_size=2,
+            schema=schema,
+            actor_overrides=actor_overrides,
+        )
+    finally:
+        await lock_tx.rollback()
+        await lock_conn.close()
+
+    assert result.total_deleted == 2, (
+        "the arm must drain past the skipped full window to the other candidate"
+    )
+    assert result.exhausted is False
+    live = {
+        row["id"]
+        for row in await pg_conn.fetch(
+            f"SELECT id FROM {schema}.jobs WHERE id = ANY($1::uuid[])",  # noqa: S608
+            [locked_jid, second_jid, third_jid],
+        )
+    }
+    assert live == {locked_jid}
+
+    resumed = await prune_terminal_jobs(
+        pg_conn,
+        retention_per_status=retention_per_status,
+        archive_retention=timedelta(days=365),
+        batch_size=2,
+        schema=schema,
+        actor_overrides=actor_overrides,
+    )
+    assert resumed.total_deleted == 1
+    assert resumed.exhausted is True
+    locked_live = await pg_conn.fetchval(
+        f"SELECT 1 FROM {schema}.jobs WHERE id = $1",  # noqa: S608
+        locked_jid,
+    )
+    assert locked_live is None
+
+
+@pytest.mark.parametrize("actor", [None, "email"], ids=["fleet", "actor"])
+@pytest.mark.parametrize(
+    ("size", "candidate_count"),
+    [pytest.param(2, 2, id="all-locked-full-window"), pytest.param(2, 1, id="locked-short-window")],
+)
+async def test_prune_persistent_lock_stops_at_the_attempt_cap(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    actor: str | None,
+    size: int,
+    candidate_count: int,
+) -> None:
+    """A persistently locked candidate window stops at the bounded attempt
+    cap and reports non-exhaustion instead of hot-looping."""
+    import taskq.worker._leader_shared as leader_shared_mod
+
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    old = datetime.now(UTC) - timedelta(days=31)
+    job_ids = [
+        await _seed_terminal_job(
+            pg_conn,
+            schema=schema,
+            status="succeeded",
+            finished_at=old - timedelta(minutes=count),
+            actor="email",
+        )
+        for count in range(candidate_count)
+    ]
+    retention_per_status, actor_overrides = _prune_arm_retention(actor)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 3)
+
+    lock_conn = await asyncpg.connect(str(settings.pg_dsn))
+    lock_tx = lock_conn.transaction()
+    await lock_tx.start()
+    try:
+        await lock_conn.fetch(
+            f"SELECT id FROM {schema}.jobs WHERE id = ANY($1::uuid[]) FOR UPDATE",  # noqa: S608
+            job_ids,
+        )
+        result = await prune_terminal_jobs(
+            pg_conn,
+            retention_per_status=retention_per_status,
+            archive_retention=timedelta(days=365),
+            batch_size=size,
+            schema=schema,
+            actor_overrides=actor_overrides,
+        )
+    finally:
+        await lock_tx.rollback()
+        await lock_conn.close()
+
+    assert result.total_deleted == 0
+    assert result.exhausted is False
+
+    resumed = await prune_terminal_jobs(
+        pg_conn,
+        retention_per_status=retention_per_status,
+        archive_retention=timedelta(days=365),
+        batch_size=size,
+        schema=schema,
+        actor_overrides=actor_overrides,
+    )
+    assert resumed.total_deleted == candidate_count
+    assert resumed.exhausted is True
 
 
 # ── Partial retry ────────────────────────────────────────────────
@@ -978,6 +1151,914 @@ async def test_attempts_archive_cascade_at_expiry(
         pg_conn, "job_attempts_archive", where=f"job_id = '{jid}'", schema=schema
     )
     assert attempts_archive_after == 0
+
+
+# ── No-foreign-key attempt expiry and orphan cleanup ─────────────
+
+
+async def test_no_fk_expiry_deletes_expired_parent_attempts_and_spares_kept(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """On a plain no-FK shape the explicit parent-linked deleter removes all
+    attempts of expired parents in the same bounded batch and leaves kept ones."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    expired = await _seed_archive_row(pg_conn, schema, expire_at=now - timedelta(hours=1))
+    for attempt in (1, 2):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+    kept = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, kept, schema=schema)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=10, schema=schema)
+
+    assert result.total_deleted == 1
+    assert result.exhausted is True
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 0
+    )
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{kept}'", schema=schema)
+        == 1
+    )
+
+
+async def test_no_fk_parent_expiry_bounds_attempt_deletes_to_the_batch_size(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A parent with several attempts must not turn one bounded expiry batch
+    into an oversized attempt-row delete when its drain is cut after commit."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    expired = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    for attempt in (1, 2):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+    gate_answers = iter([True, False])
+
+    result = await archive_expiry_sweep(
+        pg_conn,
+        batch_size=1,
+        schema=schema,
+        drain_gate=lambda: next(gate_answers),
+    )
+
+    assert result.exhausted is False
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 1
+    )
+    assert await _count(pg_conn, "jobs_archive", where=f"id = '{expired}'", schema=schema) == 1, (
+        "a parent whose attempts remain must stay in the archive, never leave one behind"
+    )
+
+
+async def test_no_fk_parent_expiry_drains_a_long_retry_history_across_batches(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A parent with more attempts than one batch's row budget still loses
+    all of them: the drain continues batch after bounded batch (the
+    remaining-parent probe keeps the day open) and the parent leaves only
+    with its last attempt."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    expired = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    for attempt in (1, 2, 3):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=1, schema=schema)
+
+    assert result.exhausted is True
+    assert result.total_deleted == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 0
+    )
+    assert await _count(pg_conn, "jobs_archive", where=f"id = '{expired}'", schema=schema) == 0
+
+
+async def test_not_valid_archive_fk_uses_bounded_expiry_and_cleans_existing_orphans(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A failed disable can leave a NOT VALID key over pre-existing orphans.
+
+    The key still cascades new parent deletes, but its presence says nothing
+    about rows that predated it. Expiry must keep its bounded no-FK drain and
+    the standalone remediation must remove those existing orphans.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    expired = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    for attempt in (1, 2):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+    orphan = new_uuid()
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive ADD CONSTRAINT '
+        "job_attempts_archive_job_id_fkey FOREIGN KEY (job_id) "
+        f'REFERENCES "{schema}".jobs_archive (id) ON DELETE CASCADE NOT VALID'
+    )
+    gate_answers = iter([True, False])
+
+    result = await archive_expiry_sweep(
+        pg_conn,
+        batch_size=1,
+        schema=schema,
+        drain_gate=lambda: next(gate_answers),
+    )
+
+    assert result.exhausted is False
+    assert result.total_deleted == 0
+    assert await _count(pg_conn, "jobs_archive", where=f"id = '{expired}'", schema=schema) == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 1
+    ), "the bounded attempt drain must finish before its parent can leave"
+
+    deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+
+    assert deleted == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    )
+
+
+async def test_no_fk_orphan_backlog_drains_automatically_and_standalone(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Pre-existing orphan attempt rows (parentless) are removed in bounded
+    keyset slices by the automatic phase and by the standalone helper."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    orphan_a = new_uuid()
+    orphan_b = new_uuid()
+    orphan_c = new_uuid()
+    for jid, attempts in ((orphan_a, (1, 2)), (orphan_b, (1,))):
+        for attempt in attempts:
+            await _seed_archive_attempt(pg_conn, jid, schema=schema, attempt=attempt)
+    kept = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, kept, schema=schema)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=1, schema=schema)
+
+    assert result.total_deleted == 0
+    assert result.exhausted is True
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{kept}'", schema=schema)
+        == 1
+    )
+
+    await _seed_archive_attempt(pg_conn, orphan_c, schema=schema)
+    deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert deleted == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+
+
+@pytest.mark.parametrize("copy_relation", _ARCHIVE_PARENT_RECOVERY_COPIES)
+async def test_orphan_cleanup_preserves_attempt_whose_parent_is_in_recovery_copy(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings, copy_relation: str
+) -> None:
+    """A crashed disable can leave an attempt's only parent in a copy.
+
+    Crash convergence will absorb that parent into the live archive, so both
+    cleanup entry points must judge parent existence against the live table
+    plus every extant recovery copy (the census's population), sparing that
+    attempt while still removing a genuine orphan in the same drain. The copy
+    is materialized as a plain table because the guard only needs the
+    relation to exist and hold the parent.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    parent = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) + timedelta(days=30),
+    )
+    await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    orphan = new_uuid()
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+    await pg_conn.execute(
+        f'CREATE TABLE "{schema}"."{copy_relation}" AS SELECT * FROM "{schema}".jobs_archive'  # noqa: S608  # Why: the migrated test settings own the validated schema identifier; the copy name is a module-owned constant.
+    )
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',  # noqa: S608  # Why: the schema is fixture-validated; the parent id is bound.
+        parent,
+    )
+
+    automatic = await archive_expiry_sweep(pg_conn, batch_size=1, schema=schema)
+
+    assert automatic.exhausted is True
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    ), "the automatic phase must still remove the genuine orphan beside the copy"
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema)
+        == 1
+    ), "the automatic phase judged the live attempt against only the live parent table"
+
+    deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+
+    assert deleted == 0, "the standalone helper re-scanned and found nothing left to delete"
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema)
+        == 1
+    ), "the attempt whose parent survives in the recovery copy must remain for convergence"
+
+
+async def test_orphan_cleanup_serializes_with_recovery_copy_staging(
+    pg_conn: asyncpg.Connection,
+    pg_dsn: str,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery-copy staging cannot land inside a cleanup slice's window.
+
+    The disable stages the restore heap with a plain read of the live
+    archive, so a parent deleted right after the staging captured it
+    survives only in the copy. A slice whose shape read predates the
+    staging would judge parent existence against the live table alone and
+    delete that parent's attempt - the guard's copy population would be a
+    stale point-in-time guess. The staging transaction
+    (:func:`taskq.timescale._stage_recovery_copy`) and every orphan slice
+    therefore share one transaction-scoped advisory lock: staging waits
+    for the in-flight slice, so the copy cannot become visible between the
+    slice's shape read and its guarded DELETE, and slices after the
+    staging see the copy through their own shape read. The attempt whose
+    parent the staged copy will hold must survive both windows.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    parent = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) + timedelta(days=30),
+    )
+    await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    shape_read = asyncio.Event()
+    resume_cleanup = asyncio.Event()
+    shape_calls = 0
+
+    async def pause_after_first_shape(
+        conn: asyncpg.Connection, *, schema: str
+    ) -> _ArchiveAttemptShape:
+        nonlocal shape_calls
+        shape = await _archive_attempt_shape(conn, schema=schema)
+        shape_calls += 1
+        if shape_calls == 1:
+            shape_read.set()
+            await resume_cleanup.wait()
+        return shape
+
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._archive_attempt_shape", pause_after_first_shape
+    )
+    cleanup_task = asyncio.create_task(
+        cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    )
+    other = await asyncpg.connect(pg_dsn)
+    probe = await asyncpg.connect(pg_dsn)
+    copy_relation = _ARCHIVE_PARENT_RECOVERY_COPIES[1]
+    staging_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(shape_read.wait(), timeout=10.0)
+        # The production staging window, not a hand-rolled CTAS: the real
+        # disable code path that creates recovery copies, so this test pins
+        # the coordination both sides actually run.
+        staging_task = asyncio.create_task(_stage_recovery_copy(other, schema, "jobs_archive"))
+        # Staging blocks on the slice's window lock: neither the staging
+        # nor the copy it would create can land while the slice is between
+        # its population discovery and its guarded DELETE.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(staging_task), timeout=0.5)
+        assert await probe.fetchval(
+            "SELECT to_regclass($1) IS NULL", f'"{schema}"."{copy_relation}"'
+        ), "the staged copy must not exist while the slice holds the window"
+        resume_cleanup.set()
+        deleted = await asyncio.wait_for(cleanup_task, timeout=10.0)
+        await asyncio.wait_for(staging_task, timeout=10.0)
+        # The staged copy is committed and holds the parent. The live
+        # delete after it is the exact race leg: the parent is now
+        # copy-only, so the attempt must survive for convergence.
+        await other.execute(
+            f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',  # noqa: S608  # Why: the migrated test settings own the schema; the parent id is bound.
+            parent,
+        )
+    finally:
+        resume_cleanup.set()
+        if staging_task is not None and not staging_task.done():
+            staging_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await staging_task
+        if not cleanup_task.done():
+            cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cleanup_task
+        await other.close()
+        await probe.close()
+
+    assert deleted == 0, "the slice must spare the attempt: staging waited for its window"
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema)
+        == 1
+    )
+    assert await _count(pg_conn, copy_relation, where=f"id = '{parent}'", schema=schema) == 1
+
+
+async def test_orphan_cleanup_refuses_stable_snapshot_before_copy_absorption_delete(
+    pg_conn: asyncpg.Connection,
+    pg_dsn: str,
+    settings: TaskQSettings,
+) -> None:
+    """A stable caller snapshot must fail closed before orphan deletion."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    parent = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) + timedelta(days=30),
+    )
+    await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    copy_relation = _ARCHIVE_PARENT_RECOVERY_COPIES[1]
+    await pg_conn.execute(
+        f'CREATE TABLE "{schema}"."{copy_relation}" AS SELECT * FROM "{schema}".jobs_archive'  # noqa: S608  # Why: the migrated test settings own the validated schema identifier; the copy name is a module-owned constant.
+    )
+    await pg_conn.execute(f'DELETE FROM "{schema}".jobs_archive WHERE id = $1', parent)  # noqa: S608  # Why: the schema is fixture-validated; the parent id is bound.
+
+    snapshot_conn = await asyncpg.connect(pg_dsn)
+    converging_conn = await asyncpg.connect(pg_dsn)
+    outer = snapshot_conn.transaction(isolation="repeatable_read")
+    await outer.start()
+    try:
+        # Establish a snapshot with no live parent before convergence restores it.
+        assert (
+            await snapshot_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive'  # noqa: S608  # Why: the schema is fixture-validated.
+            )
+            == 0
+        )
+        await converging_conn.execute(
+            f'INSERT INTO "{schema}".jobs_archive SELECT * FROM "{schema}"."{copy_relation}"'  # noqa: S608  # Why: the schema and copy name are fixture-owned.
+        )
+        await converging_conn.execute(
+            f'DROP TABLE "{schema}"."{copy_relation}"'
+        )  # Why: the schema and copy name are fixture-owned.
+
+        with pytest.raises(RuntimeError, match="read committed"):
+            await cleanup_orphan_archive_attempts(snapshot_conn, schema=schema, batch_size=1)
+        with pytest.raises(RuntimeError, match="read committed"):
+            await archive_expiry_sweep(snapshot_conn, schema=schema, batch_size=1)
+
+        assert (
+            await _count(
+                pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema
+            )
+            == 1
+        )
+        assert await _count(pg_conn, "jobs_archive", where=f"id = '{parent}'", schema=schema) == 1
+    finally:
+        await outer.rollback()
+        await snapshot_conn.close()
+        await converging_conn.close()
+
+
+async def test_no_fk_orphan_delete_guard_spares_a_row_whose_parent_exists(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """The orphan DELETE re-checks parent absence at write time: even with a
+    key bound by an earlier probe, an attempt whose parent exists is spared."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    parent = await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1))
+    await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    orphan = new_uuid()
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+
+    delete_sql = _orphan_attempts_delete_sql(schema, triple_key=False)
+    deleted = await pg_conn.fetch(delete_sql, [parent, orphan], [1, 1])
+
+    assert len(deleted) == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{parent}'", schema=schema)
+        == 1
+    )
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    ["standalone", "automatic"],
+    ids=["standalone-helper", "automatic-sweep"],
+)
+@pytest.mark.parametrize(
+    "isolation",
+    ["read committed", "repeatable read", "serializable"],
+    ids=[
+        "read-committed-control",
+        "repeatable-read-session-default",
+        "serializable-session-default",
+    ],
+)
+async def test_orphan_cleanup_spares_attempt_when_rearchive_commits_during_wait_with_session_default(
+    pg_conn: asyncpg.Connection,
+    pg_dsn: str,
+    settings: TaskQSettings,
+    entry_point: str,
+    isolation: str,
+) -> None:
+    """A session default stable snapshot must not defeat the orphan slice.
+
+    The cleanup slice establishes its snapshot before it waits on the archive
+    writer window. A parent re-archived by the prune writer commits while the
+    slice waits; the bounded slice must force READ COMMITTED when it owns its
+    transaction so the guarded DELETE sees that parent and spares the old
+    attempt. Without the forced isolation, a session/database/role default of
+    repeatable read or serializable freezes the snapshot from before the wait
+    and deletes valid attempt history. Both cleanup entry points (the
+    standalone helper and the automatic archive-expiry sweep) are covered.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    job_id = new_uuid()
+    await _seed_archive_attempt(pg_conn, job_id, schema=schema, attempt=1)
+    await _seed_terminal_job(
+        pg_conn,
+        schema,
+        status="succeeded",
+        finished_at=datetime.now(UTC) - timedelta(days=2),
+        job_id=job_id,
+    )
+    await _seed_job_attempt(pg_conn, job_id, schema=schema, attempt=2)
+
+    holder = await asyncpg.connect(pg_dsn)
+    writer = await asyncpg.connect(pg_dsn)
+    probe = await asyncpg.connect(pg_dsn)
+    reader = await asyncpg.connect(pg_dsn)
+    writer_task: asyncio.Task[PruneResult] | None = None
+    cleanup_task: asyncio.Task[int] | None = None
+    try:
+        await pg_conn.execute(
+            f'CREATE FUNCTION "{schema}".hold_archive_write() RETURNS trigger '
+            "LANGUAGE plpgsql AS $$ BEGIN "
+            "PERFORM pg_advisory_xact_lock(987654322); RETURN NEW; END; $$"
+        )
+        await pg_conn.execute(
+            f'CREATE TRIGGER hold_archive_write BEFORE INSERT ON "{schema}".jobs_archive '
+            f'FOR EACH ROW EXECUTE FUNCTION "{schema}".hold_archive_write()'
+        )
+        await holder.execute("SELECT pg_advisory_lock(987654322)")
+        writer_pid = int(await writer.fetchval("SELECT pg_backend_pid()"))
+        reader_pid = int(await reader.fetchval("SELECT pg_backend_pid()"))
+        writer_task = asyncio.create_task(
+            prune_terminal_jobs(
+                writer,
+                schema=schema,
+                retention_per_status={"succeeded": timedelta(0)},
+                archive_retention=timedelta(days=365),
+                batch_size=10,
+                statement_timeout_ms=15_000,
+            )
+        )
+        await wait_for_lock_waiter(probe, query_fragment="AS MATERIALIZED", pid=writer_pid)
+        if isolation != "read committed":
+            await reader.execute(f"SET default_transaction_isolation = '{isolation}'")
+
+        async def run_cleanup() -> int:
+            if entry_point == "standalone":
+                return await cleanup_orphan_archive_attempts(
+                    reader, schema=schema, batch_size=1, statement_timeout_ms=15_000
+                )
+            result = await archive_expiry_sweep(
+                reader, schema=schema, batch_size=1, statement_timeout_ms=15_000
+            )
+            return result.total_deleted
+
+        cleanup_task = asyncio.create_task(run_cleanup())
+        await wait_for_lock_waiter(probe, query_fragment="pg_advisory_xact_lock(", pid=reader_pid)
+        assert not cleanup_task.done()
+        assert not writer_task.done()
+        await holder.execute("SELECT pg_advisory_unlock(987654322)")
+        writer_result = await asyncio.wait_for(writer_task, timeout=10.0)
+        deleted = await asyncio.wait_for(cleanup_task, timeout=10.0)
+        assert writer_result.archived == 1
+        assert deleted == 0, "the committed parent must spare the old attempt"
+        retained = await _count(
+            pg_conn,
+            "job_attempts_archive",
+            schema=schema,
+            where=f"job_id = '{job_id}' AND attempt = 1",
+        )
+        assert retained == 1, (
+            "the old attempt whose parent the prune writer committed while the slice "
+            f"waited was deleted under session isolation {isolation!r} ({entry_point})"
+        )
+    finally:
+        if cleanup_task is not None and not cleanup_task.done():
+            cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cleanup_task
+        if writer_task is not None and not writer_task.done():
+            writer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer_task
+        await holder.close()
+        await writer.close()
+        await probe.close()
+        await reader.close()
+
+
+@pytest.mark.parametrize("ordering", ["cleanup-first", "writer-first"])
+async def test_orphan_cleanup_preserves_attempt_when_rearchive_commits_during_delete(
+    pg_conn: asyncpg.Connection,
+    pg_dsn: str,
+    settings: TaskQSettings,
+    ordering: str,
+) -> None:
+    """The guarded DELETE and the prune archive writer serialize through the
+    archive writer window in both orderings.
+
+    Cleanup-first: a cleanup slice paused inside its DELETE holds the
+    writer-window lock exclusively, so the real prune writer blocks acquiring
+    the window shared before its candidate fetch. Releasing the slice lets it
+    commit first; its delete of the old orphan attempt stands, and the writer
+    then archives the parent beside the new attempt. Writer-first: the real
+    writer holds the window shared while paused before commit, so the
+    cleanup slice's exclusive acquire blocks. Releasing the writer commits the
+    parent first, and the slice's guarded DELETE then sees the parent and
+    spares the old attempt.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    job_id = new_uuid()
+    await _seed_archive_attempt(pg_conn, job_id, schema=schema, attempt=1)
+    await _seed_terminal_job(
+        pg_conn,
+        schema,
+        status="succeeded",
+        finished_at=datetime.now(UTC) - timedelta(days=2),
+        job_id=job_id,
+    )
+    await _seed_job_attempt(pg_conn, job_id, schema=schema, attempt=2)
+
+    holder = await asyncpg.connect(pg_dsn)
+    writer = await asyncpg.connect(pg_dsn)
+    probe = await asyncpg.connect(pg_dsn)
+    cleanup_task: asyncio.Task[int] | None = None
+    writer_task: asyncio.Task[PruneResult] | None = None
+    held_lock_key = 987654321 if ordering == "cleanup-first" else 987654322
+    try:
+        writer_pid = int(await writer.fetchval("SELECT pg_backend_pid()"))
+        cleanup_pid = int(await pg_conn.fetchval("SELECT pg_backend_pid()"))
+        if ordering == "cleanup-first":
+            await pg_conn.execute(
+                f'CREATE FUNCTION "{schema}".hold_orphan_delete() RETURNS trigger '
+                "LANGUAGE plpgsql AS $$ BEGIN "
+                "PERFORM pg_advisory_xact_lock(987654321); RETURN OLD; END; $$"
+            )
+            await pg_conn.execute(
+                f'CREATE TRIGGER hold_orphan_delete BEFORE DELETE ON "{schema}".job_attempts_archive '
+                f'FOR EACH ROW EXECUTE FUNCTION "{schema}".hold_orphan_delete()'
+            )
+            await holder.execute("SELECT pg_advisory_lock(987654321)")
+            cleanup_task = asyncio.create_task(
+                cleanup_orphan_archive_attempts(
+                    pg_conn, schema=schema, batch_size=1, statement_timeout_ms=15_000
+                )
+            )
+            await wait_for_lock_waiter(
+                probe,
+                query_fragment=("DELETE FROM", "job_attempts_archive"),
+                schema=schema,
+                pid=cleanup_pid,
+            )
+            writer_task = asyncio.create_task(
+                prune_terminal_jobs(
+                    writer,
+                    schema=schema,
+                    retention_per_status={"succeeded": timedelta(0)},
+                    archive_retention=timedelta(days=365),
+                    batch_size=10,
+                    statement_timeout_ms=15_000,
+                )
+            )
+            await wait_for_lock_waiter(
+                probe,
+                query_fragment="pg_advisory_xact_lock_shared",
+                pid=writer_pid,
+            )
+            assert not cleanup_task.done()
+            assert not writer_task.done()
+            await holder.execute("SELECT pg_advisory_unlock(987654321)")
+            deleted = await asyncio.wait_for(cleanup_task, timeout=10.0)
+            writer_result = await asyncio.wait_for(writer_task, timeout=10.0)
+            assert deleted == 1, (
+                "the slice commits before the blocked writer, so its delete of the "
+                "old orphan attempt stands"
+            )
+            assert writer_result.archived == 1
+            assert writer_result.total_deleted == 1
+            assert (
+                await _count(
+                    pg_conn,
+                    "job_attempts_archive",
+                    where=f"job_id = '{job_id}' AND attempt = 1",
+                    schema=schema,
+                )
+                == 0
+            )
+        else:
+            await pg_conn.execute(
+                f'CREATE FUNCTION "{schema}".hold_archive_write() RETURNS trigger '
+                "LANGUAGE plpgsql AS $$ BEGIN "
+                "PERFORM pg_advisory_xact_lock(987654322); RETURN NEW; END; $$"
+            )
+            await pg_conn.execute(
+                f'CREATE TRIGGER hold_archive_write BEFORE INSERT ON "{schema}".jobs_archive '
+                f'FOR EACH ROW EXECUTE FUNCTION "{schema}".hold_archive_write()'
+            )
+            await holder.execute("SELECT pg_advisory_lock(987654322)")
+            writer_task = asyncio.create_task(
+                prune_terminal_jobs(
+                    writer,
+                    schema=schema,
+                    retention_per_status={"succeeded": timedelta(0)},
+                    archive_retention=timedelta(days=365),
+                    batch_size=10,
+                    statement_timeout_ms=15_000,
+                )
+            )
+            await wait_for_lock_waiter(
+                probe,
+                query_fragment="AS MATERIALIZED",
+                pid=writer_pid,
+            )
+            cleanup_task = asyncio.create_task(
+                cleanup_orphan_archive_attempts(
+                    pg_conn, schema=schema, batch_size=1, statement_timeout_ms=15_000
+                )
+            )
+            await wait_for_lock_waiter(
+                probe,
+                query_fragment="pg_advisory_xact_lock(",
+                pid=cleanup_pid,
+            )
+            assert not writer_task.done()
+            assert not cleanup_task.done()
+            await holder.execute("SELECT pg_advisory_unlock(987654322)")
+            writer_result = await asyncio.wait_for(writer_task, timeout=10.0)
+            deleted = await asyncio.wait_for(cleanup_task, timeout=10.0)
+            assert writer_result.archived == 1
+            assert writer_result.total_deleted == 1
+            assert deleted == 0, (
+                "the writer commits the parent before the slice's window opens, so "
+                "the guarded DELETE sees it and spares the old attempt"
+            )
+            assert (
+                await _count(
+                    pg_conn,
+                    "job_attempts_archive",
+                    where=f"job_id = '{job_id}' AND attempt = 1",
+                    schema=schema,
+                )
+                == 1
+            )
+        assert await _count(pg_conn, "jobs_archive", where=f"id = '{job_id}'", schema=schema) == 1
+        assert (
+            await _count(
+                pg_conn,
+                "job_attempts_archive",
+                where=f"job_id = '{job_id}' AND attempt = 2",
+                schema=schema,
+            )
+            == 1
+        )
+    finally:
+        with contextlib.suppress(asyncpg.PostgresError):
+            await holder.execute(f"SELECT pg_advisory_unlock({held_lock_key})")
+        for task in (cleanup_task, writer_task):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            elif not task.cancelled():
+                task.exception()
+        await holder.close()
+        await writer.close()
+        await probe.close()
+
+
+async def test_no_fk_orphan_scan_resumes_past_capped_prefix(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capped automatic orphan pass advances an in-process cursor, the next
+    run resumes strictly after the last committed key, and pass completion
+    resets the cursor."""
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    now = datetime.now(UTC)
+    parent_one = uuid.UUID(int=1)
+    parent_two = uuid.UUID(int=2)
+    orphan = uuid.UUID(int=3)
+    for parent in (parent_one, parent_two):
+        await _seed_archive_row(pg_conn, schema, expire_at=now + timedelta(days=1), job_id=parent)
+        await _seed_archive_attempt(pg_conn, parent, schema=schema)
+    await _seed_archive_attempt(pg_conn, orphan, schema=schema)
+    progress = _OrphanScanProgress()
+
+    first = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert first.exhausted is True
+    assert progress.cursor_job_id == parent_one
+    assert progress.cursor_attempt == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 3
+
+    second = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert second.exhausted is True
+    assert progress.cursor_job_id == parent_two
+    assert progress.cursor_attempt == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 3
+
+    third = await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=1, schema=schema, orphan_progress=progress
+    )
+    assert third.exhausted is True
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert progress.cursor_attempt == -32768
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 2
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{orphan}'", schema=schema)
+        == 0
+    )
+
+
+async def test_no_fk_orphan_lookahead_exact_boundary_extra_row_vs_end(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    progress = _OrphanScanProgress()
+
+    for offset in (31, 32):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+
+    for offset in (41, 42, 43):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 1
+    assert progress.cursor_job_id == uuid.UUID(int=42)
+    assert progress.cursor_attempt == 1
+
+    await _archive_expiry_sweep_with_progress(
+        pg_conn, batch_size=2, schema=schema, orphan_progress=progress
+    )
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+    assert progress.cursor_job_id == uuid.UUID(int=0)
+    assert progress.cursor_attempt == -32768
+
+
+async def test_no_fk_standalone_orphan_cleanup_drains_full_range_and_stops_on_gate(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "taskq.worker._leader_shared._ORPHAN_DRAIN_MAX_ATTEMPTS",
+        1,
+    )
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    for offset in (11, 12, 13):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+
+    with structlog.testing.capture_logs() as captured:
+        deleted = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert deleted == 3
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
+    assert any(
+        event.get("event") == "archive-orphans-cleaned" and event.get("deleted_attempts") == 3
+        for event in captured
+    )
+
+    for offset in (21, 22, 23):
+        await _seed_archive_attempt(pg_conn, uuid.UUID(int=offset), schema=schema)
+    gate_answers = iter([True, False])
+    with structlog.testing.capture_logs() as gate_captured:
+        stopped = await cleanup_orphan_archive_attempts(
+            pg_conn,
+            schema=schema,
+            batch_size=1,
+            drain_gate=lambda: next(gate_answers),
+        )
+    assert stopped == 1
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 2
+    assert any(
+        event.get("event") == "archive-orphan-cleanup-incomplete"
+        and event.get("deleted_attempts") == 1
+        for event in gate_captured
+    )
+
+    resumed = await cleanup_orphan_archive_attempts(pg_conn, schema=schema, batch_size=1)
+    assert resumed == 2
+    assert await _count(pg_conn, "job_attempts_archive", schema=schema) == 0
 
 
 # ── Non-terminal untouched ────────────────────────────────────────
@@ -1506,8 +2587,8 @@ async def test_prune_write_statement_rechecks_retention_age_at_lock_time(
     re-terminalize stamps the row back into the past, but a real re-run
     stamps ``finished_at = clock_timestamp()`` (mark_succeeded /
     mark_failed). When the retry and the re-run both commit in the gap
-    between the prune's two statements, the row is terminal again (the
-    status re-check passes) but zero seconds old. The lock-time
+    between the prune's candidate window and write statement, the row is
+    terminal again (the status re-check passes) but zero seconds old. The lock-time
     re-check must verify every candidate predicate, not just the
     status: the row drops out here, stays live, and re-enters a later
     window when it has actually aged past retention. A prune that
@@ -1544,7 +2625,7 @@ async def test_prune_write_statement_rechecks_retention_age_at_lock_time(
             # The full retry-then-re-run cycle, both committed before the
             # write statement takes the batch's row locks: the state the
             # row is in when a worker re-fails it while the prune's batch
-            # is between its two statements.
+            # is between its candidate window and write statement.
             (retry_sql, (jid,)),
             (reterminalize_sql, ("succeeded", jid)),
         ],

@@ -1159,15 +1159,19 @@ async def test_wf_step_cache_retention_reruns_on_a_regained_leadership_term(
     )
 
 
+@pytest.mark.parametrize("with_leader_term", [True, False], ids=["lease-term", "flag-only"])
 async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pass(
     monkeypatch: pytest.MonkeyPatch,
+    with_leader_term: bool,
 ) -> None:
     """A demote/re-elect between leader reads still starts a fresh term.
 
     The loop can be asleep or inside another arm while the election machinery
     drops and regains leadership. No follower pass is observable in that
     interleaving; the election timestamp, which renewals preserve, distinguishes
-    the new term without re-arming the prune on every renewal.
+    a lease-backed new term without re-arming the prune on every renewal. An
+    embedder driving the flag directly has no timestamp, so its demotion count
+    must provide the same fresh-term boundary.
     """
     import taskq.workflows._sweep as wf_sweep
 
@@ -1182,7 +1186,8 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
 
     def _leading(deps: WorkerDeps) -> bool:
         if not deps_seen:
-            deps.lead(initial_term)
+            if with_leader_term:
+                deps.lead(initial_term)
             deps_seen.append(deps)
         verdict = real_leading(deps)
         leading_verdicts.append(verdict)
@@ -1212,12 +1217,15 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
         )
         # A renewal replaces the term object but preserves its election fence;
         # it must not be mistaken for a fresh leadership term.
-        deps_seen[0].lead(
-            LeaderTerm(
-                elected_at=initial_term.elected_at,
-                trusted_until=float("inf"),
+        if with_leader_term:
+            deps_seen[0].lead(
+                LeaderTerm(
+                    elected_at=initial_term.elected_at,
+                    trusted_until=float("inf"),
+                )
             )
-        )
+        else:
+            deps_seen[0].is_leader.set()
         passes_before_reelection = _leader_passes(events)
         await wait_for_condition(
             lambda: _leader_passes(events) >= passes_before_reelection + 2,
@@ -1229,12 +1237,15 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
         # No await between the transitions: the sweep loop cannot observe a
         # follower pass, exactly the election-between-reads boundary.
         deps_seen[0].stop_leading()
-        deps_seen[0].lead(
-            LeaderTerm(
-                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
-                trusted_until=float("inf"),
+        if with_leader_term:
+            deps_seen[0].lead(
+                LeaderTerm(
+                    elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                    trusted_until=float("inf"),
+                )
             )
-        )
+        else:
+            deps_seen[0].is_leader.set()
 
         await wait_for_condition(
             lambda: _leader_passes(events) >= passes_before_reelection + 2,
@@ -2066,3 +2077,590 @@ async def test_every_workflow_arm_hands_its_helper_the_dispatchers_command_timeo
     assert sweep_failures == [], f"a workflow arm logged a tolerated failure: {sweep_failures}"
     unbounded = [call for call in calls if call[1] != _LEADER_ACQUIRE_TIMEOUT]
     assert unbounded == [], f"these helpers were wired with no bound or another one: {unbounded}"
+
+
+# ── Sweep tick stop/demotion fences and deadline budget ───────────────────
+
+
+@pytest.mark.parametrize(
+    "stop_mode",
+    ["demoted", "demoted_and_reelected", "shutdown", "shutdown_started"],
+    ids=["demoted", "demoted-and-reelected", "shutdown", "shutdown-started"],
+)
+async def test_sweep_loop_stops_remaining_specs_when_leadership_ends_mid_tick(
+    monkeypatch: pytest.MonkeyPatch,
+    stop_mode: str,
+) -> None:
+    """Demotion, re-election, or either shutdown signal stops later specs.
+
+    The first spec's work ends the tick's authority before its sibling runs;
+    the remaining leader-only spec must not start in that tick even when the
+    role is already back by the time the next check runs.
+    """
+    first_calls: list[int] = []
+    sibling_calls: list[int] = []
+    outer_sleeps: list[float] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.02)
+    deps.lead(LeaderTerm(elected_at=datetime(2025, 1, 1, tzinfo=UTC), trusted_until=float("inf")))
+
+    def _end_authority() -> None:
+        if stop_mode == "shutdown":
+            shutdown.set()
+            return
+        if stop_mode == "shutdown_started":
+            deps.shutdown_start_event.set()
+            return
+        deps.stop_leading()
+        if stop_mode == "demoted_and_reelected":
+            deps.lead(
+                LeaderTerm(
+                    elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                    trusted_until=float("inf"),
+                )
+            )
+
+    class _EndingBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            first_calls.append(1)
+            _end_authority()
+            return 0
+
+        async def deadline_sweep(self) -> int:
+            sibling_calls.append(1)
+            return 0
+
+    real_sleep = _leader_sweeps._sleep_interruptible  # pyright: ignore[reportPrivateUsage]  # Why: the outer sleep is the observable boundary that the first tick finished.
+
+    async def _record_sleep(shutdown: asyncio.Event, interval: float) -> None:
+        outer_sleeps.append(interval)
+        await real_sleep(shutdown, interval)
+
+    _isolate_specs(monkeypatch, "expired_locks", "deadline_exceeded")
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _record_sleep)
+    ctx = _sweep_context(deps, _EndingBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(first_calls) and bool(outer_sleeps),
+            description="the first spec must end the tick's authority and finish the tick",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert first_calls, "the first spec should have run before authority ended"
+    assert sibling_calls == [], (
+        f"a {stop_mode} mid-tick cut let the next leader-only spec run in the same tick"
+    )
+
+
+async def test_sweep_loop_last_spec_leadership_cut_does_not_reset_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A demote-then-re-elect on the last spec leaves the iteration unclean."""
+    import structlog.testing
+
+    import taskq.workflows._sweep as wf_sweep
+
+    reclaim_calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.settings.workflow_node_progress_retention_period = timedelta(days=1)
+    deps.lead(LeaderTerm(elected_at=datetime(2025, 1, 1, tzinfo=UTC), trusted_until=float("inf")))
+
+    class _FaultAroundLeadershipCutBackend:
+        workflow_sweeps_capable = True
+
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            reclaim_calls.append(1)
+            if len(reclaim_calls) in (1, 3):
+                raise ValueError(f"bug-{len(reclaim_calls)}")
+            return 0
+
+    async def _cut_leadership_on_last_spec(*_args: object, **_kwargs: object) -> int:
+        deps.stop_leading()
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                trusted_until=float("inf"),
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(wf_sweep, "prune_wf_node_progress", _cut_leadership_on_last_spec)
+    _isolate_specs(monkeypatch, "expired_locks", "wf_node_progress_retention")
+    ctx = _sweep_context(deps, _FaultAroundLeadershipCutBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: (
+                    sum(event.get("event") == "loop-unexpected-error" for event in captured) >= 2
+                ),
+                description="unexpected, last-spec leadership cut, then unexpected ticks",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    unexpected = [e for e in captured if e.get("event") == "loop-unexpected-error"]
+    assert [e.get("consecutive") for e in unexpected] == [1, 2], (
+        "a leadership cut on the last spec reset the unexpected-error streak"
+    )
+
+
+async def test_sweep_loop_tick_deadline_aborts_hung_spec_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hanging spec is cut by the tick deadline, counted, and retried next tick."""
+    import structlog.testing
+
+    calls: list[int] = []
+    timeouts: list[str] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.05)
+    deps.settings.dispatcher_command_timeout = 0.05
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 0.5
+    deps.liveness.grace_factor = 2.0
+    deps.liveness.stale_floor = 0.5
+    budget = deps.settings.leader_sweep_tick_timeout()
+    assert budget == pytest.approx(0.05)
+
+    class _HangingThenHealthyBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            calls.append(1)
+            if len(calls) == 1:
+                await asyncio.Event().wait()
+            return 0
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    monkeypatch.setattr(
+        _leader_sweeps,
+        "record_sweep_timeout",
+        lambda name: timeouts.append(name),
+    )
+    ctx = _sweep_context(deps, _HangingThenHealthyBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: len(calls) >= 2,
+                description="the deadline-cut tick must continue to a later tick",
+                timeout=2.0,
+            )
+            assert not task.done(), "the tick deadline must not kill the sweep loop"
+            stale = deps.liveness.stale()
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    assert timeouts == ["expired_locks"], "the aborted sweep must be counted on the timeout metric"
+    deadline_logs = [e for e in captured if e.get("event") == "leader-sweep-tick-timeout"]
+    assert len(deadline_logs) >= 1
+    assert deadline_logs[0].get("kind") == "leader_sweep_tick_timeout"
+    assert deadline_logs[0].get("sweep_name") == "expired_locks"
+    assert float(deadline_logs[0]["tick_budget"]) == pytest.approx(budget)
+    assert stale == [], "the bounded tick must retire before LoopLiveness reports stale"
+
+
+async def test_sweep_tick_timeout_after_spec_error_has_loop_wide_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tolerated spec bug must not lend its name to a process-local timeout."""
+    import structlog.testing
+
+    timeouts: list[str] = []
+    tail_calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.05)
+    deps.settings.dispatcher_command_timeout = 0.05
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 0.5
+
+    class _UnexpectedFaultBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            raise ValueError("bug")
+
+    async def _hang_once(_ctx: SweepContext) -> None:
+        tail_calls.append(1)
+        if len(tail_calls) == 1:
+            await asyncio.Event().wait()
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", lambda name: timeouts.append(name))
+    monkeypatch.setattr(_leader_sweeps, "_evict_and_drain_process_local_state", _hang_once)
+    ctx = _sweep_context(deps, _UnexpectedFaultBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") == "leader-sweep-tick-timeout" for event in captured
+                ),
+                description="the process-local tail must hit the tick deadline",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    deadline = next(
+        event for event in captured if event.get("event") == "leader-sweep-tick-timeout"
+    )
+    assert deadline.get("sweep_name") == "process_local_cleanup", (
+        "the process-local tail is its own named phase, not the finished spec's name"
+    )
+    assert timeouts == ["process_local_cleanup"]
+
+
+async def test_sweep_tick_process_local_timeout_on_follower_names_the_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower's process-local eviction tail times out under its own phase
+    name, never a misleading leader.sweep attribution (the tail runs on every
+    worker, so the label names the phase, not the role)."""
+    import structlog.testing
+
+    timeouts: list[str] = []
+    tail_calls: list[int] = []
+    deps = _make_deps(is_leader=False, sweep_interval=0.05)
+    deps.settings.dispatcher_command_timeout = 0.05
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 0.5
+
+    class _UnusedBackend:
+        pass
+
+    async def _hang_once(_ctx: SweepContext) -> None:
+        tail_calls.append(1)
+        if len(tail_calls) == 1:
+            await asyncio.Event().wait()
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", lambda name: timeouts.append(name))
+    monkeypatch.setattr(_leader_sweeps, "_evict_and_drain_process_local_state", _hang_once)
+    ctx = _sweep_context(deps, _UnusedBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") == "leader-sweep-tick-timeout" for event in captured
+                ),
+                description="the follower's process-local tail must hit the tick deadline",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    deadline = next(
+        event for event in captured if event.get("event") == "leader-sweep-tick-timeout"
+    )
+    assert deadline.get("sweep_name") == "process_local_cleanup"
+    assert timeouts == ["process_local_cleanup"], (
+        "a follower's process-local timeout was attributed to leader.sweep"
+    )
+
+
+async def test_sweep_loop_tick_timeout_does_not_reset_unexpected_error_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deadline fault marks its iteration unclean for the backstop guard."""
+    import structlog.testing
+
+    calls: list[int] = []
+    deps = _make_deps(is_leader=True, sweep_interval=0.03)
+    deps.settings.dispatcher_command_timeout = 0.05
+    deps.settings.watchdog_tick_grace_factor = 2.0
+    deps.settings.watchdog_stale_floor = 0.2
+
+    class _SequenceBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            calls.append(1)
+            if len(calls) in (1, 3):
+                raise ValueError(f"bug-{len(calls)}")
+            await asyncio.Event().wait()
+            return 0
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    ctx = _sweep_context(deps, _SequenceBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: len(calls) >= 3,
+                description="unexpected, deadline-cut, then unexpected ticks must all run",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    unexpected = [e for e in captured if e.get("event") == "loop-unexpected-error"]
+    assert [e.get("consecutive") for e in unexpected] == [1, 2], (
+        "the deadline-cut iteration reset the unexpected-error streak: "
+        f"{[e.get('consecutive') for e in unexpected]}"
+    )
+
+
+async def test_sweep_loop_refreshes_liveness_between_specs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later spec sees a fresh leader.sweep stamp after an earlier slow spec."""
+    from taskq.worker._watchdog import LoopLiveness
+
+    now = [0.0]
+    stale_in_second: list[list[str]] = []
+    calls: list[str] = []
+    liveness = LoopLiveness(grace_factor=5.0, stale_floor=0.5, clock=lambda: now[0])
+    deps = _make_deps(is_leader=True, sweep_interval=0.1)
+    deps.liveness = liveness
+    deps.settings.watchdog_stale_floor = 0.5
+    deps.settings.watchdog_tick_grace_factor = 5.0
+    shutdown = asyncio.Event()
+
+    class _SlowThenCheckBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            calls.append("first")
+            now[0] = 0.6  # past the 0.5s staleness budget
+            return 0
+
+        async def deadline_sweep(self) -> int:
+            calls.append("second")
+            stale_in_second.append(liveness.stale())
+            shutdown.set()
+            return 0
+
+    _isolate_specs(monkeypatch, "expired_locks", "deadline_exceeded")
+    ctx = _sweep_context(deps, _SlowThenCheckBackend())
+    await asyncio.wait_for(_leader_sweeps._sweep_loop(ctx, shutdown), timeout=2.0)
+
+    assert calls == ["first", "second"]
+    assert stale_in_second == [[]], (
+        "the second spec ran with an aged leader.sweep stamp: liveness was not "
+        "refreshed inside the tick between specs"
+    )
+
+
+async def test_sweep_tick_deadline_is_sized_by_the_liveness_budget_not_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A healthy spec may outlive the per-query timeout inside the tick budget."""
+    completed = asyncio.Event()
+    timeouts: list[str] = []
+    deps = _make_deps(is_leader=True, sweep_interval=1.0)
+    deps.settings.dispatcher_command_timeout = 0.01
+    deps.settings.watchdog_tick_grace_factor = 5.0
+    deps.settings.watchdog_stale_floor = 0.5
+    # budget = max(1.0 x 5, 0.5) = 5.0; the deadline reserves the trailing
+    # sleep, the cancellation unwind (dispatcher_command_timeout), and the
+    # margin: 5.0 - 1.0 - 0.01 - 0.5 = 3.49.
+    assert deps.settings.leader_sweep_tick_timeout() == pytest.approx(3.49)
+
+    class _SlowButHealthyBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            await asyncio.sleep(0.05)
+            completed.set()
+            return 0
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    monkeypatch.setattr(
+        _leader_sweeps,
+        "record_sweep_timeout",
+        lambda name: timeouts.append(name),
+    )
+    ctx = _sweep_context(deps, _SlowButHealthyBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await asyncio.wait_for(completed.wait(), timeout=2.0)
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert timeouts == [], (
+        "the sweep tick deadline was clamped to the small per-query timeout and "
+        "starved a healthy multi-spec tick"
+    )
+
+
+@pytest.mark.load_sensitive
+async def test_sweep_loop_cancellation_unwind_stays_inside_staleness_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spec whose cancellation cleanup (mirroring asyncpg's awaited pool
+    release) awaits after the tick deadline must not age ``leader.sweep``
+    past its detector-2 staleness budget: the outer unwind scope cuts the
+    cleanup, so the work phase's stamp-to-stamp gap is ``deadline + unwind
+    bound`` and the trailing sleep starts at liveness age zero.
+
+    The cleanup would outrun the whole budget on its own, so the outer scope
+    is the only thing keeping the gap inside it: deleting that scope makes
+    this test fail deterministically instead of passing vacuously."""
+    from contextlib import suppress
+
+    from taskq.worker._watchdog import LoopLiveness
+
+    grace, floor, interval, command_timeout = 5.0, 2.0, 0.4, 0.5
+    unwind = 2.5  # past the whole staleness budget: the outer scope must cut it
+    liveness = LoopLiveness(grace_factor=grace, stale_floor=floor)
+    deps = _make_deps(is_leader=True, sweep_interval=interval)
+    deps.settings.dispatcher_command_timeout = command_timeout
+    deps.settings.watchdog_tick_grace_factor = grace
+    deps.settings.watchdog_stale_floor = floor
+    deps.liveness = liveness
+    budget = max(interval * grace, floor)  # 2.0s
+    tick_budget = deps.settings.leader_sweep_tick_timeout()
+    unwind_bound = deps.settings.cancellation_unwind_bound(deadline=tick_budget, period=interval)
+    # headroom = budget - (deadline + interval) = 1.0s, so the settings keep
+    # the full 0.5s margin and the gap's slack is interval + margin = 0.9s.
+    assert tick_budget == pytest.approx(0.6)
+    assert unwind_bound == pytest.approx(0.5)
+
+    timeout_recorded = asyncio.Event()
+    recorded: list[str] = []
+
+    def _record_timeout(name: str) -> None:
+        recorded.append(name)
+        timeout_recorded.set()
+
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", _record_timeout)
+
+    shutdown = asyncio.Event()
+
+    class _CancelCleanupBackend:
+        async def reclaim_expired_locks(self, _cg: timedelta, _ug: timedelta) -> int:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Mirror an awaited pool release on cancellation that would
+                # outrun the budget alone; shutdown cuts the mirror short so
+                # teardown never waits it out.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown.wait(), timeout=unwind)
+            return 0  # pragma: no cover
+
+    _isolate_specs(monkeypatch, "expired_locks")
+    ctx = _sweep_context(deps, _CancelCleanupBackend())
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    stale_seen = False
+    try:
+        # Stop at the first completed timeout-and-unwind cycle: the record
+        # lands immediately before the handler's liveness refresh, so
+        # sampling ends the moment that cycle's stamp-to-stamp gap is known.
+        # No fixed wall-clock window races scheduler contention; the 15s
+        # bound only guards a hang.
+        async with asyncio.timeout(15.0):
+            while not timeout_recorded.is_set():
+                if "leader.sweep" in liveness.stale():
+                    stale_seen = True
+                    break
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        pytest.fail("the sweep loop never completed a timeout-and-unwind cycle")
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert not stale_seen, (
+        f"leader.sweep aged past its {budget}s staleness budget during a "
+        f"{tick_budget}s tick deadline + {unwind_bound}s cancellation unwind "
+        f"work phase (the outer unwind scope did not cut the cleanup)"
+    )
+    assert recorded[:1] == ["expired_locks"], (
+        f"the cycle's timeout did not land in the isolated spec: {recorded}"
+    )
+
+
+@pytest.mark.load_sensitive
+async def test_stranded_jobs_read_unwind_stays_inside_staleness_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stranded-jobs read whose cancellation cleanup (mirroring asyncpg's
+    awaited pool release) awaits after the read deadline must not age
+    ``leader.stranded_jobs`` past its detector-2 staleness budget: the outer
+    unwind scope cuts the cleanup, so the read phase's stamp-to-stamp gap is
+    ``deadline + unwind bound`` and the following sleep starts at liveness
+    age zero.
+
+    The cleanup would outrun the whole budget on its own, so the outer scope
+    is the only thing keeping the gap inside it: deleting that scope makes
+    this test fail deterministically instead of passing vacuously."""
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager, suppress
+
+    from taskq.worker._watchdog import LoopLiveness
+
+    grace, floor, interval, command_timeout = 5.0, 2.0, 0.4, 0.6
+    unwind = 2.5  # past the whole staleness budget: the outer scope must cut it
+    liveness = LoopLiveness(grace_factor=grace, stale_floor=floor)
+    deps = _make_deps(is_leader=True)
+    deps.settings.dispatcher_command_timeout = command_timeout
+    deps.settings.watchdog_tick_grace_factor = grace
+    deps.settings.watchdog_stale_floor = floor
+    deps.settings.stranded_jobs_interval = interval
+    deps.liveness = liveness
+    budget = max(interval * grace, floor)  # 2.0s
+    unwind_bound = deps.settings.cancellation_unwind_bound(
+        deadline=command_timeout, period=interval
+    )
+    # headroom = budget - (deadline + interval) = 1.0s, so the settings keep
+    # the full 0.5s margin and the gap's slack is interval + margin = 0.9s.
+    assert unwind_bound == pytest.approx(0.5)
+
+    timeout_recorded = asyncio.Event()
+    recorded: list[str] = []
+
+    def _record_timeout(name: str) -> None:
+        recorded.append(name)
+        timeout_recorded.set()
+
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", _record_timeout)
+
+    shutdown = asyncio.Event()
+
+    class _SlowReleasePool:
+        """Worker-pool double whose checkout hangs and whose awaited release
+        (the cleanup a cancellation runs) would outrun the staleness budget
+        on its own; shutdown cuts the mirror short so teardown never waits
+        it out."""
+
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object]:
+            del timeout
+            try:
+                await asyncio.Event().wait()
+            finally:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown.wait(), timeout=unwind)
+            yield None  # pragma: no cover
+
+    deps.worker_pool = _SlowReleasePool()  # pyright: ignore[reportAttributeAccessIssue]  # Why: pool double standing in for asyncpg.Pool at the loop's only worker-pool touchpoint.
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    task = asyncio.create_task(_leader_sweeps._stranded_jobs_loop(ctx, shutdown))
+    stale_seen = False
+    try:
+        # Stop at the first completed read-and-unwind cycle: the record
+        # lands immediately before the loop-top liveness refresh, so
+        # sampling ends the moment that cycle's stamp-to-stamp gap is known.
+        async with asyncio.timeout(15.0):
+            while not timeout_recorded.is_set():
+                if "leader.stranded_jobs" in liveness.stale():
+                    stale_seen = True
+                    break
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        pytest.fail("the stranded-jobs loop never completed a read-and-unwind cycle")
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert not stale_seen, (
+        f"leader.stranded_jobs aged past its {budget}s staleness budget "
+        f"during a {command_timeout}s read deadline + {unwind_bound}s "
+        f"cancellation unwind (the outer unwind scope did not cut the cleanup)"
+    )
+    assert recorded[:1] == ["stranded_jobs"], (
+        f"the cycle's timeout did not land in the stranded-jobs read: {recorded}"
+    )

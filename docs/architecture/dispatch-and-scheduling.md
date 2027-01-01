@@ -453,8 +453,10 @@ between scheduled retention fires wakes immediately on demotion and parks. A
 daily prune or archive-expiry fire missed inside the derived leader failover
 window (resolved leader lease plus heartbeat interval plus twice the
 dispatcher command timeout plus twice the larger of reload factory timeout
-and Postgres connect timeout; 120 s at the defaults) is caught up by the next
-leader and logged at INFO as `prune-fire-catchup` or
+and Postgres connect timeout, plus the observed pre-promotion takeover-recovery
+duration; 120 s at the defaults when no recovery ran) is caught up by the next
+leader and logged at INFO as
+`prune-fire-catchup` or
 `archive-expiry-fire-catchup`. A retention drain cut by a shutdown signal,
 either the graceful shutdown start (rolling deploys and self-isolation arm
 it first, and the worker hands over leadership on it before the final
@@ -548,8 +550,11 @@ Failover time at the defaults:
    `TASKQ_PRUNE_*`.
 8. **Archive expiry**, daily at 04:00 UTC by default: hard-deletes archived rows
    once `expire_at` has passed, cascading to `job_attempts_archive` on vanilla
-   Postgres. With hypertables the foreign key is dropped and chunk retention
-   replaces the cascade. Controlled by `TASKQ_ARCHIVE_EXPIRY_*`.
+   Postgres. On hypertables the foreign key is dropped, so the sweep drains
+   each expired parent's attempts in bounded batches first and removes the
+   parent only once its attempts are gone, then runs a bounded keyset
+   orphan-attempt cleanup pass; TSL chunk retention additionally owns the
+   aged end below its policy horizon. Controlled by `TASKQ_ARCHIVE_EXPIRY_*`.
 9. **Queue-depth sampling:** every 15 seconds, for the gauges.
 10. **Reservation sampling:** every 15 seconds, for the gauges.
 11. **Backlog detection:** samples jobs by status and the oldest due age every

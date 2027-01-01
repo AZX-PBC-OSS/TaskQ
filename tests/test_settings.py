@@ -1594,6 +1594,98 @@ def test_dispatcher_command_timeout_default_clears_period_one_loop_budget() -> N
         f"default dispatcher_command_timeout ({s.dispatcher_command_timeout}) + "
         f"1.0s loop period must be < the tightest staleness budget ({budget})"
     )
+    sweep_budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    assert s.dispatcher_command_timeout + s.sweep_interval < sweep_budget
+    assert s.leader_sweep_tick_timeout() + s.sweep_interval < sweep_budget
+    stranded_budget = max(
+        s.stranded_jobs_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor
+    )
+    assert s.dispatcher_command_timeout + s.stranded_jobs_interval < stranded_budget
+
+
+def test_sweep_tick_deadline_reserves_the_cancellation_unwind_inside_budget() -> None:
+    """``leader_sweep_tick_timeout`` reserves the trailing sleep AND the
+    cancellation unwind (``dispatcher_command_timeout``, the awaited pool
+    release ``asyncio.timeout`` performs when the deadline expires) inside
+    the staleness budget, so deadline + unwind + sweep_interval stays
+    strictly inside it - at the defaults and on a tight config where the
+    deadline floors at the per-query timeout and the unwind bound shrinks
+    to compensate."""
+    s = _load()
+    budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    deadline = s.leader_sweep_tick_timeout()
+    unwind = s.cancellation_unwind_bound(deadline=deadline, period=s.sweep_interval)
+    assert deadline + unwind + s.sweep_interval < budget
+
+    tight = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="5.0",
+        TASKQ_SWEEP_INTERVAL="2.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+    )
+    # budget = max(2 x 2, 10) = 10; the deadline floors at the timeout
+    # (10 - 2 - 5 - 0.5 = 2.5 < 5), so the unwind bound takes the slack:
+    # headroom = 10 - (5 + 2) = 3, margin = 0.5, unwind = 2.5.
+    tight_budget = max(
+        tight.sweep_interval * tight.watchdog_tick_grace_factor, tight.watchdog_stale_floor
+    )
+    assert tight_budget == 10.0
+    assert tight.leader_sweep_tick_timeout() == pytest.approx(5.0)
+    tight_unwind = tight.cancellation_unwind_bound(
+        deadline=tight.leader_sweep_tick_timeout(), period=tight.sweep_interval
+    )
+    assert tight_unwind == pytest.approx(2.5)
+    assert tight.leader_sweep_tick_timeout() + tight_unwind + tight.sweep_interval < tight_budget
+
+
+def test_stranded_jobs_unwind_bound_keeps_read_gap_inside_budget() -> None:
+    """The stranded-jobs read's cancellation-unwind bound keeps deadline +
+    unwind + period strictly inside the loop's staleness budget on the
+    default, tight, and ultra-tight configurations, and returns the full
+    ``dispatcher_command_timeout`` when the watchdog is disabled (no
+    detector consumes the budget there, so a large timeout must not be cut
+    to zero)."""
+    s = _load()
+    budget = max(s.stranded_jobs_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    unwind = s.cancellation_unwind_bound(
+        deadline=s.dispatcher_command_timeout, period=s.stranded_jobs_interval
+    )
+    assert s.dispatcher_command_timeout + unwind + s.stranded_jobs_interval < budget
+
+    tight = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="5.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="1.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+    )
+    # budget = max(1 x 2, 10) = 10; headroom = 10 - (5 + 1) = 4;
+    # margin = min(0.5, 2.0) = 0.5; unwind = min(5, 3.5) = 3.5.
+    assert tight.cancellation_unwind_bound(
+        deadline=tight.dispatcher_command_timeout, period=tight.stranded_jobs_interval
+    ) == pytest.approx(3.5)
+    assert tight.dispatcher_command_timeout + 3.5 + tight.stranded_jobs_interval < 10.0
+
+    ultra = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="1.5",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+    )
+    # budget = max(1.5 x 2, 10) = 10; headroom = 10 - (8 + 1.5) = 0.5;
+    # margin = min(0.5, 0.25) = 0.25; unwind = min(8, 0.25) = 0.25 - the
+    # unwind shrinks to near zero rather than false-tripping the detector.
+    assert ultra.cancellation_unwind_bound(
+        deadline=ultra.dispatcher_command_timeout, period=ultra.stranded_jobs_interval
+    ) == pytest.approx(0.25)
+
+    disabled = _load(
+        TASKQ_WATCHDOG_ENABLED="false",
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="10.0",
+    )
+    assert disabled.watchdog_enabled is False
+    assert (
+        disabled.cancellation_unwind_bound(
+            deadline=disabled.dispatcher_command_timeout, period=disabled.sweep_interval
+        )
+        == disabled.dispatcher_command_timeout
+    )
 
 
 def test_dispatcher_command_timeout_at_budget_rejected() -> None:
@@ -1653,8 +1745,8 @@ def test_unsatisfiable_budget_errors_against_budget_fields() -> None:
 
 
 def test_producer_loop_not_checked_by_validator() -> None:
-    """The invariant covers only the period-1 leader loops (scheduled_wake,
-    cron), not the producer: the producer's dispatch_batch is a
+    """The invariant covers the bounded leader loops, not the producer:
+    the producer's dispatch_batch is a
     multi-statement transaction not wrapped in asyncio.timeout, so the
     timeout + period model does not hold. A config that would fail the
     producer check if it were checked (but passes the leader check) must
@@ -1682,6 +1774,77 @@ def test_producer_loop_budget_passes_when_timeout_fits() -> None:
         TASKQ_DISPATCHER_COMMAND_TIMEOUT="1.0",
     )
     assert s.dispatcher_command_timeout == 1.0
+
+
+def test_dispatcher_command_timeout_sweep_interval_at_budget_rejected() -> None:
+    """The bounded-loop invariant covers leader.sweep at its own period."""
+    with pytest.raises(ValidationError, match=r"leader\.sweep"):
+        _load(
+            TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+            TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+            TASKQ_SWEEP_INTERVAL="2.0",
+        )
+
+
+def test_dispatcher_command_timeout_sweep_interval_below_budget_accepted() -> None:
+    """A sweep gap strictly inside its staleness budget is valid."""
+    s = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_SWEEP_INTERVAL="1.5",
+    )
+    sweep_budget = max(s.sweep_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor)
+    assert s.dispatcher_command_timeout + s.sweep_interval < sweep_budget
+    assert s.leader_sweep_tick_timeout() + s.sweep_interval < sweep_budget
+
+
+def test_sweep_interval_budget_unchecked_when_watchdog_disabled() -> None:
+    """With detector 2 absent, a sweep interval that would fail the check loads."""
+    s = _load(
+        TASKQ_WATCHDOG_ENABLED="false",
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_SWEEP_INTERVAL="2.0",
+    )
+    assert s.watchdog_enabled is False
+    assert s.sweep_interval == 2.0
+    assert s.dispatcher_command_timeout == 8.0
+
+
+def test_dispatcher_command_timeout_stranded_jobs_interval_at_budget_rejected() -> None:
+    """The bounded-loop invariant covers leader.stranded_jobs at its own period."""
+    with pytest.raises(ValidationError, match=r"leader\.stranded_jobs"):
+        _load(
+            TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+            TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+            TASKQ_STRANDED_JOBS_INTERVAL="2.0",
+        )
+
+
+def test_dispatcher_command_timeout_stranded_jobs_interval_below_budget_accepted() -> None:
+    """A stranded-jobs read gap strictly inside its staleness budget is valid."""
+    s = _load(
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="1.5",
+    )
+    stranded_budget = max(
+        s.stranded_jobs_interval * s.watchdog_tick_grace_factor, s.watchdog_stale_floor
+    )
+    assert s.dispatcher_command_timeout + s.stranded_jobs_interval < stranded_budget
+
+
+def test_stranded_jobs_interval_budget_unchecked_when_watchdog_disabled() -> None:
+    """With detector 2 absent, a stranded-jobs interval that would fail the check loads."""
+    s = _load(
+        TASKQ_WATCHDOG_ENABLED="false",
+        TASKQ_DISPATCHER_COMMAND_TIMEOUT="8.0",
+        TASKQ_WATCHDOG_TICK_GRACE_FACTOR="2.0",
+        TASKQ_STRANDED_JOBS_INTERVAL="2.0",
+    )
+    assert s.watchdog_enabled is False
+    assert s.stranded_jobs_interval == 2.0
+    assert s.dispatcher_command_timeout == 8.0
 
 
 # ── OIDC/saml sub-config singletons (dotenvmodel cached()) ──────────────

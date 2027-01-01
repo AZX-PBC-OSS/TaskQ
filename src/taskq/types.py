@@ -171,7 +171,11 @@ class PruneResult:
     the same statement. ``by_actor``/``by_status`` are the deleted-row
     counts per grouping, ``cutoffs`` reports each terminal status's retention
     boundary from the run's database-clock reading, and ``duration_ms`` is the
-    elapsed run time in milliseconds.
+    elapsed run time in milliseconds. ``exhausted`` is ``True`` when every
+    drain arm reached an empty candidate window, or a short window whose every
+    candidate was written, and ``False`` when an arm stopped at its bounded
+    attempt cap (or a drain gate) before proving exhaustion; the default keeps
+    direct constructors compatible.
     """
 
     total_deleted: int
@@ -180,6 +184,7 @@ class PruneResult:
     by_status: dict[str, int]
     cutoffs: dict[str, datetime]
     duration_ms: int
+    exhausted: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,13 +194,20 @@ class ArchiveExpiryResult:
     ``expire_before`` is a database-clock reading taken before the batch loop;
     each batch's expiry predicate uses its own ``statement_timestamp()``.
     ``by_status`` is the deleted-row counts per status and ``duration_ms`` is
-    the elapsed run time in milliseconds.
+    the elapsed run time in milliseconds. ``exhausted`` is ``True`` when the
+    expired-parent windows reached a drained state, and ``False`` when the
+    expired-parent drain hit its bounded attempt cap or a drain gate stopped the
+    run (including during the automatic no-foreign-key orphan phase). The
+    automatic orphan phase is bounded background work whose own cap or policy
+    probe ambiguity does not affect ``exhausted``; the default keeps direct
+    constructors compatible.
     """
 
     total_deleted: int
     by_status: dict[str, int]
     expire_before: datetime
     duration_ms: int
+    exhausted: bool = True
 
 
 class CancelResult(BaseModel):

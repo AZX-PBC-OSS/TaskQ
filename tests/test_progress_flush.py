@@ -2272,12 +2272,16 @@ def test_flush_loop_keeps_the_checkout_budget_when_no_staleness_window_exists() 
     2.05 s coalesce leaves 0.05 s between them, so no tick budget can sit under
     the detector's budget: the worker still loads and the tick keeps the plain
     checkout budget, cancelling each stalled tick at 1.0 s with the same
-    tick-timeout telemetry.
+    tick-timeout telemetry. The leader loop periods sit at their 1.0 s minimum
+    so the shortened 2.1 s floor still clears the bounded-loop staleness
+    invariant for them.
     """
     settings = WorkerSettings.load_from_dict(
         {
             "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "1.0",
             "TASKQ_PROGRESS_COALESCE_INTERVAL": "2.05",
+            "TASKQ_SWEEP_INTERVAL": "1.0",
+            "TASKQ_STRANDED_JOBS_INTERVAL": "1.0",
             "TASKQ_WATCHDOG_TICK_GRACE_FACTOR": "1.0",
             "TASKQ_WATCHDOG_STALE_FLOOR": "2.1",
         }

@@ -902,7 +902,7 @@ Workgroup TOML configs follow the same rule through `WorkgroupConfig.from_toml`:
 Both raise `ValueError` from `taskq workgroup start` or `validate` before any
 process spawns.
 
-Two invariants apply only when `watchdog_enabled=True`:
+Three invariants apply only when `watchdog_enabled=True`:
 
 - `watchdog_loop_lag_budget + heartbeat_interval` must be less than `lock_lease`, so
   a stalled loop dies before its leases expire.
@@ -910,6 +910,19 @@ Two invariants apply only when `watchdog_enabled=True`:
   a healthy loop's observed lag is roughly the check interval by construction. A
   budget of `1.0` against the default `1.0` second interval force-exits an idle
   worker on its first checked poll.
+- `dispatcher_command_timeout + period` must be less than
+  `max(period * watchdog_tick_grace_factor, watchdog_stale_floor)` for
+  `leader.sweep` (period `TASKQ_SWEEP_INTERVAL`) and `leader.stranded_jobs`
+  (period `TASKQ_STRANDED_JOBS_INTERVAL`), alongside the period-1 leader loops
+  (`scheduled_wake`, `cron`) this already covered. With the other defaults,
+  `TASKQ_WATCHDOG_TICK_GRACE_FACTOR=1.0` now rejects the default 30s sweep
+  (budget 30s against a 35s worst-case gap) and 60s stranded-jobs interval
+  (budget 60s against a 65s worst-case gap). Raise
+  `TASKQ_WATCHDOG_STALE_FLOOR` or `TASKQ_WATCHDOG_TICK_GRACE_FACTOR` so the
+  budget exceeds `period + dispatcher_command_timeout`, or lower
+  `TASKQ_DISPATCHER_COMMAND_TIMEOUT` or the loop period. The failure surfaces
+  as a validation/config load error before the worker starts, not as a
+  mid-loop refusal.
 
 These raise dotenvmodel's `ValidationError` or `MultipleValidationErrors`, not
 `ValueError`, and the cross-field invariants that used to raise `ValueError` now do

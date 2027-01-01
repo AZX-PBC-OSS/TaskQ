@@ -3894,6 +3894,12 @@ _failure_disabled_schedules_gauge = _module_observable_gauge(
 _cron_slots_behind_cache: dict[str, int] = {}
 
 
+def clear_cron_slots_behind_cache() -> None:
+    """Clear the leader-observable skip-depth series on demotion."""
+    global _cron_slots_behind_cache
+    _cron_slots_behind_cache = {}
+
+
 def update_cron_slots_behind(data: Mapping[str, int]) -> None:
     """Merge one cron tick's observed per-actor skip depths into the gauge.
 
@@ -4024,11 +4030,21 @@ _sweep_timeouts = _module_counter(
         "Sweep calls aborted by a deadline or server-side statement cancel, "
         "and gauge-sampler reads that did not complete for ANY reason (the "
         "sampler sweep_names are queue_depth / backlog_detection / "
-        "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
-        "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
-        "queue_paused / dead_letter / cron_disabled), "
-        "labeled by sweep_name. A non-zero rate means work is being aborted "
-        "or going unobserved, not completing slowly."
+        "actor_backlog / reservation_slots / queue_partitions / wf_progress "
+        "/ chain_barriers / terminal_hooks / cancel_pending / retry_ladder "
+        "/ ratelimit_buckets / queue_paused / dead_letter / cron_disabled), "
+        "labeled by sweep_name. The deadline names include the dedicated "
+        "bounded batch loops (such as prune / batch_prune / archive_expiry "
+        "/ cron / stranded_jobs / scheduled_to_pending / queue_caps), the "
+        "periodic sweep-tick phases (such as expired_locks / "
+        "deadline_exceeded / leaked_slots / expired_results / "
+        "job_events_retention / keyed_row_reclaim / dlq_prune / "
+        "stale_workers / stale_batches, and the wf_* workflow sweeps), the "
+        "whole-tick fallback leader.sweep (a timeout that landed between "
+        "named sweep phases), and process_local_cleanup (the sweep tick's "
+        "process-local eviction tail, which can time out on a follower "
+        "too). A non-zero rate means work is being aborted or going "
+        "unobserved, not completing slowly."
     ),
     unit="1",
 )

@@ -112,6 +112,8 @@ class FakeConn:
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.fetchval_calls.append((sql, args))
+        if "current_setting('transaction_isolation')" in sql:
+            return "read committed"
         return self._fetchval_result
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -421,6 +423,12 @@ class _FakeConnForPrune(FakeConn):
         actor_config_rows: list[_FakeRecord] | None = None,
         fetchval_result: object = None,
         db_now: datetime | None = None,
+        archive_attempts_fk: bool = True,
+        archive_attempts_triple_key: bool = False,
+        expiry_remaining: bool = False,
+        expiry_remaining_sequence: list[bool] | None = None,
+        orphan_slices: list[list[_FakeRecord]] | None = None,
+        present_parent_ids: set[UUID] | None = None,
     ) -> None:
         super().__init__(fetchval_result=fetchval_result)
         self._batch_rows = batch_rows or []
@@ -429,6 +437,13 @@ class _FakeConnForPrune(FakeConn):
         self._pending_ids: list[UUID] | None = None
         self._actor_config_rows = actor_config_rows
         self._db_now = db_now
+        self.archive_attempts_fk = archive_attempts_fk
+        self.archive_attempts_triple_key = archive_attempts_triple_key
+        self.expiry_remaining = expiry_remaining
+        self._expiry_remaining_sequence = list(expiry_remaining_sequence or [])
+        self._orphan_slices = orphan_slices or []
+        self._orphan_slice_index = 0
+        self._present_parent_ids = set(present_parent_ids or ())
 
     async def fetchval(self, sql: str, *args: object) -> object:
         if sql != _DB_NOW_SQL:
@@ -461,6 +476,26 @@ class _FakeConnForPrune(FakeConn):
                 for relation in ("wf_edge", "wf_outbox")
             )
             return rows
+        if "pg_catalog.pg_constraint" in sql:
+            # The archive shape probe: no crash-recovery parent copies in the
+            # states these fakes model (the real-engine recovery-copy
+            # regression in tests/test_leader_prune.py covers the copies).
+            return [
+                _FakeRecord(
+                    {
+                        "has_parent_fk": self.archive_attempts_fk,
+                        "has_triple_key": self.archive_attempts_triple_key,
+                        "parent_recovery_copies": [],
+                    }
+                )
+            ]
+        if "AS remaining" in sql:
+            remaining = (
+                self._expiry_remaining_sequence.pop(0)
+                if self._expiry_remaining_sequence
+                else self.expiry_remaining
+            )
+            return [_FakeRecord({"remaining": remaining})]
         if "actor_config" in sql:
             return self._actor_config_rows if self._actor_config_rows is not None else []
         if "locked AS MATERIALIZED" in sql:
@@ -479,6 +514,35 @@ class _FakeConnForPrune(FakeConn):
             return pending if pending is not None else []
         if "WITH expired AS MATERIALIZED" in sql:
             return self._next_scripted_batch()
+        if "remaining_attempts AS MATERIALIZED" in sql:
+            # The no-FK expiry batch's guarded parent delete (the
+            # MATERIALIZED lateral-probe CTE form). A no-FK batch with a
+            # non-empty candidate window consumes two scripted answers in order: the
+            # window's ids, then this delete's rows; an empty window
+            # consumes one (the drain and the delete are both keyed by the
+            # window and never run without it).
+            return self._next_scripted_batch()
+        if "ORDER BY expire_at" in sql and "WITH" not in sql:
+            # The no-FK expiry batch's candidate window (the bare SELECT the
+            # attempt drain and the guarded parent delete are keyed by).
+            return self._next_scripted_batch()
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql:
+            return self._next_orphan_slice()
+        if "USING unnest(" in sql:
+            # The orphan delete: every bound key is an orphan the probe
+            # already filtered, so the double answers with all of them as
+            # deleted. Matched before the parent-probe branch because the
+            # delete's present_parents CTE carries the same
+            # ``jobs_archive p WHERE p.id = ANY`` text.
+            job_ids = args[0] if args and isinstance(args[0], list) else []
+            return [_FakeRecord({"job_id": job_id}) for job_id in job_ids]
+        if "jobs_archive p WHERE p.id = ANY" in sql:
+            job_ids = args[0] if args and isinstance(args[0], list) else []
+            return [
+                _FakeRecord({"id": job_id})
+                for job_id in job_ids
+                if job_id in self._present_parent_ids
+            ]
         if "pg_extension" in sql:
             return []
         if _is_prune_candidate_sql(sql):
@@ -496,8 +560,22 @@ class _FakeConnForPrune(FakeConn):
             return rows
         return []
 
+    def _next_orphan_slice(self) -> list[_FakeRecord]:
+        if self._orphan_slice_index < len(self._orphan_slices):
+            rows = self._orphan_slices[self._orphan_slice_index]
+            self._orphan_slice_index += 1
+            return rows
+        return []
+
     def _candidate_ids(self, write_rows: list[_FakeRecord]) -> list[_FakeRecord]:
-        ids = [new_uuid() for _ in write_rows]
+        # One candidate id per row the scripted write aggregates: the grouped
+        # ``cnt`` is the number of rows that window selected, so a full batch
+        # reports a full candidate window and a partial batch a short one.
+        ids = [
+            new_uuid()
+            for row in write_rows
+            for _ in range(int(row["cnt"]))  # type: ignore[arg-type]  # Why: scripted fake rows carry an integer cnt.
+        ]
         self._pending_ids = ids
         return [_FakeRecord({"id": i}) for i in ids]
 

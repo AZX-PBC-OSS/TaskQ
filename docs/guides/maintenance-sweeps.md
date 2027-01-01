@@ -293,8 +293,10 @@ checkouts, and no missed-fire warnings. A leader waiting for the next scheduled
 fire wakes immediately on demotion and parks. If a daily fire falls inside the
 leader failover window (resolved leader lease plus heartbeat interval plus
 twice the dispatcher command timeout plus twice the larger of reload factory
-timeout and Postgres connect timeout; 120 s at the defaults), the next leader
-catches it up immediately and logs `prune-fire-catchup` or
+timeout and Postgres connect timeout, plus the observed pre-promotion
+takeover-recovery duration; 120 s at the defaults when no recovery ran), the
+next leader catches it up immediately and logs
+`prune-fire-catchup` or
 `archive-expiry-fire-catchup` at INFO with the scheduled fire time and delay.
 If the most recent daily fire is older than that window, whether because of a
 longer leaderless outage or a routine daytime rolling deploy, the next leader
@@ -312,6 +314,22 @@ the day unstamped, arms no retry, and logs
 a drain cut by demotion outside a shutdown leaves the day unstamped and
 logs `prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at
 WARNING.
+A capped parent-drain attempt works the same way as a failure: when the prune
+drain or the archive-expiry parent drain hits its bounded attempt cap with
+work remaining (`prune-drain-arm-capped`/`prune-drain-capped` or
+`archive-expiry-batch-capped`/`archive-expiry-drain-capped` at WARNING), the
+day is left unstamped and the intra-day retry ladder is armed.
+Orphan cleanup has its own cap and ambiguity handling and is independent of
+the parent-expiry day latch: `archive-orphan-cleanup-capped` and
+`archive-orphan-policy-probe-ambiguous` preserve the in-process orphan cursor
+(or leave it unchanged) and the parent-expiry day still completes, with the
+next run resuming from that cursor.
+`archive-orphans-cleaned` at INFO is the informational completion/outcome
+summary (logged only when the automatic phase deletes rows, always by the
+standalone helper), while `archive-orphan-cleanup-incomplete` at INFO records
+a drain stopped at its gate; committed slices keep their cursor, and during
+the automatic phase that gate stop also leaves the archive-expiry day
+incomplete and retry-bound.
 A sweep that resumes minutes past the missed fire on that path is recovery,
 not an off-schedule retention bug.
 

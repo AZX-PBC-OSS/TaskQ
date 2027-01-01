@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
@@ -20,8 +20,10 @@ import structlog.testing
 
 import taskq.worker._leader_shared as leader_shared_mod
 import taskq.worker._leader_sweeps as sweeps_mod
+import taskq.worker.leader as leader_mod
 from taskq._ids import new_uuid
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.cron import CronScheduleSpec
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
@@ -92,6 +94,7 @@ def _scheduler_rig(
     conn: _FakeConnForPrune | None = None,
     leader_conn: FakeConn | None = None,
     leader_conn_factory: Callable[[], Awaitable[Any]] | None = None,
+    cron_specs: Sequence[CronScheduleSpec] | None = None,
 ) -> tuple[MaintenanceLeader, WorkerDeps, _FakeConnForPrune, FakePool, UUID]:
     settings = _scheduler_settings(sweep_interval=sweep_interval)
     if kind == "prune":
@@ -116,7 +119,7 @@ def _scheduler_rig(
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     backend = InMemoryBackend(clock=clock)
     worker_id = new_uuid()
-    leader = MaintenanceLeader(deps, worker_id, backend, clock=clock)
+    leader = MaintenanceLeader(deps, worker_id, backend, clock=clock, cron_specs=cron_specs)
     return leader, deps, fake_conn, pool, worker_id
 
 
@@ -296,7 +299,8 @@ class _FailFirstBatchConn(_FakeConnForPrune):
 
 def test_failover_window_derives_from_leader_promotion_bounds() -> None:
     """The derived catch-up window bounds lease lapse, election poll, both
-    dispatcher-bounded round trips, and both sequential dedicated conn opens."""
+    dispatcher-bounded round trips, both sequential dedicated conn opens, and
+    the observed pre-promotion recovery duration."""
     default_settings = _scheduler_settings()
     default_pool = FakePool()
     default_deps = WorkerDeps(
@@ -314,6 +318,14 @@ def test_failover_window_derives_from_leader_promotion_bounds() -> None:
         worker_id=new_uuid(),
     )
     assert sweeps_mod._leader_failover_window_secs(ctx) == 120.0  # pyright: ignore[reportPrivateUsage]
+    default_deps.leader_term = LeaderTerm(
+        elected_at=datetime(2026, 1, 2, 3, 0, tzinfo=UTC),
+        trusted_until=0.0,
+        takeover_recovery_secs=20.0,
+    )
+    assert sweeps_mod._leader_failover_window_secs(ctx) == 140.0  # pyright: ignore[reportPrivateUsage]
+    default_deps.stop_leading()
+    assert default_deps.leader_term is None
 
     dsn_dominant = _scheduler_settings(
         leader_lease=20.0,
@@ -739,6 +751,99 @@ async def test_slow_sequential_dedicated_conn_opens_during_assume_catch_up_insid
     assert catchups[0]["worker_id"] == str(worker_id)
     assert catchups[0]["scheduled_fire"] == "2026-01-02T03:00:00+00:00"
     assert catchups[0]["delay_secs"] == 88.0
+    assert _lock_attempts(conn) >= 1
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_takeover_recovery_delay_extends_failover_catchup_window(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Pre-promotion cron recovery is part of failover time: a valid slow
+    multi-spec pass must not push promotion past the retention catch-up window
+    and defer the missed daily run until the next day."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 50, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    specs = [
+        CronScheduleSpec(
+            actor=f"recovery_actor_{index}",
+            name="hourly",
+            cron_expr="0 * * * *",
+            timezone="UTC",
+        )
+        for index in range(14)
+    ]
+
+    async def fast_dedicated_factory() -> FakeConn:
+        clock.advance(1.0)
+        return FakeConn(fetchval_result=True)
+
+    async def slow_recovery(*_args: object, **_kwargs: object) -> int:
+        # Fourteen dispatcher-bounded specs may legally spend 20s here.
+        monotonic[0] += 20.0
+        clock.advance(20.0)
+        return 0
+
+    monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", slow_recovery)
+    leader, deps, conn, _pool, worker_id = _scheduler_rig(
+        kind,
+        is_leader=False,
+        leader_conn=FakeConn(fetchval_result=True),
+        leader_conn_factory=fast_dedicated_factory,
+        cron_specs=specs,
+    )
+    completed_event = _scheduler_event_name(kind, "completed")
+    catchup_event = _scheduler_event_name(kind, "fire-catchup")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            # A healthy successor starts with a fresh term at 106s, after an
+            # earlier pod's unassumable-lease episode consumed the old leader's
+            # trust window. Its own term remains valid throughout this assume.
+            clock.set(datetime(2026, 1, 2, 3, 1, 46, tzinfo=UTC))
+            real_monotonic = leader_mod.time.monotonic
+            monotonic = [asyncio.get_running_loop().time()]
+            monkeypatch.setattr(leader_mod.time, "monotonic", lambda: monotonic[0])
+            try:
+                assumed = await leader._assume_leadership(  # pyright: ignore[reportPrivateUsage]  # Why: exercise the real pre-promotion recovery seam into the parked retention loop.
+                    LeaderElection(
+                        elected_at=clock(),
+                        transition="took_over",
+                        previous_worker_id=new_uuid(),
+                    ),
+                    attempt_started=asyncio.get_running_loop().time(),
+                )
+            finally:
+                monkeypatch.setattr(leader_mod.time, "monotonic", real_monotonic)
+            assert assumed is True
+            assert deps.leading() is True
+            assert deps.leader_term is not None
+            assert deps.leader_term.takeover_recovery_secs == 20.0
+            assert deps.leader_conn is not None
+            renewed = await leader._renew_lease(  # pyright: ignore[reportPrivateUsage]  # Why: the observed recovery cost must survive the term's ordinary heartbeat renewal.
+                deps.leader_conn,
+                deps.leader_term,
+                "renew",
+            )
+            assert renewed is not None
+            assert renewed.takeover_recovery_secs == 20.0
+            deps.leader_term = renewed
+            await observer.wait_sleep_calls(1)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    catchups = [e for e in captured if e.get("event") == catchup_event]
+    assert len(catchups) == 1, (
+        "the 128s promotion (106s failed-over election + 2s dedicated opens + 20s recovery) "
+        "must catch up rather than deferring to tomorrow"
+    )
+    assert catchups[0]["worker_id"] == str(worker_id)
+    assert catchups[0]["scheduled_fire"] == "2026-01-02T03:00:00+00:00"
+    assert catchups[0]["delay_secs"] == 128.0
+    assert any(e.get("event") == completed_event for e in captured)
     assert _lock_attempts(conn) >= 1
 
 
@@ -1501,6 +1606,14 @@ async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day
     deps.settings.prune_batch_size = 10
     deps_holder.append(deps)
     completed_event = _scheduler_event_name(kind, "completed")
+    batch_prune_calls: list[object] = []
+    if kind == "prune":
+
+        async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+            batch_prune_calls.append(cutoff)
+            return 0
+
+        monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
 
     with structlog.testing.capture_logs() as captured:
         task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
@@ -1544,11 +1657,446 @@ async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day
     completed = [event for event in captured if event.get("event") == completed_event]
     assert completed and completed[0].get("count") == 9
     assert _lock_attempts(conn) == 3
+    if kind == "prune":
+        assert conn.batches == 8, (
+            "the cut attempt must stop at its third batch instead of walking the "
+            "remaining status arms under the replacement term; the retry owns "
+            "one partial window and the four other empty status windows"
+        )
+        assert len(batch_prune_calls) == 1, (
+            "batch cleanup belongs only to the uninterrupted retry, never the cut attempt"
+        )
+    else:
+        remaining_reads = sum("AS remaining" in sql for sql, _ in conn.fetch_calls)
+        assert remaining_reads == 1, (
+            "the demote/re-elect cut must not run the remaining-rows read; "
+            "only the uninterrupted retry may do so"
+        )
     assert len(ok_instants) == 1, "exactly the completed retry may reset the streak"
     assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
     assert observer.sleep_calls[-1][1] is None, (
         "a finished day leaves no retry debt; the next wake is tomorrow's fire"
     )
+
+
+async def test_capped_prune_drain_arms_retry_without_stamping_the_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prune drain capped with eligible rows remaining is not a done day:
+    the latch stays unstamped, the retry ladder arms, and only the later
+    exhausted retry completes the day."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(leader_shared_mod, "_PRUNE_DRAIN_MAX_ATTEMPTS", 2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    batch_size = 10
+    full = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size})
+    partial = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size - 1})
+
+    class _CappedThenPartialConn(_FakeConnForPrune):
+        """Caps every status arm once, moves the clock past today's fire, then
+        answers one partial (fully written) batch on the retry."""
+
+        def __init__(self) -> None:
+            super().__init__(
+                batch_rows=[[full] for _ in range(2 * len(TERMINAL_STATUSES))] + [[partial]],
+                fetchval_result=True,
+                actor_config_rows=[],
+            )
+            self._candidate_fetches = 0
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if _is_prune_candidate_sql(sql):
+                self._candidate_fetches += 1
+                if self._candidate_fetches == 2 * len(TERMINAL_STATUSES):
+                    clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return await super().fetch(sql, *args)
+
+    conn = _CappedThenPartialConn()
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig("prune", is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = batch_size
+    completed_event = "prune-completed"
+    batch_prune_calls: list[object] = []
+
+    async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+        batch_prune_calls.append(cutoff)
+        return 0
+
+    monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "prune")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == completed_event for event in captured),
+                description="the retry after the capped drain must complete the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    capped_events = [event for event in captured if event.get("event") == "prune-drain-capped"]
+    assert len(capped_events) == 1, f"expected one capped-drain warning; got {events!r}"
+    capped_event = capped_events[0]
+    assert capped_event.get("log_level") == "warning"
+    assert capped_event.get("kind") == "prune"
+    assert capped_event.get("worker_id") == str(worker_id)
+    assert capped_event.get("deleted_so_far") == 2 * len(TERMINAL_STATUSES) * batch_size
+    assert capped_event.get("retry_in_secs") == 0.02
+    arm_capped = [event for event in captured if event.get("event") == "prune-drain-arm-capped"]
+    assert len(arm_capped) == len(TERMINAL_STATUSES)
+    assert all(event.get("attempts") == 2 for event in arm_capped)
+    completed = [event for event in captured if event.get("event") == completed_event]
+    assert completed and completed[0].get("count") == batch_size - 1
+    assert events.index("prune-drain-capped") < events.index(completed_event)
+    assert len(batch_prune_calls) == 1, (
+        "a capped terminal drain must not prune batch rows before the exhausted retry"
+    )
+    assert len(ok_instants) == 1, "only the exhausted retry resets the backstop streak"
+    assert observer.sleep_calls[1][1] == 0.02, "the capped drain must arm the retry ladder"
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None, (
+        "the completed retry leaves no retry debt for the next wake"
+    )
+
+
+async def test_archive_expiry_retries_zero_row_batch_without_stamping_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A zero-row archive-expiry batch with remaining expired rows continues
+    within the attempt, and only the completed retry emits the completion event."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    RetentionLoopObserver(monkeypatch)
+    conn = _FakeConnForPrune(
+        batch_rows=[[], [_FakeRecord({"status": "succeeded", "cnt": 1})]],
+        expiry_remaining_sequence=[True, False],
+        fetchval_result=True,
+    )
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 10
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the retried archive-expiry drain must complete the day",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    assert "archive-expiry-drain-capped" not in events
+    completed = [event for event in captured if event.get("event") == "archive-expiry-completed"]
+    assert completed and completed[0].get("count") == 1
+
+
+async def test_capped_archive_expiry_drain_arms_retry_without_stamping_the_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An archive-expiry drain capped with expired rows remaining leaves the
+    day unstamped, arms the retry ladder, and only the later exhausted retry
+    completes the day."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(leader_shared_mod, "_EXPIRY_DRAIN_MAX_ATTEMPTS", 2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    batch_size = 10
+    full = _FakeRecord({"status": "succeeded", "cnt": batch_size})
+    partial = _FakeRecord({"status": "succeeded", "cnt": 1})
+
+    class _CappedThenPartialConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            super().__init__(batch_rows=[[full], [full], [partial]], fetchval_result=True)
+            self._expiry_batches = 0
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if "WITH expired AS MATERIALIZED" in sql:
+                self._expiry_batches += 1
+                if self._expiry_batches == 2:
+                    clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return await super().fetch(sql, *args)
+
+    conn = _CappedThenPartialConn()
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = batch_size
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the retry after the capped archive-expiry drain must complete the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    capped_events = [
+        event for event in captured if event.get("event") == "archive-expiry-drain-capped"
+    ]
+    assert len(capped_events) == 1, f"expected one capped-drain warning; got {events!r}"
+    capped = capped_events[0]
+    assert capped.get("kind") == "archive_expiry"
+    assert capped.get("worker_id") == str(worker_id)
+    assert capped.get("deleted_so_far") == 2 * batch_size
+    assert capped.get("retry_in_secs") == 0.02
+    assert any(event.get("event") == "archive-expiry-batch-capped" for event in captured)
+    completed = [event for event in captured if event.get("event") == "archive-expiry-completed"]
+    assert completed and completed[0].get("count") == 1
+    assert len(ok_instants) == 1, "only the exhausted retry resets the backstop streak"
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None
+
+
+async def test_orphan_cap_does_not_block_archive_expiry_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capped automatic orphan pass leaves the parent-expiry day complete:
+    no drain-capped retry warning, the day latches, and the next wake targets
+    tomorrow's fire with no retry debt."""
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    class _AdvancePastFireConn(_FakeConnForPrune):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            result = await super().fetchval(sql, *args)
+            if "pg_try_advisory_lock" in sql:
+                clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            return result
+
+    deleted = new_uuid()
+    conn = _AdvancePastFireConn(
+        batch_rows=[
+            # The no-FK batch's candidate window, then its guarded parent
+            # delete: one parent deleted against a window of one.
+            [_FakeRecord({"id": deleted})],
+            [_FakeRecord({"id": deleted, "status": "succeeded"})],
+        ],
+        archive_attempts_fk=False,
+        present_parent_ids={key_one, key_two, key_three},
+        orphan_slices=[
+            [
+                _FakeRecord({"job_id": key_one, "attempt": 1}),
+                _FakeRecord({"job_id": key_two, "attempt": 1}),
+                _FakeRecord({"job_id": key_three, "attempt": 1}),
+            ]
+        ],
+        fetchval_result=True,
+        actor_config_rows=[],
+    )
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 2
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="a capped orphan pass must still complete the archive-expiry day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(2)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    assert "archive-expiry-drain-capped" not in events
+    assert any(event.get("event") == "archive-orphan-cleanup-capped" for event in captured)
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None
+
+
+async def test_archive_expiry_loop_retains_orphan_cursor_across_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One production archive-expiry loop keeps its orphan cursor across days.
+
+    The orphan drain is capped on day one while the parent-expiry day still
+    completes (the slice returns 3 rows for batch size 2, so has_more is true
+    and the cap leaves the cursor after the second committed row). The same
+    loop task/leader then runs the next day on the advanced clock and its
+    first orphan slice binds that advanced cursor exactly.
+    """
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    class _AdvanceOneDayOnFirstLockConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            self._advanced = False
+            super().__init__(
+                batch_rows=[
+                    # Day one's no-FK expiry window, then its guarded parent
+                    # delete.
+                    [_FakeRecord({"id": new_uuid()})],
+                    [_FakeRecord({"id": new_uuid(), "status": "succeeded"})],
+                    # Day two's pair, so the second day also completes.
+                    [_FakeRecord({"id": new_uuid()})],
+                    [_FakeRecord({"id": new_uuid(), "status": "succeeded"})],
+                ],
+                archive_attempts_fk=False,
+                present_parent_ids={key_one, key_two, key_three},
+                orphan_slices=[
+                    [
+                        _FakeRecord({"job_id": key_one, "attempt": 1}),
+                        _FakeRecord({"job_id": key_two, "attempt": 1}),
+                        _FakeRecord({"job_id": key_three, "attempt": 1}),
+                    ],
+                    [],
+                ],
+                fetchval_result=True,
+                actor_config_rows=[],
+            )
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            result = await super().fetchval(sql, *args)
+            if "pg_try_advisory_lock" in sql and not self._advanced:
+                self._advanced = True
+                clock.advance(timedelta(days=1).total_seconds())
+            return result
+
+    conn = _AdvanceOneDayOnFirstLockConn()
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 2
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: (
+                    sum(1 for event in captured if event.get("event") == "archive-expiry-completed")
+                    >= 2
+                ),
+                description="the single archive-expiry loop must complete two days",
+                timeout=3.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    slice_calls = [
+        args
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 2, f"expected one orphan slice per day; got {slice_calls!r}"
+    assert list(slice_calls[0]) == [UUID(int=0), -32768, 3]
+    assert list(slice_calls[1]) == [key_two, 1, 3], (
+        "the next day's orphan slice must resume after the last committed key, "
+        f"not restart from the initial cursor; got {list(slice_calls[1])!r}"
+    )
+    events = [event.get("event") for event in captured]
+    assert "archive-orphan-cleanup-capped" in events
+    assert events.count("archive-expiry-completed") == 2
+    assert "archive-expiry-drain-capped" not in events
+
+
+async def test_new_archive_expiry_loop_starts_orphan_cursor_at_beginning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new leader loop starts its orphan cursor from the initial key even
+    after an earlier loop advanced through capped slices (best-effort failover
+    reset)."""
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    def make_conn() -> _FakeConnForPrune:
+        deleted = new_uuid()
+        return _FakeConnForPrune(
+            batch_rows=[
+                # The no-FK batch's candidate window, then its guarded
+                # parent delete: one parent deleted against a window of one.
+                [_FakeRecord({"id": deleted})],
+                [_FakeRecord({"id": deleted, "status": "succeeded"})],
+            ],
+            archive_attempts_fk=False,
+            present_parent_ids={key_one, key_two, key_three},
+            orphan_slices=[
+                [
+                    _FakeRecord({"job_id": key_one, "attempt": 1}),
+                    _FakeRecord({"job_id": key_two, "attempt": 1}),
+                    _FakeRecord({"job_id": key_three, "attempt": 1}),
+                ]
+            ],
+            fetchval_result=True,
+            actor_config_rows=[],
+        )
+
+    async def run_loop(conn: _FakeConnForPrune, expected_sleep_calls: int) -> list[Any]:
+        leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+            "archive_expiry", is_leader=True, conn=conn
+        )
+        deps.settings.prune_batch_size = 2
+        shutdown = asyncio.Event()
+        with structlog.testing.capture_logs() as captured:
+            task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: any(
+                        event.get("event") == "archive-expiry-completed" for event in captured
+                    ),
+                    description="the archive-expiry attempt must complete",
+                    timeout=2.0,
+                )
+                await observer.wait_sleep_calls(expected_sleep_calls)
+            finally:
+                await _stop_retention_tasks(shutdown, task)
+        return [
+            args
+            for sql, args in conn.fetch_calls
+            if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+        ]
+
+    first_conn = make_conn()
+    first_slices = await run_loop(first_conn, expected_sleep_calls=1)
+    assert first_slices
+    assert list(first_slices[0][:2]) == [UUID(int=0), -32768]
+
+    clock.set(datetime(2026, 1, 3, 2, 59, 59, 990_000, tzinfo=UTC))
+    second_conn = make_conn()
+    second_slices = await run_loop(second_conn, expected_sleep_calls=2)
+    assert second_slices
+    assert list(second_slices[0][:2]) == [UUID(int=0), -32768]
 
 
 @pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
@@ -1601,4 +2149,359 @@ async def test_uninterrupted_retry_completes_the_day_and_resets_the_streak(
     assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
     assert observer.sleep_calls[-1][1] is None, (
         "a finished day leaves no retry debt; the next wake is tomorrow's fire"
+    )
+
+
+@pytest.mark.parametrize(
+    "slow_phase",
+    ["expiry_batch", "policy_probed_orphan_slice"],
+    ids=["expiry-batch-statement-count-5", "orphan-slice-statement-count-10"],
+)
+async def test_archive_expiry_drain_liveness_covers_bounded_transaction_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    slow_phase: str,
+) -> None:
+    """A legal multi-statement bounded transaction inside ``_archive_expiry_loop``
+    (``statement_count=5`` for parent expiry -> 29s ``transaction_timeout``;
+    ``statement_count=10`` for the first policy-probed orphan slice -> 49s) must
+    not age ``leader.archive_expiry`` past its detector-2 staleness budget while
+    every individual statement stays below ``statement_timeout_ms`` (4s)."""
+    from taskq.backend._retention_floor import RetentionPolicyProbe
+    from taskq.worker._watchdog import LoopLiveness
+
+    mono = [0.0]
+    liveness = LoopLiveness(grace_factor=5.0, stale_floor=10.0, clock=lambda: mono[0])
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+
+    stale_observations: list[list[str]] = []
+    deleted_id = new_uuid()
+    orphan_id = new_uuid()
+    tx_index = [0]
+    in_tx = [False]
+
+    class _TrackingTransaction:
+        async def start(self) -> None:
+            in_tx[0] = True
+
+        async def commit(self) -> None:
+            in_tx[0] = False
+
+        async def rollback(self) -> None:
+            in_tx[0] = False
+
+    class _SlowLegalBatchConn(_FakeConnForPrune):
+        def is_in_transaction(self) -> bool:
+            # A pooled dispatcher connection begins outside a transaction so
+            # bounded_batch_gucs owns the transaction and arms transaction_timeout.
+            return in_tx[0]
+
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
+            tx_index[0] += 1
+            return _TrackingTransaction()
+
+        def _in_target_tx(self) -> bool:
+            # Transaction 1 is the no-FK parent-expiry batch (statement_count=5,
+            # 6 statements including bounded_batch_gucs's GUC capture -> 29s bound).
+            # Transaction 2 is _expiry_rows_remaining (statement_count=1).
+            # Transaction 3 is the first policy-probed orphan slice (statement_count=10,
+            # 11 statements including GUC capture + 2 policy reads -> 49s bound).
+            if slow_phase == "expiry_batch":
+                return tx_index[0] == 1
+            return tx_index[0] == 3
+
+        def _advance_if_in_phase(self, *, step_secs: float = 3.8) -> None:
+            if not in_tx[0] or not self._in_target_tx():
+                return
+            mono[0] += step_secs
+            stale_observations.append(liveness.stale())
+
+        async def execute(self, sql: str, *args: object) -> str:
+            self._advance_if_in_phase()
+            return await super().execute(sql, *args)
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            self._advance_if_in_phase()
+            return await super().fetch(sql, *args)
+
+    conn = _SlowLegalBatchConn(
+        batch_rows=[
+            [_FakeRecord({"id": deleted_id})],
+            [_FakeRecord({"id": deleted_id, "status": "succeeded"})],
+        ],
+        archive_attempts_fk=False,
+        present_parent_ids=set(),
+        orphan_slices=[[_FakeRecord({"job_id": orphan_id, "attempt": 1})]],
+        fetchval_result=True,
+        actor_config_rows=[],
+    )
+
+    async def _slow_policy_probe(
+        _conn: object, _schema: str, _table: str, _col: str, *, now: datetime
+    ) -> RetentionPolicyProbe:
+        del now
+        if slow_phase == "policy_probed_orphan_slice":
+            # Two catalog statements inside the policy probe, each strictly below 4s.
+            mono[0] += 3.8
+            stale_observations.append(liveness.stale())
+            mono[0] += 3.8
+            stale_observations.append(liveness.stale())
+        return RetentionPolicyProbe(horizon=None, ambiguous=False)
+
+    monkeypatch.setattr(
+        leader_shared_mod,
+        "probe_retention_policy_with_availability",
+        _slow_policy_probe,
+    )
+
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.liveness = liveness
+    deps.settings.prune_batch_size = 10
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the archive-expiry attempt must complete",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(1)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert stale_observations, "expected liveness observations during the bounded transaction"
+    stale_hits = [s for s in stale_observations if "leader.archive_expiry" in s]
+    assert stale_hits == [], (
+        f"leader.archive_expiry went stale during a legal bounded {slow_phase} "
+        f"transaction (elapsed={mono[0]:.1f}s): {stale_hits}"
+    )
+
+
+@pytest.mark.parametrize("slow_begin", [False, True], ids=["slow-statements", "slow-begin"])
+async def test_archive_expiry_drain_liveness_survives_a_small_legal_grace_factor(
+    monkeypatch: pytest.MonkeyPatch,
+    slow_begin: bool,
+) -> None:
+    """A sub-1.0 ``watchdog_tick_grace_factor`` is legal at load time; the
+    drain-gate period must widen so the detector's budget covers both a legal
+    multi-statement transaction and a transaction start that legally uses the
+    dispatcher pool's widened per-query bound."""
+    from taskq.worker._watchdog import LoopLiveness
+
+    mono = [0.0]
+    liveness = LoopLiveness(grace_factor=0.5, stale_floor=10.0, clock=lambda: mono[0])
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+
+    stale_observations: list[list[str]] = []
+    deleted_id = new_uuid()
+    in_tx = [False]
+    tx_index = [0]
+
+    class _TrackingTransaction:
+        async def start(self) -> None:
+            if slow_begin and tx_index[0] == 1:
+                # event_writer_statement_timeout_ms=40000 widens the pool's
+                # applied command timeout to 50s. BEGIN may legally occupy
+                # 49s before the server starts the bounded transaction.
+                mono[0] += 49.0
+                stale_observations.append(liveness.stale())
+            in_tx[0] = True
+
+        async def commit(self) -> None:
+            in_tx[0] = False
+
+        async def rollback(self) -> None:
+            in_tx[0] = False
+
+    class _SlowExpiryConn(_FakeConnForPrune):
+        """Advances the fake clock across every statement of the first
+        bounded transaction (the no-FK parent-expiry batch), each strictly
+        below statement_timeout_ms."""
+
+        def is_in_transaction(self) -> bool:
+            return in_tx[0]
+
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
+            tx_index[0] += 1
+            return _TrackingTransaction()
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            # Only the attempt's advisory lock answers true; the
+            # pg_extension availability probe then reads a vanilla
+            # Postgres and the policy probe short-circuits to a clean
+            # no-policy without any timescaledb_information SQL.
+            if "pg_try_advisory_lock" in sql:
+                return True
+            return await super().fetchval(sql, *args)
+
+        def _advance_if_in_batch_tx(self) -> None:
+            if slow_begin or not in_tx[0] or tx_index[0] != 1:
+                return
+            mono[0] += 3.8
+            stale_observations.append(liveness.stale())
+
+        async def execute(self, sql: str, *args: object) -> str:
+            self._advance_if_in_batch_tx()
+            return await super().execute(sql, *args)
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            self._advance_if_in_batch_tx()
+            return await super().fetch(sql, *args)
+
+    conn = _SlowExpiryConn(
+        batch_rows=[
+            [_FakeRecord({"id": deleted_id})],
+            [_FakeRecord({"id": deleted_id, "status": "succeeded"})],
+        ],
+        archive_attempts_fk=False,
+        present_parent_ids=set(),
+        actor_config_rows=[],
+    )
+
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.liveness = liveness
+    deps.settings.watchdog_tick_grace_factor = 0.5
+    if slow_begin:
+        deps.settings.event_writer_statement_timeout_ms = 40000.0
+    deps.settings.prune_batch_size = 10
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the archive-expiry attempt must complete",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(1)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert stale_observations, "expected liveness observations during the bounded transaction"
+    stale_hits = [s for s in stale_observations if "leader.archive_expiry" in s]
+    assert stale_hits == [], (
+        f"leader.archive_expiry went stale under the legal 0.5 grace factor "
+        f"(elapsed={mono[0]:.1f}s): {stale_hits}"
+    )
+
+
+@pytest.mark.parametrize("slow_begin", [False, True], ids=["slow-statements", "slow-begin"])
+async def test_prune_drain_liveness_covers_catalog_probe_and_bounded_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+    slow_begin: bool,
+) -> None:
+    """A legal prune drain window - the archive catalog selection on the
+    dispatcher pool (bounded by the pool's derived per-query bound, widened
+    here past the configured timeout by a raised event-writer statement
+    budget) plus the statement_count=3 bounded transaction - must not age
+    ``leader.prune`` past its detector-2 staleness budget, with every
+    in-transaction statement below statement_timeout_ms."""
+    from taskq.worker._watchdog import LoopLiveness
+
+    mono = [0.0]
+    liveness = LoopLiveness(
+        grace_factor=0.5 if slow_begin else 5.0,
+        stale_floor=10.0,
+        clock=lambda: mono[0],
+    )
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+
+    # The dispatcher pool's applied per-query bound widens to
+    # 16000ms / 0.8 = 20s while statement_timeout_ms stays 4000ms (derived
+    # from the CONFIGURED dispatcher_command_timeout), so the bounded
+    # transaction's bound is 4 x 4000 + 5000 = 21s and the drain window's
+    # bound is 20 + 21 = 41s.
+    catalog_secs = 19.0
+    tx_step_secs = 3.8
+    stale_observations: list[list[str]] = []
+    in_tx = [False]
+
+    class _TrackingTransaction:
+        async def start(self) -> None:
+            if slow_begin:
+                # A second legal 20s pool-bound wait may follow the 19s
+                # catalog read before BEGIN reaches the server.
+                mono[0] += 20.0
+                stale_observations.append(liveness.stale())
+            in_tx[0] = True
+
+        async def commit(self) -> None:
+            in_tx[0] = False
+
+        async def rollback(self) -> None:
+            in_tx[0] = False
+
+    class _SlowLegalPruneConn(_FakeConnForPrune):
+        def is_in_transaction(self) -> bool:
+            return in_tx[0]
+
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
+            return _TrackingTransaction()
+
+        def _advance(self, sql: str) -> None:
+            if "pg_catalog.pg_attribute" in sql:
+                # The archive catalog selection runs OUTSIDE the bounded
+                # transaction, bounded only by the pool's widened per-query
+                # bound - the part of the window the old single-statement
+                # period never covered.
+                mono[0] += catalog_secs
+            elif in_tx[0] and not slow_begin:
+                mono[0] += tx_step_secs
+            else:
+                return
+            stale_observations.append(liveness.stale())
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            self._advance(sql)
+            return await super().fetch(sql, *args)
+
+    conn = _SlowLegalPruneConn(
+        batch_rows=[[_FakeRecord({"actor": "a", "status": "succeeded", "cnt": 1})]],
+        fetchval_result=True,
+        actor_config_rows=[],
+    )
+
+    async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+        del cutoff
+        return 0
+
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig("prune", is_leader=True, conn=conn)
+    deps.liveness = liveness
+    deps.settings.watchdog_tick_grace_factor = 0.5 if slow_begin else 5.0
+    deps.settings.event_writer_statement_timeout_ms = 16000.0
+    monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]  # Why: the batch lane is a different contract; this pin covers the terminal drain's liveness window.
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "prune")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "prune-completed" for event in captured),
+                description="the prune attempt must complete",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(1)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert stale_observations, "expected liveness observations during the drain window"
+    stale_hits = [s for s in stale_observations if "leader.prune" in s]
+    assert stale_hits == [], (
+        f"leader.prune went stale during a legal catalog-probe + bounded-batch "
+        f"drain window (elapsed={mono[0]:.1f}s): {stale_hits}"
     )
