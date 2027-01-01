@@ -18,6 +18,8 @@ rendered sign or break the poll cadence. The driver's contract:
 4. a replayed or stale-sequence snapshot (an SSE reconnect replaying across
    the gap) writes nothing: the seq cursor and the fingerprint gate drop it
    before any DOM work.
+5. a poll that exceeds its request bound is aborted, releases the in-flight
+   guard, and cannot apply a late response over a newer poll.
 
 Driven under Node with a DOM stub that logs every mutation, the same shape as
 the render harness. Unlike that harness's synchronous thenables, this one
@@ -61,6 +63,7 @@ const scenario = process.argv[process.argv.length - 1];
 const dom = [];
 const net = [];
 const held = [];
+const timeoutTimers = [];
 
 function mark(name) {
     dom.push(`seg:${name}`);
@@ -182,6 +185,14 @@ const POLL_SCRIPT = {
         { notModified: true },
         { notModified: true },
     ],
+    "stalled-fetch-times-out-and-recovers": [
+        {
+            hold: true,
+            body: { status: "running", progress_seq: 40, progress_state: { percent: 90, step: "stale" } },
+        },
+        { status: "running", progress_seq: 41, progress_state: { percent: 95, step: "fresh" } },
+        { notModified: true },
+    ],
     // A rejected fetch clears the in-flight guard so the next tick renders.
     "fetch-rejection-recovers": [
         { reject: true },
@@ -245,6 +256,9 @@ function stateResponse(status, body) {
 
 global.fetch = function (url, opts) {
     net.push(`fetch:${url}`);
+    if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", function () { net.push("fetch-aborted"); });
+    }
     if (opts && opts.headers && opts.headers["If-None-Match"] !== undefined) {
         net.push(`inm:${opts.headers["If-None-Match"]}`);
     }
@@ -334,6 +348,16 @@ global.clearInterval = function (id) {
         if (timers[i].id === id) timers.splice(i, 1);
     }
 };
+global.setTimeout = function (fn, ms) {
+    const id = nextTimer++;
+    timeoutTimers.push({ id: id, fn: fn, ms: ms });
+    return id;
+};
+global.clearTimeout = function (id) {
+    for (let i = timeoutTimers.length - 1; i >= 0; i -= 1) {
+        if (timeoutTimers[i].id === id) timeoutTimers.splice(i, 1);
+    }
+};
 
 async function settle() {
     // Several turns so the fetch's whole .then/.catch chain, including
@@ -351,6 +375,12 @@ async function firePoll() {
             await settle();
         }
     }
+}
+
+function fireRequestTimeout() {
+    const timeout = timeoutTimers.shift();
+    if (!timeout) throw new Error("no poll request timeout was scheduled");
+    timeout.fn();
 }
 
 function fireSse(evt) {
@@ -398,6 +428,19 @@ function fireSse(evt) {
         await firePoll();
         mark("release");
         for (const release of held) release();
+        await settle();
+        mark("tick3");
+        await firePoll();
+    } else if (scenario === "stalled-fetch-times-out-and-recovers") {
+        mark("tick1");
+        await firePoll();
+        mark("timeout");
+        fireRequestTimeout();
+        await settle();
+        mark("tick2");
+        await firePoll();
+        mark("release-stale");
+        held[0]();
         await settle();
         mark("tick3");
         await firePoll();
@@ -813,3 +856,26 @@ def test_sse_replays_and_stale_seqs_write_nothing_and_meta_has_no_relative_time(
         assert "ago" not in line and " in " not in line, (
             f"the render must carry no browser-clock-derived relative time: {line}"
         )
+
+
+@requires_node
+def test_a_stalled_poll_aborts_unblocks_and_ignores_its_late_response() -> None:
+    """A stalled request must not hold the guard forever or overwrite the
+    newer state if its fetch implementation settles after abort."""
+    log = _drive("stalled-fetch-times-out-and-recovers")
+    dom, net = _segments(log["dom"]), _segments(log["net"])
+
+    assert net["tick1"] == ["fetch:/jobs/api/job/j1/state"]
+    assert net["timeout"] == ["fetch-aborted"]
+    assert net["tick2"] == ["fetch:/jobs/api/job/j1/state"], (
+        f"the tick after the timeout must start a new poll: {net['tick2']}"
+    )
+    assert any(e.startswith("timeline-append:") for e in dom["tick2"]), (
+        f"the newer snapshot must render after the timed-out request: {dom['tick2']}"
+    )
+    assert net["release-stale"] == []
+    assert dom["release-stale"] == [], (
+        f"a late response from the timed-out request must be ignored: {dom['release-stale']}"
+    )
+    assert net["tick3"] == ["fetch:/jobs/api/job/j1/state", 'inm:"running:41"']
+    assert dom["tick3"] == []
