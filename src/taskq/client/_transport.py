@@ -37,6 +37,30 @@ from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, RootTreeTracker, TreeE
 
 logger = structlog.get_logger("taskq.client._transport")
 
+
+def _decode_stream_payload(raw_data: Any, *, channel_log_fields: dict[str, object]) -> str | None:
+    """Decode one Redis payload without putting its contents in error logs."""
+    try:
+        return (
+            raw_data.decode("utf-8") if isinstance(raw_data, (bytes, bytearray)) else str(raw_data)
+        )  # type: ignore[reportUnknownArgumentType]  # Why: redis-py stubs model payloads as Unknown.
+    except Exception as exc:
+        error_fields: dict[str, object] = {"error_type": type(exc).__name__}
+        if isinstance(exc, UnicodeDecodeError):
+            error_fields.update(
+                error_encoding=exc.encoding,
+                error_start=exc.start,
+                error_end=exc.end,
+                error_reason=exc.reason,
+            )
+        logger.warning(
+            "stream-event-decode-error",
+            **channel_log_fields,
+            **error_fields,
+        )
+        return None
+
+
 POLL_INTERVAL_FLOOR_SECS: Final[float] = 0.1
 """Shortest cadence the Postgres poll transport will re-read a job row at.
 
@@ -397,18 +421,11 @@ async def redis_event_stream[EventT](
         if raw_data is None:
             return None, False
 
-        try:
-            raw_str = (
-                raw_data.decode("utf-8")
-                if isinstance(raw_data, (bytes, bytearray))
-                else str(raw_data)  # type: ignore[reportUnknownArgumentType]  # Why: raw_data is Any from redis-py stubs.
-            )
-        except Exception as exc:
-            logger.warning(
-                "stream-event-decode-error",
-                **channel_log_fields,
-                error=repr(exc),
-            )
+        raw_str = _decode_stream_payload(
+            raw_data,
+            channel_log_fields=channel_log_fields,
+        )
+        if raw_str is None:
             return None, False
 
         try:
