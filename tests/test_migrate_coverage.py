@@ -18,6 +18,7 @@ import structlog.testing
 from taskq import migrate as migrate_mod
 from taskq._ids import new_base62
 from taskq.backend._sql_templates import render as sql_render
+from taskq.constants import quote_ident, require_schema
 from taskq.migrate import Migration
 
 pytestmark = pytest.mark.integration
@@ -739,4 +740,38 @@ async def test_schema_status_rejects_invalid_schema_name(pg_dsn: str) -> None:
         with pytest.raises(ValueError, match="invalid schema name"):
             await migrate_mod.schema_status(conn, schema="bad; drop table")
     finally:
+        await conn.close()
+
+
+async def test_documented_sqlalchemy_ledger_read_matches_real_schema_status(pg_dsn: str) -> None:
+    """The documented connection-owned ledger query evaluates a migrated schema."""
+    schema = f"mig_cov_manual_status_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        safe_schema = require_schema(schema)
+        ledger = f"{quote_ident(safe_schema)}.schema_migrations"
+        exists = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = $1 AND table_name = 'schema_migrations'
+            )
+            """,
+            safe_schema,
+        )
+        assert exists is True
+        rows = await conn.fetch(
+            f"SELECT version, checksum FROM {ledger}"  # noqa: S608  # Why: schema is validated and quoted by the public identifier helpers.
+        )
+        applied = {row["version"]: row["checksum"] for row in rows}
+
+        manually_evaluated = migrate_mod.evaluate_schema_status(applied, schema=safe_schema)
+        native = await migrate_mod.schema_status(conn, schema=safe_schema)
+        assert manually_evaluated == native
+        assert manually_evaluated.is_current is True
+    finally:
+        await _drop_schema(conn, schema)
         await conn.close()

@@ -204,6 +204,87 @@ async def check_schema_readiness(
     return status.is_ready, status
 ```
 
+The convenience function above accepts a raw `asyncpg.Connection`. If your app
+already owns a SQLAlchemy connection, read the ledger on that connection and
+pass its `version -> checksum` mapping to `evaluate_schema_status`; TaskQ does
+not open a second connection:
+
+```python
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+
+from taskq.constants import quote_ident, require_schema
+from taskq.migrate import SchemaStatus, evaluate_schema_status
+
+
+def check_schema_readiness_sqlalchemy(
+    conn: Connection,
+    *,
+    schema: str = "taskq",
+) -> SchemaStatus:
+    schema = require_schema(schema)
+    ledger = f"{quote_ident(schema)}.schema_migrations"
+    exists = conn.execute(
+        text(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = :schema AND table_name = 'schema_migrations'"
+            ")"
+        ),
+        {"schema": schema},
+    ).scalar_one()
+    if not exists:
+        return evaluate_schema_status({}, schema=schema)
+
+    rows = conn.execute(text(f"SELECT version, checksum FROM {ledger}")).mappings()
+    applied = {row["version"]: row["checksum"] for row in rows}
+    return evaluate_schema_status(applied, schema=schema)
+```
+
+For an `AsyncConnection`, await both `execute` calls; the ledger read and
+mapping are otherwise identical:
+
+```python
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from taskq.constants import quote_ident, require_schema
+from taskq.migrate import SchemaStatus, evaluate_schema_status
+
+
+async def check_schema_readiness_sqlalchemy_async(
+    conn: AsyncConnection,
+    *,
+    schema: str = "taskq",
+) -> SchemaStatus:
+    schema = require_schema(schema)
+    ledger = f"{quote_ident(schema)}.schema_migrations"
+    exists_result = await conn.execute(
+        text(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = :schema AND table_name = 'schema_migrations'"
+            ")"
+        ),
+        {"schema": schema},
+    )
+    if not exists_result.scalar_one():
+        return evaluate_schema_status({}, schema=schema)
+
+    rows_result = await conn.execute(text(f"SELECT version, checksum FROM {ledger}"))
+    applied = {
+        row["version"]: row["checksum"] for row in rows_result.mappings()
+    }
+    return evaluate_schema_status(applied, schema=schema)
+```
+
+`schema_migrations.version` is the `{version}:{phase}` primary key and
+`checksum` is the SHA-256 digest of the schema-rendered migration SQL. The
+ledger also has `applied_at` and, on current schemas, `use_transaction`; the
+readiness evaluation only needs `version` and `checksum`. `require_schema`
+validates a schema name and `quote_ident` validates and quotes an SQL
+identifier. Do not interpolate an unvalidated schema name into the table query.
+
 Wrap standalone calls in `asyncio.timeout(...)` when your check has no budget
 of its own. Checks registered through
 `taskq.worker.health.register_readiness_check` already get
