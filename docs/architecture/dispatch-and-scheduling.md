@@ -120,8 +120,6 @@ rr_tail_keys         → the same geometry over the unpinned re-pended populatio
 capped_running       → one row per live actor; the running-count subplan executes
                        only for capped actors, so an uncapped fleet pays zero
                        running-row work per round
-running_identities   → (actor, identity_key) of running rows, for identity
-                       serialization
 reservation_holdings → live worker-held reservation slots, resolved to their
                        holder actors
 reservation_headroom → per-actor MIN of acquirable slots across that actor's held
@@ -207,7 +205,10 @@ After `candidates`, both variants share the same downstream steps:
 
 ```text
 identity_dedup      → DISTINCT ON (actor, identity_key) for identity-gated jobs
-                      whose identity is not already running, UNION ALL non-identity jobs
+                      whose identity is not already running (a candidate-scoped
+                      LIMIT 1 index probe on jobs_identity_status_idx per
+                      candidate, never a fleet-wide running-identity scan),
+                      UNION ALL non-identity jobs
 ranked              → ROW_NUMBER() OVER (PARTITION BY actor ORDER BY …) as pending_rank
                       MATERIALIZED: the optimization fence that finalizes ranks before the cut
 capped_ranked       → the ranked rows of actors carrying a max_concurrent cap

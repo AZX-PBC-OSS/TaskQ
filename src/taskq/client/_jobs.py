@@ -793,8 +793,8 @@ class JobsClient:
           long-lived caller transaction can exhaust another same-identity
           enqueue's bounded wait
           (:class:`~taskq.exceptions.UniqueForLockTimeoutError`) rather
-          than dedup against it. The dispatch CTE's ``running_identities``
-          filter remains the execution-level guard behind the
+          than dedup against it. The dispatch CTE's candidate-scoped
+          identity anti-join remains the execution-level guard behind the
           enqueue-level one.
 
         - When either dedup mechanism matches an existing job,

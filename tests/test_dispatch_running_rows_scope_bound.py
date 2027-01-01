@@ -4,6 +4,12 @@ The axis this module isolates: RUNNING rows. Pending backlog is held
 fixed (the round's own small due backlog only), and only the fleet's
 running population grows - unrelated actors' rows this round never
 admits, plus (in the capped shape) the polled actor's own running rows.
+
+The identity anti-join is the same axis: unrelated running rows carrying
+an ``identity_key`` must not be read by the round. It is a candidate-scoped
+LATERAL probe (one indexed ``LIMIT 1`` lookup per candidate identity on
+``jobs_identity_status_idx``), never a fleet-wide running-identity scan,
+and its row work stays flat as the identity-keyed fleet grows.
 The unguarded statement paid this axis on every round through the
 ``running_per_actor`` CTE: referenced three times, so materialized once
 per round, scanning and aggregating every running row in the fleet
@@ -55,7 +61,7 @@ from taskq.backend._dispatch_sql import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining.
 )
-from tests._dispatch_explain import plan_node_row_counts, plan_nodes
+from tests._dispatch_explain import plan_node_row_counts, plan_nodes, plan_tree
 
 pytestmark = pytest.mark.integration
 
@@ -130,19 +136,24 @@ async def _seed(
     *,
     polled_actor_cap: int | None,
     own_running: int = 0,
+    pending_identity_keys: bool = False,
+    fleet_identity_keys: bool = False,
 ) -> UUID:
     """Re-seed the round's fixed due backlog and the running population.
 
     ``running_rows`` rows are spread over
     ``_UNRELATED_RUNNING_ACTORS`` never-polled actors (running, lease
-    live, no identity_key) - the fleet's running load. The polled
-    actor's own cap is applied to its actor_config row so the caller can
-    exercise the gated count's taken branch (a capped actor with its own
-    running rows) beside the untaken one. ``own_running`` seeds that
-    many of the polled actor's own running rows (0 by default; the
-    capped-count test inserts its own two rows so it can hold them under
-    the worker id it asserts against). Returns the worker id the
-    running rows are locked to.
+    live) - the fleet's running load. ``fleet_identity_keys`` stamps them
+    with unrelated identity keys (the fleet's running identity
+    population); ``pending_identity_keys`` stamps the round's own pending
+    rows with distinct identity keys so its identity-keyed candidate arm
+    is populated. The polled actor's own cap is applied to its
+    actor_config row so the caller can exercise the gated count's taken
+    branch (a capped actor with its own running rows) beside the untaken
+    one. ``own_running`` seeds that many of the polled actor's own
+    running rows (0 by default; the capped-count test inserts its own two
+    rows so it can hold them under the worker id it asserts against).
+    Returns the worker id the running rows are locked to.
     """
     await conn.execute(f'TRUNCATE TABLE "{schema}".jobs CASCADE')
     await conn.execute(f'TRUNCATE TABLE "{schema}".actor_config CASCADE')
@@ -169,13 +180,14 @@ async def _seed(
         _POLLED_QUEUE,
     )
     # The round's own due backlog: identical at every running-rows size.
+    pending_identity = "'pending_identity_' || g::text" if pending_identity_keys else "NULL"
     await conn.execute(
         f'INSERT INTO "{schema}".jobs '
         "(id, actor, queue, payload, status, priority, scheduled_at, "
-        "max_attempts, retry_kind) "
+        "max_attempts, retry_kind, identity_key) "
         "SELECT gen_random_uuid(), $1, $2, '{\"v\": 1}'::jsonb, 'pending', "
         "(g % 3)::smallint, clock_timestamp() - interval '1 minute', 3, "
-        "'transient' FROM generate_series(1, $3::int) AS g",
+        f"'transient', {pending_identity} FROM generate_series(1, $3::int) AS g",
         _POLLED_ACTOR,
         _POLLED_QUEUE,
         _OWN_PENDING,
@@ -203,20 +215,23 @@ async def _seed(
     if running_rows:
         # The running population: never-polled actors, live leases. On
         # the unguarded statement this is the population the
-        # running_per_actor CTE scanned and aggregated per round.
+        # running_per_actor CTE scanned and aggregated per round, and
+        # the population a fleet-wide running_identities read would load
+        # when ``fleet_identity_keys`` stamps it.
         per_actor = running_rows // _UNRELATED_RUNNING_ACTORS
+        fleet_identity = "'fleet_identity_' || g::text" if fleet_identity_keys else "NULL"
         await conn.execute(
             f'INSERT INTO "{schema}".jobs '
             "(id, actor, queue, payload, status, priority, scheduled_at, "
             "max_attempts, retry_kind, attempt, locked_by_worker, "
-            "lock_expires_at, started_at, last_heartbeat_at) "
+            "lock_expires_at, started_at, last_heartbeat_at, identity_key) "
             "SELECT gen_random_uuid(), "
             "'running_scope_other_actor_' || (g % $1)::text, "
             "'running_scope_other_queue_' || (g % $1)::text, "
             "'{\"v\": 1}'::jsonb, 'running', 0, "
             "clock_timestamp() - interval '1 minute', 3, 'transient', 1, "
             "$2, clock_timestamp() + interval '5 minutes', "
-            "clock_timestamp(), clock_timestamp() "
+            f"clock_timestamp(), clock_timestamp(), {fleet_identity} "
             "FROM generate_series(1, $3::int) AS g",
             _UNRELATED_RUNNING_ACTORS,
             worker_id,
@@ -238,9 +253,8 @@ def _count_subplan_row_work(plan: dict[str, Any]) -> float:
     )
 
 
-async def _explain_row_work(
-    conn: asyncpg.Connection, sql: str, worker_id: UUID
-) -> tuple[float, list[tuple[float, str]]]:
+async def _explain_dispatch(conn: asyncpg.Connection, sql: str, worker_id: UUID) -> dict[str, Any]:
+    """Run the dispatch statement under EXPLAIN (ANALYZE) and return its top plan node."""
     rows = await conn.fetch(
         f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
         [_POLLED_QUEUE],
@@ -252,7 +266,33 @@ async def _explain_row_work(
     raw = rows[0]["QUERY PLAN"]
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
     top: dict[str, Any] = document[0]
+    return top
+
+
+async def _explain_row_work(
+    conn: asyncpg.Connection, sql: str, worker_id: UUID
+) -> tuple[float, list[tuple[float, str]]]:
+    top = await _explain_dispatch(conn, sql, worker_id)
     return float(top["Execution Time"]), plan_node_row_counts(top["Plan"])
+
+
+def _jobs_row_work(plan: dict[str, Any]) -> float:
+    """Total row work (returned plus filtered) of every node scanning jobs."""
+    return sum(
+        (node.rows + node.rows_removed) * node.loops
+        for node in plan_nodes(plan)
+        if node.relation == "jobs"
+    )
+
+
+def _identity_probe_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Plan nodes whose qual names identity_key: the running-identity check."""
+    return [
+        node
+        for node in plan_tree(plan)
+        if node.get("Relation Name") == "jobs"
+        and "identity_key" in f"{node.get('Index Cond', '')} {node.get('Filter', '')}"
+    ]
 
 
 @pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
@@ -435,6 +475,122 @@ async def test_capped_count_work_is_flat_in_cap(
             f"{_CAPS[-1]} (ratio {ratio:.0f}x, linear bound "
             f"{_CAP_LINEAR_RATIO_BOUND}x) - the per-claimed-row recount "
             "is back (the #283 regression)."
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
+@pytest.mark.parametrize(
+    "candidate_identity_keys",
+    (False, True),
+    ids=("null-identity-candidates", "identity-keyed-candidates"),
+)
+async def test_identity_keyed_fleet_rows_stay_out_of_the_round(
+    pg_dsn: str,
+    running_schema: str,
+    variant: str,
+    sql: str,
+    candidate_identity_keys: bool,
+) -> None:
+    """Unrelated running rows carrying identity_key cost the round no
+    fleet-proportional jobs row work, whether or not the round's own
+    candidates carry identity keys.
+
+    The removed ``running_identities`` CTE could inline into a read of
+    every running row with an identity_key when candidates carried identity
+    keys, so the measured plan's jobs row work grew linearly with the
+    unrelated identity-keyed running population. The candidate-scoped
+    anti-join keeps the round's jobs row work flat between an empty fleet
+    and a thousand unrelated identity-keyed running rows.
+    """
+    rendered = sql.format(schema=running_schema)
+    worker_id = new_uuid()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        jobs_work_by_fleet: dict[int, float] = {}
+        for running_rows in _RUNNING_SIZES:
+            await _seed(
+                conn,
+                running_schema,
+                running_rows,
+                polled_actor_cap=None,
+                pending_identity_keys=candidate_identity_keys,
+                fleet_identity_keys=True,
+            )
+            top = await _explain_dispatch(conn, rendered, worker_id)
+            jobs_work_by_fleet[running_rows] = _jobs_row_work(top["Plan"])
+        empty_work = jobs_work_by_fleet[_RUNNING_SIZES[0]]
+        full_work = jobs_work_by_fleet[_RUNNING_SIZES[-1]]
+        assert full_work <= _NODE_ROW_BOUND, (
+            f"{variant}: with {_RUNNING_SIZES[-1]} unrelated identity-keyed "
+            f"running rows the round did {full_work:.0f} jobs row visits "
+            f"(bound {_NODE_ROW_BOUND}) - the identity anti-join is scanning "
+            "the fleet's running rows again instead of probing per candidate"
+        )
+        assert full_work <= _RUNNING_RATIO_BOUND * max(empty_work, 1.0), (
+            f"{variant}: the round's jobs row work grows with the unrelated "
+            f"identity-keyed running population - {empty_work:.0f} visits "
+            f"with {_RUNNING_SIZES[0]} running rows vs {full_work:.0f} with "
+            f"{_RUNNING_SIZES[-1]} (ratio bound {_RUNNING_RATIO_BOUND}x)"
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
+async def test_identity_anti_join_probes_candidates_through_the_identity_index(
+    pg_dsn: str, running_schema: str, variant: str, sql: str
+) -> None:
+    """The identity check is one indexed probe per identity-keyed candidate,
+    never a scan of the fleet's unrelated identity-keyed running rows.
+
+    The round's candidates carry identity keys while a thousand unrelated
+    running rows also carry identity keys. The identity check must ride
+    ``jobs_identity_status_idx`` (or the partial ``jobs_identity_active_idx``)
+    with one loop per candidate - candidate-bounded, not fleet-bounded - and
+    return at most one row per probe.
+    """
+    rendered = sql.format(schema=running_schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _seed(
+            conn,
+            running_schema,
+            _RUNNING_SIZES[-1],
+            polled_actor_cap=None,
+            pending_identity_keys=True,
+            fleet_identity_keys=True,
+        )
+        top = await _explain_dispatch(conn, rendered, new_uuid())
+        probes = _identity_probe_nodes(top["Plan"])
+        assert probes, (
+            f"{variant}: the identity anti-join is missing from the plan - "
+            "the round's identity-keyed candidates must be probed against "
+            "running jobs"
+        )
+        assert all(
+            node.get("Node Type") in ("Index Scan", "Index Only Scan")
+            and node.get("Index Name") in {"jobs_identity_status_idx", "jobs_identity_active_idx"}
+            for node in probes
+        ), (
+            f"{variant}: the identity anti-join is not an index probe - "
+            f"{[(n.get('Node Type'), n.get('Index Name'), n.get('Filter')) for n in probes]!r}"
+        )
+        total_loops = sum(int(node.get("Actual Loops") or 0) for node in probes)
+        assert total_loops == _OWN_PENDING, (
+            f"{variant}: the identity probe ran {total_loops} loops for "
+            f"{_OWN_PENDING} identity-keyed candidates - it must probe once "
+            "per candidate, not once per running row in the fleet"
+        )
+        total_rows = sum(
+            float(node.get("Actual Rows") or 0) * int(node.get("Actual Loops") or 1)
+            for node in probes
+        )
+        assert total_rows <= _OWN_PENDING, (
+            f"{variant}: the identity probe returned {total_rows:.0f} rows "
+            f"for {_OWN_PENDING} distinct candidates - it is reading more "
+            "than the candidate's own identity"
         )
     finally:
         await conn.close()

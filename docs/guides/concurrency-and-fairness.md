@@ -61,7 +61,7 @@ per round, before it takes `FOR UPDATE SKIP LOCKED` row locks, and never
 rechecks. Concurrent dispatchers can each admit up to the residual, so the
 over-dispatch bound is `(num_producers - 1) * max_concurrent` per round, and
 those jobs really do run. `identity_key` does not fix this: its
-`running_identities` snapshot is read in the same statement, before the same row
+identity anti-join reads the same statement snapshot, before the same row
 locks, so two dispatchers can each see an identity as idle and both admit a job
 for it. `max_concurrent=1` plus an `identity_key` gives you roughly one job per
 identity, which is useful for fairness and useless as a mutex.

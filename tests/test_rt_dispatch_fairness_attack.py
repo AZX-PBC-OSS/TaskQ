@@ -13,7 +13,7 @@ What was read before choosing the angles
 * The per-actor/per-queue seriality semantics TaskQ actually offers are
   (a) ``identity_key`` - one running job per ``(actor, identity_key)``,
   enforced IN SQL by ``DISTINCT ON (actor, identity_key)`` in the
-  ``identity_dedup`` CTE plus the ``running_identities`` exclusion - and
+  ``identity_dedup`` CTE plus its running-identity anti-join - and
   (b) ``actor_config.max_concurrent`` - a per-round admission damper enforced
   IN SQL by the ``per_actor_capacity`` residual and the ``eligible``
   ``actor_rank <= max_concurrent - in_flight`` gate. Both use in-SQL
@@ -31,8 +31,8 @@ What was read before choosing the angles
 
 Both angles are deterministic by construction: single statement batches run
 sequentially on one connection (no concurrent dispatchers, so the documented
-best-effort TOCTOU windows in ``running_per_actor``/``running_identities``
-cannot fire), seeded rows are always due (``scheduled_at`` in the past), and
+best-effort TOCTOU windows in the cap-gated running count and the identity
+anti-join cannot fire), seeded rows are always due (``scheduled_at`` in the past), and
 no assertion depends on wall-clock timing or uuid ordering.
 """
 

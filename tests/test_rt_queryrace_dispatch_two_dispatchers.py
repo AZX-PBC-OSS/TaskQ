@@ -16,7 +16,7 @@ before any test was written:
    skipped, and a committed dispatch is dropped by the stage's own
    ``WHERE j.status = 'pending'`` re-check.  Two same-queue dispatchers
    therefore cannot each admit a different sibling in one round - a
-   STRONGER safety than the ``running_identities`` TOCTOU comment claims
+   STRONGER safety than the identity anti-join's TOCTOU comment claims
    ("~<= num_concurrent dispatchers admitted per identity_key per round,
    not a hard 1").  The over-admission the comment documents IS still
    reachable by other windows (round-robin siblings in different fairness
@@ -203,8 +203,8 @@ async def test_second_dispatcher_cannot_take_a_different_identity_sibling(
 
             d3 = await _dispatch(conn2, schema, limit_n=1)
             assert d3 == [], (
-                "CONTRACT: while one sibling is RUNNING, running_identities "
-                "(status = 'running' AND identity_key IS NOT NULL) must exclude the "
+                "CONTRACT: while one sibling is RUNNING, the identity anti-join "
+                "(a running job with the same actor and identity_key) must exclude the "
                 "identity from every later round - single-flight per identity_key across "
                 "rounds, not just within one."
             )

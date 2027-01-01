@@ -796,8 +796,7 @@ Semantics:
 - **Deduplication is single-flight.** A transaction-scoped advisory lock
   serializes the check-then-insert per `(actor, identity_key)`, so concurrent
   enqueues dedupe against the winner's row instead of both inserting. The
-  dispatch `running_identities` filter remains as a backstop for cross-window
-  races.
+  dispatch identity anti-join remains as a backstop for cross-window races.
 - **A match returns the existing job.** `JobHandle.was_existing` is `True` and
   the handle wraps the existing row.
 - **`unique_states` decides which statuses count.** The default is

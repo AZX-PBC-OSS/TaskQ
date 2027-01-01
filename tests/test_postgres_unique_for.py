@@ -350,9 +350,9 @@ async def test_unique_for_race_window(
     # inserts and commits (releasing the lock), and each queued racer's
     # preflight then sees the committed row and dedups - the same
     # exactly-one contract tests/test_postgres_unique_for_single_flight.py
-    # pins under a warmed pool. The dispatch CTE's running_identities
-    # filter remains the execution-level guard behind this enqueue-level
-    # one.
+    # pins under a warmed pool. The dispatch CTE's candidate-scoped
+    # identity anti-join remains the execution-level guard behind this
+    # enqueue-level one.
     assert count == 1, (
         f"Race window allowed {count} rows; unique_for is serialized - "
         f"100 concurrent enqueues of one identity must produce exactly 1"
