@@ -646,11 +646,14 @@ async def sweep_progress_ring_prune(
     writer bug's unpruned shape; the PoC's measured 801-row leak
     pruned to the bound in one pass).
 
-    Set-based and bounded twice: the over-bound owner set is LIMITed by
-    the batch, and each owner's trim uses rank ordering so leaks drain
-    across passes rather than unboundedly in one. Never touches
-    reclaim-owned rows (the ring is not a jobs table). Returns the pruned
-    row count."""
+    Set-based: the over-bound owner set is LIMITed by the batch, and for
+    each selected owner every row past the bound is deleted by rank
+    ordering in the same statement. Only the owner count is batch-limited,
+    not the rows removed per owner. Each pruned node's count is recorded on
+    its stream counter row (channel ``__stream__``) in the same statement,
+    so a sweep-pruned ring is visible to run-scoped partial detection the
+    same way an append-trimmed one is. Never touches reclaim-owned rows
+    (the ring is not a jobs table). Returns the pruned row count."""
     async with pool.acquire(timeout=acquire_timeout) as conn:
         pruned: int | None = await conn.fetchval(wsql.progress_ring_prune, ring_bound, batch_size)
     return int(pruned or 0)

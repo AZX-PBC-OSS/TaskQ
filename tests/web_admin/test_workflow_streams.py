@@ -75,14 +75,27 @@ class _StubWorkflowReadDatabase:
             return []
         if query is self._wsql.progress_replay_run:
             cursor = int(args[0])
+            limit = int(args[2])
             self.replay_cursors.append(cursor)
-            return [event for event in self._events if int(event["seq"]) > cursor]
+            return [event for event in self._events if int(event["seq"]) > cursor][:limit]
         raise AssertionError(f"unscripted progress read: {query!r}")
 
     async def fetchval(self, query: Any, *args: Any) -> int | None:
         if query is self._wsql.progress_ring_oldest_run:
             return self._oldest
         raise AssertionError(f"unscripted progress read: {query!r}")
+
+
+def _progress_event(seq: int, flow_id: Any) -> dict[str, Any]:
+    return {
+        "seq": seq,
+        "node_id": "node-1",
+        "flow_id": str(flow_id),
+        "class": "user",
+        "kind": "wf.node.progress",
+        "payload": {"pct": seq},
+        "emitted_at": None,
+    }
 
 
 class _SizedWorkflowReadDatabase(_StubWorkflowReadDatabase):
@@ -699,6 +712,200 @@ async def test_the_progress_stream_checks_liveness_before_resolving_the_poll_poo
         assert database.replay_cursors == [], "the revoked poll issued a replay read"
     finally:
         await gen.aclose()
+
+
+async def test_the_progress_stream_drains_full_replay_pages_without_idling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replay page that fills the page limit is re-read immediately at the
+    advanced cursor, so a consumer far behind catches up at query speed; the
+    idle sleep runs only once the replay is caught up, and the pool is still
+    re-resolved between pages."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database = _StubWorkflowReadDatabase(
+        wsql, events=[_progress_event(seq, flow_id) for seq in (1, 2, 3)]
+    )
+    stop = asyncio.Event()
+    poll_s = 37.5
+    slept: list[float] = []
+    resolve_calls = 0
+
+    async def _fake_sleep(delay: float) -> None:
+        slept.append(delay)
+        stop.set()
+
+    def _resolve() -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return bounded(database)  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        last_event_id=0,
+        page_limit=2,
+        poll_s=poll_s,
+        stop=stop,
+        resolve_pool=_resolve,
+    )
+    frames: list[tuple[str, str]] = []
+    try:
+        async for frame in gen:
+            frames.append((frame["event"], frame["id"]))
+    finally:
+        await gen.aclose()
+
+    assert [event for event, _ in frames] == ["display", "progress", "progress", "progress"]
+    assert [frame_id for event, frame_id in frames if event == "progress"] == ["1", "2", "3"]
+    assert database.replay_cursors == [0, 2], (
+        "a full page did not re-read immediately at the advanced cursor"
+    )
+    assert slept == [poll_s], "the idle sleep must run only once the replay is caught up"
+    assert resolve_calls == 3, "the pool was re-resolved between full pages"
+
+
+async def test_the_progress_stream_drains_full_replay_pages_past_a_listener_without_waiting() -> (
+    None
+):
+    """With a listener wired, a full replay page also re-reads immediately
+    without calling ``listener.wait``; the idle wait runs only once caught up."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database = _StubWorkflowReadDatabase(
+        wsql, events=[_progress_event(seq, flow_id) for seq in (1, 2, 3)]
+    )
+    stop = asyncio.Event()
+    poll_s = 37.5
+
+    class _RecordingWaitListener:
+        closed = False
+
+        def __init__(self, stop: asyncio.Event) -> None:
+            self.waits: list[float] = []
+            self._stop = stop
+
+        async def wait(self, timeout: float) -> bool:  # noqa: ASYNC109  # Why: mirrors ProgressListener.wait's signature.
+            self.waits.append(timeout)
+            self._stop.set()
+            return False
+
+    listener: Any = _RecordingWaitListener(stop)
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        last_event_id=0,
+        page_limit=2,
+        poll_s=poll_s,
+        stop=stop,
+        listener=listener,
+    )
+    frames: list[tuple[str, str]] = []
+    try:
+        async for frame in gen:
+            frames.append((frame["event"], frame["id"]))
+    finally:
+        await gen.aclose()
+
+    assert [event for event, _ in frames] == ["display", "progress", "progress", "progress"]
+    assert database.replay_cursors == [0, 2]
+    assert listener.waits == [poll_s], (
+        "the listener wait must run only once the replay is caught up"
+    )
+
+
+async def test_a_full_replay_page_checks_liveness_before_the_next_replay_read() -> None:
+    """Continuing immediately after a full page still runs the caller's
+    liveness check before the next replay read."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database = _StubWorkflowReadDatabase(
+        wsql, events=[_progress_event(seq, flow_id) for seq in (1, 2, 3)]
+    )
+    stop = asyncio.Event()
+    liveness_checks = 0
+
+    async def _revoked_after_first_page() -> bool:
+        nonlocal liveness_checks
+        liveness_checks += 1
+        return liveness_checks == 1
+
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        last_event_id=0,
+        page_limit=2,
+        poll_s=30.0,
+        stop=stop,
+        should_continue=_revoked_after_first_page,
+    )
+
+    async def _collect() -> list[tuple[str, str]]:
+        return [(frame["event"], frame["id"]) async for frame in gen]
+
+    try:
+        frames = await asyncio.wait_for(_collect(), timeout=2.0)
+    finally:
+        await gen.aclose()
+
+    assert frames == [("display", "0"), ("progress", "1"), ("progress", "2")]
+    assert liveness_checks == 2, "the liveness check did not run after the full page"
+    assert database.replay_cursors == [0], "a revoked session still issued the next read"
+
+
+async def test_a_full_replay_page_honors_stop_before_the_next_replay_read() -> None:
+    """A stop set while the tail of a full page is being delivered ends the
+    stream before the immediate re-read."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database = _StubWorkflowReadDatabase(
+        wsql, events=[_progress_event(seq, flow_id) for seq in (1, 2, 3)]
+    )
+    stop = asyncio.Event()
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        last_event_id=0,
+        page_limit=2,
+        poll_s=30.0,
+        stop=stop,
+    )
+    try:
+        assert (await asyncio.wait_for(gen.__anext__(), timeout=2.0))["event"] == "display"
+        assert (await asyncio.wait_for(gen.__anext__(), timeout=2.0))["id"] == "1"
+        assert (await asyncio.wait_for(gen.__anext__(), timeout=2.0))["id"] == "2"
+        stop.set()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    finally:
+        await gen.aclose()
+
+    assert database.replay_cursors == [0], "stop did not end the stream before the next read"
 
 
 async def test_the_progress_stream_degrades_to_polling_when_its_listener_stops() -> None:

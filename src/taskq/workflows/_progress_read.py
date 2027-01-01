@@ -73,14 +73,24 @@ __all__ = [
 class ReplayFace:
     """One replay read's outcome.
 
-    * ``mode='full'`` — the cursor is inside the retained window; the
-      replay alone reconstructs the display.
-    * ``mode='partial'`` — NAMED: the cursor predates the ring's
-      oldest retained seq (the window was pruned under it). The partial
-      tail is served and the state channel's latest-wins rows ride along
-      as the re-sync payload — never a silent empty-success (the
-      silent-gap shape — full + zero events over a pruned window — is
-      structurally impossible: a pruned-past cursor NAMES the mode).
+    * ``mode='full'``: no retained ring proves that the cursor fell
+      behind its history; an unrotated node whose first event is later is
+      not a gap. The replay tail reconstructs the display.
+    * ``mode='partial'``: NAMED conservative loss evidence from a rotated
+      node's retained window starts past the cursor's successor over the
+      shared ``seq`` space, so the read cannot prove that no post-cursor
+      event was pruned. A run-scoped read also names partial when any
+      node's ring has rotated that far, even while another node still
+      retains older events. Because ``wf_node_stream.seq`` is shared by
+      all nodes and flows, a complete replay at a ring boundary can
+      conservatively report partial and resync; the resync is safe and
+      reconciling, never a loss. A late-starting unrotated node stays
+      full. The partial tail is served and the state channel's
+      latest-wins rows ride along as the re-sync payload. While retained
+      ring rows provide loss evidence, a pruned-past cursor NAMES the
+      mode instead of returning full with zero events. Exact per-node
+      drop evidence requires a persisted watermark and schema migration,
+      not part of this branch's read contract.
     """
 
     mode: str
@@ -100,7 +110,20 @@ async def progress_sse_face(
     limit: int = 5000,
 ) -> ReplayFace:
     """The SSE face's read: the seq-cursor replay, node- or run-scoped
-    (exactly one scope binds). See :class:`ReplayFace` for the modes."""
+    (exactly one scope binds). See :class:`ReplayFace` for the modes.
+
+    The run scope's oldest-retained check takes the newest per-node
+    retained bound among nodes whose ring has dropped rows, so a node
+    rotated past the cursor's successor is named partial even when another
+    node still retains older events. This check is conservative evidence
+    over the shared schema-global ``seq`` space: unrelated flows consume
+    sequence numbers between one node's events, so a rotated ring that
+    dropped only pre-cursor events can still report partial and resync. A
+    complete run at a ring boundary may therefore report partial; the
+    resync payload is safe and reconciling, and there is no silent gap. A
+    late-starting unrotated node never marks a complete run partial. Exact
+    per-node drop evidence requires a persisted watermark and schema
+    migration, not part of this branch."""
     assert (flow_id is None) != (node_id is None), "scope: exactly one of flow/node"
     async with pool.acquire() as conn:
         if node_id is not None:
@@ -300,10 +323,18 @@ async def read_map_aggregate(
     Reads succeeded child rows for *parent_id* (the map or route source row's
     id) without writing any workflow state. Child results are ordered
     deterministically by ``id`` (matching the map join's ordered collect) and
-    decoded through the canonical result-envelope decoder. When a fork
-    materializes only the seeded auto-join, its full collected result supplies
-    the same input; a truncated seeded join fails closed because its detail
-    rows are absent.
+    decoded through the canonical result-envelope decoder. When the item rows
+    cannot supply the full collect (a fork materializing only its seeded
+    auto-join, or per-row result retention sweeping all or part of the item
+    rows before the later-finishing join), one succeeded ``.join`` row's full
+    collected result supplies the same input. Whenever item detail is
+    incomplete and exactly one succeeded join does not supply a valid full
+    list, including when the join is still pending, failed, or more than one
+    join row survives, the read fails closed with
+    :class:`~taskq.workflows.api._runner_errors.WorkflowResultDetailUnavailableError`
+    (never a plausible partial or empty aggregate), because its item detail
+    rows do not cover the full collect. A join row whose result is missing,
+    truncated, or not a list fails closed the same way.
 
     Whole-list memory contract: this function fetches and decodes all
     succeeded child results into a single Python list in memory before calling
@@ -329,64 +360,98 @@ async def read_map_aggregate(
 
     t_read = time.perf_counter()
     async with pool.acquire() as conn:
-        rows = await conn.fetch(wsql.progress_child_results, parent_id)
+        fetched_rows = await conn.fetch(wsql.progress_child_results, parent_id)
         if fn is None:
             fn = await _resolve_declared_aggregate(conn, wsql, flow_id, parent_id)
 
+    # The query flags a succeeded item row with no result (swept, or not
+    # representable in the item-row read) so even surviving item rows cannot
+    # masquerade as the whole map. Read through ``.get`` so a caller's row
+    # double omitting the column is simply complete. When no child row
+    # qualifies, the query returns an evidence row carrying the flag.
+    item_detail_incomplete = any(bool(r.get("item_detail_incomplete", False)) for r in fetched_rows)
     # Keep all item rows (including route arms <parent>.item:<type-tag>, even
     # if a route type is named join). A fork may instead materialize only the
-    # seeded auto-join; its full result is the same aggregate input. A swept
-    # item row (result NULL) never hydrates: only the seeded auto-join is
-    # retained result-less so its expiry can fail closed below.
+    # auto-join; its full result is the same aggregate input. A swept item
+    # row (result NULL) never hydrates: the join row, seeded or not, is the
+    # only row retained result-less so its expiry can fail closed below.
     join_rows = [
         r
-        for r in rows
+        for r in fetched_rows
         if ".item:" not in str(r["step_key"]) and str(r["step_key"]).endswith(".join")
     ]
-    rows = [
+    item_rows = [
         r
-        for r in rows
+        for r in fetched_rows
         if r["result"] is not None
         and (".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join"))
     ]
     results: list[Any] = []
-    if not rows and len(join_rows) == 1:
+    if item_detail_incomplete and len(join_rows) != 1:
+        # Incomplete item detail is only safe when one succeeded join supplies
+        # the full collect. With no join row (for example the join is pending
+        # or failed) or more than one join row, fail closed rather than return
+        # the surviving subset or an empty aggregate.
+        locator = join_rows[0] if join_rows else fetched_rows[0]
+        if join_rows:
+            reason = (
+                "its item detail rows are incomplete and multiple succeeded joins "
+                "do not supply one full collect"
+            )
+        else:
+            reason = (
+                "its item detail rows are incomplete and no succeeded join supplies the full "
+                "collect"
+            )
+        raise WorkflowResultDetailUnavailableError(
+            node_id=locator.get("id"),
+            step_key=str(locator.get("step_key")),
+            reason=reason,
+        )
+    if len(join_rows) == 1 and (not item_rows or item_detail_incomplete):
         join_row = join_rows[0]
-        if bool(join_row["fork_seeded"]):
-            raw_result = join_row["result"]
-            if raw_result is None:
-                # The fork copied only the seeded auto-join and retention has
-                # since swept its result: the collected aggregate is gone and
-                # no item detail rows exist to rebuild it, so the read fails
-                # closed instead of reporting a plausible empty map.
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join's result expired and its item detail rows are absent",
-                )
-            carries_marker, _marker = truncation_marker(raw_result)
-            if carries_marker:
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join is truncated and its item detail rows are absent",
-                )
-            joined: object = decode_result(
-                raw_result,
+        # A succeeded join proves the item set finished; when the item rows
+        # are absent or incomplete, its full collect is the aggregate input
+        # (seeded fork or per-row retention), never a partial item list. A
+        # missing, truncated, or non-list result fails closed: the item detail
+        # rows do not cover the full collect, so a partial would be a
+        # plausible lie. ``fork_seeded`` is read through ``.get`` so a
+        # caller's row double omitting the column is a non-seeded join, not a
+        # KeyError.
+        join_label = (
+            "the seeded map join" if bool(join_row.get("fork_seeded", False)) else "the map join"
+        )
+        detail_state = "are absent" if not item_rows else "are incomplete"
+        raw_result = join_row["result"]
+        if raw_result is None:
+            raise WorkflowResultDetailUnavailableError(
                 node_id=join_row["id"],
                 step_key=str(join_row["step_key"]),
+                reason=(f"{join_label}'s result expired and its item detail rows {detail_state}"),
             )
-            if not isinstance(joined, list):
-                raise WorkflowResultDetailUnavailableError(
-                    node_id=join_row["id"],
-                    step_key=str(join_row["step_key"]),
-                    reason="the seeded map join's result is not a list",
-                )
-            results = list(cast("list[Any]", joined))
+        carries_marker, _marker = truncation_marker(raw_result)
+        if carries_marker:
+            raise WorkflowResultDetailUnavailableError(
+                node_id=join_row["id"],
+                step_key=str(join_row["step_key"]),
+                reason=f"{join_label} is truncated and its item detail rows {detail_state}",
+            )
+        joined: object = decode_result(
+            raw_result,
+            node_id=join_row["id"],
+            step_key=str(join_row["step_key"]),
+        )
+        if not isinstance(joined, list):
+            raise WorkflowResultDetailUnavailableError(
+                node_id=join_row["id"],
+                step_key=str(join_row["step_key"]),
+                reason=f"{join_label}'s result is not a list",
+            )
+        results = list(cast("list[Any]", joined))
     else:
         results = [
             decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"]))
-            for r in rows
+            for r in item_rows
         ]
     read_ms = (time.perf_counter() - t_read) * 1000
     value: object = results
@@ -462,6 +527,7 @@ async def progress_stream_generator(
     *,
     flow_id: JobId,
     last_event_id: int = 0,
+    page_limit: int = 5000,
     poll_s: float = 1.0,
     stop: asyncio.Event | None = None,
     listener: ProgressListener | None = None,
@@ -490,6 +556,14 @@ async def progress_stream_generator(
     push buys latency). The poll tick stays as the FALLBACK BELT: a
     missed knock (the PgBouncer landmine, a dead session) costs one
     ``poll_s`` interval, never correctness.
+
+    *page_limit* bounds each replay page. A page that fills it (and
+    advances the cursor) is re-read immediately, the same full-batch
+    drain the lifecycle event feed uses, so a consumer far behind
+    catches up at query speed instead of one page per poll interval. The
+    idle sleep or listener wait runs only once the replay is caught up
+    (or a full page did not advance the cursor, so a non-advancing source
+    cannot spin).
 
     *resolve_pool* makes the stream follow its pool's replacement: the
     initial display and each poll iteration re-resolve it, and when the
@@ -558,7 +632,9 @@ async def progress_stream_generator(
                 "id": str(cursor),
                 "data": _dumps_str({"nodes": display}),
             }
-        face = await progress_sse_face(read_pool, wsql, flow_id=flow_id, last_event_id=cursor)
+        face = await progress_sse_face(
+            read_pool, wsql, flow_id=flow_id, last_event_id=cursor, limit=page_limit
+        )
         if face.mode == "partial":
             # the window was pruned under the cursor — the re-sync rides before
             # the tail (the display converges from the state rows; latest-wins
@@ -574,6 +650,7 @@ async def progress_stream_generator(
                     }
                 ),
             }
+        cursor_before_page = cursor
         for e in face.events:
             seq = int(e["seq"])
             if seq > cursor:
@@ -583,6 +660,12 @@ async def progress_stream_generator(
                 "id": str(seq),
                 "data": _dumps_str(e),
             }
+        if len(face.events) >= page_limit and cursor > cursor_before_page:
+            # A full page means more rows may already be waiting: re-read
+            # immediately so catch-up drains at query speed. The loop top
+            # still runs stop, liveness, listener health, and pool
+            # resolution before the next read.
+            continue
         # the knock wakes the replay; the timeout is the poll cadence (a missed
         # knock costs freshness only).
         if listener is None:

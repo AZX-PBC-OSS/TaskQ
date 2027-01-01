@@ -419,9 +419,18 @@ maps.
 The admin router streams progress at
 `/admin/api/flow/{flow_id}/progress/stream`: a `display` frame first, then
 `progress` frames in sequence order, and a named `resync` frame when a
-reconnecting client's cursor has been pruned. Progress is not a metric label,
-so per-child series never appear; the rows and these read faces are the
-source.
+reconnecting client's cursor has fallen behind a node's retained ring that
+rotated past the cursor's successor. Partial is conservative loss evidence
+over the shared `seq` space: a ring that rotated away only pre-cursor events
+can also resync, and a complete run at a ring boundary may report partial. The
+resync is safe and reconciling, and a late-starting unrotated node stays full.
+While retained ring rows provide loss evidence, a pruned-past cursor does not
+silently report full; after the whole ring retires, the initial ledger/state
+display is the reconciliation baseline. Exact per-node drop evidence requires
+a persisted watermark and schema migration, which this version does not provide.
+Progress is not a
+metric label, so per-child series never appear; the rows and these read faces
+are the source.
 
 ## Cancellation
 

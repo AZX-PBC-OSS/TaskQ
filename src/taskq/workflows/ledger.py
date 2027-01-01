@@ -140,11 +140,21 @@ def step_idempotency_key(step_key: str, map_index: int | None = None) -> str:
 
 
 def _decode_jsonb(value: Any) -> Any:
-    """asyncpg returns jsonb as ``str`` on un-coded connections -- the
-    ledger's contract is the DECODED value; parse before returning (the
-    estate's _json seam, never the stdlib import)."""
+    """The ledger's contract is the DECODED value; parse the JSON text a
+    ``jsonb`` projection sends back (the estate's _json seam, never the
+    stdlib import).
+
+    Ledger reads project ``result::text``, so real pools deliver canonical
+    JSON text regardless of any registered ``jsonb`` codec. A Python-level
+    codec double may instead hand back an already-decoded Python string; a
+    bare string that is not valid JSON is that decoded value and is returned
+    unchanged. JSON-shaped bare strings are indistinguishable from raw JSON
+    text at this boundary and are parsed as text."""
     if isinstance(value, str):
-        return _json_loads(value)
+        try:
+            return _json_loads(value)
+        except ValueError:
+            return value
     return value
 
 

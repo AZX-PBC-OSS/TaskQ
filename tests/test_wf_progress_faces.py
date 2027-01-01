@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -25,7 +26,10 @@ import meteorjson
 import pytest
 from pydantic import BaseModel
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
+from taskq.backend._sweeps import sweep_expired_results
+from taskq.testing.assertions import wait_for_condition
 from taskq.workflows import (
     AggregateRead,
     FlowRunner,
@@ -38,10 +42,15 @@ from taskq.workflows import (
     sink,
     step,
 )
-from taskq.workflows._progress import ProgressEmitter
+from taskq.workflows._progress import (
+    PROGRESS_RING_BOUND,
+    STREAM_CHANNEL,
+    ProgressEmitter,
+)
 from taskq.workflows._progress_read import (
     map_progress_line,
     progress_sse_face,
+    progress_stream_generator,
     rebuild_display,
     run_display,
 )
@@ -222,6 +231,652 @@ async def test_silent_gap_variant_is_structurally_impossible(
         "window while claiming mode=full — the stale display forever",
         {"observed": "mode='partial' + the state re-sync; the variant cannot be built"},
     )
+
+
+# ── run-scoped per-node ring rotation ────────────────────────────────────
+
+
+async def _flush_progress_events(
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    flow_id: JobId,
+    node_id: JobId,
+    *,
+    count: int,
+    ring_bound: int = PROGRESS_RING_BOUND,
+) -> None:
+    """Commit *count* separate stream appends through the real emitter."""
+    emitter = ProgressEmitter(
+        wf_pool,
+        wf_sql,
+        flow_id=flow_id,
+        node_id=node_id,
+        ring_bound=ring_bound,
+        cadence_s=0.001,
+    )
+    try:
+        for i in range(count):
+            await emitter.emit(i % 101, f"progress {i}", None)
+            await wait_for_condition(
+                lambda expected=i + 1: emitter.appended == expected,
+                description=f"progress flush {i + 1} committed",
+            )
+    finally:
+        await emitter.aclose()
+
+
+async def _node_stream_seqs(
+    wf_conn: asyncpg.Connection, wf_schema: str, node_id: JobId
+) -> list[int]:
+    rows = await wf_conn.fetch(
+        f'SELECT seq FROM "{wf_schema}".wf_node_stream WHERE node_id = $1 ORDER BY seq',
+        node_id,
+    )
+    return [int(r["seq"]) for r in rows]
+
+
+async def _stream_dropped(wf_conn: asyncpg.Connection, wf_schema: str, node_id: JobId) -> int:
+    dropped = await wf_conn.fetchval(
+        f'''SELECT dropped FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = $1 AND channel = $2''',
+        node_id,
+        STREAM_CHANNEL,
+    )
+    assert dropped is not None, "the node has no stream counter row"
+    return int(dropped)
+
+
+async def _assert_partial_resync(
+    wf_pool: asyncpg.Pool, wf_sql: WorkflowSql, *, flow_id: JobId, cursor: int
+) -> int:
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow_id, last_event_id=cursor)
+    assert face.mode == "partial", "a rotated node's ring must name the partial mode"
+    assert face.state_sync, "the partial mode must carry the state re-sync"
+    assert face.oldest_retained is not None and face.oldest_retained > cursor + 1
+    assert face.events, "the retained tail must still replay"
+    stop = asyncio.Event()
+    gen = progress_stream_generator(
+        wf_pool, wf_sql, flow_id=flow_id, last_event_id=cursor, poll_s=30.0, stop=stop
+    )
+    try:
+        display = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        resync = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        tail = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+    finally:
+        stop.set()
+        await gen.aclose()
+    assert display["event"] == "display"
+    assert resync["event"] == "resync", "the partial mode must emit resync before the tail"
+    resync_doc = _loads(resync["data"])
+    assert resync_doc["mode"] == "partial"
+    assert resync_doc["state_sync"], "the resync frame must carry the state payload"
+    assert tail["event"] == "progress", "the replayed tail must follow the resync frame"
+    assert int(tail["id"]) == int(face.events[0]["seq"])
+    return int(tail["id"])
+
+
+async def test_run_replay_marks_partial_when_a_node_ring_trims_past_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """One node retains an event at or before the cursor while another node's
+    append-trim rotates its ring past it: the run-scoped face must name the
+    partial mode and carry the state re-sync, and the stream must emit the
+    resync frame before the replayed tail."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] == cursor + 2, "the rotated ring did not start past the cursor"
+
+    first_tail_seq = await _assert_partial_resync(wf_pool, wf_sql, flow_id=flow, cursor=cursor)
+    assert first_tail_seq == retained_b[0]
+
+
+async def test_run_replay_marks_partial_after_the_rotated_node_is_archived(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Archiving a terminal node moves it out of the hot jobs table but
+    leaves its progress counter and stream ring for their own retention pass.
+    Its rotated ring must still name a reconnecting run partial."""
+    from taskq.worker._leader_shared import prune_terminal_jobs
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+    assert (
+        await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = $1', node_b)
+        == 0
+    )
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+
+
+@pytest.mark.parametrize("retire_first", ["counter", "ring"])
+async def test_run_replay_stays_partial_across_archived_node_retention_orders(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    retire_first: str,
+) -> None:
+    """Rootless retention walks progress counters and stream rows independently.
+
+    The counter-first order leaves a retained ring with no counter (a loss
+    remnant that fails partial). The ring-first order keeps the ring while its
+    counter survives, so the counter is never stranded without a flow-scoped
+    owner row; once the counter retires, the ring is cleared. In both states the
+    face names partial before the retained tail and stays full at the
+    immediate-successor boundary.
+    """
+    from taskq.worker._leader_shared import prune_terminal_jobs
+    from taskq.workflows._sweep import prune_wf_node_progress_rootless
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=5, ring_bound=4)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+
+    # Hold back the walk that must not delete in this pass, reproducing the
+    # persisted-cursor state where the two independent walks retire the archived
+    # node's counter and ring in opposite orders.
+    if retire_first == "counter":
+        await wf_conn.execute(
+            f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state (arm, cursor_a)
+                SELECT 'wf_node_stream', max(seq)::text FROM "{wf_schema}".wf_node_stream
+                ON CONFLICT (arm) DO UPDATE SET cursor_a = EXCLUDED.cursor_a'''
+        )
+    else:
+        await wf_conn.execute(
+            f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state
+                    (arm, cursor_a, cursor_b)
+                SELECT 'wf_node_progress', node_id::text, channel
+                FROM "{wf_schema}".wf_node_progress
+                ORDER BY node_id DESC, channel DESC LIMIT 1
+                ON CONFLICT (arm) DO UPDATE SET
+                    cursor_a = EXCLUDED.cursor_a, cursor_b = EXCLUDED.cursor_b'''
+        )
+    deleted = await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+    assert deleted == (2 if retire_first == "counter" else 0)
+    assert await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+    ) == len(retained_b)
+    assert await wf_conn.fetchval(
+        f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                WHERE node_id = $1 AND channel = $2''',
+        node_b,
+        STREAM_CHANNEL,
+    ) == (0 if retire_first == "counter" else 1)
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+
+    boundary = await progress_sse_face(
+        wf_pool, wf_sql, flow_id=flow, last_event_id=retained_b[0] - 1
+    )
+    assert boundary.mode == "full", "the immediate successor is still on the ring"
+    assert boundary.state_sync == []
+
+    if retire_first == "ring":
+        # Once the counter walk retires the counter, the ring walk clears the
+        # preserved ring on a later pass (no retention leak).
+        for _ in range(4):
+            await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+            if not await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+            ):
+                break
+        assert not await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE node_id = $1', node_b
+        )
+        assert not await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+            node_b,
+            STREAM_CHANNEL,
+        )
+
+
+async def test_run_replay_marks_partial_when_a_node_ring_is_sweep_pruned_past_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """The retention sweep backstop trims one node's leaked ring past the
+    cursor while another node retains an older event: the sweep records its
+    pruned count on the stream counter row and the run-scoped face names the
+    partial mode."""
+    from taskq.workflows._sweep import sweep_progress_ring_prune
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_a))[-1]
+    leaked = PROGRESS_RING_BOUND + 7
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_node_stream (node_id, flow_id, class, kind, payload)
+            SELECT $1, $2, 'user', 'progress', '{{}}'::jsonb FROM generate_series(1, $3)''',
+        node_b,
+        flow,
+        leaked,
+    )
+
+    pruned = await sweep_progress_ring_prune(wf_pool, wf_sql)
+    assert pruned == 7
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 7
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1
+
+    first_tail_seq = await _assert_partial_resync(wf_pool, wf_sql, flow_id=flow, cursor=cursor)
+    assert first_tail_seq == retained_b[0]
+
+
+async def test_run_replay_stays_full_when_an_unrotated_node_starts_after_the_cursor(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """A later node's first emission after the cursor is not rotation: a
+    complete multi-node run whose nodes have dropped nothing stays full.
+    Truncated retention holds an unrotated counter while its ring exists, so
+    the ring retires first and no ring-without-counter state can form; the
+    counter then retires once the stream walk catches up."""
+    from taskq.worker._leader_shared import prune_terminal_jobs
+    from taskq.workflows._sweep import prune_wf_node_progress_rootless
+
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=2)
+    retained_a = await _node_stream_seqs(wf_conn, wf_schema, node_a)
+    cursor = retained_a[0]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert face.mode == "full"
+    assert face.state_sync == []
+    assert [int(e["seq"]) for e in face.events] == [retained_a[1], retained_b[0]]
+
+    # Archiving leaves the intact ring for rootless retention. Hold its walk
+    # back for one pass: the unrotated counter must survive its ring, while
+    # the node's state row retires normally.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET status = 'succeeded', finished_at = clock_timestamp() WHERE id = $1",
+        node_b,
+    )
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert result.archived == 1
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_rootless_sweep_state (arm, cursor_a)
+            SELECT 'wf_node_stream', max(seq)::text FROM "{wf_schema}".wf_node_stream
+            ON CONFLICT (arm) DO UPDATE SET cursor_a = EXCLUDED.cursor_a'''
+    )
+    assert await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0)) == 1
+    assert await _node_stream_seqs(wf_conn, wf_schema, node_b) == retained_b
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 0
+
+    retained = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert retained.mode == "full"
+    assert retained.state_sync == []
+    assert [int(e["seq"]) for e in retained.events] == [retained_a[1], retained_b[0]]
+
+    # When the stream walk catches up the ring retires before its unrotated
+    # counter; no pass may leave a ring without its counter, and the run-scoped
+    # replay stays full through the cleanup.
+    ring_retired_before_counter = False
+    for _ in range(6):
+        ring_present = bool(await _node_stream_seqs(wf_conn, wf_schema, node_b))
+        counter_present = bool(
+            await wf_conn.fetchval(
+                f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+                node_b,
+                STREAM_CHANNEL,
+            )
+        )
+        if not ring_present and not counter_present:
+            break
+        await prune_wf_node_progress_rootless(wf_pool, wf_sql, retention=timedelta(0))
+        ring_present = bool(await _node_stream_seqs(wf_conn, wf_schema, node_b))
+        counter_present = bool(
+            await wf_conn.fetchval(
+                f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+                node_b,
+                STREAM_CHANNEL,
+            )
+        )
+        assert not (ring_present and not counter_present), (
+            "an unrotated node was left with a ring but no stream counter"
+        )
+        if not ring_present and counter_present:
+            ring_retired_before_counter = True
+        still_full = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+        assert still_full.mode == "full"
+    assert ring_retired_before_counter, "the unrotated ring did not retire before its counter"
+    assert not await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                WHERE node_id = $1 AND channel = $2''',
+            node_b,
+            STREAM_CHANNEL,
+        )
+        == 0
+    )
+    final = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert final.mode == "full"
+    assert final.state_sync == []
+    assert [int(e["seq"]) for e in final.events] == [retained_a[1]]
+
+
+async def test_run_replay_stays_full_across_terminal_flow_progress_retention(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Flows-side retention of a terminal-aged flow must not leave an
+    unrotated late-start node's ring without its counter: the counter is held
+    while the ring exists and the ring retires first, so the run replay stays
+    full rather than falsely naming partial."""
+    from taskq.workflows._sweep import prune_wf_node_progress
+
+    flow = await seed_flow(wf_conn, wf_schema, status="succeeded")
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=2)
+    retained_a = await _node_stream_seqs(wf_conn, wf_schema, node_a)
+    cursor = retained_a[0]
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1
+    await wf_conn.execute(
+        f'''UPDATE "{wf_schema}".jobs
+            SET status = 'succeeded',
+                finished_at = clock_timestamp() - interval '2 hours'
+            WHERE id = ANY($1::uuid[])''',
+        [flow, node_a, node_b],
+    )
+
+    before = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert before.mode == "full"
+    assert [int(e["seq"]) for e in before.events] == [retained_a[1], retained_b[0]]
+
+    # First pass: state progress rows and the unrotated rings retire; the
+    # unrotated stream counters are held while their rings existed in the
+    # statement's snapshot, so no ring-without-counter state is created.
+    deleted = await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0))
+    assert deleted == 5
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_node_stream WHERE flow_id = $1', flow
+        )
+        == 0
+    )
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = ANY($1::uuid[]) AND channel = $2''',
+            [node_a, node_b],
+            STREAM_CHANNEL,
+        )
+        == 2
+    )
+    after = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert after.mode == "full"
+    assert after.state_sync == []
+
+    # Once the rings are gone the held counters retire on the next pass.
+    assert await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0)) == 2
+    assert (
+        await wf_conn.fetchval(
+            f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+            WHERE node_id = ANY($1::uuid[])''',
+            [node_a, node_b],
+        )
+        == 0
+    )
+    final = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert final.mode == "full"
+    assert final.state_sync == []
+
+
+async def test_run_replay_stays_partial_across_terminal_flow_rotated_ring_retention(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Flows-side retention of a terminal-aged flow holds a rotated node's
+    ring while its rotated stream counter exists: a small batch keeps that
+    counter out of the first pass, the ring and partial replay evidence
+    survive while the counter exists, and later passes retire the counter and
+    then drain the ring without stranding either."""
+    from taskq.workflows._sweep import prune_wf_node_progress
+
+    flow = await seed_flow(wf_conn, wf_schema, status="succeeded")
+    blocker = await seed_running_node(wf_conn, wf_schema, flow, step_key="blocker")
+    rotated = await seed_running_node(wf_conn, wf_schema, flow, step_key="rotated")
+    # Insert the blocker's state row before the rotated stream counter so the
+    # single-row batch deletes the blocker row first and leaves the rotated
+    # counter for a later pass.
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_node_progress
+                (node_id, channel, pct, updated_at)
+            VALUES ($1, 'progress', 50, clock_timestamp())''',
+        blocker,
+    )
+    await _flush_progress_events(wf_pool, wf_sql, flow, rotated, count=10, ring_bound=4)
+    retained = await _node_stream_seqs(wf_conn, wf_schema, rotated)
+    assert len(retained) == 4
+    assert await _stream_dropped(wf_conn, wf_schema, rotated) == 6
+    cursor = retained[0] - 2
+    assert cursor > 0
+    before = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert before.mode == "partial"
+    assert before.state_sync
+    assert [int(e["seq"]) for e in before.events] == retained
+
+    for node_id in (flow, blocker, rotated):
+        await wf_conn.execute(
+            f'''UPDATE "{wf_schema}".jobs
+                SET status = 'succeeded',
+                    finished_at = clock_timestamp() - interval '2 hours'
+                WHERE id = $1''',
+            node_id,
+        )
+
+    async def counter_exists() -> bool:
+        return bool(
+            await wf_conn.fetchval(
+                f'''SELECT count(*) FROM "{wf_schema}".wf_node_progress
+                    WHERE node_id = $1 AND channel = $2''',
+                rotated,
+                STREAM_CHANNEL,
+            )
+        )
+
+    # First pass: the small batch deletes the blocker state row. The rotated
+    # counter survives, so the flows-side rotated-counter guard holds the ring
+    # and the partial replay evidence remains.
+    assert await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0), batch_size=1) == 1
+    assert await counter_exists(), (
+        "the small batch did not keep the rotated counter out of the first pass"
+    )
+    assert await _node_stream_seqs(wf_conn, wf_schema, rotated) == retained
+    while_counter = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert while_counter.mode == "partial"
+    assert while_counter.state_sync
+
+    # Later passes retire the rotated counter and then drain the ring one row
+    # per batch, never leaving the counter without its ring and never stranding
+    # either row set.
+    retired_counter = False
+    for _ in range(12):
+        if not await _node_stream_seqs(wf_conn, wf_schema, rotated) and not await counter_exists():
+            break
+        await prune_wf_node_progress(wf_pool, wf_sql, retention=timedelta(0), batch_size=1)
+        ring_present = bool(await _node_stream_seqs(wf_conn, wf_schema, rotated))
+        counter_present = await counter_exists()
+        assert not (counter_present and not ring_present), (
+            "a rotated node was left with its stream counter but no ring"
+        )
+        if not counter_present and not retired_counter:
+            retired_counter = True
+            assert ring_present, "the ring vanished with the rotated counter in one pass"
+        face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+        if ring_present or counter_present:
+            assert face.mode == "partial"
+        else:
+            assert face.mode == "full"
+            assert face.state_sync == []
+
+    assert retired_counter
+    assert not await counter_exists()
+    assert not await _node_stream_seqs(wf_conn, wf_schema, rotated)
+    final = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert final.mode == "full"
+    assert final.state_sync == []
+
+
+async def test_run_ring_oldest_read_stays_on_the_stream_flow_index(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """The per-poll rotated-ring read must inspect one run, not the fleet.
+
+    Stream owners are discovered from the run's stream rows, so the flow
+    index must narrow the stream scan, and each node's counter lookup must
+    probe the progress primary key rather than scan the table. Unrelated
+    stream and counter rows give the planner a meaningful choice between
+    the flow index and whole-table scans.
+    """
+    flow = await seed_flow(wf_conn, wf_schema)
+    node = await seed_running_node(wf_conn, wf_schema, flow)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node, count=2, ring_bound=1)
+    other_flow = new_uuid()
+    noise_node_ids = [new_uuid() for _ in range(5000)]
+    await wf_conn.copy_records_to_table(
+        "wf_node_stream",
+        schema_name=wf_schema,
+        columns=["node_id", "flow_id", "class", "kind", "payload"],
+        records=[(noise_node_ids[i], other_flow, "user", "progress", "{}") for i in range(5000)],
+    )
+    await wf_conn.copy_records_to_table(
+        "wf_node_progress",
+        schema_name=wf_schema,
+        columns=["node_id", "channel", "dropped"],
+        records=[(node_id, "__stream__", 1) for node_id in noise_node_ids],
+    )
+    await wf_conn.execute(
+        f'ANALYZE "{wf_schema}".wf_node_stream; ANALYZE "{wf_schema}".wf_node_progress'
+    )
+
+    rows = await wf_conn.fetch(f"EXPLAIN (BUFFERS) {wf_sql.progress_ring_oldest_run}", flow)
+    plan = "\n".join(row["QUERY PLAN"] for row in rows)
+
+    assert "wf_node_stream_flow_seq_idx" in plan, plan
+    assert "Seq Scan on wf_node_stream" not in plan, plan
+    assert "Seq Scan on wf_node_progress" not in plan, plan
+
+
+async def test_run_replay_conservatively_marks_partial_when_only_pre_cursor_events_rotated(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """Conservative interim contract over the shared schema-global seq space.
+
+    Unrelated flows can consume sequence numbers between one node's events.
+    Dropping an event the client already consumed is not a replay gap, but the
+    rotated node's retained window now starts past the cursor's successor and
+    the dropped counter cannot locate the dropped sequence, so the run replay
+    conservatively names partial and carries the resync payload while replaying
+    the retained tail. A persisted per-node drop watermark could tighten
+    this expectation to full.
+    """
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    other_flow = await seed_flow(wf_conn, wf_schema)
+    other_node = await seed_running_node(wf_conn, wf_schema, other_flow, step_key="other")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1, ring_bound=1)
+    cursor = (await _node_stream_seqs(wf_conn, wf_schema, node_b))[0]
+    await _flush_progress_events(wf_pool, wf_sql, other_flow, other_node, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=1, ring_bound=1)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert retained_b[0] > cursor + 1, "the unrelated flow did not create a sequence gap"
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 1
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+
+    assert face.mode == "partial"
+    assert face.state_sync
+    assert [int(event["seq"]) for event in face.events] == retained_b
+
+
+async def test_run_replay_stays_full_when_the_cursor_is_inside_every_rotated_ring(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """A node that rotated has still lost nothing the cursor needs once its
+    oldest retained event is at or before the cursor: full, empty state_sync."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node_a = await seed_running_node(wf_conn, wf_schema, flow, step_key="a")
+    node_b = await seed_running_node(wf_conn, wf_schema, flow, step_key="b")
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_a, count=1)
+    await _flush_progress_events(wf_pool, wf_sql, flow, node_b, count=10, ring_bound=4)
+    retained_b = await _node_stream_seqs(wf_conn, wf_schema, node_b)
+    assert len(retained_b) == 4
+    assert await _stream_dropped(wf_conn, wf_schema, node_b) == 6
+    cursor = retained_b[1]
+    assert retained_b[0] <= cursor + 1, "the cursor is not inside the rotated retained window"
+
+    face = await progress_sse_face(wf_pool, wf_sql, flow_id=flow, last_event_id=cursor)
+    assert face.mode == "full"
+    assert face.state_sync == []
+    assert face.oldest_retained == retained_b[0]
+    assert [int(e["seq"]) for e in face.events] == retained_b[2:]
 
 
 # ── the progress-lie fence (DH4) + the crash window (DH7) ────────────────
@@ -428,14 +1083,11 @@ async def test_midflight_read_side_aggregate_writes_nothing(
     assert raw.value == done
 
 
-async def test_empty_map_aggregate_excludes_the_auto_join_result(
+async def test_empty_map_aggregate_uses_the_auto_join_empty_collect(
     wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
-    """An empty map has no item rows from which to derive the join's name.
-
-    Its completed auto-join still carries the collected empty list, but that
-    row is not a child result and must not become one aggregate input.
-    """
+    """An empty map has no item rows, so its auto-join's collected empty
+    list supplies zero aggregate inputs."""
     flow_id, runner, source = await _map_flow(
         wf_schema,
         wf_pool,
@@ -449,6 +1101,298 @@ async def test_empty_map_aggregate_excludes_the_auto_join_result(
 
     assert read.children == 0
     assert read.value == 0
+
+
+async def _expire_child_results(
+    wf_conn: asyncpg.Connection, wf_schema: str, parent_id: JobId, *, include_join: bool
+) -> None:
+    """Stamp the map's succeeded child results' TTL into the past (the join
+    row too when ``include_join``) so the next sweep expires them: the
+    per-row retention ordering where item rows go before the later-finishing
+    join."""
+
+    predicate = "parent_id = $1::uuid AND status = 'succeeded' AND result IS NOT NULL"
+    if not include_join:
+        predicate += " AND step_key LIKE '%.item%'"
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        f"WHERE {predicate}",
+        parent_id,
+    )
+
+
+async def test_map_aggregate_decodes_the_late_join_after_item_results_expire(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Per-row result retention sweeps a map's item rows before its
+    later-finishing join: the join's full collected list is then the only
+    aggregate input, and the read decodes it through the REAL child-results
+    query, never a plausible empty map."""
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_full_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=False)
+    expired = await sweep_expired_results(wf_conn, schema=wf_schema)
+    assert expired >= n, "the item results expired"
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is not None, "the join result is retained"
+
+    read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert read.children == n
+    assert read.value == [{"risk": i} for i in range(n)]
+
+
+async def test_map_aggregate_fails_closed_when_the_late_join_is_truncated(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Item rows expired, the late join's result a bounded summary: the read
+    fails closed with the typed error naming the join: its item detail rows
+    are gone, so the prefix is never handed back as the collect."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=3, name="progress_join_ttl_truncated_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=False)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 3
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = $2::jsonb '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+        json.dumps({"value": [{"risk": 0}], "__truncated__": 3, "detail_home": "parent_rows"}),
+    )
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key.endswith(".join")
+    assert "truncated" in exc_info.value.reason
+
+
+async def test_map_aggregate_fails_closed_when_every_result_expires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Item rows AND the non-seeded join swept to result NULL: the
+    child-results query still surfaces the join row (resultless ordinary
+    item rows never hydrate), so the read fails closed with the typed error
+    instead of reporting a plausible empty map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=2, name="progress_join_ttl_all_expired_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=True)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 3
+    remaining = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND result IS NOT NULL",
+        source,
+    )
+    assert remaining == 0, "every child result expired to NULL"
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key == "fetch.join"
+    assert "seeded" not in exc_info.value.reason
+
+
+async def _expire_first_item_result(
+    wf_conn: asyncpg.Connection, wf_schema: str, parent_id: JobId
+) -> None:
+    """Stamp ONE item row's result TTL into the past (the partial-expiry
+    window where retention has swept part of the item set)."""
+
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        f'WHERE id = (SELECT id FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND status = 'succeeded' AND step_key LIKE '%.item%' "
+        "ORDER BY id LIMIT 1)",
+        parent_id,
+    )
+
+
+async def _run_item_children_only(flow_id: JobId, runner: FlowRunner, *, n: int) -> None:
+    """Run the map's item children without claiming the join, leaving it
+    pending so item result expiry cannot fall back to a succeeded join."""
+    rows = await runner._claimable(flow_id)  # pyright: ignore[reportPrivateUsage]
+    item_rows = [r for r in rows if str(r["step_key"]).endswith(".item")]
+    assert len(item_rows) == n
+    for row in item_rows:
+        await runner._run_node(flow_id, row, run_priority=None)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_map_aggregate_fails_closed_when_all_item_results_expire_before_the_join_succeeds(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """All item results swept while the join is still pending leaves no
+    succeeded child row to read: the child query still returns the incomplete
+    evidence, and the reader fails closed instead of returning an empty
+    aggregate."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_pending_all_swept_flow"
+    )
+    await _run_item_children_only(flow_id, runner, n=n)
+    join_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_status == "pending", "the join is fired but unclaimed"
+
+    await _expire_child_results(wf_conn, wf_schema, source, include_join=False)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= n
+    remaining = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND result IS NOT NULL",
+        source,
+    )
+    assert remaining == 0
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert "incomplete" in exc_info.value.reason
+    assert "no succeeded join" in exc_info.value.reason
+
+
+async def test_map_aggregate_fails_closed_when_partial_item_results_expire_before_join_succeeds(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Part of the item results swept while the join is still pending: the
+    surviving item rows are incomplete and no succeeded join supplies the full
+    collect, so the reader fails closed instead of returning the subset."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_pending_partial_swept_flow"
+    )
+    await _run_item_children_only(flow_id, runner, n=n)
+    await _expire_first_item_result(wf_conn, wf_schema, source)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 1
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert "incomplete" in exc_info.value.reason
+    assert "no succeeded join" in exc_info.value.reason
+
+
+async def test_map_aggregate_never_reports_a_partial_collect_when_one_item_result_expires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Per-row retention swept ONE of the map's item results while the
+    succeeded join still holds the full collect: the read must never hand
+    back the surviving subset as if it were the whole map; it either
+    decodes the full collect or fails closed. A succeeded join row proves
+    every item once finished, so a short item list here is retention loss,
+    not an in-flight map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_partial_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_first_item_result(wf_conn, wf_schema, source)
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 1
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is not None, "the join result is retained"
+
+    try:
+        read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+    except WorkflowResultDetailUnavailableError:
+        return  # fail-closed is honest: the item detail rows are incomplete
+    assert read.children == n, "a partial collect is never reported as the whole map"
+    assert read.value == [{"risk": i} for i in range(n)]
+
+
+async def test_map_aggregate_fails_closed_when_partial_item_and_join_results_expire(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """One item result expired while other item results and the succeeded
+    join row survive, and the join's result has also expired to NULL: the
+    surviving subset is incomplete and the join cannot supply the collect,
+    so the read fails closed instead of reporting the surviving items as the
+    whole map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    n = 3
+    flow_id, runner, source = await _map_flow(
+        wf_schema, wf_pool, children=n, name="progress_join_ttl_partial_join_gone_flow"
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    await _expire_first_item_result(wf_conn, wf_schema, source)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result_expires_at = now() - interval '1 second' "
+        "WHERE parent_id = $1::uuid AND status = 'succeeded' AND step_key LIKE '%.join'",
+        source,
+    )
+    assert await sweep_expired_results(wf_conn, schema=wf_schema) >= 2
+    join_result = await wf_conn.fetchval(
+        f'SELECT result FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.join'",
+        source,
+    )
+    assert join_result is None, "the join result expired"
+    surviving = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE parent_id = $1::uuid AND step_key LIKE '%.item%' AND result IS NOT NULL",
+        source,
+    )
+    assert surviving == n - 1, "the surviving item results are a partial collect"
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert exc_info.value.step_key == "fetch.join"
+    assert "expired" in exc_info.value.reason
+    assert "incomplete" in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
 
 
 class _FakeConn:
@@ -613,6 +1557,255 @@ async def test_read_map_aggregate_refuses_non_object_result_with_typed_error(
 
     assert exc_info.value.node_id == "bad-row-id"
     assert exc_info.value.step_key == "fetch.item"
+
+
+def _join_row(result: object, *, fork_seeded: bool | None = False) -> dict[str, Any]:
+    """One canned join row for the lone-join regressions.
+
+    ``fork_seeded=None`` omits the column entirely: a unit double without
+    the marker must read as a NON-seeded join, never a KeyError.
+    """
+
+    row: dict[str, Any] = {
+        "id": "join-row-id",
+        "step_key": "fetch.join",
+        "status": "succeeded",
+        "result": result,
+    }
+    if fork_seeded is not None:
+        row["fork_seeded"] = fork_seeded
+    return row
+
+
+@pytest.mark.parametrize(
+    ("join_result", "expected"),
+    [
+        (json.dumps({"value": [{"risk": 0}, {"risk": 1}]}), [{"risk": 0}, {"risk": 1}]),
+        # the empty list IS the genuinely empty map's shape, still decoded
+        (json.dumps({"value": []}), []),
+        # an already-decoded codec face (a connection jsonb codec's dict)
+        ({"value": [{"risk": 7}]}, [{"risk": 7}]),
+    ],
+)
+async def test_lone_non_seeded_join_row_decodes_its_full_collect(
+    join_result: object, expected: list[object]
+) -> None:
+    """A lone NON-seeded join row is the aggregate input when item rows are
+    absent (per-row retention swept them before the later-finishing join):
+    its full collected list decodes and ``children`` counts the list. Never
+    a plausible empty map unless the list itself is empty."""
+
+    read = await read_map_aggregate(
+        _FakePool([_join_row(join_result)]), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID
+    )
+
+    assert read.children == len(expected)
+    assert read.value == expected
+    assert read.fn_ms == 0.0
+
+
+@pytest.mark.parametrize(
+    ("join_result", "reason_fragment"),
+    [
+        (None, "expired"),
+        (
+            json.dumps({"value": [{"risk": 0}], "__truncated__": 2, "detail_home": "parent_rows"}),
+            "truncated",
+        ),
+        (json.dumps({"value": {"risk": 0}}), "not a list"),
+    ],
+)
+async def test_lone_non_seeded_join_row_fails_closed(
+    join_result: object, reason_fragment: str
+) -> None:
+    """A lone NON-seeded join row whose result is missing, truncated, or not
+    a list fails closed with the typed error, never a plausible empty map.
+    The reason describes the join honestly (it is not a seeded fork join)."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(join_result)]), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID
+        )
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+    assert reason_fragment in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
+
+
+async def test_lone_join_row_without_the_seeded_column_fails_closed_not_key_error() -> None:
+    """A row double omitting the ``fork_seeded`` column reads as a NON-seeded
+    join: the missing result fails closed with the typed error, never a
+    KeyError on the absent column."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(None, fork_seeded=None)]),
+            _FAKE_SQL,
+            _FAKE_FLOW_ID,
+            _FAKE_SOURCE_ID,
+        )
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+
+
+async def test_lone_seeded_join_row_failure_reason_stays_seeded() -> None:
+    """The seeded join's fail-closed contract is unchanged: a missing result
+    still names the join as SEEDED in the reason."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(
+            _FakePool([_join_row(None, fork_seeded=True)]),
+            _FAKE_SQL,
+            _FAKE_FLOW_ID,
+            _FAKE_SOURCE_ID,
+        )
+
+    assert "seeded map join" in exc_info.value.reason
+
+
+async def test_partial_item_detail_uses_the_complete_join_collect() -> None:
+    """When the child-results query flags a succeeded item result missing,
+    the surviving item rows are not the whole map: the succeeded join's full
+    collect is the aggregate input."""
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        },
+        _join_row(json.dumps({"value": [{"risk": 0}, {"risk": 1}, {"risk": 2}]}))
+        | {"item_detail_incomplete": True},
+    ]
+
+    read = await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert read.children == 3
+    assert read.value == [{"risk": 0}, {"risk": 1}, {"risk": 2}]
+
+
+@pytest.mark.parametrize(
+    ("join_result", "reason_fragment"),
+    [
+        (None, "expired"),
+        (
+            json.dumps({"value": [{"risk": 0}], "__truncated__": 2, "detail_home": "parent_rows"}),
+            "truncated",
+        ),
+    ],
+)
+async def test_partial_item_detail_fails_closed_when_the_join_cannot_supply_the_collect(
+    join_result: object, reason_fragment: str
+) -> None:
+    """A partial item set plus an unavailable join (expired or truncated)
+    fails closed with the typed error naming the join, never the surviving
+    subset as if it were the whole map."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        },
+        _join_row(join_result) | {"item_detail_incomplete": True},
+    ]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "join-row-id"
+    assert exc_info.value.step_key == "fetch.join"
+    assert reason_fragment in exc_info.value.reason
+    assert "incomplete" in exc_info.value.reason
+    assert "seeded" not in exc_info.value.reason
+
+
+async def test_incomplete_item_detail_without_a_succeeded_join_fails_closed() -> None:
+    """Incomplete item detail with no succeeded join row fails closed rather
+    than returning the surviving item subset."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        }
+    ]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "item-row-id"
+    assert exc_info.value.step_key == "fetch.item"
+    assert "no succeeded join" in exc_info.value.reason
+
+
+async def test_incomplete_item_detail_with_only_the_evidence_row_fails_closed() -> None:
+    """A zero child result that carries only the incomplete evidence row
+    fails closed instead of returning an empty aggregate."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [
+        {
+            "id": _FAKE_SOURCE_ID,
+            "step_key": "fetch.item",
+            "result": None,
+            "fork_seeded": False,
+            "item_detail_incomplete": True,
+        }
+    ]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == _FAKE_SOURCE_ID
+    assert exc_info.value.step_key == "fetch.item"
+    assert "no succeeded join" in exc_info.value.reason
+
+
+async def test_incomplete_item_detail_with_multiple_succeeded_joins_fails_closed() -> None:
+    """Incomplete item detail with more than one succeeded join row fails
+    closed because no single join row supplies the full collect."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [
+        {
+            "id": "item-row-id",
+            "step_key": "fetch.item",
+            "result": json.dumps({"value": {"risk": 0}}),
+            "item_detail_incomplete": True,
+        },
+        {
+            "id": "join-row-one",
+            "step_key": "fetch.join",
+            "status": "succeeded",
+            "result": json.dumps({"value": [{"risk": 0}, {"risk": 1}]}),
+            "fork_seeded": False,
+        },
+        {
+            "id": "join-row-two",
+            "step_key": "fetch.join",
+            "status": "succeeded",
+            "result": json.dumps({"value": [{"risk": 0}, {"risk": 1}]}),
+            "fork_seeded": False,
+        },
+    ]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "join-row-one"
+    assert exc_info.value.step_key == "fetch.join"
+    assert "multiple succeeded joins" in exc_info.value.reason
 
 
 async def test_read_map_aggregate_orders_child_results_deterministically_by_id(

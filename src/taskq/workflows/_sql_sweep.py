@@ -1638,6 +1638,17 @@ doomed AS (
     JOIN doomed_flows df ON df.id = (n.metadata->>'flow_id')::uuid
     WHERE n.step_key <> '__flow__'
       AND n.metadata ? 'flow_id'
+      -- Retirement order: an unrotated stream counter waits for its ring to
+      -- retire first, so a surviving ring never loses its counter (which
+      -- would look like rotation/legacy remnant to the run-scoped check).
+      AND NOT (
+          wp.channel = '__stream__'
+          AND wp.dropped = 0
+          AND EXISTS (
+              SELECT 1 FROM {schema}.wf_node_stream s
+              WHERE s.node_id = wp.node_id
+          )
+      )
     LIMIT $1
 ),
 deleted AS (
@@ -1646,7 +1657,7 @@ deleted AS (
       AND x.channel = d.channel
     RETURNING x.node_id
 ),
-stream_doomed AS (
+stream_candidates AS MATERIALIZED (
     -- The sixth table's flows-side leg (the fold):
     -- wf_node_stream grew monotone-forever with the
     -- same five (a dead node's ring — nodes x 64 rows — never had a
@@ -1658,11 +1669,29 @@ stream_doomed AS (
     -- data-modifying CTE carries its own LIMIT $1, the
     -- pass's cost stays O(terminal flows + 2x batch). A LIVE node's ring
     -- is never touched here (its flow is not terminal-aged) — the ring
-    -- trim owns the live side.
-    SELECT o.seq
+    -- trim owns the live side. Bounded BEFORE the counter probe so a
+    -- front of surviving counters cannot make one pass probe every ring
+    -- row in a doomed flow.
+    SELECT o.seq, o.node_id
     FROM {schema}.wf_node_stream o
     JOIN doomed_flows df ON df.id = o.flow_id
     LIMIT $1
+),
+stream_doomed AS (
+    -- A node whose ROTATED stream counter row still survives keeps its ring
+    -- until that counter retires: the ring's flow_id is the only flow-scoped
+    -- loss evidence for a rotated node, so the two tables must not split into
+    -- an empty ring plus a surviving rotated counter (a later pass deletes the
+    -- ring once the counter is gone). An unrotated counter does not hold the
+    -- ring; it is held above while the ring exists, so the ring retires first.
+    SELECT c.seq
+    FROM stream_candidates c
+    WHERE NOT EXISTS (
+        SELECT 1 FROM {schema}.wf_node_progress p
+        WHERE p.node_id = c.node_id
+          AND p.channel = '__stream__'
+          AND p.dropped > 0
+    )
 ),
 stream_deleted AS (
     DELETE FROM {schema}.wf_node_stream x USING stream_doomed d
@@ -1692,7 +1721,7 @@ visited AS (
     -- visits AT MOST $1 rows, one probe set each, SEEKING strictly past
     -- the composite cursor (the nil-uuid / empty-channel sentinels on a
     -- fresh/reset cursor — no OR leg, the PK index walk stays the plan).
-    SELECT wp.node_id, wp.channel, wp.updated_at
+    SELECT wp.node_id, wp.channel, wp.dropped, wp.updated_at
     FROM {schema}.wf_node_progress wp
     WHERE (wp.node_id, wp.channel) > (
         COALESCE((SELECT cursor_a FROM cur WHERE arm = 'wf_node_progress'),
@@ -1727,6 +1756,17 @@ doomed AS (
     SELECT v.node_id, v.channel
     FROM visited v
     WHERE v.updated_at <= statement_timestamp() - $2::interval
+      -- Retirement order: an unrotated stream counter waits for its ring to
+      -- retire first, so a surviving ring never loses its counter (which
+      -- would look like rotation/legacy remnant to the run-scoped check).
+      AND NOT (
+          v.channel = '__stream__'
+          AND v.dropped = 0
+          AND EXISTS (
+              SELECT 1 FROM {schema}.wf_node_stream s
+              WHERE s.node_id = v.node_id
+          )
+      )
       AND NOT EXISTS (
           SELECT 1 FROM {schema}.jobs n
           WHERE n.id = v.node_id
@@ -1744,7 +1784,13 @@ stream_doomed AS (
     -- CARRIED flow link naming a NON-root (absent, or a live NON-root
     -- job — the flow gone). A row whose node is live AND whose carried
     -- flow is a root (live or terminal) survives: the live side is the
-    -- ring trim's, the terminal side the flows-side pass's.
+    -- ring trim's, the terminal side the flows-side pass's. A node whose
+    -- ROTATED stream counter row still survives keeps its ring until that
+    -- counter retires: the flow_id on the ring is the only flow-scoped
+    -- evidence that the node rotated, so retention must not strand the
+    -- rotated counter without its ring. An unrotated counter does not hold
+    -- the ring; it is held above while the ring exists, so the ring retires
+    -- first.
     SELECT v.seq
     FROM stream_visited v
     WHERE v.emitted_at <= statement_timestamp() - $2::interval
@@ -1757,6 +1803,12 @@ stream_doomed AS (
               WHERE f.id = v.flow_id
                 AND f.step_key = '__flow__'
           )
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM {schema}.wf_node_progress p
+          WHERE p.node_id = v.node_id
+            AND p.channel = '__stream__'
+            AND p.dropped > 0
       )
 ),
 deleted AS (

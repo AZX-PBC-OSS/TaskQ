@@ -274,7 +274,13 @@ steps, `chain_source`, and `chain_barrier` nodes, and `<source>.join` targets
 in `from_steps` are refused with `UnsupportedForkTargetError`; copying a
 truncated `<source>.join` result also fails closed with that error. For a
 non-truncated copied map join, `read_map_aggregate` reads the seeded full
-result when the fork has no item rows.
+result when the fork has no item rows. When result retention sweeps all or
+part of a map's item results, the read uses one succeeded join row's full
+collected result when that row supplies a valid full list. If item detail is
+incomplete and no single succeeded join supplies the full list, including
+while the join is still pending or failed, the read fails closed with
+`WorkflowResultDetailUnavailableError` rather than returning a plausible
+partial or empty aggregate.
 
 ### Comparing runs and inspecting fork lineage
 
