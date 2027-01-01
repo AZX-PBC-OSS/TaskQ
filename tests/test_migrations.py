@@ -24,7 +24,7 @@ from taskq.exceptions import (
     QueueRetiringError,
 )
 from taskq.settings import TaskQSettings
-from taskq.worker.queue_ops import retarget_queue_overrides, retire_queue
+from taskq.worker.queue_ops import retarget_queue_overrides, retire_queue, set_queue_max_concurrent
 from taskq.worker.startup import sync_actor_config
 from tests._pg_locks import wait_for_lock_waiter
 
@@ -549,6 +549,27 @@ async def test_queues_has_paused_at_column(
         "running state, and the metadata-only ADD COLUMN needs no stored "
         "missing value"
     )
+
+
+async def test_queue_cap_seed_helper_requires_current_queue_row_schema(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Queue setters need the latest column in their shared returned-row shape."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_01")
+
+    with pytest.raises(asyncpg.UndefinedColumnError, match="retiring_at"):
+        await set_queue_max_concurrent(
+            pg_conn, "schema_floor_probe", 4, schema=schema, if_unset=True
+        )
+
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.61_02")
+    row = await set_queue_max_concurrent(
+        pg_conn, "schema_floor_probe", 4, schema=schema, if_unset=True
+    )
+    assert row.max_concurrent == 4
+    assert row.paused_at is None
+    assert row.retiring_at is None
 
 
 async def test_reservation_slots_has_draining_column(

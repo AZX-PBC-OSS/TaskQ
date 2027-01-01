@@ -215,6 +215,23 @@ taskq queues set-max-concurrent external-api --max-concurrent 20
 taskq queues set-max-concurrent external-api --clear
 ```
 
+For deployment code that should establish a default without replacing an
+operator's existing cap, use the public helper:
+
+```python
+from taskq.worker.queue_ops import set_queue_max_concurrent
+
+await set_queue_max_concurrent(conn, "external-api", 20, schema="taskq", if_unset=True)
+```
+
+`if_unset=True` seeds an absent or SQL-`NULL` cap and preserves an existing
+non-`NULL` cap. The CLI command above is an explicit operator set or clear; it
+does not have seed-only behavior. The helper and CLI require schema migration
+`01.00.61_02` or later because their returned queue row includes
+`paused_at`, `max_concurrent_per_key`, and `retiring_at`.
+There is no pre-migration fallback; apply the migration before using either
+surface rather than writing directly to `taskq.queues`.
+
 Do not size a queue for its narrowest actor. A queue cap bounds a whole tier and
 cannot tell a thread-unsafe native call from an HTTP round trip. Setting a
 queue's cap to `1` to protect one unsafe actor serializes every unrelated actor

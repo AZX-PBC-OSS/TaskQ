@@ -181,11 +181,13 @@ the second change onward.
 
 To make decorator literals authoritative at every boot, set
 `capacity_owner="code"`. Startup then converges an explicit `max_concurrent=N`
-to `N`, an explicit `max_concurrent=None` to SQL `NULL` (uncapped), and
-`result_ttl` unconditionally, and it preserves a cap you omit entirely. Each
-converging change logs at warning level as `actor-config-capacity-code-change`.
-Omitting a cap is how you hand that one field back to the operator while the
-rest of the actor deploys from code.
+to `N`, an explicit `max_concurrent=None` to SQL `NULL` (uncapped), and an
+explicit `max_pending=N` or `max_pending=None` to the corresponding stored
+value. `result_ttl` also converges unconditionally. An omitted
+`max_concurrent` or `max_pending` preserves the stored value, so you can hand
+that field back to the operator while the rest of the actor deploys from code.
+Each converging change logs at warning level as
+`actor-config-capacity-code-change`.
 
 A stored `NULL` `max_concurrent` means uncapped. It does not mean "fall back to
 the literal". See [Workers: ActorConfig sync](workers.md#actorconfig-sync).
