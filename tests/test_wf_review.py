@@ -1046,6 +1046,55 @@ async def test_iteration_targets_read_ledger_results_and_filter_decisions(
 
 
 @pytest.mark.integration
+async def test_iteration_target_reads_scalar_result_through_jsonb_codec(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    async def body(ctx: StepContext, carry: int) -> Done[int] | Refine[int]:
+        return Done(carry) if carry >= 1 else Refine(carry + 1)
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_iteration_scalar_codec")
+    def _flow() -> Promise[object]:
+        return build(loop("counter", body, initial=0, max_iterations=4))
+
+    runner = FlowRunner(app.get("wf_review_iteration_scalar_codec"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    counter = next(
+        item
+        for item in (await reviewer.list_steps(claim.flow_id)).items
+        if item.step_key == "counter"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".wf_step_ledger SET result = $2::jsonb '
+        "WHERE job_id = $1 AND step_key = 'counter.iter0'",
+        counter.job_id,
+        json.dumps("iteration result"),
+    )
+
+    async def _register_jsonb_codec(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads
+        )
+
+    codec_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, setup=_register_jsonb_codec)
+    try:
+        codec_reviewer = RunReviewer(codec_pool, wf_schema)
+        iteration = await codec_reviewer.get_step_io(
+            claim.flow_id, StepTarget("counter", iteration=0)
+        )
+        assert iteration is not None
+        assert iteration.result == "iteration result"
+    finally:
+        await codec_pool.close()
+
+
+@pytest.mark.integration
 async def test_failed_iteration_preserves_payload_without_success_outcome_or_hash(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
