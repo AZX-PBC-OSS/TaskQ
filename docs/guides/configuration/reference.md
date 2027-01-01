@@ -134,7 +134,7 @@ serves, and how long its locks survive a crash.
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
 | `TASKQ_MAX_CONCURRENCY` | `max_concurrency` | int | `8` | `>= 1` | Upper bound on jobs one worker runs at once. The worker pool is sized at `int(max_concurrency * 1.5)`. |
-| `TASKQ_QUEUES` | `queues` | list[str] | `["default"]` | comma-separated; letters, digits, `_`, `.`, `-`; no `:` | Queues this worker consumes. |
+| `TASKQ_QUEUES` | `queues` | list[str] | `["default"]` | comma-separated; unique names; letters, digits, `_`, `.`, `-`; no `:` | Queues this worker consumes. |
 | `TASKQ_QUEUE_CONCURRENCY_RESERVED` | `queue_concurrency_reserved` | JSON object | `{}` | values `>= 1`; total `<=` `TASKQ_MAX_CONCURRENCY`; subscribed queues only | Slots reserved for a queue that other queues cannot borrow. |
 | `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` | `queue_concurrency_weights` | JSON object | `{}` | values `>= 1`; subscribed queues only | Relative weights for sharing the elastic slots that remain after the reserved counts. |
 | `TASKQ_QUEUES_STRICT` | `queues_strict` | bool | `false` | | Refuses an enqueue whose queue no registered actor routes to, before any write, instead of storing a row no worker claims. `allow_unregistered=True` overrides it for one submit. |

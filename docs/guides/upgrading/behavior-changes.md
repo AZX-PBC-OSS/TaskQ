@@ -1,11 +1,30 @@
 # Behaviour changes
 
-This page lists changes that alter what TaskQ does without changing what it
-accepts. Most of them raise nothing, so nothing points you at the call site.
-Audit them explicitly, then check the defaults, the log and metric renames, and
-the recent additions.
+This page lists changes that alter what TaskQ does or what configuration it
+accepts. Most of them raise nothing, so nothing points you at the call site;
+configuration rejections name the offending value and the remediation. Audit
+them explicitly, then check the defaults, the log and metric renames, and the
+recent additions.
 
 ## Unreleased
+
+### Duplicate subscribed queue names are rejected at worker and workgroup load
+
+`TASKQ_QUEUES`, repeated `--queues` flags, and workgroup `queues` arrays now
+reject duplicate queue names at load, even when no per-queue capacity budgets
+are configured. `WorkerSettings.load_from_dict` raises `DotEnvModelError`
+(`taskq worker` prints the message and exits `1`), and direct
+`QueueCapacityPolicy.from_values` or workgroup validation raises `ValueError`
+naming the duplicate queue(s) and asking you to list each queue once. Before
+this change, worker and unbudgeted workgroup load accepted duplicates, and a
+duplicated queue list could make PostgreSQL dispatch fan out duplicate
+identity-less candidates and claim fewer unique jobs in a bounded round than
+the list contained.
+
+Fix affected configs by listing each queue once: `TASKQ_QUEUES=default,priority`
+or `--queues default --queues priority`. Direct
+`PostgresBackend.dispatch_batch(queues=[...])` callers that still pass
+duplicates now get the same deduplicated candidate set as `InMemoryBackend`.
 
 ### `GET /api/job/{job_id}/state` validates status and sequence and serves archived terminal snapshots
 

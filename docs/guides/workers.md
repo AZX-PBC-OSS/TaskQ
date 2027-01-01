@@ -189,7 +189,9 @@ concurrency cap, partition budget, and round-robin cohort, not the actor's home
 queue settings. One process serves any subset of queues per polling round. Actors
 choose their home queue with `@actor(queue="...")`; a worker that does not subscribe
 to a job's effective queue never claims that job. Pass `--queues` once per name;
-use `TASKQ_QUEUES` for comma-separated input.
+use `TASKQ_QUEUES` for comma-separated input. Queue names must be unique: a
+repeated name in `TASKQ_QUEUES`, repeated `--queues` flags, or a workgroup
+`queues` list is rejected at load, so list each queue once.
 
 ### Actors on unconsumed queues
 

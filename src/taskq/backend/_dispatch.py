@@ -432,6 +432,12 @@ async def _dispatch_batch(
     no-job_events-rows rule on this path, and it is the row's terminal
     failure, not a claim record.
     """
+    # Duplicate subscribed queue names must not fan out candidates in the
+    # dispatch CTE: a repeated name multiplies the per-queue lateral rows and
+    # spends the round's limit on duplicate identity-less candidates, while
+    # the in-memory twin collapses the list via set(). Deduplicate once at the
+    # round boundary, preserving first-seen order for queue_attr and cursors.
+    queues = list(dict.fromkeys(queues))
     queue_attr = queues[0] if queues else ""
     # The round's claim-cursor bound: the oldest live per-queue cursor
     # among the round's queues (one scalar - the seek only materializes

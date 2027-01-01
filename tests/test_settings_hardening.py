@@ -92,6 +92,15 @@ def test_queues_valid_names_load() -> None:
     assert s.queues == ["default", "high_priority", "q-1.2"]
 
 
+def test_duplicate_queue_names_rejected_at_settings_load() -> None:
+    with pytest.raises(ValidationError, match="subscribed queues must be unique") as exc_info:
+        _load(TASKQ_QUEUES="default,high,default")
+    message = str(exc_info.value)
+    assert "duplicate queue(s): 'default'" in message
+    assert "List each queue once." in message
+    assert "budgeted dispatch" not in message
+
+
 def test_queues_leading_digit_names_load() -> None:
     """A leading digit is accepted since the charset relaxation - the ban
     was copied from ``_IDENT_RE`` (PG identifiers), and a queue name is

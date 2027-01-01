@@ -42,12 +42,6 @@ from taskq._close import (
 from taskq._json import check_no_nul_str
 from taskq._redis_client import RedisProtocol, validate_redis_protocol
 from taskq._token_auth import validate_bearer_token_value
-from taskq.backend._protocol import (
-    # Cycle-safe by import direction: nothing in _protocol's own chain
-    # imports taskq.settings, and taskq/__init__ always finishes loading
-    # backend._protocol (via taskq.actor) before anything loads settings.
-    _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; the enqueue and actor chokepoints run the same one, so the charset cannot drift between them.
-)
 from taskq.connections import (
     DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
@@ -91,6 +85,7 @@ from taskq.queue_capacity import (
     QueueCapacityPolicy,
     QueueCapacityValidationError,
     parse_queue_int_mapping,
+    validate_subscribed_queue_names,
 )
 
 type ActorDefaultsMode = Literal["literal", "stored"]
@@ -2062,23 +2057,16 @@ def _worker_label_validator(value: str, ctx: ValidatorContext) -> str:
 
 
 def _queue_names_validator(value: list[str], ctx: ValidatorContext) -> list[str]:
-    """Validate each ``queues`` item against the canonical queue-name charset.
+    """Validate subscribed ``queues`` items for charset and uniqueness.
 
     Queue names flow into the registration INSERT's ``text[]`` parameter and
     must satisfy the same rule the backend enforces for enqueue-time queue
-    names. Delegates to ``backend/_protocol.py``'s ``_validate_queue_name``
-    rather than re-testing the regex, so this chokepoint cannot drift from
-    the enqueue and actor ones. A NUL is outside that charset, so the rule
-    covers it too.
+    names. Repeating a queue is redundant and usually a configuration mistake.
+    The shared helper in ``queue_capacity`` keeps the charset and duplicate
+    reporting identical to ``QueueCapacityPolicy.from_values`` and workgroup
+    validation.
     """
-    for i, item in enumerate(value):
-        try:
-            _validate_queue_name(item)
-        except ValueError as exc:
-            raise ValueError(
-                f"{ctx.field_name}[{i}] must be a valid queue name (letters, "
-                f"digits, '_', '.', '-'; no ':'), got {item!r}"
-            ) from exc
+    validate_subscribed_queue_names(value, field_name=ctx.field_name)
     return value
 
 
