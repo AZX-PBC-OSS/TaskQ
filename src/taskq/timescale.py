@@ -932,19 +932,18 @@ async def _convert_archive_tables(
     bare PK enforced is re-implemented as the archive write's explicit
     ``not EXISTS`` guard, so the prune's ghost semantics do not change.
 
-    Lock windows and one honest gap, same shape as
-    :func:`_convert_job_events`: the FK drop and the two pkey drops take
-    ACCESS EXCLUSIVE (catalog-only), and each unique add takes ACCESS
-    EXCLUSIVE and full-scans its table to validate - size a deploy window
-    for those scans plus the ``migrate_data`` copy together. The gap: the
-    statements run one per transaction on the deploy connection's
-    autocommit, and the migration advisory lock serializes migrators only
-    (workers never take it), so between a pkey drop and its unique add the
-    table carries no unique constraint on its id columns while workers
-    keep running. A duplicate insert landing in that window makes every
-    subsequent deploy fail on the unique add until the duplicates are
-    removed by hand; the deploy wants a maintenance window with no worker
-    archiving, or an operator who accepts the two-statement window.
+    Lock windows and one remaining gap, same shape as
+    :func:`_convert_job_events`: the FK drop and pkey drops take ACCESS
+    EXCLUSIVE (catalog-only), and each unique add takes ACCESS EXCLUSIVE and
+    full-scans its table to validate - size a deploy window for those scans
+    plus the ``migrate_data`` copy together. Statements run one per
+    transaction on the deploy connection's autocommit, and the migration
+    advisory lock serializes migrators only (workers never take it). For
+    ``jobs_archive``, a duplicate insert between its pkey drop and unique add
+    can still make a retry fail until the duplicates are removed. For
+    ``job_attempts_archive``, add the widened unique before dropping the pkey:
+    a failed add leaves the old key in place, while a successful add installs
+    the ``job_id``-leading index before the old key is removed.
     """
     chunk = _chunk_interval(settings.archive_retention_period)
     if (
@@ -988,16 +987,6 @@ async def _convert_archive_tables(
     )
     await _run_ddl_statement_with_deadlock_retry(
         conn,
-        operation="convert_job_attempts_archive_drop_primary_key",
-        schema=schema,
-        table="job_attempts_archive",
-        statement=(
-            f'ALTER TABLE "{schema}".job_attempts_archive '
-            "DROP CONSTRAINT IF EXISTS job_attempts_archive_pkey"
-        ),
-    )
-    await _run_ddl_statement_with_deadlock_retry(
-        conn,
         operation="convert_job_attempts_archive_add_unique",
         schema=schema,
         table="job_attempts_archive",
@@ -1006,6 +995,16 @@ async def _convert_archive_tables(
             "job_attempts_archive",
             "job_attempts_archive_job_attempt_started_at_uniq",
             "job_id, attempt, started_at",
+        ),
+    )
+    await _run_ddl_statement_with_deadlock_retry(
+        conn,
+        operation="convert_job_attempts_archive_drop_primary_key",
+        schema=schema,
+        table="job_attempts_archive",
+        statement=(
+            f'ALTER TABLE "{schema}".job_attempts_archive '
+            "DROP CONSTRAINT IF EXISTS job_attempts_archive_pkey"
         ),
     )
     if await _to_hypertable(conn, schema, "jobs_archive", "finished_at", chunk):
