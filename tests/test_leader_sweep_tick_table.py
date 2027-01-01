@@ -2483,6 +2483,7 @@ async def test_sweep_tick_deadline_is_sized_by_the_liveness_budget_not_timeout(
     )
 
 
+@pytest.mark.load_sensitive
 async def test_sweep_loop_cancellation_unwind_stays_inside_staleness_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2569,6 +2570,7 @@ async def test_sweep_loop_cancellation_unwind_stays_inside_staleness_budget(
     )
 
 
+@pytest.mark.load_sensitive
 async def test_stranded_jobs_read_unwind_stays_inside_staleness_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

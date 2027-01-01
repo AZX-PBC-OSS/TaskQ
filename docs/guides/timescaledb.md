@@ -264,7 +264,11 @@ The disable path:
    changes (for `job_events`, also reading `max(id)` from the restore table for
    sequence anchoring). The leftover-heap drop and this copy run as one
    transaction under the archive copy-window advisory lock, serialized against
-   the maintenance orphan-cleanup slices (see the copy window below). In
+   the maintenance orphan-cleanup slices' restore-heap discovery window (see
+   the copy window below). The `{table}__hypertable_trash` copy is not staged
+   here: it appears at step 4's rename, which does not take the copy-window
+   advisory lock and is serialized against cleanup slices by the root table
+   lock instead (see below). In
    autocommit mode, these bulk row copies run outside
    every `ACCESS EXCLUSIVE` lock; inside a caller-owned transaction, locks
    taken by earlier table swaps remain held until the outer transaction ends.
@@ -272,7 +276,10 @@ The disable path:
    caller-owned transaction): parent-first `ACCESS EXCLUSIVE` pre-lock of the
    direct outbound foreign-key parents and the hypertable plus its inheritance
    descendants (without `ONLY`), the instant rename of the hypertable to
-   `{table}__hypertable_trash`, deterministic FK-first name cleanup, moving a
+   `{table}__hypertable_trash` (its `ACCESS EXCLUSIVE` lock on the root also
+   conflicts with a cleanup slice's root `ACCESS SHARE` lock, serializing the
+   trash's appearance without the copy-window advisory lock), deterministic
+   FK-first name cleanup, moving a
    vanilla table built by the bundled migrations into the freed name still
    empty, the metadata-only post-move statements (the enum retype on the
    empty moved-in `jobs_archive`), and the `job_events` sequence anchor past
@@ -402,23 +409,35 @@ schema explicitly:
   recovery-copy staging window carries), and against them the DELETE's own
   snapshot check still spares a parent already committed when the statement
   runs but cannot see one committing during it. The copy population is
-  likewise stable under concurrency, not a point-in-time guess: each slice
-  and the disable's recovery-copy staging share one per-schema advisory
-  copy-window lock, so a copy cannot be staged between a slice's
-  parent-population discovery and its guarded DELETE - staging waits for the
-  in-flight slice, and slices after it see the copy through their own
-  discovery. The copy window does not block archive writers: staging takes
-  only the copy-window lock, and every cleanup slice takes the copy-window
-  lock first and the writer-window lock second, both before any table lock.
+  likewise stable under concurrency, not a point-in-time guess, through two
+  mechanisms. Each slice and the disable's restore-heap staging share one
+  per-schema advisory copy-window lock, so a `jobs_archive__restore` heap
+  cannot be staged between a slice's parent-population discovery and its
+  guarded DELETE - staging waits for the in-flight slice, and slices after
+  it see the heap through their own discovery. The `jobs_archive__hypertable_trash`
+  appears through the metadata swap's `ALTER TABLE ... RENAME`, which does
+  not take that advisory lock; the slice's root `ACCESS SHARE` table lock
+  on `jobs_archive`, held from before the shape read through commit,
+  conflicts with the rename's `ACCESS EXCLUSIVE` lock, so the rename either
+  commits before the slice takes its table lock (the shape read sees the
+  trash) or waits for the slice to commit. The copy window does not block
+  archive writers: staging takes only the copy-window lock, and every
+  cleanup slice takes the copy-window lock first and the writer-window lock
+  second, both before any table lock.
   A copy that crash convergence or the disable's row return
-  absorbs away mid-window instead fails that slice's batch loudly (the
-  rendered reference is gone) and the next pass re-reads the shape; no
+  absorbs away mid-window instead is not serialized by either mechanism: it
+  drops the relation after the shape read, so the slice's guarded DELETE
+  fails loudly on the rendered reference, the undefined-table error
+  propagates through the batch failure arms and breaker accounting, and the
+  next pass performs a fresh shape read (there is no same-batch retry); no
   slice ever deletes against a stale population. A slice that contends with
   an active disable, or with an archive writer batch, waits at most its
   statement timeout, then the batch fails loudly and the pass retries; it is
-  never reported as a successful empty scan. The copies
-  are never read on the healthy fast path: a copy-parented attempt falls
-  through to the exact guard, which spares it. An
+  never reported as a successful empty scan. The copies are unindexed, so
+  every orphan-bearing slice that reaches the guarded DELETE scans each
+  extant copy; a healthy slice with no orphan candidates never reaches that
+  DELETE and stays probe-cheap, while a copy-parented attempt falls through
+  to the exact guard, which spares it. An
   armed TSL retention policy bounds this automatic scan to `started_at >= floor`
   so aged chunks stay the chunk policy's work; a clean no-policy answer runs
   full-range; an ambiguous policy probe skips the automatic orphan phase with
@@ -437,10 +456,14 @@ schema explicitly:
   stops, summing deletes across slices; each call starts from the beginning
   because it persists no cursor across invocations. Logs report completion or
   incomplete state, and the helper returns the total count it deleted. When
-  the orphan phase runs, both entry points require READ COMMITTED inside a
-  caller-owned transaction: a stable snapshot can hide a parent restored by
-  convergence, so the phase refuses it before deletion rather than risking a
-  false orphan delete.
+  the orphan phase runs on an autocommit connection, each bounded slice
+  forces READ COMMITTED on its own transaction instead of inheriting a
+  session, database, or role default isolation, so a parent committed while
+  the slice waits on an advisory window stays visible. Inside a caller-owned
+  transaction the caller owns isolation and both entry points require READ
+  COMMITTED: a stable snapshot can hide a parent restored by convergence, so
+  the phase refuses it before deletion rather than risking a false orphan
+  delete.
 - **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
   `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
   (partitioned on `started_at`) derive the same chunk interval and retention
@@ -508,11 +531,18 @@ copies are present. While any copy is present, the helper and the automatic
 orphan phase judge parent existence against that same union of extant parent
 relations, so they delete no attempt whose parent a copy still holds; the
 copy-side rows themselves stay the printed statements' work. That union is
-also race-proof: a copy cannot be staged inside a cleanup slice's
-discovery-to-delete window, because the disable's copy staging and every
-cleanup slice share one per-schema advisory copy-window lock - staging waits
-for the in-flight slice, and slices after the staging discover the copy
-themselves. Parent visibility against ordinary re-archive is serialized
+race-proof for appearing copies through two mechanisms: a restore heap cannot
+be staged inside a cleanup slice's discovery-to-delete window because the
+disable's staging and every cleanup slice share one per-schema advisory
+copy-window lock (staging waits for the in-flight slice, and slices after the
+staging discover the heap themselves), while the `jobs_archive__hypertable_trash`
+appears through the metadata swap's rename, whose `ACCESS EXCLUSIVE` lock
+conflicts with the slice's root `ACCESS SHARE` table lock. A copy absorbed
+away mid-window is not covered by either mechanism: the slice's guarded
+DELETE fails loudly on the rendered reference, the error surfaces through
+the batch failure arms and breaker accounting, and the next pass re-reads
+the shape fresh rather than retrying in the same batch. Parent visibility
+against ordinary re-archive is serialized
 separately: prune archive writer batches take a per-schema archive
 writer-window lock shared as the first statement of each batch transaction,
 and every cleanup slice holds it exclusively across its discovery-to-delete
@@ -569,20 +599,32 @@ Two more details to know:
 - **The copy window.** Workers keep running; the migration lock serializes
   migrators only. Two narrow cooperative windows apply. The staging
   transaction and every maintenance orphan-cleanup slice share the
-  per-schema archive copy-window advisory lock, so staging can wait behind
-  cleanup slices already holding or queued for the lock, and a cleanup slice
-  that reaches the copy window while a disable is staging waits at most its
-  statement budget, fails loudly through its batch breaker, and retries on
-  its next pass - it is never reported as a successful empty scan. Staging
-  takes only the copy window and does not block ordinary archive writers.
-  The archive writer window is separate: ordinary prune archive writer
-  batches take it shared as the first statement of their batch transaction,
-  while each cleanup slice holds it exclusively from before its first read
-  through commit, so a normal re-archive either commits before a slice's
-  window or waits for the slice to commit; direct-SQL and older-version
-  writers do not take this cooperative lock. A cleanup slice acquires the
-  copy window first and the writer window second, both before any table
-  lock. A row committed between the restore-table copy and the rename
+  per-schema archive copy-window advisory lock, which protects the restore
+  heap's appearance: staging can wait behind cleanup slices already holding
+  or queued for the lock, and a cleanup slice that reaches the copy window
+  while a disable is staging waits at most its statement budget, fails
+  loudly through its batch breaker, and retries on its next pass - it is
+  never reported as a successful empty scan. The `jobs_archive__hypertable_trash`
+  is produced by the metadata swap's rename, which does not take the
+  copy-window lock; the slice's root `ACCESS SHARE` table lock on
+  `jobs_archive` conflicts with the rename's `ACCESS EXCLUSIVE` lock, so the
+  trash appears either before the slice's shape read or after its commit.
+  Staging takes only the copy window and does not block ordinary archive
+  writers. A copy absorbed away by crash convergence or the disable's row
+  return mid-slice is not serialized by either window: the guarded DELETE
+  fails loudly on the rendered reference and the next pass re-reads the
+  shape fresh. While recovery copies are unindexed, any orphan-bearing slice
+  that reaches the guarded DELETE scans each extant copy; a healthy slice
+  skips that scan. The archive writer window is separate: ordinary prune
+  archive writer batches take it shared as the first statement of their
+  batch transaction, while each cleanup slice holds it exclusively from
+  before its first read through commit, so a normal re-archive either commits
+  before a slice's window or waits for the slice to commit; direct-SQL and
+  older-version writers do not take this cooperative lock. A cleanup slice
+  acquires the copy window first and the writer window second, both before
+  any table lock. Each cleanup slice forces READ COMMITTED on its own
+  transaction when it owns it; a stable-snapshot caller transaction is
+  refused. A row committed between the restore-table copy and the rename
   lands in the trash and comes back. The swap refuses loudly if a hypertable's
   widened uniqueness admits rows the vanilla primary key cannot hold.
 - **The event id sequence.** The restored sequence is anchored forward past

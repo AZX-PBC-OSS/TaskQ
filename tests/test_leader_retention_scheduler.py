@@ -1934,6 +1934,98 @@ async def test_orphan_cap_does_not_block_archive_expiry_day(
     assert observer.sleep_calls[-1][1] is None
 
 
+async def test_archive_expiry_loop_retains_orphan_cursor_across_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One production archive-expiry loop keeps its orphan cursor across days.
+
+    The orphan drain is capped on day one while the parent-expiry day still
+    completes (the slice returns 3 rows for batch size 2, so has_more is true
+    and the cap leaves the cursor after the second committed row). The same
+    loop task/leader then runs the next day on the advanced clock and its
+    first orphan slice binds that advanced cursor exactly.
+    """
+    monkeypatch.setattr(leader_shared_mod, "_ORPHAN_DRAIN_MAX_ATTEMPTS", 1)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    key_one = UUID(int=1)
+    key_two = UUID(int=2)
+    key_three = UUID(int=3)
+
+    class _AdvanceOneDayOnFirstLockConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            self._advanced = False
+            super().__init__(
+                batch_rows=[
+                    # Day one's no-FK expiry window, then its guarded parent
+                    # delete.
+                    [_FakeRecord({"id": new_uuid()})],
+                    [_FakeRecord({"id": new_uuid(), "status": "succeeded"})],
+                    # Day two's pair, so the second day also completes.
+                    [_FakeRecord({"id": new_uuid()})],
+                    [_FakeRecord({"id": new_uuid(), "status": "succeeded"})],
+                ],
+                archive_attempts_fk=False,
+                present_parent_ids={key_one, key_two, key_three},
+                orphan_slices=[
+                    [
+                        _FakeRecord({"job_id": key_one, "attempt": 1}),
+                        _FakeRecord({"job_id": key_two, "attempt": 1}),
+                        _FakeRecord({"job_id": key_three, "attempt": 1}),
+                    ],
+                    [],
+                ],
+                fetchval_result=True,
+                actor_config_rows=[],
+            )
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            result = await super().fetchval(sql, *args)
+            if "pg_try_advisory_lock" in sql and not self._advanced:
+                self._advanced = True
+                clock.advance(timedelta(days=1).total_seconds())
+            return result
+
+    conn = _AdvanceOneDayOnFirstLockConn()
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(
+        "archive_expiry", is_leader=True, conn=conn
+    )
+    deps.settings.prune_batch_size = 2
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, "archive_expiry")(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: (
+                    sum(1 for event in captured if event.get("event") == "archive-expiry-completed")
+                    >= 2
+                ),
+                description="the single archive-expiry loop must complete two days",
+                timeout=3.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    slice_calls = [
+        args
+        for sql, args in conn.fetch_calls
+        if "ORDER BY job_id" in sql and "job_attempts_archive" in sql
+    ]
+    assert len(slice_calls) == 2, f"expected one orphan slice per day; got {slice_calls!r}"
+    assert list(slice_calls[0]) == [UUID(int=0), -32768, 3]
+    assert list(slice_calls[1]) == [key_two, 1, 3], (
+        "the next day's orphan slice must resume after the last committed key, "
+        f"not restart from the initial cursor; got {list(slice_calls[1])!r}"
+    )
+    events = [event.get("event") for event in captured]
+    assert "archive-orphan-cleanup-capped" in events
+    assert events.count("archive-expiry-completed") == 2
+    assert "archive-expiry-drain-capped" not in events
+
+
 async def test_new_archive_expiry_loop_starts_orphan_cursor_at_beginning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2105,7 +2197,8 @@ async def test_archive_expiry_drain_liveness_covers_bounded_transaction_duration
             # bounded_batch_gucs owns the transaction and arms transaction_timeout.
             return in_tx[0]
 
-        def transaction(self) -> Any:
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
             tx_index[0] += 1
             return _TrackingTransaction()
 
@@ -2236,7 +2329,8 @@ async def test_archive_expiry_drain_liveness_survives_a_small_legal_grace_factor
         def is_in_transaction(self) -> bool:
             return in_tx[0]
 
-        def transaction(self) -> Any:
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
             tx_index[0] += 1
             return _TrackingTransaction()
 
@@ -2355,7 +2449,8 @@ async def test_prune_drain_liveness_covers_catalog_probe_and_bounded_transaction
         def is_in_transaction(self) -> bool:
             return in_tx[0]
 
-        def transaction(self) -> Any:
+        def transaction(self, **kwargs: object) -> Any:
+            del kwargs
             return _TrackingTransaction()
 
         def _advance(self, sql: str) -> None:

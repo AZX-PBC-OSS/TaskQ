@@ -2990,6 +2990,19 @@ async def _restore_vanilla_table(
     swap's ``max(id)`` capture reads with READ COMMITTED statement
     snapshots, so :func:`disable_hypertables` refuses a stable-snapshot
     caller transaction before any writes.
+
+    Orphan-cleanup window wiring differs between the two copies. Stage 1's
+    restore heap is created under the schema's archive copy-window advisory
+    lock, which every maintenance orphan-cleanup slice also holds across its
+    shape-read-to-guarded-DELETE window, so a ``__restore`` heap cannot be
+    staged inside that window. Stage 2's ``ALTER TABLE ... RENAME`` produces
+    the ``__hypertable_trash`` without taking the copy-window lock; it is
+    serialized against a cleanup slice by the slice's root ``ACCESS SHARE``
+    table lock on the live table, which conflicts with the rename's
+    ``ACCESS EXCLUSIVE`` lock (pre-locked by :func:`_lock_relation_tree`
+    below): a slice either sees the trash in its shape read after the swap
+    commits, or holds its table lock so the rename waits until the slice
+    commits.
     """
     if not await _is_hypertable(conn, schema, table):
         return False
@@ -3036,6 +3049,12 @@ async def _restore_vanilla_table(
                 ),
                 default=None,
             )
+        # RENAME takes ACCESS EXCLUSIVE on the root table (pre-locked above).
+        # The trash does not take the archive copy-window advisory lock; a
+        # maintenance orphan-cleanup slice's root ACCESS SHARE table lock
+        # serializes against this rename instead, so the trash appears either
+        # before the slice's shape read or after its commit, never inside its
+        # shape-read-to-guarded-DELETE window.
         await conn.execute(f'ALTER TABLE "{schema}"."{table}" RENAME TO "{trash}"')
         await _free_vanilla_names(conn, schema, trash)
         await conn.execute(f'ALTER TABLE "{staging}"."{table}" SET SCHEMA "{schema}"')

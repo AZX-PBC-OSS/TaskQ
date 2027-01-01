@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import structlog
 
@@ -18,9 +18,12 @@ from taskq.backend._protocol import ConnLike
 from taskq.constants import validate_positive
 from taskq.obs import get_logger
 
+type BatchIsolation = Literal["read_committed", "repeatable_read", "serializable"]
+
 __all__ = [
     "TRANSACTION_TIMEOUT_MARGIN_MS",
     "BatchGucScope",
+    "BatchIsolation",
     "bounded_batch_gucs",
     "deadlock_backoff_seconds",
     "is_transaction_timeout",
@@ -351,8 +354,17 @@ async def bounded_batch_gucs(
     statement_count: int,
     force_custom_plan: bool = False,
     lock_timeout_ms: int | None = None,
+    isolation: BatchIsolation | None = None,
 ) -> AsyncGenerator[BatchGucScope, None]:
-    """Open a bounded maintenance batch transaction with ``statement_timeout`` and cumulative ``transaction_timeout``."""
+    """Open a bounded maintenance batch transaction with ``statement_timeout`` and cumulative ``transaction_timeout``.
+
+    *isolation* is applied only when this helper opens the transaction (an
+    autocommit connection); the nested savepoint path leaves the caller-owned
+    transaction's isolation unchanged. A batch that depends on seeing commits
+    that land while it waits on an advisory lock passes
+    ``isolation="read_committed"`` so a session, database, or role default
+    stable snapshot cannot freeze its view before the wait.
+    """
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     validate_positive("statement_count", statement_count)
     if lock_timeout_ms is not None:
@@ -364,7 +376,11 @@ async def bounded_batch_gucs(
         else None
     )
 
-    txn = conn.transaction()
+    txn = (
+        conn.transaction(isolation=isolation)
+        if bounds_transaction and isolation is not None
+        else conn.transaction()
+    )
     started = time.monotonic()
     await txn.start()
     commit = True

@@ -314,6 +314,22 @@ the day unstamped, arms no retry, and logs
 a drain cut by demotion outside a shutdown leaves the day unstamped and
 logs `prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at
 WARNING.
+A capped parent-drain attempt works the same way as a failure: when the prune
+drain or the archive-expiry parent drain hits its bounded attempt cap with
+work remaining (`prune-drain-arm-capped`/`prune-drain-capped` or
+`archive-expiry-batch-capped`/`archive-expiry-drain-capped` at WARNING), the
+day is left unstamped and the intra-day retry ladder is armed.
+Orphan cleanup has its own cap and ambiguity handling and is independent of
+the parent-expiry day latch: `archive-orphan-cleanup-capped` and
+`archive-orphan-policy-probe-ambiguous` preserve the in-process orphan cursor
+(or leave it unchanged) and the parent-expiry day still completes, with the
+next run resuming from that cursor.
+`archive-orphans-cleaned` at INFO is the informational completion/outcome
+summary (logged only when the automatic phase deletes rows, always by the
+standalone helper), while `archive-orphan-cleanup-incomplete` at INFO records
+a drain stopped at its gate; committed slices keep their cursor, and during
+the automatic phase that gate stop also leaves the archive-expiry day
+incomplete and retry-bound.
 A sweep that resumes minutes past the missed fire on that path is recovery,
 not an off-schedule retention bug.
 

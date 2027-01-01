@@ -6391,6 +6391,7 @@ async def test_scheduled_wake_loop_survives_transient_pg_errors() -> None:
         await task
 
 
+@pytest.mark.load_sensitive
 async def test_scheduled_wake_cancellation_unwind_stays_inside_staleness_budget() -> None:
     """A scheduled-wake call whose checkout cleanup awaits after the tick
     deadline must not age its loop past the staleness budget before the
@@ -6949,6 +6950,7 @@ async def test_assume_leadership_rejects_term_whose_trust_window_expired(
     assert leader_under_test._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]  # Why: dedicated conns opened for the rejected term must not leak on a follower.
 
 
+@pytest.mark.load_sensitive
 async def test_takeover_recovery_aborts_remaining_specs_on_lease_trust_expiry(
     monkeypatch: Any,
 ) -> None:

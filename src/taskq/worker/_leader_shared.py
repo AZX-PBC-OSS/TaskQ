@@ -1285,13 +1285,28 @@ _ARCHIVE_ATTEMPTS_TRIPLE_UNIQUE = "job_attempts_archive_job_attempt_started_at_u
 #: parent-existence guard spans every extant one of them: convergence absorbs
 #: their rows into the live table twin-first, so a parent that survives only
 #: in a copy still counts as its parent. This is the population contract the
-#: disable's own census and remediation SQL state. The population's
-#: stability is enforced, not assumed: every copy becomes visible inside the
-#: disable's staging transaction under the archive copy-window advisory lock
-#: (see :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`), and each
-#: orphan slice holds that lock across the shape read that enumerates these
-#: copies and the guarded DELETE that spans them, so the set a slice's guard
-#: renders is exactly the set that exists when the guard evaluates.
+#: disable's own census and remediation SQL state.
+#:
+#: The population is stable under a slice's shape-read-to-delete window
+#: through two different mechanisms. The restore heap (``jobs_archive__restore``)
+#: becomes visible inside the disable's staging transaction, which takes the
+#: schema's archive copy-window advisory lock (see
+#: :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`) before its
+#: leftover-heap drop and ``CREATE TABLE ... AS SELECT`` and holds it to
+#: commit; each orphan slice holds the same lock across the shape read that
+#: enumerates these copies and the guarded DELETE that spans them, so no
+#: restore heap can be staged inside that window. The trash
+#: (``jobs_archive__hypertable_trash``) appears through the metadata swap's
+#: ``ALTER TABLE ... RENAME``, which does not take the copy-window lock; the
+#: slice's root ``ACCESS SHARE`` table lock on ``jobs_archive`` (held from
+#: before the shape read to commit) conflicts with the rename's
+#: ``ACCESS EXCLUSIVE`` lock, so the rename either commits before the slice
+#: takes that lock (the shape read sees the trash) or waits for the slice to
+#: commit. Crash convergence's absorption of a copy is not serialized by
+#: either mechanism: if a copy is absorbed away between the shape read and
+#: the guarded DELETE, the DELETE fails loudly on the rendered reference and
+#: the undefined-table error propagates through the shared failure arms and
+#: breaker accounting; the next pass performs a fresh shape read.
 _ARCHIVE_PARENT_RECOVERY_COPIES: Final[tuple[str, ...]] = (
     f"jobs_archive{_TRASH_SUFFIX}",
     f"jobs_archive{_RESTORE_SUFFIX}",
@@ -1569,19 +1584,30 @@ def _orphan_attempts_delete_sql(
     Judging the live table alone would delete an attempt before the parent
     returns. The copies are read here and never in the fast-path probe: they
     carry no usable id index (the swap strips the trash's indexes and the
-    restore heap is a plain copy), so only a slice whose candidates a copy
-    might hold pays their scan, and every healthy slice stays probe-cheap.
-    The population is a stable base, not a point-in-time guess: the slice
-    holds the schema's archive copy-window advisory lock across its
-    shape-read-to-delete window, and the disable's recovery-copy staging
-    holds the same lock across the transaction that makes a copy visible,
-    so no copy can appear between the shape read that enumerates
-    *parent_copies* and this DELETE's evaluation. A copy that is absorbed
-    away mid-window instead (crash convergence and the disable's row
-    return drop copies without taking the window lock) fails this
-    statement loudly - the rendered reference no longer exists - and the
-    batch retries with a fresh shape read; it never deletes against a
-    stale population.
+    restore heap is a plain copy), so any orphan-bearing slice that reaches
+    this DELETE scans each extant copy; a healthy slice with no orphan
+    candidates never reaches it and stays probe-cheap.
+
+    The population is a stable base, not a point-in-time guess, through two
+    different mechanisms. The restore heap becomes visible inside the
+    disable's staging transaction, which takes the schema's archive
+    copy-window advisory lock before its leftover-heap drop and ``CREATE
+    TABLE ... AS SELECT`` and holds it to commit, and the slice holds the
+    same lock across its shape-read-to-delete window, so no restore heap
+    can be staged inside that window. The trash becomes visible through the
+    metadata swap's ``ALTER TABLE ... RENAME``, which does not take the
+    copy-window lock; it is serialized instead by the slice's root ``ACCESS
+    SHARE`` table lock on ``jobs_archive`` (held from before the shape read
+    through commit), which conflicts with the rename's ``ACCESS EXCLUSIVE``
+    lock: the rename either commits before the slice takes that table lock,
+    leaving the trash visible to the shape read, or waits for the slice to
+    commit. A copy that crash convergence or the disable's row return
+    absorbs away mid-window is not serialized by either mechanism: it drops
+    the relation after the shape read, so this DELETE fails loudly on the
+    rendered reference and the undefined-table error propagates through the
+    shared failure arms and breaker accounting. The next pass performs a
+    fresh shape read; there is no same-batch retry. It never deletes against
+    a stale population.
     """
     require_schema(schema)
     if triple_key:
@@ -1810,20 +1836,30 @@ async def _run_orphan_attempts_slice(
     async def work() -> _OrphanSliceOutcome:
         nonlocal attempts_floor
 
-        # The recovery-copy staging window is mutually exclusive with this
-        # slice's discovery-to-delete window. Both hold the schema's archive
-        # copy-window advisory lock (see
-        # :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`)
-        # transaction-scoped, acquired before either holds any table lock:
-        # a crash-recovery copy can therefore never become visible between
-        # the shape read below and the guarded DELETE, which is what makes
-        # the shape's copy population a stable base for the exact guard's
-        # UNION - a copy staged mid-slice would be invisible to the
-        # already-rendered guard while a concurrent live-parent delete could
-        # strand its attempts. The acquire precedes the table lock so this
-        # slice never waits on staging while holding table locks (no lock
-        # cycle through the advisory queue). Ordinary archive writers do not
-        # take this copy-window lock: only staging and cleanup slices pay
+        # The archive copy-window advisory lock (see
+        # :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`) is held
+        # transaction-scoped, acquired before this slice takes any table
+        # lock, and serializes this slice's shape-read-to-delete window
+        # against the disable's recovery-copy staging: staging takes the same
+        # lock before its leftover-heap drop/CTAS and holds it to commit, so
+        # no ``jobs_archive__restore`` heap can become visible between the
+        # shape read below and the guarded DELETE. The
+        # ``jobs_archive__hypertable_trash`` appears through the metadata
+        # swap's ``ALTER TABLE ... RENAME``, which does not take this
+        # advisory lock; the root ``ACCESS SHARE`` table lock below conflicts
+        # with the rename's ``ACCESS EXCLUSIVE`` lock, so the rename either
+        # commits before that LOCK (the shape read sees the trash) or waits
+        # for this slice to commit. Either way the shape's copy population is
+        # stable across the rendered guard for an appearing copy. Crash
+        # convergence's absorption of a copy is not serialized by either
+        # window: if it drops a copy mid-slice this rendered reference no
+        # longer exists, the guarded DELETE fails loudly with an
+        # undefined-table error that propagates through the shared failure
+        # arms and breaker accounting, and the next pass re-reads the shape
+        # fresh (no same-batch retry). The acquire precedes the table lock so
+        # this slice never waits on staging while holding table locks (no
+        # lock cycle through the advisory queue). Ordinary archive writers do
+        # not take this copy-window lock: only staging and cleanup slices pay
         # it, so staging never blocks archive inserts or deletes. The wait
         # is bounded by the batch's statement timeout and fails loudly
         # through the shared arms, the same discipline the conversion-fencing
@@ -1841,15 +1877,19 @@ async def _run_orphan_attempts_slice(
         # commit. A normal prune re-archive therefore either commits before
         # this acquire (its parent is visible to the guarded DELETE below)
         # or waits for this slice to commit, so no parent can land between
-        # the slice's probe and the DELETE where the already-taken snapshot
-        # would miss it. The acquire sits after the copy-window lock and
-        # before LOCK TABLE, so neither advisory queue waits on the other
-        # while holding a table lock, and staging never requests this lock
-        # so its copy window cannot cycle with archive writers. The contract
-        # is cooperative: direct-SQL or older-version archive writers do
-        # not take this lock, the same boundary the staging window carries.
-        # The wait is bounded by the batch's statement timeout and fails
-        # loudly through the shared arms.
+        # the slice's probe and the DELETE. The slice's bounded transaction is
+        # opened READ COMMITTED when it owns the transaction (see the
+        # isolation argument to _run_bounded_batch), so a session, database,
+        # or role default stable snapshot cannot freeze the view before the
+        # advisory wait; an explicit caller transaction has already been
+        # checked for READ COMMITTED by _require_orphan_cleanup_read_committed.
+        # The acquire sits after the copy-window lock and before LOCK TABLE,
+        # so neither advisory queue waits on the other while holding a table
+        # lock, and staging never requests this lock so its copy window cannot
+        # cycle with archive writers. The contract is cooperative: direct-SQL
+        # or older-version archive writers do not take this lock, the same
+        # boundary the staging window carries. The wait is bounded by the
+        # batch's statement timeout and fails loudly through the shared arms.
         await conn.execute(
             ADVISORY_XACT_LOCK_SQL,
             schema_lock_name(ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE, schema),
@@ -1862,7 +1902,9 @@ async def _run_orphan_attempts_slice(
         # would cycle against the conversion through the parent probe's
         # jobs_archive read), while ONLY keeps every chunk lock with the
         # row-level statements themselves - the slice's floor-bounded reads,
-        # never the chunks the attempts retention policy owns.
+        # never the chunks the attempts retention policy owns. This root
+        # ACCESS SHARE lock is also what serializes the metadata swap's
+        # trash rename (ACCESS EXCLUSIVE) against the shape read and DELETE.
         await conn.execute(
             f'LOCK TABLE ONLY "{schema}".jobs_archive, ONLY "{schema}".job_attempts_archive '
             "IN ACCESS SHARE MODE"
@@ -1989,6 +2031,12 @@ async def _run_orphan_attempts_slice(
         # started_at envelope plus slack). Pin custom planning so the
         # plancache's generic-plan flip cannot re-expand every parent chunk.
         force_custom_plan=True,
+        # The guarded slice must see a parent commit that lands while it waits
+        # on the copy or writer advisory window, even when the session,
+        # database, or role default isolation is stable-snapshot. Only
+        # applies when this slice owns its transaction; an explicit caller
+        # transaction is validated by _require_orphan_cleanup_read_committed.
+        isolation="read_committed",
     )
 
 
@@ -1998,7 +2046,10 @@ async def _require_orphan_cleanup_read_committed(conn: ConnLike) -> None:
     Orphan discovery and the guarded delete must see commits that land between
     slices and during crash convergence. A stable caller snapshot cannot
     provide that contract even with the copy-window advisory lock, so reject
-    it before the first orphan batch rather than risking a silent delete.
+    it before the first orphan batch rather than risking a silent delete. When
+    a slice owns its transaction (an autocommit connection), the bounded slice
+    explicitly opens READ COMMITTED instead of inheriting a session, database,
+    or role default stable snapshot.
     """
     if not conn.is_in_transaction():
         return
@@ -2111,12 +2162,21 @@ async def cleanup_orphan_archive_attempts(
     Parent existence is judged against the live ``jobs_archive`` plus any
     crash-recovery copy of it a crashed hypertable disable left extant (the
     same population the disable's census spans), so an attempt whose parent
-    only a copy holds is spared until convergence absorbs the parent. That
-    copy population cannot change under a slice: each slice and the
-    disable's recovery-copy staging share the schema's archive copy-window
-    advisory lock, so a copy staged while this helper drains waits for the
-    in-flight slice instead of appearing inside its shape-read-to-delete
-    window, and later slices see it through their own shape read. A parent
+    only a copy holds is spared until convergence absorbs the parent. A
+    restore heap staged while this helper drains waits for the in-flight
+    slice instead of appearing inside its shape-read-to-delete window: each
+    slice and the disable's restore-heap staging share the schema's archive
+    copy-window advisory lock, so later slices see the heap through their own
+    shape read. The ``jobs_archive__hypertable_trash`` appears through the
+    metadata swap's ``ALTER TABLE ... RENAME``, which does not take that
+    advisory lock; each slice's root ``ACCESS SHARE`` table lock conflicts
+    with the rename's ``ACCESS EXCLUSIVE`` lock, so the trash is either
+    visible to the slice's shape read or waits for the slice to commit. A
+    copy absorbed away mid-slice (crash convergence and the disable's row
+    return drop copies outside both windows) fails that slice's guarded
+    DELETE loudly on the rendered reference; the error propagates through
+    the shared failure arms and breaker accounting and the next pass re-reads
+    the shape fresh rather than retrying in the same batch. A parent
     re-archived from the live table is likewise serialized against the
     slice: each slice holds the schema's archive writer-window advisory
     lock exclusively from before its first read through commit, and ordinary
@@ -2128,14 +2188,20 @@ async def cleanup_orphan_archive_attempts(
     writers from older versions do not take the writer-window advisory
     lock, the same boundary the copy-window staging contract carries, and
     against them the DELETE's own snapshot check only spares a parent
-    already committed when the statement runs. While a disable is staging
-    copies, a slice's copy-window wait is bounded by its statement timeout
-    and a timed-out slice fails loudly through the shared breaker arms and
-    is retried - it is never reported as a successful empty scan. The
-    helper still deletes only from the live attempt table; cleaning the
+    already committed when the statement runs. Because the copies are
+    unindexed, every orphan-bearing slice that reaches the guarded DELETE
+    scans each extant copy; a healthy slice skips that scan. While a disable
+    is staging copies, a slice's copy-window wait is bounded by its statement
+    timeout and a timed-out slice fails loudly through the shared breaker
+    arms and is retried - it is never reported as a successful empty scan.
+    The helper still deletes only from the live attempt table; cleaning the
     copies themselves stays the disable's remediation statements' work.
-    A caller-owned transaction must use READ COMMITTED isolation so each
-    slice can see parents restored or copies converged by other sessions;
+    When the helper owns each slice's transaction (an autocommit connection),
+    the bounded slice forces READ COMMITTED rather than inheriting a session,
+    database, or role default isolation, so a parent committed while the
+    slice waits on an advisory window is visible to its DELETE. A
+    caller-owned transaction must use READ COMMITTED isolation so each slice
+    can see parents restored or copies converged by other sessions;
     stable-snapshot transactions are refused before the first orphan batch.
     """
     require_schema(schema)
@@ -2956,9 +3022,12 @@ async def archive_expiry_sweep(
     Orphan cap and policy ambiguity do not affect ``exhausted`` or the
     archive-expiry day latch; only the expired-parent cap or a drain-gate stop
     (including during the automatic orphan phase) reports non-exhaustion.
-    The orphan phase requires READ COMMITTED when this entry point runs
-    inside a caller-owned transaction; a stable snapshot is refused before
-    orphan deletion because it can hide a parent restored by convergence.
+    The orphan phase forces READ COMMITTED on each slice's own transaction
+    when this entry point owns it (autocommit), rather than inheriting a
+    session, database, or role default stable snapshot. Inside a
+    caller-owned transaction the caller owns isolation and READ COMMITTED is
+    required; a stable snapshot is refused before orphan deletion because it
+    can hide a parent restored by convergence.
 
     The POLICY FLOOR (hypertable deployments only): when the connected
     server has a ``policy_retention`` job registered against

@@ -406,6 +406,15 @@ contract is summarized in the
 | `prune-failed` / `archive-expiry-failed` | error | a prune-family batch aborted |
 | `prune-drain-cut-shutdown` / `archive-expiry-drain-cut-shutdown` | info | a leader drain stopped on a shutdown signal, either the graceful shutdown start (rolling deploys and self-isolation arm it first) or the final worker-wide shutdown; the cut can land between batches or just after the final batch before the completion fence; the day is left unstamped and no retry is armed |
 | `prune-drain-cut-demotion` / `archive-expiry-drain-cut-demotion` | warning | a leader drain stopped on demotion outside a shutdown; the day is left unstamped and the intra-day retry ladder is armed |
+| `prune-drain-arm-capped` | warning | one prune status/actor arm hit its per-arm attempt cap with candidates still pending; carries `kind`, `schema`, `status`, `actor`, `attempts`, `candidates`, `written`, and `skipped`. The day is left unstamped and the retry ladder is armed |
+| `prune-drain-capped` | warning | the prune drain stopped at its cap with work pending; carries `kind`, `worker_id`, `deleted_so_far`, and `retry_in_secs`. The day is left unstamped and the intra-day retry ladder is armed |
+| `archive-expiry-batch-capped` | warning | the parent-expiry drain hit its attempt cap with expired rows still present; carries `kind`, `schema`, `attempts`, and `deleted_so_far`. The day is left unstamped and the retry ladder is armed |
+| `archive-expiry-drain-capped` | warning | the archive-expiry drain stopped at its cap with work pending; carries `kind`, `worker_id`, `deleted_so_far`, and `retry_in_secs`. The day is left unstamped and the intra-day retry ladder is armed |
+| `leader-sweep-tick-timeout` | warning | the `leader.sweep` tick exceeded its whole-tick deadline; carries `kind`, `worker_id`, `sweep_name`, `tick_budget`, and `error`. The tick is bounded degradation and the next tick retries |
+| `archive-orphan-cleanup-capped` | warning | the automatic orphan-attempt cleanup stopped at its per-run slice cap with keys remaining; carries `kind`, `schema`, `attempts`, and `deleted_attempts`. The cursor advances and resumes on the next run; the parent-expiry day latch is unaffected |
+| `archive-orphan-policy-probe-ambiguous` | warning | the retention-policy probe for `job_attempts_archive` was ambiguous, so the automatic orphan phase was skipped for this run with zero deletes and an unchanged cursor; carries `kind`, `schema`, `table`, and `reason` |
+| `archive-orphans-cleaned` | info | an orphan-cleanup drain completed or reported its outcome; carries `kind` (`archive_orphan_cleanup` for the standalone helper, `archive_expiry` for the automatic phase), `schema`, `deleted_attempts`, `attempts`, and `reached_end` (the automatic phase logs it only when it deleted rows) |
+| `archive-orphan-cleanup-incomplete` | info | an orphan-cleanup drain stopped at `drain_gate` before finishing; carries `kind`, `schema`, `attempts`, `deleted_attempts`, and `reason` (`drain_gate`). Committed slices keep the cursor; in the automatic phase the interrupted attempt also leaves the archive-expiry day incomplete |
 | `batch-prune-aborted` | warning | the batch cleanup aborted; `rows` and `duration_ms` record its committed partial progress |
 | `batch-prune-failed` | warning | a transient batch-cleanup failure left the day unfinished; bounded retry is armed |
 | `batch-prune-unavailable` | warning | the batch cleanup is not available in this deployment (no batch lane, or the batch tables are not migrated yet); the day's job prune still completed |
@@ -422,6 +431,9 @@ contract is summarized in the
 | `runs-request-failed` | error | a runs-router handler, including fork creation and diff routes, hit an unexpected exception (answered 500) |
 | `runs-fork-principal-missing` | warning | a configured `auth_dependency` returned no usable principal identity on a fork mutation, so the request was refused 403 rather than hashed into the anonymous run-key namespace; carries `run_id` and `principal_type` |
 | `workflow-fork-timeout` | warning | a fork phase exceeded its statement timeout, lock wait, or outer deadline; carries `source_run_id`, `workflow`, `reason` (`statement_timeout`, `lock_timeout`, or `deadline`), `phase` (`preflight` refused before any write, or `write` rolled back), `timeout_s`, and `statement_timeout_ms`, and is counted on `taskq_workflow_fork_timeouts_total`. Both HTTP surfaces answer a typed, retryable 504, never a generic outage |
+
+The capped-drain and orphan-policy-ambiguity warnings have no companion
+metric; logs are the direct signal for them.
 
 A failed `ErrorReporter` logs a warning and increments
 `taskq_error_reporter_failures_total`.

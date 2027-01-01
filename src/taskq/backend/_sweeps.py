@@ -127,7 +127,7 @@ from taskq.backend._sql_fragments import (
     effective_routing_queue_sql,
     emit_park_marker_core,
 )
-from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
+from taskq.backend._txn_gucs import BatchIsolation, bounded_batch_gucs, is_transaction_timeout
 from taskq.constants import (
     DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
@@ -1745,6 +1745,7 @@ async def _run_bounded_batch[T](
     sizer: SweepBatchSizer | None,
     force_custom_plan: bool = False,
     ignored_errors: tuple[type[Exception], ...] = (),
+    isolation: BatchIsolation | None = None,
 ) -> T:
     """Run one bounded batch's statements inside the shared batch
     machinery: one short transaction whose ``statement_timeout`` and
@@ -1759,10 +1760,12 @@ async def _run_bounded_batch[T](
     ``bounded_batch_gucs`` to pin ``SET LOCAL plan_cache_mode =
     'force_custom_plan'`` for the batch when parameterized partition
     pruning requires a custom plan past the fifth prepared execution.
-    Every aborted batch counts against *sizer*
-    when given, and re-raises; the caller's failure path retries later at
-    the latched reduced tier, and every batch this call already committed
-    stays committed, a stopped drain is a pause, not a rollback.
+    *isolation* passes through to ``bounded_batch_gucs`` and applies only
+    when this batch owns its transaction; a nested savepoint keeps the
+    caller transaction's isolation. Every aborted batch counts against
+    *sizer* when given, and re-raises; the caller's failure path retries
+    later at the latched reduced tier, and every batch this call already
+    committed stays committed, a stopped drain is a pause, not a rollback.
 
     This is the one body of the epilogue the prune family and the
     backend sweeps used to state three times (the two
@@ -1782,6 +1785,7 @@ async def _run_bounded_batch[T](
             statement_timeout_ms=statement_timeout_ms,
             statement_count=statement_count,
             force_custom_plan=force_custom_plan,
+            isolation=isolation,
         ):
             result = await work()
     if sizer is not None:

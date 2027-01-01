@@ -240,6 +240,14 @@ completion fence. The INFO shutdown cuts are classified as happy path for
 at `warning` and `off`. Update log alerts or dashboards that matched the
 removed event names.
 
+With the watchdog enabled, the configuration-load staleness invariant
+`dispatcher_command_timeout + period < max(period * watchdog_tick_grace_factor,
+watchdog_stale_floor)` now also covers `leader.sweep` (`period =
+TASKQ_SWEEP_INTERVAL`) and `leader.stranded_jobs` (`period =
+TASKQ_STRANDED_JOBS_INTERVAL`); configs that load today can be rejected at
+startup. See [breaking changes](breaking-changes.md#configuration-that-no-longer-loads)
+for the defaults that now fail and the remedy.
+
 ### Credential reload rotates leader connections in place without demotion
 
 Silent for workloads that only monitor queue throughput and leadership

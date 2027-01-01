@@ -1600,6 +1600,132 @@ async def test_no_fk_orphan_delete_guard_spares_a_row_whose_parent_exists(
     )
 
 
+@pytest.mark.parametrize(
+    "entry_point",
+    ["standalone", "automatic"],
+    ids=["standalone-helper", "automatic-sweep"],
+)
+@pytest.mark.parametrize(
+    "isolation",
+    ["read committed", "repeatable read", "serializable"],
+    ids=[
+        "read-committed-control",
+        "repeatable-read-session-default",
+        "serializable-session-default",
+    ],
+)
+async def test_orphan_cleanup_spares_attempt_when_rearchive_commits_during_wait_with_session_default(
+    pg_conn: asyncpg.Connection,
+    pg_dsn: str,
+    settings: TaskQSettings,
+    entry_point: str,
+    isolation: str,
+) -> None:
+    """A session default stable snapshot must not defeat the orphan slice.
+
+    The cleanup slice establishes its snapshot before it waits on the archive
+    writer window. A parent re-archived by the prune writer commits while the
+    slice waits; the bounded slice must force READ COMMITTED when it owns its
+    transaction so the guarded DELETE sees that parent and spares the old
+    attempt. Without the forced isolation, a session/database/role default of
+    repeatable read or serializable freezes the snapshot from before the wait
+    and deletes valid attempt history. Both cleanup entry points (the
+    standalone helper and the automatic archive-expiry sweep) are covered.
+    """
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    job_id = new_uuid()
+    await _seed_archive_attempt(pg_conn, job_id, schema=schema, attempt=1)
+    await _seed_terminal_job(
+        pg_conn,
+        schema,
+        status="succeeded",
+        finished_at=datetime.now(UTC) - timedelta(days=2),
+        job_id=job_id,
+    )
+    await _seed_job_attempt(pg_conn, job_id, schema=schema, attempt=2)
+
+    holder = await asyncpg.connect(pg_dsn)
+    writer = await asyncpg.connect(pg_dsn)
+    probe = await asyncpg.connect(pg_dsn)
+    reader = await asyncpg.connect(pg_dsn)
+    writer_task: asyncio.Task[PruneResult] | None = None
+    cleanup_task: asyncio.Task[int] | None = None
+    try:
+        await pg_conn.execute(
+            f'CREATE FUNCTION "{schema}".hold_archive_write() RETURNS trigger '
+            "LANGUAGE plpgsql AS $$ BEGIN "
+            "PERFORM pg_advisory_xact_lock(987654322); RETURN NEW; END; $$"
+        )
+        await pg_conn.execute(
+            f'CREATE TRIGGER hold_archive_write BEFORE INSERT ON "{schema}".jobs_archive '
+            f'FOR EACH ROW EXECUTE FUNCTION "{schema}".hold_archive_write()'
+        )
+        await holder.execute("SELECT pg_advisory_lock(987654322)")
+        writer_pid = int(await writer.fetchval("SELECT pg_backend_pid()"))
+        reader_pid = int(await reader.fetchval("SELECT pg_backend_pid()"))
+        writer_task = asyncio.create_task(
+            prune_terminal_jobs(
+                writer,
+                schema=schema,
+                retention_per_status={"succeeded": timedelta(0)},
+                archive_retention=timedelta(days=365),
+                batch_size=10,
+                statement_timeout_ms=15_000,
+            )
+        )
+        await wait_for_lock_waiter(probe, query_fragment="AS MATERIALIZED", pid=writer_pid)
+        if isolation != "read committed":
+            await reader.execute(f"SET default_transaction_isolation = '{isolation}'")
+
+        async def run_cleanup() -> int:
+            if entry_point == "standalone":
+                return await cleanup_orphan_archive_attempts(
+                    reader, schema=schema, batch_size=1, statement_timeout_ms=15_000
+                )
+            result = await archive_expiry_sweep(
+                reader, schema=schema, batch_size=1, statement_timeout_ms=15_000
+            )
+            return result.total_deleted
+
+        cleanup_task = asyncio.create_task(run_cleanup())
+        await wait_for_lock_waiter(probe, query_fragment="pg_advisory_xact_lock(", pid=reader_pid)
+        assert not cleanup_task.done()
+        assert not writer_task.done()
+        await holder.execute("SELECT pg_advisory_unlock(987654322)")
+        writer_result = await asyncio.wait_for(writer_task, timeout=10.0)
+        deleted = await asyncio.wait_for(cleanup_task, timeout=10.0)
+        assert writer_result.archived == 1
+        assert deleted == 0, "the committed parent must spare the old attempt"
+        retained = await _count(
+            pg_conn,
+            "job_attempts_archive",
+            schema=schema,
+            where=f"job_id = '{job_id}' AND attempt = 1",
+        )
+        assert retained == 1, (
+            "the old attempt whose parent the prune writer committed while the slice "
+            f"waited was deleted under session isolation {isolation!r} ({entry_point})"
+        )
+    finally:
+        if cleanup_task is not None and not cleanup_task.done():
+            cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cleanup_task
+        if writer_task is not None and not writer_task.done():
+            writer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer_task
+        await holder.close()
+        await writer.close()
+        await probe.close()
+        await reader.close()
+
+
 @pytest.mark.parametrize("ordering", ["cleanup-first", "writer-first"])
 async def test_orphan_cleanup_preserves_attempt_when_rearchive_commits_during_delete(
     pg_conn: asyncpg.Connection,
