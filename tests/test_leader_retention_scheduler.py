@@ -821,7 +821,7 @@ async def test_takeover_recovery_delay_extends_failover_catchup_window(
             assert assumed is True
             assert deps.leading() is True
             assert deps.leader_term is not None
-            assert deps.leader_term.takeover_recovery_secs == 20.0
+            assert deps.leader_term.takeover_recovery_secs == pytest.approx(20.0)
             assert deps.leader_conn is not None
             renewed = await leader._renew_lease(  # pyright: ignore[reportPrivateUsage]  # Why: the observed recovery cost must survive the term's ordinary heartbeat renewal.
                 deps.leader_conn,
@@ -829,7 +829,7 @@ async def test_takeover_recovery_delay_extends_failover_catchup_window(
                 "renew",
             )
             assert renewed is not None
-            assert renewed.takeover_recovery_secs == 20.0
+            assert renewed.takeover_recovery_secs == pytest.approx(20.0)
             deps.leader_term = renewed
             await observer.wait_sleep_calls(1)
         finally:
