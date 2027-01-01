@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.0...v0.15.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **workflows:** repair map aggregate retention reads, progress replay, and ledger codec safety ([0af5fc8](https://github.com/AZX-PBC-OSS/TaskQ/commit/0af5fc847d8cc2a30a5d5bc5a30a6ae0ac5d5e67)), refs [#1201](https://github.com/AZX-PBC-OSS/TaskQ/issues/1201) [#1202](https://github.com/AZX-PBC-OSS/TaskQ/issues/1202) [#1212](https://github.com/AZX-PBC-OSS/TaskQ/issues/1212)
+
 ## [0.15.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.14.0...v0.15.0) (2026-12-31)
 
 
