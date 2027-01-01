@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.4](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.3...v0.15.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **leader:** stop sweeps on demotion and drain archive and prune retention ([a0dc723](https://github.com/AZX-PBC-OSS/TaskQ/commit/a0dc723fef0b39f25e14a8cf69cfc08dddc861cb))
+* **retarget:** pin keyset batches to custom plans and stabilize the plan test ([ae2c77b](https://github.com/AZX-PBC-OSS/TaskQ/commit/ae2c77b28a5435159caff32e170be42e69da61f8))
+
 ## [0.15.3](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.2...v0.15.3) (2027-01-01)
 
 
