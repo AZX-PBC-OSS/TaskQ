@@ -180,6 +180,7 @@ from taskq.web._sse_limit import (
     release_stream_slot,
     session_gate,
 )
+from taskq.web._statement_timeout import set_statement_timeout
 from taskq.web._stream_broker import (
     STREAM_CLOSED,
     LiveResolver,
@@ -1119,8 +1120,8 @@ async def _load_progress_row(
     """
     async with pg_pool.acquire() as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
         async with conn.transaction(readonly=True):
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true)",
+            await set_statement_timeout(
+                conn,
                 f"{max(1, int(_STREAM_PG_READ_TIMEOUT_SECS * 1000))}ms",
             )
             row = await conn.fetchrow(sql.live, job_id)
