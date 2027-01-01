@@ -123,12 +123,15 @@ async def revert_stale_auto_disables(
     break the assume path that calls it; the failure is logged and the
     schedule is retried by the next assumption.
 
-    *should_stop* is the takeover caller's abort predicate: when it returns
-    True (or the worker-wide shutdown has begun), the remaining specs are
-    skipped so a multi-spec pass parks mid-loop instead of writing another
-    row a stopping or demoted worker no longer has the authority to write.
-    The boot pass passes nothing (a starting worker has no stop state) and
-    runs the full list.
+    *should_stop* is the takeover caller's abort predicate: the loop stops
+    when it returns True or ``deps.shutdown_start_event`` is set, so a
+    multi-spec pass parks mid-loop instead of writing another row a worker
+    that is stopping, demoted, or past its lease trust window no longer has
+    the authority to write - the takeover caller's predicate supplies all
+    three coverages, the event leg only the shutdown start. The boot pass
+    does not call this helper at all: ``_bootstrap.py`` drives the singular
+    :func:`revert_stale_auto_disable` per spec, and a starting worker has
+    no stop state, so the boot pass runs the full list.
     """
     reverted = 0
     for spec in specs:

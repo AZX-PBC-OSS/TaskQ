@@ -373,7 +373,7 @@ async def test_prune_contention_expiry_attempt_cleanup_and_disable_lifecycle(
     The prune drains a short ``FOR UPDATE SKIP LOCKED`` window past a held
     row lock. The expired archive rows then include a cross-floor attempt
     (``attempt.started_at < TSL policy floor <= parent.finished_at``), a
-    pre-existing orphan attempt on the no-FK shapes, and — on the TSL mode —
+    pre-existing orphan attempt on the no-FK shapes, and on the TSL mode,
     a live compressed chunk. The expiry sweep removes every expired parent
     with its attempts, so ``taskq migrate disable-hypertables`` converges to
     vanilla tables with the validated archive foreign key and no orphan

@@ -23,7 +23,11 @@ import pytest
 import structlog.testing
 
 from taskq import timescale as timescale_mod
+from taskq._advisory import (
+    ADVISORY_UNLOCK_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the session-scope release for the copy-window hold this regression places on the holder session; restating the statement here would drift from the lock machinery that owns the convention.
+)
 from taskq._ids import new_uuid
+from taskq.constants import ARCHIVE_COPY_WINDOW_LOCK_PURPOSE, schema_lock_name
 from taskq.migrate import apply_pending
 from taskq.testing._shared_containers import (
     creator_labels,
@@ -629,6 +633,89 @@ async def test_disable_survives_concurrent_inserts_and_deletes_in_copy_window(
         await setup_conn.close()
         await disable_conn.close()
         await writer_conn.close()
+
+
+async def test_disable_stages_recovery_copy_under_the_copy_window_lock(
+    timescale_dsn: str,
+) -> None:
+    """The disable's restore-heap staging cannot overlap a cleanup slice.
+
+    The maintenance orphan cleanup holds the schema's archive copy-window
+    advisory lock across each slice's parent-population discovery and its
+    guarded DELETE, so the disable's staging - the transaction that makes a
+    new parent-holding ``__restore`` copy visible - must wait behind an
+    in-flight slice instead of staging inside its window. A parent deleted
+    right after an uncoordinated staging captured it would survive only in
+    the copy, invisible to the slice's already-rendered parent-existence
+    guard, and its attempt would be deleted while still recoverable.
+    """
+    schema = "tscopylock_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    holder_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(
+            setup_conn, timescale_dsn, schema, n_events=5, n_archive=3, n_attempts=3
+        )
+        # The state an in-flight orphan-cleanup slice presents to the
+        # disable: the schema's copy-window lock held on another session.
+        # Session-scoped on purpose - a session hold of the same key blocks
+        # the staging transaction's xact acquire exactly like a slice's
+        # hold does, while an OPEN TRANSACTION holder would additionally
+        # stall the disable's pre-staging CONCURRENTLY index work on its
+        # snapshot and never reach the window under test.
+        await holder_conn.execute(
+            "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+            schema_lock_name(ARCHIVE_COPY_WINDOW_LOCK_PURPOSE, schema),
+        )
+        try:
+            disable_pid = await disable_conn.fetchval("SELECT pg_backend_pid()")
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            # The disable reaches the staging acquire and blocks behind the
+            # holder. The advisory bind is parameterized, so pin the lock
+            # barrier to the disable's backend pid; the prelude (census,
+            # policy removal, crash convergence, staging-schema rebuild)
+            # runs first, so the bound must cover it.
+            await wait_for_lock_waiter(
+                setup_conn,
+                query_fragment="pg_advisory_xact_lock",
+                pid=disable_pid,
+                timeout_s=60.0,
+            )
+            assert not await _relation_exists(setup_conn, schema, "jobs_archive__restore"), (
+                "the disable must not stage a recovery copy while a cleanup "
+                "slice holds the copy-window lock"
+            )
+        finally:
+            await holder_conn.execute(
+                ADVISORY_UNLOCK_SQL,
+                schema_lock_name(ARCHIVE_COPY_WINDOW_LOCK_PURPOSE, schema),
+            )
+        report = await asyncio.wait_for(disable_task, timeout=120.0)
+        assert set(report.converted) == {"jobs_archive", "job_attempts_archive", "job_events"}
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive')
+            == seeded["jobs_archive"]
+        )
+        assert await _hypertable_names(setup_conn, schema) == set()
+        assert await _archive_attempts_fk_validated(setup_conn, schema)
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await holder_conn.close()
+        await disable_conn.close()
 
 
 async def test_disable_converges_crash_debris_holding_cascade_deleted_events(

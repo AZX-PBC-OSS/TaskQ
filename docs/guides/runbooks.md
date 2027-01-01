@@ -196,20 +196,25 @@ for 5 minutes. Sweep batches are hitting deadlines (`TimeoutError`) or
 server-side cancels (`QueryCanceledError` from `statement_timeout`), or a
 gauge sampler's read did not complete.
 
-The `sweep_name` label tells you which. Batch names mean aborted sweep work.
-Sampler names mean a gauge read failed: `queue_depth`, `backlog_detection`,
-`actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`,
-`terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`,
-`queue_paused`, `dead_letter`, and `cron_disabled`. A dead sampler leaves its
-gauges stale or absent with nothing else naming the loss. For example, a dead
-`actor_backlog` read resolves [TaskQQueueDepthHigh](#taskqqueuedepthhigh) at
-the moment the incident is killing the read.
+The `sweep_name` label tells you which. Deadline names mean aborted sweep
+work. Sampler names mean a gauge read failed: `queue_depth`, `backlog_detection`,
+`actor_backlog`, `reservation_slots`, `queue_partitions`, `wf_progress`,
+`chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`,
+`ratelimit_buckets`, `queue_paused`, `dead_letter`, and `cron_disabled`. A
+dead sampler leaves its gauges stale or absent with nothing else naming the
+loss. For example, a dead `actor_backlog` read resolves
+[TaskQQueueDepthHigh](#taskqqueuedepthhigh) at the moment the incident is
+killing the read.
 
-The deadline names are the bounded batch loops — `prune`, `batch_prune`,
-`archive_expiry`, `cron`, `stranded_jobs`, `queue_partitions`,
-`scheduled_to_pending`, and `dlq_prune` — plus `leader.sweep`, the
+The deadline names span two families plus two loop-wide names. The dedicated
+bounded batch loops are names such as `prune`, `batch_prune`,
+`archive_expiry`, `cron`, `stranded_jobs`, `scheduled_to_pending`, and
+`queue_caps`. The periodic sweep-tick phases are names such as
+`expired_locks`, `deadline_exceeded`, `leaked_slots`, `expired_results`,
+`job_events_retention`, `keyed_row_reclaim`, `dlq_prune`, `stale_workers`,
+`stale_batches`, and the `wf_*` workflow sweeps. `leader.sweep` is the
 whole-tick fallback for a timeout that landed between named sweep phases, and
-`process_local_cleanup`, the sweep tick's process-local eviction tail. A
+`process_local_cleanup` is the sweep tick's process-local eviction tail. A
 `process_local_cleanup` timeout can fire on a follower as well as the leader:
 that tail runs on every worker, so the label names the phase, not the role.
 

@@ -2063,7 +2063,7 @@ async def test_uninterrupted_retry_completes_the_day_and_resets_the_streak(
 @pytest.mark.parametrize(
     "slow_phase",
     ["expiry_batch", "policy_probed_orphan_slice"],
-    ids=["expiry-batch-statement-count-5", "orphan-slice-statement-count-8"],
+    ids=["expiry-batch-statement-count-5", "orphan-slice-statement-count-10"],
 )
 async def test_archive_expiry_drain_liveness_covers_bounded_transaction_duration(
     monkeypatch: pytest.MonkeyPatch,
@@ -2071,7 +2071,7 @@ async def test_archive_expiry_drain_liveness_covers_bounded_transaction_duration
 ) -> None:
     """A legal multi-statement bounded transaction inside ``_archive_expiry_loop``
     (``statement_count=5`` for parent expiry -> 29s ``transaction_timeout``;
-    ``statement_count=8`` for the first policy-probed orphan slice -> 41s) must
+    ``statement_count=10`` for the first policy-probed orphan slice -> 49s) must
     not age ``leader.archive_expiry`` past its detector-2 staleness budget while
     every individual statement stays below ``statement_timeout_ms`` (4s)."""
     from taskq.backend._retention_floor import RetentionPolicyProbe
@@ -2113,8 +2113,8 @@ async def test_archive_expiry_drain_liveness_covers_bounded_transaction_duration
             # Transaction 1 is the no-FK parent-expiry batch (statement_count=5,
             # 6 statements including bounded_batch_gucs's GUC capture -> 29s bound).
             # Transaction 2 is _expiry_rows_remaining (statement_count=1).
-            # Transaction 3 is the first policy-probed orphan slice (statement_count=8,
-            # 9 statements including GUC capture + 2 policy reads -> 41s bound).
+            # Transaction 3 is the first policy-probed orphan slice (statement_count=10,
+            # 11 statements including GUC capture + 2 policy reads -> 49s bound).
             if slow_phase == "expiry_batch":
                 return tx_index[0] == 1
             return tx_index[0] == 3
@@ -2311,7 +2311,7 @@ async def test_prune_drain_liveness_covers_catalog_probe_and_bounded_transaction
     """A legal prune drain window - the archive catalog selection on the
     dispatcher pool (bounded by the pool's derived per-query bound, widened
     here past the configured timeout by a raised event-writer statement
-    budget) plus the statement_count=2 bounded transaction - must not age
+    budget) plus the statement_count=3 bounded transaction - must not age
     ``leader.prune`` past its detector-2 staleness budget, with every
     in-transaction statement below statement_timeout_ms."""
     from taskq.worker._watchdog import LoopLiveness
@@ -2329,8 +2329,8 @@ async def test_prune_drain_liveness_covers_catalog_probe_and_bounded_transaction
     # The dispatcher pool's applied per-query bound widens to
     # 16000ms / 0.8 = 20s while statement_timeout_ms stays 4000ms (derived
     # from the CONFIGURED dispatcher_command_timeout), so the bounded
-    # transaction's bound is 3 x 4000 + 5000 = 17s and the drain window's
-    # bound is 20 + 17 = 37s.
+    # transaction's bound is 4 x 4000 + 5000 = 21s and the drain window's
+    # bound is 20 + 21 = 41s.
     catalog_secs = 19.0
     tx_step_secs = 3.8
     stale_observations: list[list[str]] = []

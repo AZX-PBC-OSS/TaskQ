@@ -1171,6 +1171,48 @@ version 4 maximum`` error from Postgres.
 """
 
 
+ARCHIVE_COPY_WINDOW_LOCK_PURPOSE: Final[str] = "archive_copy_window"
+"""Advisory-lock purpose naming the archive recovery-copy population window.
+
+Two destructive windows share this lock so they can never overlap: the
+Timescale disable's recovery-copy staging transaction (which drops a
+leftover restore heap and CTAS-copies the live archive table into a fresh
+``__restore`` heap, making a new parent-holding copy visible at its
+commit) and each maintenance orphan-cleanup slice's discovery-to-delete
+window (the shape read that enumerates extant copies through the guarded
+DELETE). Without the exclusion, a copy staged between a slice's shape
+read and its DELETE would be invisible to the slice's already-rendered
+parent-existence guard, and a parent deleted from the live table right
+after the staging captured it would lose its attempt even though the copy
+still holds it. Both windows take the lock transaction-scoped and acquire
+it before holding any table lock, so neither waits on the other while
+holding anything, and the staging transaction's commit is the single
+moment the copy becomes visible and the lock releases - no gap between
+the two. Qualifying with the schema (via :func:`schema_lock_name`) keeps
+schemas in one database independent, the same reason the leader-election
+and sweep locks qualify."""
+
+
+ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE: Final[str] = "archive_writer_window"
+"""Advisory-lock purpose naming the archive writer-versus-cleanup window.
+
+Each maintenance orphan-cleanup slice holds this transaction-scoped lock
+exclusively from before its first read through commit, and each ordinary
+prune archive writer batch takes it shared as the first statement of its
+bounded batch transaction (before its candidate fetch and before any table
+lock). A re-archived parent therefore either commits before the slice's
+window opens, so the slice's guarded DELETE sees it and spares the attempt,
+or waits for the slice to commit instead of landing between the slice's
+probe and its DELETE. The staging transaction never takes this lock, so
+recovery-copy staging does not block archive writers; cleanup slices take
+the copy-window lock first and this lock second, both before any table
+lock, so the ordering is acyclic. The contract is cooperative: direct-SQL
+writers and archive writers from older versions do not take this advisory
+lock, the same boundary the recovery-copy staging window carries. Qualify
+with the schema via :func:`schema_lock_name` for the same per-schema
+isolation the copy window and leader locks use."""
+
+
 def schema_lock_name(purpose: str, schema: str) -> str:
     """Schema-qualified advisory-lock name: ``taskq:{purpose}:{schema}``.
 
@@ -1785,6 +1827,19 @@ def leader_wake_channel(schema: str) -> str:
         LEADER_WAKE_CHANNEL_FMT.format(schema_tag=schema_channel_tag(schema)), schema=schema
     )
 
+
+#: The trash name suffix the hypertable swap's rename gives the retired
+#: hypertable (``ALTER TABLE ... RENAME TO``): metadata-only and instant, and
+#: the moment the rows exist in two places. The trash survives, twin-verified,
+#: until the swap's last statement, so no crash order strands rows in a
+#: table whose only copy is about to be destroyed.
+_TRASH_SUFFIX: Final[str] = "__hypertable_trash"
+
+#: The restore-heap suffix the swap stages its verified row copy under before
+#: renaming the hypertable aside. Shared by the swap, crash convergence, the
+#: archive orphan census, and the maintenance orphan cleanup's parent
+#: population so the relation set cannot drift.
+_RESTORE_SUFFIX: Final[str] = "__restore"
 
 #: The widest ``str(uuid.UUID)`` (36 chars), the probe id
 #: :func:`check_channels_fit` interpolates where a channel carries one.

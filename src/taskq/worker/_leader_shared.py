@@ -22,6 +22,10 @@ from uuid import UUID
 import asyncpg
 import structlog
 
+from taskq._advisory import (
+    ADVISORY_XACT_LOCK_SHARED_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the archive writer window's shared acquire on the same hashtextextended key convention; a local copy would drift from the exclusive twin it must pair with.
+    ADVISORY_XACT_LOCK_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the one transaction-scoped advisory-acquire statement on the shared hashtextextended key convention, the twin the unlock template already lives there for; a local copy would drift from the convention it mirrors.
+)
 from taskq._reaper import cancel_and_reap_tasks
 from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
@@ -42,6 +46,10 @@ from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    _RESTORE_SUFFIX,  # pyright: ignore[reportPrivateUsage]  # Why: the crashed-swap relation-name contract the disable's census and this module's orphan-cleanup parent population share; one definition in the shared constants home.
+    _TRASH_SUFFIX,  # pyright: ignore[reportPrivateUsage]  # Why: as _RESTORE_SUFFIX.
+    ARCHIVE_COPY_WINDOW_LOCK_PURPOSE,
+    ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
@@ -49,6 +57,7 @@ from taskq.constants import (
     QUEUE_PARTITION_CONCURRENCY_PREFIX,
     WF_ON_TERMINAL_PENDING_KEY,
     require_schema,
+    schema_lock_name,
     validate_positive,
 )
 from taskq.dlq import (
@@ -1263,16 +1272,38 @@ def _compose_expiry_remaining_sql(schema: str, floor: datetime | None) -> str:
 
 
 #: The archive-attempt foreign key and hypertable unique key names, mirroring
-#: `taskq.timescale` / migration 01.00.44. Probed from pg_catalog only.
+#: `taskq.timescale` / migration 01.00.44. Probed from pg_catalog only. A
+#: NOT VALID foreign key still cascades new deletes, but proves nothing about
+#: rows that predated it: treat it as the no-validated-key shape so expiry
+#: keeps its bounded explicit drain and existing orphans still get cleaned.
 _ARCHIVE_ATTEMPTS_PARENT_FK = "job_attempts_archive_job_id_fkey"
 _ARCHIVE_ATTEMPTS_TRIPLE_UNIQUE = "job_attempts_archive_job_attempt_started_at_uniq"
+
+#: The jobs_archive crash-recovery relations a crashed hypertable disable can
+#: leave beside the live table, composed from the same swap-name suffixes
+#: `taskq.timescale` builds its census population from. The orphan cleanup's
+#: parent-existence guard spans every extant one of them: convergence absorbs
+#: their rows into the live table twin-first, so a parent that survives only
+#: in a copy still counts as its parent. This is the population contract the
+#: disable's own census and remediation SQL state. The population's
+#: stability is enforced, not assumed: every copy becomes visible inside the
+#: disable's staging transaction under the archive copy-window advisory lock
+#: (see :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`), and each
+#: orphan slice holds that lock across the shape read that enumerates these
+#: copies and the guarded DELETE that spans them, so the set a slice's guard
+#: renders is exactly the set that exists when the guard evaluates.
+_ARCHIVE_PARENT_RECOVERY_COPIES: Final[tuple[str, ...]] = (
+    f"jobs_archive{_TRASH_SUFFIX}",
+    f"jobs_archive{_RESTORE_SUFFIX}",
+)
+
 _ARCHIVE_ATTEMPT_SHAPE_SQL = (
     "SELECT "
     "EXISTS ("
     "  SELECT 1 FROM pg_catalog.pg_constraint c"
     "  JOIN pg_catalog.pg_class t ON t.oid = c.conrelid"
     "  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace"
-    "  WHERE c.conname = $1 AND c.contype = 'f'"
+    "  WHERE c.conname = $1 AND c.contype = 'f' AND c.convalidated"
     "    AND n.nspname = $2 AND t.relname = 'job_attempts_archive'"
     ") AS has_parent_fk, "
     "EXISTS ("
@@ -1281,7 +1312,13 @@ _ARCHIVE_ATTEMPT_SHAPE_SQL = (
     "  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace"
     "  WHERE c.conname = $3 AND c.contype = 'u'"
     "    AND n.nspname = $2 AND t.relname = 'job_attempts_archive'"
-    ") AS has_triple_key"
+    ") AS has_triple_key, "
+    "(SELECT coalesce(array_agg(candidate.name ORDER BY candidate.ord),"
+    " ARRAY[]::text[])"
+    " FROM unnest($4::text[], $5::text[]) WITH ORDINALITY"
+    " AS candidate(name, qualified, ord)"
+    " WHERE to_regclass(candidate.qualified) IS NOT NULL"
+    ") AS parent_recovery_copies"
 )
 
 
@@ -1420,61 +1457,158 @@ def _orphan_attempts_slice_sql(schema: str, *, triple_key: bool, with_floor: boo
     )
 
 
-def _orphan_attempts_parent_probe_sql(
-    schema: str, *, with_floor: bool, parent_lower_bound: bool = False
-) -> str:
+_ORPHAN_PARENT_PROBE_LOW_SLACK: Final[timedelta] = timedelta(hours=1)
+_ORPHAN_PARENT_PROBE_HIGH_SLACK: Final[timedelta] = timedelta(days=1)
+"""Slack around the slice's own ``started_at`` span for the fast-path parent
+probe on a converted hypertable.
+
+Writers legitimately stamp ``attempt.started_at > parent.finished_at``
+(deadline-exceeded and abandoned NULL-``started_at`` rows insert a
+``clock_timestamp()`` strictly after the parent's ``finished_at``; a backward
+wall-clock step does the same), so the low slack absorbs the routine gap and
+one chunk boundary, while the high slack covers a parent that outlived its
+last attempt's start by up to a day. Both are fast-path tuning only: any
+candidate outside the window is re-verified unconditionally by the floor-free
+parent-absence guard in :func:`_orphan_attempts_delete_sql` before a row is
+deleted, so no slack value can cause a false delete.
+"""
+
+_PROBE_BOUND_MIN: Final[datetime] = datetime.min.replace(tzinfo=UTC)
+_PROBE_BOUND_MAX: Final[datetime] = datetime.max.replace(tzinfo=UTC)
+
+
+def _orphan_parent_probe_bounds(
+    earliest_start: datetime, latest_start: datetime
+) -> tuple[datetime, datetime]:
+    """The jobs_archive ``finished_at`` window the fast-path probe binds.
+
+    ``[earliest_start - low slack, latest_start + high slack]``, clamped to
+    the representable range so an extreme ``started_at`` cannot underflow or
+    overflow the timestamptz bind. Never clamped toward the attempts floor:
+    a live parent whose ``finished_at`` sits below the floor (a
+    horizon-straddling chunk row) must stay reachable by the probe.
+    """
+    low = (
+        _PROBE_BOUND_MIN
+        if earliest_start <= _PROBE_BOUND_MIN + _ORPHAN_PARENT_PROBE_LOW_SLACK
+        else earliest_start - _ORPHAN_PARENT_PROBE_LOW_SLACK
+    )
+    high = (
+        _PROBE_BOUND_MAX
+        if latest_start >= _PROBE_BOUND_MAX - _ORPHAN_PARENT_PROBE_HIGH_SLACK
+        else latest_start + _ORPHAN_PARENT_PROBE_HIGH_SLACK
+    )
+    return low, high
+
+
+def _orphan_attempts_parent_probe_sql(schema: str, *, parent_window: bool = False) -> str:
     """Probe jobs_archive for the slice's distinct job ids.
 
-    The optional floor repeats the same partition-column bound as the slice so
-    an armed TSL policy's aged jobs_archive chunks are excluded and never read
-    even when an above-floor attempt is present. Without a policy,
-    *parent_lower_bound* applies the slice's earliest ``started_at`` instead:
-    an archived parent finishes no earlier than its attempts start, so older
-    parent chunks cannot contain any of the slice's parents and stay unread.
+    On a converted hypertable (*parent_window*) the probe binds both ends of
+    the window :func:`_orphan_parent_probe_bounds` derives from the slice's
+    own ``started_at`` span, so TimescaleDB excludes both older and newer
+    jobs_archive chunks: a time-clustered slice reads only the few chunks
+    around its own dates wherever it sits in the oldest-first keyset scan,
+    and a healthy slice never reaches the DELETE at all. The window is a
+    fast path, never a safety claim - because writers legitimately stamp
+    ``attempt.started_at > parent.finished_at``, any candidate the window
+    misses (a genuine orphan, a large backward clock step, a parent that
+    outlived the slack) is re-verified unconditionally by the floor-free
+    parent-absence guard in :func:`_orphan_attempts_delete_sql` before a row
+    is deleted. Plain tables are unchunked and keep the unbounded id probe.
+
+    The probe deliberately reads only the live table, never the crash-
+    recovery copies: a copy-parented attempt simply becomes a candidate the
+    exact guard spares, while probing the indexless copies would tax every
+    healthy slice during a crash window for candidates the guard re-verifies
+    anyway.
     """
     require_schema(schema)
-    # With no policy the caller binds the slice's earliest attempt start;
-    # otherwise it binds the policy floor. Both use the same bind slot.
-    floor = " AND p.finished_at >= $2::timestamptz" if with_floor or parent_lower_bound else ""
-    return f'SELECT p.id AS id FROM "{schema}".jobs_archive p WHERE p.id = ANY($1::uuid[]){floor}'
+    window = (
+        " AND p.finished_at >= $2::timestamptz AND p.finished_at <= $3::timestamptz"
+        if parent_window
+        else ""
+    )
+    return f'SELECT p.id AS id FROM "{schema}".jobs_archive p WHERE p.id = ANY($1::uuid[]){window}'
 
 
 def _orphan_attempts_delete_sql(
-    schema: str,
-    *,
-    triple_key: bool,
-    with_floor: bool = False,
-    parent_lower_bound: bool = False,
+    schema: str, *, triple_key: bool, parent_copies: tuple[str, ...] = ()
 ) -> str:
     """Delete exactly the orphan keys bound by one slice.
 
-    The parent-absence predicate is repeated on the DELETE itself so a parent
-    that appears between the slice probe and the write (for example a concurrent
-    re-archive) is spared. The parent probe carries either the armed policy
-    floor or, on a policy-less converted hypertable, the slice's earliest
-    attempt start. The latter is safe because a parent finishes no earlier than
-    its attempts start, and keeps the guard from sequentially scanning every
-    jobs_archive chunk for every bounded slice.
+    The parent-absence predicate is repeated on the DELETE itself, and it is
+    exact: ``present_parents`` is ``MATERIALIZED`` over ``p.id = ANY($1)``
+    and consumed through ``NOT EXISTS``, so every surviving jobs_archive
+    chunk is checked once per slice with no ``finished_at`` bound of any
+    kind. That boundlessness is the safety contract - no SQL predicate on
+    jobs_archive can prove a candidate parentless while excluding chunks, so
+    the fast-path window lives only in the probe and the DELETE trusts
+    nothing but the table itself.
+
+    The statement's own snapshot is not enough to spare a parent
+    re-archived concurrently: a commit landing after this statement's
+    snapshot is taken and before its rows are deleted is invisible to the
+    predicate. The slice therefore holds the schema's archive writer-window
+    advisory lock exclusively from before its first read through commit, and
+    ordinary prune archive writer batches take the same lock shared as the
+    first statement of their bounded batch transaction. A normal prune
+    re-archive thus either commits before the slice's window opens, leaving
+    its parent visible to this statement's snapshot, or waits for the slice
+    to commit. The boundary is cooperative: direct-SQL writers and archive
+    writers from older versions do not take the advisory lock, the same
+    boundary the recovery-copy staging window carries, so against them this
+    predicate still spares a parent already committed when the statement
+    runs but cannot see one committing during it.
+
+    *parent_copies* are the jobs_archive crash-recovery relations a crashed
+    disable left extant (see :data:`_ARCHIVE_PARENT_RECOVERY_COPIES`); the
+    guard spans every extant one because convergence absorbs their rows into
+    the live table, so a parent that survives only in a copy still counts as
+    its parent - the same population the disable's orphan census spans.
+    Judging the live table alone would delete an attempt before the parent
+    returns. The copies are read here and never in the fast-path probe: they
+    carry no usable id index (the swap strips the trash's indexes and the
+    restore heap is a plain copy), so only a slice whose candidates a copy
+    might hold pays their scan, and every healthy slice stays probe-cheap.
+    The population is a stable base, not a point-in-time guess: the slice
+    holds the schema's archive copy-window advisory lock across its
+    shape-read-to-delete window, and the disable's recovery-copy staging
+    holds the same lock across the transaction that makes a copy visible,
+    so no copy can appear between the shape read that enumerates
+    *parent_copies* and this DELETE's evaluation. A copy that is absorbed
+    away mid-window instead (crash convergence and the disable's row
+    return drop copies without taking the window lock) fails this
+    statement loudly - the rendered reference no longer exists - and the
+    batch retries with a fresh shape read; it never deletes against a
+    stale population.
     """
     require_schema(schema)
-    if (with_floor or parent_lower_bound) and not triple_key:
-        raise ValueError("an attempts/parent floor requires the hypertable triple-key shape")
     if triple_key:
         unnest = (
             "unnest($1::uuid[], $2::smallint[], $3::timestamptz[])"
             " AS o(job_id, attempt, started_at)"
         )
         match = "t.job_id = o.job_id AND t.attempt = o.attempt AND t.started_at = o.started_at"
-        floor = " AND p.finished_at >= $4::timestamptz" if with_floor or parent_lower_bound else ""
     else:
         unnest = "unnest($1::uuid[], $2::smallint[]) AS o(job_id, attempt)"
         match = "t.job_id = o.job_id AND t.attempt = o.attempt"
-        floor = ""
+    population_branches = [
+        f'SELECT p.id AS job_id FROM "{schema}".jobs_archive p WHERE p.id = ANY($1::uuid[])'
+    ]
+    for name in parent_copies:
+        population_branches.append(
+            f'SELECT p.id AS job_id FROM "{schema}"."{name}" p WHERE p.id = ANY($1::uuid[])'
+        )
+    population = " UNION ALL ".join(population_branches)
     return (
+        "WITH present_parents AS MATERIALIZED ("
+        f"{population}"
+        ") "
         f'DELETE FROM "{schema}".job_attempts_archive t'
         f" USING {unnest}"
         f" WHERE {match}"
-        f' AND NOT EXISTS (SELECT 1 FROM "{schema}".jobs_archive p WHERE p.id = t.job_id{floor})'
+        " AND NOT EXISTS (SELECT 1 FROM present_parents r WHERE r.job_id = t.job_id)"
         " RETURNING t.job_id"
     )
 
@@ -1501,10 +1635,10 @@ its drain gate stops.
 #: ``taskq.backend._txn_gucs._derive_transaction_timeout_ms``). Named once
 #: here so the retention loops' drain-gate liveness periods can derive from
 #: the same single source of truth instead of restating the counts.
-_PRUNE_ARCHIVE_BATCH_STATEMENTS: Final[int] = 2
+_PRUNE_ARCHIVE_BATCH_STATEMENTS: Final[int] = 3
 _EXPIRY_BATCH_STATEMENTS: Final[int] = 5
-_ORPHAN_SLICE_STATEMENTS: Final[int] = 5
-_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS: Final[int] = 8
+_ORPHAN_SLICE_STATEMENTS: Final[int] = 7
+_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS: Final[int] = 10
 #: The worst-case statement count between two drain-gate ticks of each
 #: retention drain. The prune drain's ``run_batch`` iteration pairs the
 #: catalog selection (outside the bounded transaction) with one
@@ -1517,18 +1651,33 @@ _ARCHIVE_EXPIRY_DRAIN_MAX_STATEMENTS: Final[int] = _ORPHAN_SLICE_POLICY_PROBED_S
 
 @dataclass(frozen=True, slots=True)
 class _ArchiveAttemptShape:
-    """Catalog facts the archive-expiry path needs about job_attempts_archive."""
+    """Catalog facts the archive-expiry path needs about the archive family.
+
+    ``has_parent_fk`` means a VALIDATED parent key. A NOT VALID key takes the
+    explicit no-FK path, which is safe beside its cascade and also remediates
+    orphan rows that were present when the key was added.
+
+    ``parent_recovery_copies`` names the jobs_archive crash-recovery relations
+    (``__hypertable_trash`` / ``__restore``) a crashed disable left extant at
+    this read. Only the orphan cleanup consumes it, to span its parent-
+    existence guard over the same population the disable's census spans; the
+    expiry batches read the same statement and ignore the column.
+    """
 
     has_parent_fk: bool
     has_triple_key: bool
+    parent_recovery_copies: tuple[str, ...] = ()
 
 
 async def _archive_attempt_shape(conn: ConnLike, *, schema: str) -> _ArchiveAttemptShape:
+    copy_names = _ARCHIVE_PARENT_RECOVERY_COPIES
     rows = await conn.fetch(
         _ARCHIVE_ATTEMPT_SHAPE_SQL,
         _ARCHIVE_ATTEMPTS_PARENT_FK,
         schema,
         _ARCHIVE_ATTEMPTS_TRIPLE_UNIQUE,
+        list(copy_names),
+        [f'"{schema}"."{name}"' for name in copy_names],
     )
     if not rows:
         raise RuntimeError("archive attempt shape probe returned no row")
@@ -1536,6 +1685,7 @@ async def _archive_attempt_shape(conn: ConnLike, *, schema: str) -> _ArchiveAtte
     return _ArchiveAttemptShape(
         has_parent_fk=bool(row["has_parent_fk"]),
         has_triple_key=bool(row["has_triple_key"]),
+        parent_recovery_copies=tuple(str(name) for name in (row["parent_recovery_copies"] or ())),
     )
 
 
@@ -1554,7 +1704,7 @@ class _OrphanScanProgress:
     cross-failover state would need a migration).
 
     Cursor advances only past a committed slice and resets on pass completion,
-    FK-present shape, key-shape change, and policy floor activation, removal,
+    validated-FK-present shape, key-shape change, and policy floor activation, removal,
     or widening. An active floor horizon that moves forward preserves the
     cursor because the newly excluded prefix is still behind it.
     """
@@ -1660,6 +1810,50 @@ async def _run_orphan_attempts_slice(
     async def work() -> _OrphanSliceOutcome:
         nonlocal attempts_floor
 
+        # The recovery-copy staging window is mutually exclusive with this
+        # slice's discovery-to-delete window. Both hold the schema's archive
+        # copy-window advisory lock (see
+        # :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`)
+        # transaction-scoped, acquired before either holds any table lock:
+        # a crash-recovery copy can therefore never become visible between
+        # the shape read below and the guarded DELETE, which is what makes
+        # the shape's copy population a stable base for the exact guard's
+        # UNION - a copy staged mid-slice would be invisible to the
+        # already-rendered guard while a concurrent live-parent delete could
+        # strand its attempts. The acquire precedes the table lock so this
+        # slice never waits on staging while holding table locks (no lock
+        # cycle through the advisory queue). Ordinary archive writers do not
+        # take this copy-window lock: only staging and cleanup slices pay
+        # it, so staging never blocks archive inserts or deletes. The wait
+        # is bounded by the batch's statement timeout and fails loudly
+        # through the shared arms, the same discipline the conversion-fencing
+        # table lock below follows when a disable's DDL holds the roots.
+        await conn.execute(
+            ADVISORY_XACT_LOCK_SQL,
+            schema_lock_name(ARCHIVE_COPY_WINDOW_LOCK_PURPOSE, schema),
+        )
+        # The archive writer window is mutually exclusive with this slice's
+        # read-to-delete window. Ordinary prune archive writer batches take
+        # the schema's writer-window advisory lock shared as the first
+        # statement of their bounded batch transaction (see
+        # :data:`taskq.constants.ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE`), while
+        # this slice holds it exclusively from before its first read through
+        # commit. A normal prune re-archive therefore either commits before
+        # this acquire (its parent is visible to the guarded DELETE below)
+        # or waits for this slice to commit, so no parent can land between
+        # the slice's probe and the DELETE where the already-taken snapshot
+        # would miss it. The acquire sits after the copy-window lock and
+        # before LOCK TABLE, so neither advisory queue waits on the other
+        # while holding a table lock, and staging never requests this lock
+        # so its copy window cannot cycle with archive writers. The contract
+        # is cooperative: direct-SQL or older-version archive writers do
+        # not take this lock, the same boundary the staging window carries.
+        # The wait is bounded by the batch's statement timeout and fails
+        # loudly through the shared arms.
+        await conn.execute(
+            ADVISORY_XACT_LOCK_SQL,
+            schema_lock_name(ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE, schema),
+        )
         # Conversion DDL must not land between the catalog decision and this
         # slice's read/delete. The same parent-first, root-only ACCESS SHARE
         # the expiry batch takes: the roots are what the conversion's
@@ -1705,16 +1899,12 @@ async def _run_orphan_attempts_slice(
             cursor_started_at = progress.cursor_started_at
         with_floor = attempts_floor is not None
         slice_sql = _orphan_attempts_slice_sql(schema, triple_key=triple_key, with_floor=with_floor)
-        parent_probe_sql = _orphan_attempts_parent_probe_sql(
-            schema,
-            with_floor=with_floor,
-            parent_lower_bound=triple_key,
-        )
+        parent_probe_sql = _orphan_attempts_parent_probe_sql(schema, parent_window=triple_key)
+        # The exact guard spans every extant crash-recovery parent copy the
+        # shape read found under this slice's table lock, so an attempt whose
+        # parent only a copy holds is spared for convergence to absorb.
         delete_sql = _orphan_attempts_delete_sql(
-            schema,
-            triple_key=triple_key,
-            with_floor=with_floor,
-            parent_lower_bound=triple_key,
+            schema, triple_key=triple_key, parent_copies=shape.parent_recovery_copies
         )
         # One-row bounded lookahead: the extra row proves more keys exist, so
         # an exact multiple of the slice size does not force an empty extra
@@ -1740,14 +1930,15 @@ async def _run_orphan_attempts_slice(
             )
         job_ids = list(dict.fromkeys(row["job_id"] for row in rows))
         probe_args: tuple[object, ...] = (job_ids,)
-        if with_floor or triple_key:
+        if triple_key:
+            # The fast-path window spans the slice's own started_at envelope
+            # plus slack on both ends, never clamped toward the attempts
+            # floor: any candidate it misses is exactly what the floor-free
+            # DELETE guard below re-verifies across every surviving chunk
+            # and every extant crash-recovery parent copy.
             earliest_start = min(row["started_at"] for row in rows)
-            parent_floor = (
-                max(attempts_floor, earliest_start)
-                if attempts_floor is not None
-                else earliest_start
-            )
-            probe_args += (parent_floor,)
+            latest_start = max(row["started_at"] for row in rows)
+            probe_args += _orphan_parent_probe_bounds(earliest_start, latest_start)
         parent_rows = await conn.fetch(parent_probe_sql, *probe_args)
         present = {row["id"] for row in parent_rows}
         orphan_rows = [row for row in rows if row["job_id"] not in present]
@@ -1758,12 +1949,6 @@ async def _run_orphan_attempts_slice(
                     [row["job_id"] for row in orphan_rows],
                     [row["attempt"] for row in orphan_rows],
                     [row["started_at"] for row in orphan_rows],
-                )
-                earliest_orphan_start = min(row["started_at"] for row in orphan_rows)
-                delete_args += (
-                    max(attempts_floor, earliest_orphan_start)
-                    if attempts_floor is not None
-                    else earliest_orphan_start,
                 )
             else:
                 delete_args = (
@@ -1791,19 +1976,39 @@ async def _run_orphan_attempts_slice(
         conn,
         work,
         statement_timeout_ms=statement_timeout_ms,
-        # LOCK + shape + slice + optional parent probe/delete, plus the
-        # first automatic slice's two policy reads and second shape read.
+        # Copy-window and writer-window advisory locks + LOCK + shape + slice
+        # + optional parent probe/delete, plus the first automatic slice's
+        # two policy reads and second shape read.
         statement_count=_ORPHAN_SLICE_POLICY_PROBED_STATEMENTS
         if policy_probe is not None
         else _ORPHAN_SLICE_STATEMENTS,
         sweep_name="archive_expiry",
         sizer=sizer,
-        # The converted-hypertable parent probe and delete carry a
-        # parameterized finished_at lower bound even without a policy floor
-        # (the slice's earliest attempt start). Pin custom planning so the
+        # The converted-hypertable fast-path parent probe carries a
+        # parameterized two-sided finished_at window (the slice's own
+        # started_at envelope plus slack). Pin custom planning so the
         # plancache's generic-plan flip cannot re-expand every parent chunk.
         force_custom_plan=True,
     )
+
+
+async def _require_orphan_cleanup_read_committed(conn: ConnLike) -> None:
+    """Refuse a caller snapshot that could hide a concurrent parent restore.
+
+    Orphan discovery and the guarded delete must see commits that land between
+    slices and during crash convergence. A stable caller snapshot cannot
+    provide that contract even with the copy-window advisory lock, so reject
+    it before the first orphan batch rather than risking a silent delete.
+    """
+    if not conn.is_in_transaction():
+        return
+    isolation = await conn.fetchval("SELECT pg_catalog.current_setting('transaction_isolation')")
+    if isolation != "read committed":
+        raise RuntimeError(
+            "orphan archive cleanup requires a read committed caller transaction: "
+            f"the connection is in a {isolation} transaction. Commit or roll back, "
+            "then run cleanup in autocommit or in a read committed transaction."
+        )
 
 
 async def _drain_orphan_archive_attempts(
@@ -1823,6 +2028,7 @@ async def _drain_orphan_archive_attempts(
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
         validate_positive("batch_size", batch_size)
+    await _require_orphan_cleanup_read_committed(conn)
     deleted = 0
     attempts = 0
     while True:
@@ -1901,6 +2107,36 @@ async def cleanup_orphan_archive_attempts(
     orphan phase inside :func:`archive_expiry_sweep` respects the policy floor,
     caps each run, and keeps its cursor in process memory; its cap or a probe
     ambiguity does not mark the archive-expiry day incomplete.
+
+    Parent existence is judged against the live ``jobs_archive`` plus any
+    crash-recovery copy of it a crashed hypertable disable left extant (the
+    same population the disable's census spans), so an attempt whose parent
+    only a copy holds is spared until convergence absorbs the parent. That
+    copy population cannot change under a slice: each slice and the
+    disable's recovery-copy staging share the schema's archive copy-window
+    advisory lock, so a copy staged while this helper drains waits for the
+    in-flight slice instead of appearing inside its shape-read-to-delete
+    window, and later slices see it through their own shape read. A parent
+    re-archived from the live table is likewise serialized against the
+    slice: each slice holds the schema's archive writer-window advisory
+    lock exclusively from before its first read through commit, and ordinary
+    prune archive writer batches take that lock shared as the first
+    statement of their bounded batch transaction, so a normal prune
+    re-archive either commits before the slice's window (the guarded DELETE
+    sees the parent and spares the attempt) or waits for the slice to
+    commit. The boundary is cooperative: direct-SQL writers and archive
+    writers from older versions do not take the writer-window advisory
+    lock, the same boundary the copy-window staging contract carries, and
+    against them the DELETE's own snapshot check only spares a parent
+    already committed when the statement runs. While a disable is staging
+    copies, a slice's copy-window wait is bounded by its statement timeout
+    and a timed-out slice fails loudly through the shared breaker arms and
+    is retried - it is never reported as a successful empty scan. The
+    helper still deletes only from the live attempt table; cleaning the
+    copies themselves stays the disable's remediation statements' work.
+    A caller-owned transaction must use READ COMMITTED isolation so each
+    slice can see parents restored or copies converged by other sessions;
+    stable-snapshot transactions are refused before the first orphan batch.
     """
     require_schema(schema)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
@@ -2030,6 +2266,7 @@ class _PruneArchiveBatch:
 async def _run_prune_archive_batch(
     conn: ConnLike,
     *,
+    schema: str,
     candidate_sql: str,
     write_sql: str,
     status: str,
@@ -2042,29 +2279,39 @@ async def _run_prune_archive_batch(
     sizer: SweepBatchSizer | None,
     ignored_errors: tuple[type[Exception], ...] = (),
 ) -> _PruneArchiveBatch:
-    """Run one archive batch: the candidate window, then the lock-bearing
-    write, inside one transaction.
+    """Run one archive batch: the writer-window shared lock, the candidate
+    window, then the lock-bearing write, inside one transaction.
 
-    The two statements exist for the plancache (see the comment above
-    ``_ARCHIVE_CANDIDATE_SQL``: a lock-bearing arm priced into the same
-    statement flips it to the generic plan past five executions, and the
-    generic form walks the terminal population), but they keep the
+    The first statement of the batch transaction takes the schema's archive
+    writer-window advisory lock shared (see
+    :data:`taskq.constants.ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE`) before the
+    candidate fetch and before any table lock, so ordinary prune batches run
+    in parallel with one another while still excluding a maintenance
+    orphan-cleanup slice, which holds the same lock exclusively from before
+    its first read through commit. A re-archived parent thus commits either
+    before the slice's window opens (its parent is visible to the slice's
+    guarded DELETE) or waits for the slice to commit, never landing between
+    the slice's probe and its DELETE. The boundary is cooperative: direct-SQL
+    or older-version archive writers do not take this lock.
+
+    The candidate and write statements stay split for the plancache (see the
+    comment above ``_ARCHIVE_CANDIDATE_SQL``: a lock-bearing arm priced into
+    the same statement flips it to the generic plan past five executions, and
+    the generic form walks the terminal population), but they keep the
     single-batch guarantees: the candidate window is a bounded
     LIMIT-terminated read, the write statement locks the batch by
     primary key and re-checks all three candidate predicates (terminal
-    status, retention age, and the root hold-back) at lock time, and both
-    run in the
-    transaction this helper opens, so the batch commits or not as a
-    unit under the same
-    server-side ``statement_timeout`` machinery
-    :func:`_run_prune_batch` applies.
+    status, retention age, and the root hold-back) at lock time, and all
+    three statements run in the transaction this helper opens, so the batch
+    commits or not as a unit under the same server-side ``statement_timeout``
+    machinery :func:`_run_prune_batch` applies.
 
-    Wall-clock bound: the transaction spans TWO batch statements, each under
-    its own ``statement_timeout``, plus the capture/bound statement, so one
-    batch can take up to 3x ``statement_timeout_ms`` (plus the commit margin)
-    - that is what the derived ``transaction_timeout``
-    (``3 * statement_timeout_ms`` plus a fixed margin) admits. Callers
-    sizing outer deadlines against a prune loop must budget the 3x bound,
+    Wall-clock bound: the transaction spans THREE batch statements, each
+    under its own ``statement_timeout``, plus the capture/bound statement, so
+    one batch can take up to 4x ``statement_timeout_ms`` (plus the commit
+    margin) - that is what the derived ``transaction_timeout``
+    (``4 * statement_timeout_ms`` plus a fixed margin) admits. Callers
+    sizing outer deadlines against a prune loop must budget the 4x bound,
     not one statement's.
 
     Failure accounting mirrors :func:`_run_prune_batch`: every aborted
@@ -2086,6 +2333,19 @@ async def _run_prune_archive_batch(
     """
 
     async def work() -> _PruneArchiveBatch:
+        # Take the archive writer window shared as the first statement of the
+        # bounded batch transaction, before the candidate fetch and before
+        # any table lock. Cleanup slices hold the same lock exclusively from
+        # before their first read through commit, so this batch either commits
+        # before a slice's window opens (the slice's guarded DELETE sees the
+        # archived parent) or waits for the slice to commit, and it can never
+        # commit a parent between a slice's probe and its DELETE. The wait is
+        # bounded by the batch's statement timeout and fails through the
+        # shared batch arms.
+        await conn.execute(
+            ADVISORY_XACT_LOCK_SHARED_SQL,
+            schema_lock_name(ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE, schema),
+        )
         candidate_args: tuple[object, ...] = (status, retention, size)
         if actor is not None:
             candidate_args += (actor,)
@@ -2270,11 +2530,17 @@ class _ArchiveCompatibilityRunner:
                 actor=actor,
                 excluded_columns=excluded,
             )
+            # The catalog read is an await: leadership can end while it is in
+            # flight. Re-check here, after that read and before the candidate
+            # window/delete batch, not only at the caller's earlier boundary.
+            if drain_gate is not None and not drain_gate():
+                return None
             self._log_variant_once(selection)
             ignored = _ARCHIVE_COMPATIBILITY_ERRORS if selection.supported else ()
             try:
                 return await _run_prune_archive_batch(
                     conn,
+                    schema=self._schema,
                     candidate_sql=selection.candidate_sql,
                     write_sql=selection.write_sql,
                     status=status,
@@ -2324,10 +2590,17 @@ async def prune_terminal_jobs(
     """Archive-and-delete terminal jobs past their retention, one bounded,
     self-committing batch at a time.
 
-    Each batch is one transaction of two statements (the bounded
-    candidate window, then the lock-bearing ``_ARCHIVE_CTE_SQL`` write:
-    jobs → jobs_archive, job_attempts → job_attempts_archive, jobs
-    DELETE), committed before the next batch runs. The batch runs under
+    Each batch is one transaction of three statements (the writer-window
+    shared advisory lock, the bounded candidate window, then the lock-bearing
+    ``_ARCHIVE_CTE_SQL`` write: jobs → jobs_archive, job_attempts →
+    job_attempts_archive, jobs DELETE), committed before the next batch runs.
+    The writer-window lock is taken shared before the candidate fetch and
+    before any table lock, so a maintenance orphan-cleanup slice holding the
+    same lock exclusively across its discovery-to-delete window either sees
+    this batch's archived parent before deleting an attempt or this batch
+    waits for the slice to commit; direct-SQL or older-version archive writers
+    do not take this advisory lock, the same cooperative boundary the
+    recovery-copy staging window carries. The batch runs under
     a server-side ``statement_timeout`` (the
     :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS`
     derivation), and when *sizer* is given its latched tier, not
@@ -2532,8 +2805,9 @@ async def _run_expiry_batch(
     deadlock each other. The lock is compatible with ordinary reads and
     writes and never runs outside the batch's bounded transaction.
 
-    The FK shape is one statement: the cascade ``DELETE`` removes parents and
-    their attempts together. The no-FK shape is three, in one transaction:
+    The validated-FK shape is one statement: the cascade ``DELETE`` removes
+    parents and their attempts together. The no-validated-FK shape is three,
+    in one transaction:
     the candidate window (expired parents, bounded by *size*), a row-bounded
     drain of those parents' attempts (bounded by *size* again, no
     ``started_at`` floor so cross-floor attempts leave with their parents),
@@ -2650,11 +2924,12 @@ async def archive_expiry_sweep(
     """Hard-delete expired ``jobs_archive`` rows, one bounded,
     self-committing batch at a time.
 
-    Each batch is one ``_EXPIRY_CTE_SQL`` statement on the vanilla
-    (foreign-key) shape, where the cascade removes each deleted parent's
-    attempts with it. On a no-FK shape (converted hypertables, where the
-    conversion dropped the cascade) each batch is three bounded statements
-    in one transaction: the same expired-parent window, a row-bounded drain
+    Each batch is one ``_EXPIRY_CTE_SQL`` statement on the validated
+    foreign-key shape, where the cascade removes each deleted parent's
+    attempts with it. On a shape without a validated FK (converted
+    hypertables, or a key left ``NOT VALID`` by a failed disable) each batch
+    is three bounded statements in one transaction: the same expired-parent
+    window, a row-bounded drain
     of those parents' attempts (no ``started_at`` floor, so cross-floor
     attempts leave with their parents), and the parent delete, which only
     removes parents whose attempts are already gone - so ``batch_size``
@@ -2670,9 +2945,9 @@ async def archive_expiry_sweep(
     state by one execution. The drain retries up to its bounded attempt cap
     and reports ``exhausted=False`` if capped with expired rows still present.
 
-    On no-FK shapes the automatic orphan-attempt phase runs after parent
-    expiry: an ambiguity-preserving ``job_attempts_archive`` policy probe
-    restricts the keyset cleanup to ``started_at >= floor`` when an armed
+    On shapes without a validated FK the automatic orphan-attempt phase runs
+    after parent expiry: an ambiguity-preserving ``job_attempts_archive``
+    policy probe restricts the keyset cleanup to ``started_at >= floor`` when an armed
     policy horizon exists, runs full-range when the answer is a clean
     no-policy, and skips the phase with zero orphan deletes when the probe is
     ambiguous. This public entry point performs one stateless bounded pass
@@ -2681,6 +2956,9 @@ async def archive_expiry_sweep(
     Orphan cap and policy ambiguity do not affect ``exhausted`` or the
     archive-expiry day latch; only the expired-parent cap or a drain-gate stop
     (including during the automatic orphan phase) reports non-exhaustion.
+    The orphan phase requires READ COMMITTED when this entry point runs
+    inside a caller-owned transaction; a stable snapshot is refused before
+    orphan deletion because it can hide a parent restored by convergence.
 
     The POLICY FLOOR (hypertable deployments only): when the connected
     server has a ``policy_retention`` job registered against

@@ -53,6 +53,8 @@ logger = get_logger(__name__)
 
 __all__ = [
     "ADVISORY_UNLOCK_SQL",
+    "ADVISORY_XACT_LOCK_SHARED_SQL",
+    "ADVISORY_XACT_LOCK_SQL",
     "DEADLINE_ERRORS",
     "DEFAULT_ADVISORY_LOCK_CLIENT_BACKSTOP_SLACK_S",
     "DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS",
@@ -65,6 +67,31 @@ __all__ = [
 
 #: Session-level advisory unlock matching TaskQ's ``hashtextextended($1, 0)`` key convention.
 ADVISORY_UNLOCK_SQL: Final[str] = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
+
+#: Transaction-scoped exclusive advisory acquire on the same
+#: ``hashtextextended($1, 0)`` string-key convention: the blocking twin of
+#: the migration machinery's try-lock and the enqueue path's bounded
+#: two-tier acquire, for the rare coordination windows whose holder wants
+#: plain statement-timeout semantics with the hold released at COMMIT (no
+#: unlock call to leak on an error path). Shared by the Timescale
+#: recovery-copy staging window, the maintenance orphan-cleanup slices, and
+#: the archive writer window's cleanup side (see
+#: :data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE` and
+#: :data:`taskq.constants.ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE`) so the
+#: destructive windows stay mutually exclusive from one definition.
+ADVISORY_XACT_LOCK_SQL: Final[str] = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+
+#: Transaction-scoped shared advisory acquire on the same
+#: ``hashtextextended($1, 0)`` string-key convention: ordinary prune archive
+#: writer batches take the archive writer window shared, so they run in
+#: parallel with one another while still excluding a cleanup slice's
+#: exclusive hold across its discovery-to-delete window (see
+#: :data:`taskq.constants.ARCHIVE_WRITER_WINDOW_LOCK_PURPOSE`). Held until
+#: the batch transaction commits or aborts, the same bounded lifetime as the
+#: exclusive twin.
+ADVISORY_XACT_LOCK_SHARED_SQL: Final[str] = (
+    "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+)
 
 #: The SHARED twin: ``pg_advisory_unlock`` releases only an EXCLUSIVE session
 #: hold (PostgreSQL keeps one release function per mode), so a shared acquire
@@ -155,14 +182,14 @@ _ADVISORY_TRY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 
 #: Contended-tier statement: queues the caller behind the current holder
 #: in Postgres' lock scheduler. Bounded by the ``lock_timeout`` GUC set
 #: inside the surrounding savepoint (see the acquire below).
-_ADVISORY_BLOCKING_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+_ADVISORY_BLOCKING_LOCK_SQL = ADVISORY_XACT_LOCK_SQL
 
 #: The SHARED twins of the two statements above, for callers whose hold must
 #: not serialize against other holders of the same key, only against an
 #: EXCLUSIVE taker (the actor-move target slot; its exclusive twin is the
 #: deregistration purge's try-lock decision).
 _ADVISORY_TRY_LOCK_SHARED_SQL = "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))"
-_ADVISORY_BLOCKING_LOCK_SHARED_SQL = "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+_ADVISORY_BLOCKING_LOCK_SHARED_SQL = ADVISORY_XACT_LOCK_SHARED_SQL
 
 #: Session-scoped fast path: returns bool without queueing, matching the
 #: transaction-scoped try-lock below but on a session lock that survives

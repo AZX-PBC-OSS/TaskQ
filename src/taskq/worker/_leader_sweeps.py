@@ -3306,7 +3306,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # behind its own try (the actor-backlog pattern): a
                     # count this cheap must not cost the tick the four
                     # established gauges above, and a failed read
-                    # goes absent rather than freezing — a cancel gauge
+                    # goes absent rather than freezing: a cancel gauge
                     # frozen at a stale level reads as "still pending",
                     # the opposite of the truth.
                     try:

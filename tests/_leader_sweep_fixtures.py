@@ -112,6 +112,8 @@ class FakeConn:
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.fetchval_calls.append((sql, args))
+        if "current_setting('transaction_isolation')" in sql:
+            return "read committed"
         return self._fetchval_result
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -475,11 +477,15 @@ class _FakeConnForPrune(FakeConn):
             )
             return rows
         if "pg_catalog.pg_constraint" in sql:
+            # The archive shape probe: no crash-recovery parent copies in the
+            # states these fakes model (the real-engine recovery-copy
+            # regression in tests/test_leader_prune.py covers the copies).
             return [
                 _FakeRecord(
                     {
                         "has_parent_fk": self.archive_attempts_fk,
                         "has_triple_key": self.archive_attempts_triple_key,
+                        "parent_recovery_copies": [],
                     }
                 )
             ]
@@ -522,6 +528,14 @@ class _FakeConnForPrune(FakeConn):
             return self._next_scripted_batch()
         if "ORDER BY job_id" in sql and "job_attempts_archive" in sql:
             return self._next_orphan_slice()
+        if "USING unnest(" in sql:
+            # The orphan delete: every bound key is an orphan the probe
+            # already filtered, so the double answers with all of them as
+            # deleted. Matched before the parent-probe branch because the
+            # delete's present_parents CTE carries the same
+            # ``jobs_archive p WHERE p.id = ANY`` text.
+            job_ids = args[0] if args and isinstance(args[0], list) else []
+            return [_FakeRecord({"job_id": job_id}) for job_id in job_ids]
         if "jobs_archive p WHERE p.id = ANY" in sql:
             job_ids = args[0] if args and isinstance(args[0], list) else []
             return [
@@ -529,9 +543,6 @@ class _FakeConnForPrune(FakeConn):
                 for job_id in job_ids
                 if job_id in self._present_parent_ids
             ]
-        if "USING unnest(" in sql:
-            job_ids = args[0] if args and isinstance(args[0], list) else []
-            return [_FakeRecord({"job_id": job_id}) for job_id in job_ids]
         if "pg_extension" in sql:
             return []
         if _is_prune_candidate_sql(sql):

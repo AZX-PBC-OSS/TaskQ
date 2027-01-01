@@ -35,9 +35,11 @@ from taskq._ids import new_uuid
 from taskq.backend._retention_floor import RetentionPolicyProbe
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import SweepBatchSizer
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.worker._leader_shared import (
     _archive_expiry_sweep_with_progress,  # pyright: ignore[reportPrivateUsage]
     _drain_orphan_archive_attempts,  # pyright: ignore[reportPrivateUsage]
+    _orphan_parent_probe_bounds,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production window's boundary behavior directly.
     _OrphanScanProgress,  # pyright: ignore[reportPrivateUsage]
     _run_prune_archive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the unit under test is the batch machinery; its callers are pinned end-to-end in tests/test_leader.py
     _run_prune_batch,  # pyright: ignore[reportPrivateUsage]
@@ -199,6 +201,17 @@ class _RecordingSizer(SweepBatchSizer):
 # ── The schema guards ────────────────────────────────────────────────────
 
 
+def test_orphan_parent_probe_bounds_clamps_datetime_extremes() -> None:
+    """The fast-path window remains bindable at timestamptz's sentinel edges."""
+    low, high = _orphan_parent_probe_bounds(
+        datetime.min.replace(tzinfo=UTC),
+        datetime.max.replace(tzinfo=UTC),
+    )
+
+    assert low == datetime.min.replace(tzinfo=UTC)
+    assert high == datetime.max.replace(tzinfo=UTC)
+
+
 async def test_cleanup_stale_workers_refuses_a_non_identifier_schema() -> None:
     """The statement interpolates the schema identifier, so a non-identifier
     schema must raise before any SQL is built — the same fail-loud contract
@@ -254,8 +267,8 @@ async def test_a_cancelled_batch_counts_against_the_sizer_and_raises() -> None:
 
 async def test_a_cancelled_archive_write_counts_against_the_sizer_and_raises() -> None:
     """Same contract on the archive variant: the write statement's deadline
-    abort is the breaker's signal too (the candidate window and the
-    archive write are two statements of one batch)."""
+    abort is the breaker's signal too (the writer-window lock, candidate
+    window, and archive write are statements of one batch)."""
 
     class _WriteCancels(_ScriptedConn):
         async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
@@ -273,6 +286,7 @@ async def test_a_cancelled_archive_write_counts_against_the_sizer_and_raises() -
     with pytest.raises(asyncpg.QueryCanceledError):
         await _run_prune_archive_batch(
             conn,  # type: ignore[arg-type]
+            schema="taskq",
             candidate_sql="SELECT id FROM jobs WHERE status = $1",
             write_sql="DELETE FROM jobs WHERE id = ANY($3)",
             status="succeeded",
@@ -316,6 +330,37 @@ async def test_a_closed_drain_gate_ends_the_drain_before_any_batch() -> None:
         "a closed drain gate must end the drain before the first batch "
         "statement: the gate exists to stop the drain between ticks"
     )
+
+
+async def test_prune_rechecks_drain_gate_after_archive_catalog_read() -> None:
+    """A demotion during the catalog read must not start the delete batch."""
+
+    class _CatalogCutConn(_ScriptedConn):
+        def __init__(self) -> None:
+            super().__init__(arm_batches={(status, None): [(1, 1)] for status in TERMINAL_STATUSES})
+            self.catalog_read = False
+
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if _is_catalog_probe(sql):
+                self.catalog_read = True
+            return await super().fetch(sql, *args)
+
+    conn = _CatalogCutConn()
+
+    result = await prune_terminal_jobs(
+        conn,  # type: ignore[arg-type]
+        retention_per_status={"succeeded": timedelta(days=1)},
+        archive_retention=timedelta(days=30),
+        schema="taskq",
+        drain_gate=lambda: not conn.catalog_read,
+    )
+
+    assert result.total_deleted == 0, (
+        "a candidate/delete batch committed after leadership was cut during its catalog read"
+    )
+    assert result.archived == 0
+    assert result.by_status == {}
+    assert result.exhausted is False
 
 
 async def test_a_full_batch_loops_for_another() -> None:
@@ -625,8 +670,8 @@ async def test_a_non_deadline_batch_failure_counts_against_the_sizer_and_raises(
 
 async def test_a_non_deadline_archive_write_failure_counts_against_the_sizer() -> None:
     """Same contract on the archive variant, failing the write arm: the
-    candidate window answers, the lock-bearing write raises, and that
-    abort is the breaker's signal too (the two statements are one batch)."""
+    writer-window lock and candidate window answer, the lock-bearing write
+    raises, and that abort is the breaker's signal too (one batch)."""
 
     sizer = _RecordingSizer()
     conn = _WriteViolatesNTimes(fail_times=3)
@@ -635,6 +680,7 @@ async def test_a_non_deadline_archive_write_failure_counts_against_the_sizer() -
         with pytest.raises(asyncpg.exceptions.UniqueViolationError):
             await _run_prune_archive_batch(
                 conn,  # type: ignore[arg-type]
+                schema="taskq",
                 candidate_sql="SELECT id FROM jobs WHERE status = $1",
                 write_sql="DELETE FROM jobs WHERE id = ANY($3)",
                 status="succeeded",
@@ -1090,7 +1136,13 @@ async def test_archive_expiry_sweep_emits_canonical_duration_and_committed_rows(
             if "current_setting(" in sql:
                 return await super().fetch(sql, *args)
             if "pg_catalog.pg_constraint" in sql:
-                return [{"has_parent_fk": True, "has_triple_key": False}]
+                return [
+                    {
+                        "has_parent_fk": True,
+                        "has_triple_key": False,
+                        "parent_recovery_copies": [],
+                    }
+                ]
             if "pg_extension" in sql:
                 return []
             if "AS remaining" in sql:
@@ -1337,7 +1389,10 @@ async def test_archive_expiry_automatic_orphan_phase_honors_a_policy_floor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An armed job_attempts_archive policy bounds the automatic orphan slice
-    to started_at >= horizon on the hypertable triple-key shape."""
+    to started_at >= horizon on the hypertable triple-key shape, while the
+    parent probe keeps its own two-sided window (never clamped up to the
+    floor, so a horizon-straddling live parent stays reachable) and the
+    delete guard stays floor-free and exact."""
     floor = datetime(2025, 1, 1, tzinfo=UTC)
 
     async def _probe(*args: object, **kwargs: object) -> RetentionPolicyProbe:
@@ -1364,15 +1419,28 @@ async def test_archive_expiry_automatic_orphan_phase_honors_a_policy_floor(
     assert "started_at >= $4::timestamptz" in slice_calls[0][0]
     assert slice_calls[0][1][3] == floor
     parent_probes = [
-        args for sql, args in conn.fetch_calls if "jobs_archive p WHERE p.id = ANY" in sql
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if "SELECT p.id AS id FROM" in sql and "jobs_archive p WHERE p.id = ANY" in sql
     ]
     assert len(parent_probes) == 1
-    assert parent_probes[0][1] == floor
+    probe_sql, probe_args = parent_probes[0]
+    assert "p.finished_at >= $2::timestamptz AND p.finished_at <= $3::timestamptz" in probe_sql
+    assert probe_args[1] == floor - leader_shared_mod._ORPHAN_PARENT_PROBE_LOW_SLACK  # pyright: ignore[reportPrivateUsage]  # Why: the probe window is the production derivation, not a restated arithmetic.
+    assert probe_args[2] == floor + leader_shared_mod._ORPHAN_PARENT_PROBE_HIGH_SLACK  # pyright: ignore[reportPrivateUsage]  # Why: same.
     orphan_deletes = [(sql, args) for sql, args in conn.fetch_calls if "USING unnest(" in sql]
     assert len(orphan_deletes) == 1
     delete_sql, delete_args = orphan_deletes[0]
     assert "NOT EXISTS" in delete_sql
-    assert delete_args[3] == floor
+    assert "present_parents AS MATERIALIZED" in delete_sql
+    assert "finished_at >=" not in delete_sql, (
+        "the destructive guard must carry no finished_at bound: no SQL "
+        "predicate can prove a candidate parentless while excluding chunks"
+    )
+    assert len(delete_args) == 3, (
+        f"the triple-key delete binds keys only (job ids, attempts, started "
+        f"at stamps), no floor: {delete_args!r}"
+    )
 
 
 async def test_archive_expiry_reprobes_foreign_key_before_orphan_phase() -> None:

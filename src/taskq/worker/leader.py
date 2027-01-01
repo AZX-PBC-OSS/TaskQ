@@ -2735,11 +2735,12 @@ class MaintenanceLeader:
         #
         # It runs BEFORE promotion, ahead of the replacement lock probe, so
         # the loops ``lead()`` wakes and the watchdog are never active during
-        # the pass: a stop or a watchdog demotion that lands mid-recovery
-        # aborts the remaining specs (the ``should_stop`` predicate covers
-        # both stop signals and the demotion-count turnover) and the assume
-        # itself hands the row back at the pre-promotion gate below, instead
-        # of leaving an active leader that keeps writing. A credential
+        # the pass: a stop, a watchdog demotion, or a lease trust expiry that
+        # lands mid-recovery aborts the remaining specs (the ``should_stop``
+        # predicate covers all three) and the assume itself hands the row
+        # back at the pre-promotion gate below, instead of leaving an active
+        # leader that keeps writing - or a spent term that keeps writing
+        # beside whichever peer legally took the row over. A credential
         # rotation that publishes during the pass is picked up by the
         # replacement lock probe that follows. Best-effort by contract (the
         # helper never raises for a per-spec failure), and this call site
@@ -2747,17 +2748,62 @@ class MaintenanceLeader:
         # cannot reach the pool must cost the term nothing, the next
         # assumption retries.
         assume_demotion_count = self._demotion_count()
+
+        def assumption_aborted() -> bool:
+            """Whether the won term is still safe to promote or keep writing.
+
+            The three invalidations the rest of the lease machinery honours:
+            this worker's shutdown, a watchdog demotion turnover, and the
+            term's trust window expiring on the loop's monotonic clock (the
+            split-brain rule ``_renew_term`` and ``WorkerDeps.leading``
+            already enforce: past that instant a peer may legally hold the
+            row, so one more maintenance write is one too many).
+            """
+            return (
+                self._stopping()
+                or self._demotion_count() != assume_demotion_count
+                or asyncio.get_running_loop().time() >= term.trusted_until
+            )
+
+        async def retire_opened_dedicated_conns(
+            detach_only_if: Callable[[], bool] | None = None,
+        ) -> None:
+            """Retire the dedicated conns this assume opened, fenced to them.
+
+            The same cleanup the conn-open error path performs: identity
+            fenced so a concurrent rotation's replacement survives, detached
+            under ``leader_conn_lock``, drained and closed outside it.
+            *detach_only_if* is evaluated under the lock - the
+            replacement-lock-probe error path detaches only when no
+            promotion happened and a further rotation superseded the probed
+            conn, the pre-promotion abort unconditionally (its own conns).
+            """
+            detached_dedicated: list[_DetachedLeaderConn] = []
+            async with self._deps.leader_conn_lock:
+                if detach_only_if is None or detach_only_if():
+                    slots_to_detach: list[_LeaderConnSlot] = []
+                    if self._cron_conn is opened_cron:
+                        slots_to_detach.append("cron_conn")
+                    if self._leader_monitor_conn is opened_monitor:
+                        slots_to_detach.append("leader_monitor_conn")
+                    if slots_to_detach:
+                        detached_dedicated = self._detach_leader_conns(slots_to_detach)
+            if detached_dedicated:
+                await self._retire_detached_conns(
+                    detached_dedicated,
+                    mid_run=True,
+                    close_timeout=CLOSE_TIMEOUT_SECS,
+                )
+
         takeover_recovery_secs = 0.0
-        if self._cron_specs and not self._stopping():
+        if self._cron_specs and not assumption_aborted():
             recovery_started = time.monotonic()
             try:
                 await revert_stale_auto_disables(
                     self._deps,
                     self._deps.settings,
                     self._cron_specs,
-                    should_stop=lambda: (
-                        self._stopping() or self._demotion_count() != assume_demotion_count
-                    ),
+                    should_stop=assumption_aborted,
                 )
             except Exception as exc:  # Why: the assume path's own error boundary above treats an exception as assume-failure and hands the lease back; a recovery that cannot run is a degraded maintenance plane, not a lost election.
                 log.warning(
@@ -2773,73 +2819,54 @@ class MaintenanceLeader:
         if current_lock_conn is not lock_conn:
             if current_lock_conn is not None:
                 self._assume_conn = current_lock_conn
-            try:
-                async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
-                    got_lock = await self._probe_election_lock(current_lock_conn)
-            except TimeoutError:
-                got_lock = False
-            except Exception:
-                # If a further rotation superseded current_lock_conn before
-                # promotion, the caller's fenced cleanup skips leader_conn (or
-                # suppresses a stale InternalClientError). Retire only the
-                # dedicated conns this assume opened so they do not leak.
-                detached_dedicated: list[_DetachedLeaderConn] = []
-                async with self._deps.leader_conn_lock:
-                    if (
-                        not self._deps.is_leader.is_set()
-                        and self._deps.leader_conn is not current_lock_conn
-                    ):
-                        slots_to_detach: list[_LeaderConnSlot] = []
-                        if self._cron_conn is opened_cron:
-                            slots_to_detach.append("cron_conn")
-                        if self._leader_monitor_conn is opened_monitor:
-                            slots_to_detach.append("leader_monitor_conn")
-                        if slots_to_detach:
-                            detached_dedicated = self._detach_leader_conns(slots_to_detach)
-                if detached_dedicated:
-                    await self._retire_detached_conns(
-                        detached_dedicated,
-                        mid_run=True,
-                        close_timeout=CLOSE_TIMEOUT_SECS,
+            if not assumption_aborted():
+                # A term already aborted (stop, demotion, or spent trust)
+                # never promotes: the courtesy probe's up-to-
+                # dispatcher_command_timeout wait would be paid on a row the
+                # pre-promotion gate below hands straight back, so skip it.
+                try:
+                    async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                        got_lock = await self._probe_election_lock(current_lock_conn)
+                except TimeoutError:
+                    got_lock = False
+                except Exception:
+                    # If a further rotation superseded current_lock_conn
+                    # before promotion, the caller's fenced cleanup skips
+                    # leader_conn (or suppresses a stale
+                    # InternalClientError). Retire only the dedicated conns
+                    # this assume opened so they do not leak.
+                    await retire_opened_dedicated_conns(
+                        detach_only_if=lambda: (
+                            not self._deps.is_leader.is_set()
+                            and self._deps.leader_conn is not current_lock_conn
+                        )
                     )
-                raise
-            if not got_lock:
-                log.info(
-                    "leader-advisory-lock-unavailable",
-                    kind="leader_advisory_lock_unavailable",
-                    worker_id=str(self._worker_id),
-                )
-        # The replacement lock probe can span a stop signal or a watchdog
-        # demotion too. This is the pre-promotion gate: a stopping worker
-        # never takes the role, and a demoted one hands the row back instead
-        # of promoting into a term the watchdog already ended. No await sits
-        # between this check and ``lead()`` through the gauge and the
-        # elected log, so nothing can change state in between.
-        if self._stopping() or self._demotion_count() != assume_demotion_count:
+                    raise
+                if not got_lock:
+                    log.info(
+                        "leader-advisory-lock-unavailable",
+                        kind="leader_advisory_lock_unavailable",
+                        worker_id=str(self._worker_id),
+                    )
+        # The replacement lock probe can span a stop signal, a watchdog
+        # demotion, or the lease trust window's end too. This is the
+        # pre-promotion gate: a stopping worker never takes the role, a
+        # demoted one hands the row back instead of promoting into a term
+        # the watchdog already ended, and a trust-expired one refuses a
+        # term a peer may already legally hold. No await sits between
+        # this check and ``lead()`` through the gauge and the elected
+        # log, so nothing can change state in between.
+        if assumption_aborted():
             await self._resign_at_stop()
             if not self._stopping():
-                # Demoted while not stopping: this pod continues as a
-                # follower, so retire the dedicated conns this failed assume
-                # opened before they leak on it - the same cleanup the
-                # conn-open error path performs, fenced to the exact conns
-                # this attempt opened so a concurrent rotation's replacement
-                # survives. A stopping worker leaves them to run()'s
-                # teardown.
-                detached_dedicated: list[_DetachedLeaderConn] = []
-                async with self._deps.leader_conn_lock:
-                    slots_to_detach: list[_LeaderConnSlot] = []
-                    if self._cron_conn is opened_cron:
-                        slots_to_detach.append("cron_conn")
-                    if self._leader_monitor_conn is opened_monitor:
-                        slots_to_detach.append("leader_monitor_conn")
-                    if slots_to_detach:
-                        detached_dedicated = self._detach_leader_conns(slots_to_detach)
-                if detached_dedicated:
-                    await self._retire_detached_conns(
-                        detached_dedicated,
-                        mid_run=True,
-                        close_timeout=CLOSE_TIMEOUT_SECS,
-                    )
+                # Demoted or trust-expired while not stopping: this pod
+                # continues as a follower, so retire the dedicated conns
+                # this failed assume opened before they leak on it - the
+                # same cleanup the conn-open error path performs, fenced to
+                # the exact conns this attempt opened so a concurrent
+                # rotation's replacement survives. A stopping worker leaves
+                # them to run()'s teardown.
+                await retire_opened_dedicated_conns()
             return False
         # Publish the observed recovery cost with the term it delayed. The
         # retention loops add this actual elapsed time to their catch-up
@@ -2855,10 +2882,15 @@ class MaintenanceLeader:
         record_election_attempt(str(self._worker_id), won=True)
         # The lease gauge's elect arm: the server just stamped
         # expires_at = now + leader_lease, so the TTL as of this win is the
-        # full lease. Mirror-armed on every successful renewal below.
-        record_leader_lease_expires_in_seconds(
-            str(self._worker_id), self._deps.settings.resolved_leader_lease
-        )
+        # full lease. Mirror-armed on every successful renewal below. The
+        # leading() check is defence-in-depth for the gauge only (the
+        # pre-promotion gate above is the authority): a term whose trust
+        # window closed between the gate and here must not publish a
+        # full-TTL expiry for a lease this pod no longer trusts.
+        if self._deps.leading():
+            record_leader_lease_expires_in_seconds(
+                str(self._worker_id), self._deps.settings.resolved_leader_lease
+            )
         log.info(
             "leader-elected",
             kind="leader_elected",

@@ -41,6 +41,7 @@ from taskq.worker._leader_shared import (
 )
 from taskq.worker.deps import LeaderFlag, LeaderTerm, WorkerDeps
 from taskq.worker.leader import (
+    _LEADER_TRUST_MARGIN_SECS,
     LeaderElection,
     MaintenanceLeader,
     _build_retention_per_status,
@@ -219,6 +220,8 @@ class FakeConn:
         self.fetchval_calls.append((sql, args))
         if self._on_fetchval is not None:
             self._on_fetchval()
+        if "current_setting('transaction_isolation')" in sql:
+            return "read committed"
         if _is_server_clock_read(sql):
             return datetime.now(UTC)
         if _is_lease_statement(sql):
@@ -267,6 +270,8 @@ class FakeConn:
             return "SELECT 1"  # the wake broadcast; the tag is unread
         if "pg_advisory_unlock" in sql:
             return "SELECT 1"  # the release's execute round; the verdict rides fetchval
+        if "pg_advisory_xact_lock" in sql:
+            return "SELECT 1"  # the orphan slice's recovery-copy window lock; acquired or the statement blocks/fails, the tag is unread
         if (
             normalized.startswith("LOCK TABLE ONLY")
             and ".JOBS_ARCHIVE" in normalized
@@ -1846,7 +1851,15 @@ class _FakeConnForPrune(FakeConn):
         if "pg_catalog.pg_attribute" in sql:
             return _default_prune_catalog_rows()
         if "pg_catalog.pg_constraint" in sql:
-            return [_FakeRecord({"has_parent_fk": True, "has_triple_key": False})]
+            return [
+                _FakeRecord(
+                    {
+                        "has_parent_fk": True,
+                        "has_triple_key": False,
+                        "parent_recovery_copies": [],
+                    }
+                )
+            ]
         if "AS remaining" in sql:
             return [_FakeRecord({"remaining": False})]
         if "actor_config" in sql:
@@ -3790,6 +3803,22 @@ async def test_watchdog_closes_taskq_owned_leader_conn() -> None:
 # ``close_conn_bounded``; the shrink seam is the same module-global
 # monkeypatch convention as tests/test_worker_deps_teardown.py.
 
+# The shrunk close bound's floor. The retirement episode's budget is
+# wall-clock and has to cover asyncio's own machinery: the gather that
+# runs the per-conn retire tasks and the wait_for task that runs close()
+# must both get their first event-loop slot inside it. At tens of ms a
+# co-tenancy stall under pytest-xdist delays those task starts past the
+# whole budget, the episode expires before any close is attempted, every
+# conn lands in the terminate-without-close arm - exactly the fail-safe
+# the production code is designed for - and the "close was attempted"
+# pins (close_calls == 1, terminated is False on the healthy conn) go
+# red for correct code. 1.0s keeps the stalls that flip it two orders
+# of magnitude away while costing each hung-close test one second; the
+# drain-arm pin below keeps its own 0.01s grace, which dominates its
+# episode and is stall-robust (the drain arm fires on the grace timer
+# whether or not the inner wait task was ever scheduled).
+_HUNG_CLOSE_SHRUNK_SECS: float = 1.0
+
 
 async def test_close_leader_owned_conns_terminates_hung_close(
     monkeypatch: pytest.MonkeyPatch,
@@ -3799,7 +3828,7 @@ async def test_close_leader_owned_conns_terminates_hung_close(
     gracefully, nulls both attrs, and clears is_leader."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader, deps, _backend, _, _, _shutdown = await _make_leader()
     deps.is_leader.set()
     cron = FakeConn()
@@ -3871,7 +3900,7 @@ async def test_close_leader_owned_conns_clears_is_leader_before_closes_complete(
     taking over (review N2)."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader, deps, _backend, _, _, _shutdown = await _make_leader()
     deps.is_leader.set()
     cron = _CloseEntryConn()
@@ -3883,7 +3912,7 @@ async def test_close_leader_owned_conns_clears_is_leader_before_closes_complete(
 
     # Why the outer timeout: unguarded, the clear runs only after both bounded
     # closes finish, so the red state's assertion window is bounded by the
-    # 0.05s shrink seam; the guard keeps a regression from hanging.
+    # shrunk close bound; the guard keeps a regression from hanging.
     async with asyncio.timeout(5):
         task = asyncio.create_task(leader._close_leader_owned_conns())
         # Wait until both close()s have been entered (not completed)...
@@ -3911,7 +3940,7 @@ async def test_close_leader_owned_conns_mid_run_false_logs_teardown_family(
     as an unexpected mid-run close timeout (review N6)."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader, deps, _backend, _, _, _shutdown = await _make_leader()
     deps.is_leader.set()
     cron = FakeConn()
@@ -3919,7 +3948,7 @@ async def test_close_leader_owned_conns_mid_run_false_logs_teardown_family(
     cron.close_wait.clear()  # close() blocks forever from now on
 
     with structlog.testing.capture_logs() as captured:
-        # Why the outer timeout: if the 0.05s bound regresses, fail fast
+        # Why the outer timeout: if the shrunk close bound regresses, fail fast
         # instead of hanging until pytest-timeout.
         async with asyncio.timeout(5):
             await leader._close_leader_owned_conns(mid_run=False)
@@ -3944,7 +3973,7 @@ async def test_close_leader_owned_conns_default_mid_run_logs_mid_run_family(
     ``conn-close-*`` (existing behaviour pinned)."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader, deps, _backend, _, _, _shutdown = await _make_leader()
     deps.is_leader.set()
     cron = FakeConn()
@@ -3952,7 +3981,7 @@ async def test_close_leader_owned_conns_default_mid_run_logs_mid_run_family(
     cron.close_wait.clear()  # close() blocks forever from now on
 
     with structlog.testing.capture_logs() as captured:
-        # Why the outer timeout: if the 0.05s bound regresses, fail fast
+        # Why the outer timeout: if the shrunk close bound regresses, fail fast
         # instead of hanging until pytest-timeout.
         async with asyncio.timeout(5):
             await leader._close_leader_owned_conns()
@@ -3979,7 +4008,7 @@ async def test_run_final_teardown_closes_leader_conns_with_teardown_family(
     close path does any work (review N6 wiring pin)."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader, deps, _backend, _, _, shutdown = await _make_leader()
     deps.is_leader.set()
     cron = FakeConn()
@@ -3990,7 +4019,7 @@ async def test_run_final_teardown_closes_leader_conns_with_teardown_family(
     shutdown.set()  # all loops exit immediately; only the finally does work
 
     with structlog.testing.capture_logs() as captured:
-        # Why the outer timeout: if the 0.05s bound regresses, fail fast
+        # Why the outer timeout: if the shrunk close bound regresses, fail fast
         # instead of hanging until pytest-timeout.
         async with asyncio.timeout(5):
             await leader.run(shutdown)
@@ -4019,7 +4048,7 @@ async def test_step_down_terminates_hung_taskq_owned_leader_close(
     path completes instead of stalling."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     leader_conn = FakeConn(fetchval_result=True)
     leader, deps, _backend, _, _, _shutdown = await _make_leader(leader_conn=leader_conn)
     deps.owns_leader_conn = True
@@ -4648,7 +4677,7 @@ async def test_drain_timeout_warning_matches_requested_alert_family(
     """Drain-grace expiry logs the requested alert family with drain phase and budget."""
     import taskq.worker.leader as leader_mod
 
-    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", _HUNG_CLOSE_SHRUNK_SECS)
     monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 0.01)
     leader, deps, _backend, _live, _pool, _shutdown = await _make_leader()
     deps.is_leader.set()
@@ -5717,7 +5746,12 @@ async def test_a_blip_after_a_peer_takeover_gets_a_fresh_trust_window(
     leader, deps, _backend, _first_conn, _, shutdown = await _make_leader(
         leader_conn=_SteerableConn(timeline, state),
         monkeypatch=None,
-        leader_lease=1.0,
+        # The lease must clear _LEADER_TRUST_MARGIN_SECS (1.0s): the
+        # pre-promotion gate refuses a term whose trust window is already
+        # spent, and a lease equal to the margin leaves every term born
+        # expired. 2.0s gives each won term a 1.0s trust window - the
+        # blip-and-recover cycle still runs in test time.
+        leader_lease=2.0,
     )
 
     task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]  # Why: the election loop is the episode state machine under test.
@@ -6543,7 +6577,7 @@ async def test_assume_leadership_runs_the_cron_takeover_recovery(
         clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
         cron_specs=[spec],
     )
-    await leader2._assume_leadership(_won_election(), 0.0)
+    await leader2._assume_leadership(_won_election(), asyncio.get_running_loop().time())
 
     assert spec_calls, "the assume path must run the takeover recovery"
     assert captured["specs"] == [spec]
@@ -6567,7 +6601,7 @@ async def test_assume_leadership_without_specs_skips_the_recovery(
     monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", fake_recovery)
 
     leader, deps, _backend, _conn, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
-    await leader._assume_leadership(_won_election(), 0.0)
+    await leader._assume_leadership(_won_election(), asyncio.get_running_loop().time())
 
     assert not called
     assert deps.is_leader.is_set()
@@ -6600,7 +6634,7 @@ async def test_assume_leadership_survives_a_failing_takeover_recovery(
         clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
         cron_specs=[spec],
     )
-    await leader2._assume_leadership(_won_election(), 0.0)
+    await leader2._assume_leadership(_won_election(), asyncio.get_running_loop().time())
 
     assert deps.is_leader.is_set(), (
         "the takeover recovery is best-effort; a pass that cannot reach "
@@ -6649,7 +6683,9 @@ async def test_assume_leadership_fences_lease_after_stop_or_demotion_during_reco
     monkeypatch.setattr(otel_mod, "_otel_enabled", True)
     monkeypatch.setattr(otel_mod, "_leader_lease_expires_in_seconds_cache", None)
 
-    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real pre-promotion gate.
+    assumed = await leader_with_cron._assume_leadership(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real pre-promotion gate.
+        _won_election(), asyncio.get_running_loop().time()
+    )
 
     assert assumed is False, "the election loop owns the subsequent handover"
     assert not deps.is_leader.is_set(), "a stopped or demoted worker must not be promoted"
@@ -6833,12 +6869,147 @@ async def test_takeover_recovery_aborts_remaining_specs_on_stop_or_demotion(
 
     monkeypatch.setattr(cron_recovery_mod, "revert_stale_auto_disable", fake_single_recovery)
 
-    assumed = await leader_with_cron._assume_leadership(_won_election(), 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: drive the real abort predicate through the real takeover pass.
+    assumed = await leader_with_cron._assume_leadership(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real abort predicate through the real takeover pass.
+        _won_election(), asyncio.get_running_loop().time()
+    )
 
     assert visited == ["abort_actor_a"], (
         f"the recovery pass continued past a {transition} transition: {visited}"
     )
     assert assumed is False, "an aborted recovery must not promote the pod"
+
+
+@pytest.mark.parametrize("has_specs", [True, False], ids=["with_cron_specs", "without_cron_specs"])
+async def test_assume_leadership_rejects_term_whose_trust_window_expired(
+    monkeypatch: Any,
+    has_specs: bool,
+) -> None:
+    """When the won lease's trust window has already elapsed during assumption
+    or takeover recovery, recovery writes are skipped, promotion is refused,
+    no expired-term lease gauge is published, the won row is handed back
+    fenced, and the newly opened dedicated connections are retired."""
+    import taskq.obs._otel as otel_mod
+    import taskq.worker._cron_recovery as cron_recovery_mod
+
+    specs = (
+        [
+            CronScheduleSpec(
+                actor="expired_trust_actor_a",
+                name="hourly",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+            ),
+            CronScheduleSpec(
+                actor="expired_trust_actor_b",
+                name="hourly",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+            ),
+        ]
+        if has_specs
+        else []
+    )
+    visited: list[str] = []
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    leader_under_test = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        leader._backend,  # type: ignore[arg-type]  # Why: the InMemoryBackend satisfies the Backend protocol at runtime.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        cron_specs=specs,
+    )
+    leader_under_test._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct assume callers bind the worker-wide event as run() does.
+
+    async def fake_single_recovery(_deps: Any, _settings: Any, spec: Any) -> bool:
+        visited.append(spec.actor)
+        return False
+
+    monkeypatch.setattr(cron_recovery_mod, "revert_stale_auto_disable", fake_single_recovery)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(otel_mod, "_leader_lease_expires_in_seconds_cache", None)
+
+    expired_attempt_started = asyncio.get_running_loop().time() - (
+        deps.settings.resolved_leader_lease + 1.0
+    )
+    assumed = await leader_under_test._assume_leadership(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real recovery abort predicate and pre-promotion gate.
+        _won_election(), expired_attempt_started
+    )
+
+    assert visited == [], (
+        f"takeover recovery continued writing past the lease trust window: {visited}"
+    )
+    assert assumed is False, (
+        "an assumption whose lease trust window expired promoted an already-expired term"
+    )
+    assert not deps.is_leader.is_set()
+    assert deps.leader_term is None
+    assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]  # Why: the gauge cache records whether an expired term was published.
+    assert leader_under_test._resign_fence is None  # pyright: ignore[reportPrivateUsage]  # Why: the fake leader conn confirms the fenced hand-back, clearing the fence.
+    assert leader_under_test._cron_conn is None  # pyright: ignore[reportPrivateUsage]  # Why: dedicated conns opened for the rejected term must not leak on a follower.
+    assert leader_under_test._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]  # Why: dedicated conns opened for the rejected term must not leak on a follower.
+
+
+async def test_takeover_recovery_aborts_remaining_specs_on_lease_trust_expiry(
+    monkeypatch: Any,
+) -> None:
+    """A lease trust window that expires mid-recovery aborts the pass before
+    the next spec's write and refuses promotion: past ``trusted_until`` a
+    peer may already legally hold the row, so neither the remaining recovery
+    writes nor the promotion may continue on the spent term."""
+    import taskq.worker._cron_recovery as cron_recovery_mod
+
+    specs = [
+        CronScheduleSpec(
+            actor=f"expiry_actor_{letter}",
+            name="hourly",
+            cron_expr="0 * * * *",
+            timezone="UTC",
+        )
+        for letter in "ab"
+    ]
+    visited: list[str] = []
+    leader, deps, _backend, _conn, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    leader_with_cron = MaintenanceLeader(
+        deps,
+        new_uuid(),
+        leader._backend,  # type: ignore[arg-type]  # Why: the InMemoryBackend satisfies the Backend protocol at runtime.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        cron_specs=specs,
+    )
+    leader_with_cron._shutdown = shutdown  # pyright: ignore[reportPrivateUsage]  # Why: direct assume callers bind the worker-wide event as run() does.
+
+    async def fake_single_recovery(_deps: Any, _settings: Any, spec: Any) -> bool:
+        visited.append(spec.actor)
+        if len(visited) == 1:
+            # The first spec's write outlives the term's trust window: the
+            # boundary before the second spec must observe the expiry.
+            await asyncio.sleep(1.0)
+        return False
+
+    monkeypatch.setattr(cron_recovery_mod, "revert_stale_auto_disable", fake_single_recovery)
+
+    # attempt_started lands trusted_until 0.5 s in the future: the entry
+    # gate admits the pass (the pre-entry conn opens are fake-instant, so
+    # half a second is ample), the first spec's 1.0 s write crosses the
+    # window's end, and the next should_stop boundary aborts.
+    attempt_started = (
+        asyncio.get_running_loop().time()
+        - deps.settings.resolved_leader_lease
+        + _LEADER_TRUST_MARGIN_SECS
+        + 0.5
+    )
+    assumed = await leader_with_cron._assume_leadership(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real abort predicate through the real takeover pass.
+        _won_election(), attempt_started
+    )
+
+    assert visited == ["expiry_actor_a"], (
+        f"the recovery pass continued past the lease trust window: {visited}"
+    )
+    assert assumed is False, "a trust-expired term must not promote"
+    assert not deps.is_leader.is_set()
+    assert leader_with_cron._resign_fence is None  # pyright: ignore[reportPrivateUsage]  # Why: the fake leader conn confirms the fenced hand-back, clearing the fence.
+    assert leader_with_cron._cron_conn is None  # pyright: ignore[reportPrivateUsage]  # Why: dedicated conns opened for the refused term must not leak on a follower.
+    assert leader_with_cron._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]  # Why: dedicated conns opened for the refused term must not leak on a follower.
 
 
 async def test_wf_emit_capacity_drain_loop_tears_down_subscription_on_shutdown_start(

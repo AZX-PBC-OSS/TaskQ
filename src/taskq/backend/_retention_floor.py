@@ -512,8 +512,8 @@ async def probe_retention_policy_with_availability(
     :func:`probe_retention_policy_horizon` (``ambiguous=True``). Availability
     is freshly read rather than trusted from the ordinary sweep's TTL cache,
     and an answer racing the enable path's cache bust is ambiguous. Callers
-    that must not touch rows an armed policy owns — such as the automatic
-    orphan-attempt cleanup — fail closed on ``ambiguous=True`` instead of
+    that must not touch rows an armed policy owns, such as the automatic
+    orphan-attempt cleanup, fail closed on ``ambiguous=True`` instead of
     treating it as a clean no-policy answer.
     """
     present = await _timescaledb_availability(conn, schema=schema, table=table, refresh=True)

@@ -43,6 +43,7 @@ from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
 from taskq.backend._retention_floor import RetentionPolicyProbe
+from taskq.backend._sweeps import sweep_deadline_exceeded
 from taskq.cli import app
 from taskq.doctor.fetchers import (
     _read_hot_tables,  # pyright: ignore[reportPrivateUsage]  # Why: this is the production aggregate the live hypertable must answer, not a restated query.
@@ -75,6 +76,7 @@ from taskq.worker._leader_shared import (
     _orphan_attempts_delete_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production orphan-slice statements, not a copy.
     _orphan_attempts_parent_probe_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     _orphan_attempts_slice_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+    _orphan_parent_probe_bounds,  # pyright: ignore[reportPrivateUsage]  # Why: the probe window the production slice derives, not a restated arithmetic.
 )
 from taskq.worker.leader import (
     archive_expiry_sweep,
@@ -1372,34 +1374,71 @@ async def test_archive_orphan_attempts_keyset_is_index_bounded_on_converted_hype
     assert "Seq Scan on _hyper" not in delete_plan, delete_plan
 
 
-async def test_orphan_delete_without_a_policy_floor_is_chunk_bounded(
+async def test_orphan_slice_on_oldest_first_archive_is_chunk_bounded_and_deletes_only_true_orphans(
     ts_conn: asyncpg.Connection, ts_schema: str
 ) -> None:
-    """Without a retention floor, the orphan DELETE's parent-absence guard
-    must not walk every jobs_archive chunk for each bounded attempt slice."""
+    """On a converted hypertable the orphan scan's fast-path parent probe is
+    chunk-bounded even for the OLDEST slice of a UUIDv7 oldest-first archive,
+    and the destructive guard is exact: attempts whose live parents sit
+    outside the probe window on either end are spared, a true orphan is
+    deleted."""
     await ts_conn.execute(
         f"SELECT remove_retention_policy('\"{ts_schema}\".jobs_archive', if_exists => true)"
     )
     await ts_conn.execute(
         f"SELECT remove_retention_policy('\"{ts_schema}\".job_attempts_archive', if_exists => true)"
     )
+    now = datetime.now(UTC)
+    # The oldest day's cluster: one routine deadline-exceeded pair (attempt
+    # started after its parent finished), a live parent 30h BELOW any
+    # attempt-derived window edge (the backfilled/backward-clock shape), a
+    # live parent 3 days ABOVE it (the long-running shape), and a parentless
+    # row. All four attempts start within three minutes of each other.
+    oldest = now - timedelta(days=44)
+    below_low_parent = new_uuid()
+    above_high_parent = new_uuid()
+    routine_oldest = new_uuid()
+    true_orphan = new_uuid()
+    oldest_ids = [below_low_parent, above_high_parent, routine_oldest, true_orphan]
+    oldest_starts = [oldest + timedelta(hours=2) + timedelta(minutes=m) for m in range(4)]
+    parent_ids = [below_low_parent, above_high_parent, routine_oldest]
+    parent_finished = [
+        oldest - timedelta(hours=30),
+        oldest + timedelta(days=3),
+        oldest_starts[2] - timedelta(minutes=30),
+    ]
+    # Days 1..43: two routine pairs per day (parent finished half an hour
+    # before its attempt started). The 5 ms gap between clusters keeps the
+    # UUIDv7 creation timestamps strictly day-ordered, so the keyset scan
+    # meets the archive oldest-first like production.
+    later_ids: list[UUID] = []
+    later_parents: list[datetime] = []
+    later_starts: list[datetime] = []
+    for day in range(1, 44):
+        await asyncio.sleep(0.005)
+        day_start = now - timedelta(days=44 - day) + timedelta(hours=2)
+        for _ in range(2):
+            later_ids.append(new_uuid())
+            later_starts.append(day_start)
+            later_parents.append(day_start - timedelta(minutes=30))
     await ts_conn.execute(
         f"""INSERT INTO "{ts_schema}".jobs_archive (
             id, actor, queue, payload, max_attempts, retry_kind, status,
             scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
-        SELECT gen_random_uuid(), 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
-            'transient', 'succeeded', now(), now() + interval '1 hour',
-            d, now(), now() + interval '365 days'
-        FROM generate_series(
-            now() - interval '44 days', now() - interval '1 day', interval '1 day'
-        ) AS g(d), generate_series(1, 20)"""
+        SELECT u.id, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'succeeded', u.finished_at, u.finished_at + interval '1 hour',
+            u.finished_at, u.finished_at, u.finished_at + interval '365 days'
+        FROM unnest($1::uuid[], $2::timestamptz[]) AS u(id, finished_at)""",
+        parent_ids + later_ids,
+        parent_finished + later_parents,
     )
-    orphan = new_uuid()
     await ts_conn.execute(
         f"""INSERT INTO "{ts_schema}".job_attempts_archive
             (job_id, attempt, started_at, finished_at, outcome)
-        VALUES ($1, 1, now() - interval '1 hour', now(), 'failed')""",
-        orphan,
+        SELECT u.job_id, 1, u.started_at, u.started_at + interval '1 hour', 'succeeded'
+        FROM unnest($1::uuid[], $2::timestamptz[]) AS u(job_id, started_at)""",
+        oldest_ids + later_ids,
+        oldest_starts + later_starts,
     )
     await ts_conn.execute(f'ANALYZE "{ts_schema}".jobs_archive')
     await ts_conn.execute(f'ANALYZE "{ts_schema}".job_attempts_archive')
@@ -1411,35 +1450,138 @@ async def test_orphan_delete_without_a_policy_floor_is_chunk_bounded(
             ts_schema,
         )
     }
-    assert len(parent_chunks) >= 40
-
-    lower_bound = datetime.now(UTC) - timedelta(hours=1)
-    statements = (
-        (
-            _orphan_attempts_parent_probe_sql(
-                ts_schema,
-                with_floor=False,
-                parent_lower_bound=True,
-            ),
-            ([orphan], lower_bound),
-        ),
-        (
-            _orphan_attempts_delete_sql(
-                ts_schema,
-                triple_key=True,
-                parent_lower_bound=True,
-            ),
-            ([orphan], [1], [lower_bound], lower_bound),
-        ),
+    assert len(parent_chunks) >= 40, (
+        f"the fixture must spread parents across a realistic archive, "
+        f"found only {len(parent_chunks)} jobs_archive chunks"
     )
-    for sql, args in statements:
-        plan_rows = await ts_conn.fetch(f"EXPLAIN (FORMAT TEXT) {sql}", *args)
-        plan = "\n".join(str(row[0]) for row in plan_rows)
-        touched_parent_chunks = set(re.findall(r"(_hyper_\d+_\d+_chunk)", plan)) & parent_chunks
-        assert len(touched_parent_chunks) <= 2, (
-            f"orphan parent check expanded across "
-            f"{len(touched_parent_chunks)}/{len(parent_chunks)} jobs_archive chunks:\n{plan}"
+
+    # The first production slice: derive its rows and window exactly the way
+    # _run_orphan_attempts_slice does, from the initial keyset cursor.
+    slice_rows = await ts_conn.fetch(
+        _orphan_attempts_slice_sql(ts_schema, triple_key=True),
+        UUID(int=0),
+        -32768,
+        datetime.min.replace(tzinfo=UTC),
+        4,
+    )
+    assert {row["job_id"] for row in slice_rows} == set(oldest_ids), (
+        "the oldest UUIDv7 cluster must be the first keyset slice"
+    )
+    probe_low, probe_high = _orphan_parent_probe_bounds(
+        min(row["started_at"] for row in slice_rows),
+        max(row["started_at"] for row in slice_rows),
+    )
+    probe_sql = _orphan_attempts_parent_probe_sql(ts_schema, parent_window=True)
+    plan_rows = await ts_conn.fetch(
+        f"EXPLAIN (FORMAT TEXT) {probe_sql}",
+        oldest_ids,
+        probe_low,
+        probe_high,
+    )
+    probe_plan = "\n".join(str(row[0]) for row in plan_rows)
+    touched_parent_chunks = set(re.findall(r"(_hyper_\d+_\d+_chunk)", probe_plan)) & parent_chunks
+    assert len(touched_parent_chunks) <= 3, (
+        f"the oldest slice's fast-path parent probe expanded across "
+        f"{len(touched_parent_chunks)}/{len(parent_chunks)} jobs_archive chunks:\n{probe_plan}"
+    )
+
+    deleted = await cleanup_orphan_archive_attempts(ts_conn, schema=ts_schema, batch_size=4)
+    assert deleted == 1, "only the parentless row may be deleted"
+    remaining = {
+        row["job_id"]
+        for row in await ts_conn.fetch(f'SELECT job_id FROM "{ts_schema}".job_attempts_archive')
+    }
+    assert true_orphan not in remaining, "a true orphan survived the cleanup"
+    assert below_low_parent in remaining, (
+        "the exact parent guard deleted an attempt whose live parent sits "
+        "below the fast-path window (backfilled or backward-clock finished_at)"
+    )
+    assert above_high_parent in remaining, (
+        "the exact parent guard deleted an attempt whose live parent sits "
+        "above the fast-path window (a parent that outlived its attempt)"
+    )
+    assert routine_oldest in remaining and set(later_ids) <= remaining, (
+        "routine deadline-exceeded attempts (started after their parent "
+        "finished) were deleted while their parents live"
+    )
+
+
+@pytest.mark.parametrize("with_policy", [True, False], ids=["with_policy_floor", "no_policy_floor"])
+async def test_deadline_exceeded_attempt_is_retained_by_orphan_cleanup_on_converted_hypertable(
+    ts_conn: asyncpg.Connection, ts_schema: str, with_policy: bool
+) -> None:
+    """A deadline-exceeded pending job's synthetic attempt starts after its
+    parent finished (``attempt.started_at > parent.finished_at``). On a
+    converted hypertable, neither automatic orphan cleanup inside
+    ``archive_expiry_sweep`` nor standalone ``cleanup_orphan_archive_attempts``
+    may misclassify and delete that attempt while its ``jobs_archive`` parent
+    still exists."""
+    if not with_policy:
+        await ts_conn.execute(
+            f"SELECT remove_retention_policy('\"{ts_schema}\".jobs_archive', if_exists => true)"
         )
+        await ts_conn.execute(
+            "SELECT remove_retention_policy("
+            f"'\"{ts_schema}\".job_attempts_archive', if_exists => true)"
+        )
+
+    jid = new_uuid()
+    now = datetime.now(UTC)
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close)
+        VALUES ($1, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'pending', $2, $3)""",
+        jid,
+        now - timedelta(hours=2),
+        now - timedelta(hours=1),
+    )
+    swept = await sweep_deadline_exceeded(ts_conn, schema=ts_schema)
+    assert swept == 1
+
+    await prune_terminal_jobs(
+        ts_conn,
+        retention_per_status={"failed": timedelta(0)},
+        archive_retention=timedelta(days=365),
+        schema=ts_schema,
+        batch_size=100,
+    )
+    parent_finished = await ts_conn.fetchval(
+        f'SELECT finished_at FROM "{ts_schema}".jobs_archive WHERE id = $1', jid
+    )
+    attempt_started = await ts_conn.fetchval(
+        f'SELECT started_at FROM "{ts_schema}".job_attempts_archive WHERE job_id = $1', jid
+    )
+    assert parent_finished is not None and attempt_started is not None
+    assert attempt_started > parent_finished, (
+        "expected the deadline-exceeded attempt to start after its parent "
+        f"finished: started={attempt_started} finished={parent_finished}"
+    )
+
+    result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=100)
+    assert result.exhausted
+    parent_count = await ts_conn.fetchval(
+        f'SELECT count(*) FROM "{ts_schema}".jobs_archive WHERE id = $1', jid
+    )
+    remaining_after_expiry = await ts_conn.fetchval(
+        f'SELECT count(*) FROM "{ts_schema}".job_attempts_archive WHERE job_id = $1', jid
+    )
+    assert parent_count == 1
+    assert remaining_after_expiry == 1, (
+        "automatic orphan cleanup deleted an attempt whose jobs_archive parent still exists"
+    )
+
+    orphan_deleted = await cleanup_orphan_archive_attempts(
+        ts_conn, schema=ts_schema, batch_size=100
+    )
+    remaining_after_standalone = await ts_conn.fetchval(
+        f'SELECT count(*) FROM "{ts_schema}".job_attempts_archive WHERE job_id = $1', jid
+    )
+    assert orphan_deleted == 0
+    assert remaining_after_standalone == 1, (
+        "standalone orphan cleanup deleted an attempt whose jobs_archive parent still exists"
+    )
 
 
 async def test_archive_expiry_attempt_drain_is_index_bounded_on_converted_hypertable(

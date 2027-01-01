@@ -307,26 +307,29 @@ spec:
             summary: "TaskQ sweep batches are being aborted, or a gauge sampler stopped reading"
             description: >-
               Sweep batches are being aborted by deadlines or server-side
-              cancels — the database cannot finish bounded batches — or a
+              cancels (the database cannot finish bounded batches), or a
               gauge sampler's read did not complete. The sweep_name label
-              says which: the deadline names are the bounded batch loops
-              (prune, batch_prune, archive_expiry, cron, stranded_jobs,
-              queue_partitions, scheduled_to_pending, dlq_prune) plus
-              leader.sweep, the whole-tick fallback for a timeout that
-              landed between named sweep phases, and process_local_cleanup,
-              the sweep tick's process-local eviction tail (which can time
-              out on a follower too — that tail runs on every worker); the
-              sampler names (queue_depth, backlog_detection, actor_backlog,
-              reservation_slots, wf_progress, chain_barriers, terminal_hooks,
-              cancel_pending, retry_ladder, ratelimit_buckets, queue_paused,
-              dead_letter, cron_disabled) are reads that
-              did not happen for ANY reason, counted every failure because a
-              dead sampler's gauges
-              go stale or absent while nothing else names the loss — the
-              per-actor backlog read dying, for instance, resolves
-              TaskQQueueDepthHigh at the exact moment the incident it
-              alerts on is killing the read, and this counter is what
-              keeps that failure observable. Runbook:
+              says which: the deadline names include the dedicated bounded
+              batch loops (such as prune, batch_prune, archive_expiry, cron,
+              stranded_jobs, scheduled_to_pending, queue_caps), the periodic
+              sweep-tick phases (such as expired_locks, deadline_exceeded,
+              leaked_slots, expired_results, job_events_retention,
+              keyed_row_reclaim, dlq_prune, stale_workers, stale_batches,
+              and the wf_* workflow sweeps), plus leader.sweep, the
+              whole-tick fallback for a timeout that landed between named
+              sweep phases, and process_local_cleanup, the sweep tick's
+              process-local eviction tail (which can time out on a follower
+              too; that tail runs on every worker); the sampler names
+              (queue_depth, backlog_detection, actor_backlog,
+              reservation_slots, queue_partitions, wf_progress,
+              chain_barriers, terminal_hooks, cancel_pending, retry_ladder,
+              ratelimit_buckets, queue_paused, dead_letter, cron_disabled)
+              are reads that did not happen for ANY reason, counted every
+              failure because a dead sampler's gauges go stale or absent
+              while nothing else names the loss (the per-actor backlog read
+              dying, for instance, resolves TaskQQueueDepthHigh at the exact
+              moment the incident it alerts on is killing the read, and this
+              counter is what keeps that failure observable). Runbook:
               docs/guides/runbooks.md#taskqsweeptimeouts.
 
         - alert: TaskQSweepDegraded

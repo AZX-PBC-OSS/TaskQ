@@ -3740,9 +3740,9 @@ class WorkerSettings(TaskQSettings):
         ``watchdog_tick_grace_factor``, and ``watchdog_stale_floor``; when
         the watchdog is enabled it also sits inside the staleness budget
         with the trailing sleep AND the cancellation unwind reserved (the
-        awaited cleanup ``asyncio.timeout`` performs when the deadline
-        expires, bounded by ``dispatcher_command_timeout`` — see
-        :meth:`cancellation_unwind_bound`). The load-time invariant
+        awaited pool-release cleanup ``asyncio.timeout`` performs after the
+        deadline expires, whose allowance
+        :meth:`cancellation_unwind_bound` derives). The load-time invariant
         guarantees timeout + sweep_interval < budget, so this deadline +
         unwind + sweep_interval also stays strictly inside the budget.
         """
@@ -3761,9 +3761,13 @@ class WorkerSettings(TaskQSettings):
     def cancellation_unwind_bound(self, *, deadline: float, period: float) -> float:
         """Maximum cancellation-unwind allowance for a bounded-loop iteration.
 
-        ``asyncio.timeout`` awaits the body's cleanup (asyncpg's pool
-        release, bounded by the acquire timeout) after the deadline expires,
-        so an iteration's worst-case stamp-to-stamp liveness gap is
+        ``asyncio.timeout`` awaits the body's cleanup after the deadline
+        expires (asyncpg's awaited pool release: the sweep family's bounded
+        checkouts release via ``_bounded_release`` under the
+        ``_POOL_RELEASE_RESET_TIMEOUT_SECS`` reset bound, while direct
+        ``worker_pool.acquire`` readers such as the stranded-jobs read pass
+        ``dispatcher_command_timeout`` as their acquire bound), so an
+        iteration's worst-case stamp-to-stamp liveness gap is
         ``deadline + unwind + period`` (the trailing sleep). This returns
         the unwind slice that keeps that sum strictly inside the loop's
         detector-2 staleness budget

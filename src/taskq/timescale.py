@@ -185,6 +185,9 @@ from typing import TYPE_CHECKING, Final
 import asyncpg
 import structlog
 
+from taskq._advisory import (
+    ADVISORY_XACT_LOCK_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the one transaction-scoped advisory-acquire statement on the shared hashtextextended key convention; a local copy would drift from the lock machinery that already owns the convention.
+)
 from taskq._humantime import split_seconds
 from taskq.backend._retention_floor import (
     clear_timescaledb_availability_cache,
@@ -194,6 +197,10 @@ from taskq.backend._txn_gucs import deadlock_backoff_seconds
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
+    _RESTORE_SUFFIX,  # pyright: ignore[reportPrivateUsage]  # Why: the crashed-swap relation-name contract the census and the maintenance orphan cleanup share; one definition in the shared constants home.
+    _TRASH_SUFFIX,  # pyright: ignore[reportPrivateUsage]  # Why: as _RESTORE_SUFFIX.
+    ARCHIVE_COPY_WINDOW_LOCK_PURPOSE,
+    schema_lock_name,
 )
 from taskq.migrate import apply_pending
 
@@ -1445,18 +1452,6 @@ async def _remove_registered_policies(
 # retype only when the column still points at the staging schema's type,
 # the sequence re-anchor forward over restored rows and the retired source
 # sequence's allocated position, preserving its called flag on an empty table.
-
-#: The trash name the rename-first swap gives the retired hypertable
-#: (``ALTER TABLE ... RENAME TO``): metadata-only and instant, and the
-#: moment the rows exist in two places. The trash survives — twin-verified
-#: — until the swap's last statement, so no crash order strands rows in a
-#: table whose only copy is about to be destroyed.
-_TRASH_SUFFIX = "__hypertable_trash"
-
-#: The restore-heap suffix the swap stages its verified row copy under before
-#: renaming the hypertable aside. Shared by the swap, crash convergence, and
-#: archive orphan census so the relation set cannot drift.
-_RESTORE_SUFFIX = "__restore"
 
 #: The per-table natural key deciding whether an orphan copy's rows are
 #: all accounted for in the live table (aliased ``o`` = orphan, ``l`` =
@@ -2880,6 +2875,59 @@ async def _free_vanilla_names(conn: asyncpg.Connection, schema: str, trash: str)
         )
 
 
+async def _stage_recovery_copy(conn: asyncpg.Connection, schema: str, table: str) -> None:
+    """Stage one table's crash-recovery copy under the copy-window lock.
+
+    Drops a leftover restore heap and copies the live table's rows into a
+    fresh ``{table}__restore`` heap, as ONE bounded-retry transaction whose
+    first statement takes the schema's archive copy-window advisory lock
+    (:data:`taskq.constants.ARCHIVE_COPY_WINDOW_LOCK_PURPOSE`). That lock
+    is the parent-population contract's enforcement: the maintenance
+    orphan-cleanup slice
+    (:func:`taskq.worker._leader_shared._run_orphan_attempts_slice`) holds
+    the same lock across its shape-read-to-guarded-DELETE window, so a
+    recovery copy can never become visible inside a cleanup slice's
+    window - without the exclusion, a copy staged after a slice's shape
+    read would be invisible to the slice's already-rendered
+    parent-existence guard, and a parent deleted from the live table right
+    after this copy captured it would lose its attempt even though the
+    copy still holds it. The staging transaction's commit is the single
+    moment the copy becomes visible AND the transaction-scoped lock
+    releases, which is what closes that gap; an advisory lock held by a
+    different transaction than the one creating the copy would leave a
+    release-to-visibility seam a slice could slip into.
+
+    The advisory acquire is the transaction's first statement, so a
+    waiting attempt holds no locks (no cycle through the advisory queue),
+    and a deadlock-retried attempt re-acquires after its abort released
+    the previous hold. Ordinary writers are unaffected: the staging window
+    excludes only cleanup slices, never archive inserts, deletes, or
+    reads, and a slice that does contend waits at most its statement
+    timeout and then fails loudly through the shared breaker arms.
+    """
+    restore_heap = f"{table}{_RESTORE_SUFFIX}"
+
+    async def body() -> None:
+        await conn.execute(
+            ADVISORY_XACT_LOCK_SQL,
+            schema_lock_name(ARCHIVE_COPY_WINDOW_LOCK_PURPOSE, schema),
+        )
+        await conn.execute(f'DROP TABLE IF EXISTS "{schema}"."{restore_heap}"')
+        await conn.execute(
+            # Why noqa S608: schema is _IDENT_RE-validated; the table and copy
+            # names are module-owned constants, never input.
+            f'CREATE TABLE "{schema}"."{restore_heap}" AS SELECT * FROM "{schema}"."{table}"'  # noqa: S608
+        )
+
+    await _run_ddl_with_deadlock_retry(
+        conn,
+        operation="stage_recovery_copy",
+        schema=schema,
+        table=table,
+        body=body,
+    )
+
+
 async def _restore_vanilla_table(
     conn: asyncpg.Connection,
     schema: str,
@@ -2896,7 +2944,11 @@ async def _restore_vanilla_table(
     owned sequence across). The stages:
 
     1. The rows are copied into a bare restore heap in one atomic
-       ``CREATE TABLE ... AS SELECT``. This exercises the full read path
+       ``CREATE TABLE ... AS SELECT``, staged by
+       :func:`_stage_recovery_copy` under the schema's archive copy-window
+       advisory lock so no maintenance orphan-cleanup slice can be between
+       its parent-population discovery and its guarded DELETE when the
+       copy becomes visible. This exercises the full read path
        (compressed chunks decompress) before any name moves; a copy that
        cannot be read back fails loudly while the hypertable is still
        intact. For ``job_events``, the restore heap's ``max(id)`` is read
@@ -2927,11 +2979,14 @@ async def _restore_vanilla_table(
        finishes the move with the same guarantees.
 
     In autocommit mode, stage 2 commits its short ``ACCESS EXCLUSIVE``
-    metadata swap before stage 3 returns rows and absorbs the copies.
-    Inside a caller-owned transaction, stage 2 runs as a savepoint and
-    stage 3 runs inside the same caller transaction so committing leaves
-    every table plain, fully populated, and free of recovery debris (with
-    the transaction's locks held until the outer commit or rollback). The
+    metadata swap before stage 3 returns rows and absorbs the copies, and
+    stage 1's staging transaction (leftover drop, copy, and its copy-window
+    advisory lock) commits before any name moves. Inside a caller-owned
+    transaction, stage 2 runs as a savepoint and stage 3 runs inside the
+    same caller transaction so committing leaves every table plain, fully
+    populated, and free of recovery debris (with the transaction's locks -
+    stage 1's copy-window advisory lock included - held until the outer
+    commit or rollback). The
     swap's ``max(id)`` capture reads with READ COMMITTED statement
     snapshots, so :func:`disable_hypertables` refuses a stable-snapshot
     caller transaction before any writes.
@@ -2940,18 +2995,7 @@ async def _restore_vanilla_table(
         return False
     trash = f"{table}{_TRASH_SUFFIX}"
     restore_heap = f"{table}{_RESTORE_SUFFIX}"
-    await _run_ddl_with_deadlock_retry(
-        conn,
-        operation="drop_leftover_restore_heap",
-        schema=schema,
-        table=table,
-        body=lambda: conn.execute(f'DROP TABLE IF EXISTS "{schema}"."{restore_heap}"'),
-    )
-    await conn.execute(
-        # Why noqa S608: schema is _IDENT_RE-validated; the table and copy
-        # names are module-owned constants, never input.
-        f'CREATE TABLE "{schema}"."{restore_heap}" AS SELECT * FROM "{schema}"."{table}"'  # noqa: S608
-    )
+    await _stage_recovery_copy(conn, schema, table)
     restore_heap_max_id: int | None = None
     if table == "job_events":
         restore_heap_max_id = await conn.fetchval(
