@@ -179,7 +179,7 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 
 | Metric | Type | Reads |
 |---|---|---|
-| `taskq_jobs_by_status` | gauge | job counts by status, sampled by the leader |
+| `taskq_jobs_by_status` | gauge | job counts by status, sampled by every worker |
 | `taskq_jobs_scheduled_count` | gauge | label-free scheduled count |
 | `taskq_jobs_oldest_pending_age_seconds` | gauge | head-of-line age by actor and queue |
 | `taskq_jobs_oldest_due_age_seconds` | gauge | how long the oldest due scheduled job has waited |
@@ -356,8 +356,10 @@ worker-side series the admin process does not carry.
 | `TASKQ_LOG_FORMAT` | `json` | renderer |
 
 `TASKQ_LOG_EVENTS_LEVEL=warning` keeps warnings and errors and drops routine
-info events. `off` drops the event stream entirely. `debug` adds the debug
-events.
+info events. `off` suppresses state-change and classified anomaly events logged
+below warning; warnings and errors still pass, as do unclassified event names.
+The setting filters the log stream, not the durable `job_events` ledger.
+`debug` adds the debug events.
 
 Every line carries the job and worker context when it applies (`job_id`,
 `actor`, `queue`, `worker_id`, `trace_id`). The `state_change` event carries

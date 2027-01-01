@@ -77,8 +77,9 @@ Causes:
 - Raise a queue cap with `taskq queues set-max-concurrent`.
 - Reservation holds are real running jobs. Wait, or raise the declared slots
   and call `sync_slots`. See [Rate limiting](rate-limiting.md).
-- Pass a mapping or list as the actor registry, never a generator; a generator
-  is consumed during startup and yields an empty registry.
+- The worker CLI materializes an iterable actor registry once, so a generator
+  is supported there. If your embedding code reuses the iterable, materialize
+  it first or pass a reusable mapping or sequence.
 
 ## Jobs stay scheduled
 

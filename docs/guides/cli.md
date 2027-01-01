@@ -523,11 +523,12 @@ taskq doctor --actors myapp.actors:registry
 taskq doctor --actors myapp.actors:registry --platform-grace-seconds 120
 ```
 
-`doctor` reports conditions that fail silently: leader and worker liveness,
-unserved or stranded queues, retiring queues and their remaining blockers, actor
-capacity, stored-vs-code drift, hot-table health, migration state, storage mode,
-and shutdown-budget shortfalls. Each retiring queue finding reports the blocker
-breakdown, capped state, and the CLI remedies (`taskq queues retirement-status`,
+`doctor` reports stored actor and queue configuration issues, unserved or
+stranded work, retiring queues and their remaining blockers, capacity
+inconsistencies, attributed worker stalls, traffic insights, storage mode,
+PostgreSQL engine and hot-table health. It does not report leader liveness or
+migration state. Each retiring queue finding reports the blocker breakdown,
+capped state, and the CLI remedies (`taskq queues retirement-status`,
 `taskq queues retarget-overrides`, and `taskq actor-config move-queue`). Doctor
 always exits `0`; findings are text, not exit codes.
 

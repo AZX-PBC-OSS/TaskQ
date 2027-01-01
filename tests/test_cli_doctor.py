@@ -1039,10 +1039,20 @@ async def test_doctor_reports_attributed_stalls_from_worker_metadata(
     # The tally is a real workers row's jsonb metadata.
     await clean_pg_conn.execute(
         f"""INSERT INTO "{module_pg_schema.schema_name}".workers
-                (id, hostname, pid, queues, metadata)
-            VALUES ($1, 'doctor-stall-host', 4242, ARRAY['default']::text[], $2::jsonb)""",
+                (id, hostname, pid, queues, metadata, last_seen_at)
+            VALUES ($1, 'doctor-stall-live', 4242, ARRAY['default']::text[], $2::jsonb,
+                    clock_timestamp())""",
         "11111111-1111-1111-1111-111111111111",
         '{"loop_stalls": {"send_email": {"gil_held": 12, "blocking_call": 3}}}',
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{module_pg_schema.schema_name}".workers
+                (id, hostname, pid, queues, metadata, last_seen_at)
+            VALUES ($1, 'doctor-stall-stale', 4243, ARRAY['default']::text[], $2::jsonb,
+                    clock_timestamp() - make_interval(secs => $3))""",
+        "22222222-2222-2222-2222-222222222222",
+        '{"loop_stalls": {"send_email": {"gil_held": 99}}}',
+        120.0,
     )
     _patch_db(
         monkeypatch,
@@ -1057,6 +1067,7 @@ async def test_doctor_reports_attributed_stalls_from_worker_metadata(
     assert "send_email" in plain_cli_output(result.output)
     assert "gil_held" in plain_cli_output(result.output)
     assert "worker 11111111-1111-1111-1111-111111111111" in plain_cli_output(result.output)
+    assert "worker 22222222-2222-2222-2222-222222222222" not in plain_cli_output(result.output)
     # gil_held dominates (12 against 3), so the finding's remedy is the
     # GIL one.
     assert "chunk" in plain_cli_output(result.output)

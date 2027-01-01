@@ -282,7 +282,11 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
         worker_liveness_seconds=settings.admin_worker_liveness_seconds,
         workflows_enabled=workflows_enabled,
     )
-    worker_stalls = await list_worker_stall_tallies(conn, schema=schema)
+    worker_stalls = await list_worker_stall_tallies(
+        conn,
+        schema=schema,
+        worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+    )
     # The insight families over the doctor's 24h window (the derivation sits
     # on DOCTOR_INSIGHTS_WINDOW): every one a pure-read statement from
     # taskq/insights.py.
@@ -472,20 +476,26 @@ async def list_worker_stall_tallies(
     conn: asyncpg.Connection,
     *,
     schema: str,
+    worker_liveness_seconds: float,
 ) -> list[tuple[str, Mapping[str, object]]]:
-    """Read each live worker's attributed-stall tally from its row metadata.
+    """Read attributed-stall tallies only from workers inside the live window.
 
     The heartbeat merges the tally (``loop_stalls``: actor -> kind ->
     count) into the metadata the worker registered with; a worker that
     has attributed nothing carries no key and contributes nothing here.
+    ``last_seen_at`` uses the same configured liveness window as the other
+    doctor worker reads, so a row left behind after a crash cannot appear as
+    a current stall finding.
     Malformed metadata (a non-dict tally, or non-dict kind counts) is
     skipped rather than raised: a hand-edited or stale row must not stop
     the whole report. Read-only, like every doctor read.
     """
     require_schema(schema)
-    rows = await conn.fetch(
-        f'SELECT id, metadata FROM "{schema}".workers'  # noqa: S608  # Why: schema is identifier-validated above and double-quoted; no user values are interpolated.
+    query = (
+        f'SELECT id, metadata FROM "{schema}".workers '  # noqa: S608  # Why: schema is identifier-validated above and double-quoted; no user values are interpolated.
+        "WHERE last_seen_at > statement_timestamp() - make_interval(secs => $1)"
     )
+    rows = await conn.fetch(query, worker_liveness_seconds)
     tallies: list[tuple[str, Mapping[str, object]]] = []
     for row in rows:
         metadata: object = row["metadata"]
