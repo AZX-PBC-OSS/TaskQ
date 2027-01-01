@@ -714,6 +714,14 @@ Rolling deploy order:
 `taskq queues get <queue>` shows the pause instant, and `SELECT name, paused_at
 FROM taskq.queues` is the raw value the dispatch gate reads.
 
+The public `set_queue_max_concurrent` helper and `taskq queues
+set-max-concurrent` command return the queue row including `paused_at`,
+`max_concurrent_per_key`, and `retiring_at`, so they require
+`01.00.61_02_pre_queues_retiring_at.sql` or a later schema. The helper's
+`if_unset=True` mode is the supported seed-only path: it fills an absent or
+uncapped queue while preserving an existing non-NULL cap. There is no
+pre-`01.00.61_02` fallback; apply the migration before calling the helper or CLI.
+
 ### Live queue caps and slot draining (01.00.50)
 
 `01.00.50_01_pre_reservation_slots_draining.sql` adds

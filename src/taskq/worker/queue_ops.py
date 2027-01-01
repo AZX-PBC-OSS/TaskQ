@@ -283,6 +283,10 @@ async def set_queue_max_concurrent(
     cap guard, and the process cache invalidation. The cap is enforced from
     the slot rows themselves, so it also binds a worker whose registered
     reservation still carries the old slot count.
+
+    Requires schema migration ``01.00.61_02`` or later because the returned
+    queue row includes ``paused_at``, ``max_concurrent_per_key``, and
+    ``retiring_at``. There is no pre-migration fallback.
     """
     row = await _set_queue_max_concurrent_sql(
         conn, name, max_concurrent, schema=schema, if_unset=if_unset

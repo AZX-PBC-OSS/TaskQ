@@ -679,12 +679,14 @@ max_attempts=50)` with 3 transient attempts. Producer-side enqueues were never
 affected, because they carry the actor reference's literal directly.
 
 The conflict branch now assigns both columns from the registered literal on every
-boot. These columns are code-owned, the opposite of the capacity family
-(`max_concurrent`, `max_pending`, `result_ttl`, and `queue`), which stay
-operator-owned once created and untouched by boots. No operator surface can write
-the retry contract: `taskq actor-config set` moves capacity and `move-queue` moves
-the queue, and neither touches these columns, so the code literal is the only
-declaration of record.
+boot. These columns are code-owned. Capacity ownership is separate: under the
+default `capacity_owner="operator"`, `max_concurrent`, `max_pending`, and
+`result_ttl` stay operator-owned after creation; with `capacity_owner="code"`,
+explicit capacity declarations converge at boot while omitted caps preserve
+their stored values. The actor's `queue` remains operator-owned. No operator
+surface can write the retry contract: `taskq actor-config set` moves capacity
+and `move-queue` moves the queue, and neither touches these columns, so the code
+literal is the only declaration of record.
 
 If you have edited these columns out of band with direct SQL against
 `actor_config`, the next worker boot overwrites your edit with the code literal

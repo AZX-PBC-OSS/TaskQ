@@ -546,6 +546,9 @@ stream without changing the logger level.
 - Partition fleets by queue so one backlog does not starve another.
 - Use `max_concurrent` as a soft damper and a queue cap or reservation when you
   need a strict limit.
+- Seed a queue cap without replacing an operator's existing value with
+  `set_queue_max_concurrent(..., if_unset=True)` after migration `01.00.61_02`;
+  use `taskq queues set-max-concurrent` for an explicit operator change.
 - Recompute the connection budget at every fleet change, including the rolling
   deploy peak.
 
