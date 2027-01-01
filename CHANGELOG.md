@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.3](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.2...v0.15.3) (2027-01-01)
+
+
+### Continuous Integration
+
+* pre-pull pgbouncer and retry integration image pulls ([539e31b](https://github.com/AZX-PBC-OSS/TaskQ/commit/539e31bf8ede640ef2e0434dfcc611086f48ece7))
+
 ## [0.15.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.1...v0.15.2) (2027-01-01)
 
 
