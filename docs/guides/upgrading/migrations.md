@@ -8,6 +8,16 @@ Run `taskq migrate status` before you apply anything. It lists every discovered
 migration, whether it has been applied, which ones run without a transaction, and
 any invalid indexes in the schema.
 
+`taskq migrate up` is safe to call from a shared application entrypoint: after
+the normal environment and `.env` settings cascade, it prints a skip message and
+exits successfully when no PostgreSQL DSN was explicitly configured, rather
+than dialing the shipped localhost default. When a DSN is configured, migration
+connection or authentication failures remain errors; the command does not turn
+an unavailable database into a successful skip. `taskq migrate status` is a
+diagnostic command and does not use this skip behavior. Configure its direct
+DSN explicitly; without one, it may attempt the shipped localhost default and
+reports a connection error if that target is unavailable.
+
 ## How the runner applies a migration
 
 The runner discovers the `*.sql` files bundled under `taskq.migrations`, ordered

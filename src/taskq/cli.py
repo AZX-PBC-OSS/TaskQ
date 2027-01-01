@@ -1177,6 +1177,16 @@ async def _up(
     allow_checksum_drift: bool = False,
     pg_provider_ref: str | None = None,
 ) -> None:
+    if (
+        not settings.is_dsn_configured()
+        and pg_provider_ref is None
+        and settings.pg_credential_provider is None
+    ):
+        typer.echo(
+            "No PostgreSQL DSN configured; skipping migrations. "
+            "Configure TASKQ_PG_DSN, TASKQ_PG_DSN_DIRECT, or TASKQ_PG_DSN_POOLED to run them."
+        )
+        return
     _configure_migrate_logging()
     # Why locked: the readme names `taskq migrate up` as the deploy step, and a
     # container platform will start two replicas or retry a failed job, so "run
