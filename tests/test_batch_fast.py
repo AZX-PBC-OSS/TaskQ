@@ -14,6 +14,7 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
+import taskq.obs as obs_mod
 from taskq import actor
 from taskq._ids import new_uuid
 from taskq.batch import EnqueueItem
@@ -29,6 +30,7 @@ from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.otel import setup_tracer
 from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -97,6 +99,38 @@ class TestTU1BasicBatchFastEnqueue:
 
         assert count == 5
         assert len(backend._jobs) == 5  # type: ignore[reportPrivateUsage] # Why: test-only access
+
+    async def test_trace_context_and_item_override_are_persisted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The COPY path applies the captured default and explicit item values."""
+        backend = _make_backend()
+        client = _make_client(backend)
+        setup_tracer(monkeypatch)
+        tracer = obs_mod.get_tracer()
+        explicit_trace_id = "a" * 32
+        explicit_span_id = "b" * 16
+
+        with tracer.start_as_current_span("request") as request_span:
+            context = request_span.get_span_context()
+            count = await client.enqueue_batch_fast(
+                [
+                    _make_item(1),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=2),
+                        trace_id=explicit_trace_id,
+                        span_id=explicit_span_id,
+                    ),
+                ]
+            )
+
+        rows = list(backend._jobs.values())  # type: ignore[reportPrivateUsage] # Why: assert persisted trace columns on the in-memory rows.
+        assert count == 2
+        assert [(row.trace_id, row.span_id) for row in rows] == [
+            (format(context.trace_id, "032x"), format(context.span_id, "016x")),
+            (explicit_trace_id, explicit_span_id),
+        ]
 
 
 class TestTU2BatchIdInMetadata:

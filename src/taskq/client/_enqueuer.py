@@ -66,6 +66,7 @@ from taskq.client._args import (
     build_enqueue_args,
     build_extras_batch_row,
     build_finalizer_args,
+    current_trace_context,
     enqueue_span,
 )
 from taskq.client._backpressure import read_backpressure
@@ -1096,6 +1097,7 @@ class SubJobEnqueuer:
 
         parent_id = current_parent_id()
         root_job_id = current_root_job_id()
+        trace_id, span_id = current_trace_context()
         # Build every pure args value first: item and finalizer validation run
         # inside the builders, so a malformed payload refuses before any
         # capacity read or write — and each payload validates once.
@@ -1104,6 +1106,8 @@ class SubJobEnqueuer:
             resolved_batch_id,
             parent_id=parent_id,
             stamp_root_job_id=root_job_id,
+            trace_id=trace_id,
+            span_id=span_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )
@@ -1112,6 +1116,8 @@ class SubJobEnqueuer:
                 finalizer,
                 parent_id=parent_id,
                 stamp_root_job_id=root_job_id,
+                trace_id=trace_id,
+                span_id=span_id,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 item_index=len(items),
             )
@@ -1228,6 +1234,7 @@ class SubJobEnqueuer:
         through a scalar path the real call never used.
         """
         conn, in_transaction = self._resolve_connection(connection)
+        trace_id, span_id = current_trace_context()
 
         if conn is not None:
             args_list = build_batch_args(
@@ -1235,6 +1242,8 @@ class SubJobEnqueuer:
                 resolved_batch_id,
                 parent_id=current_parent_id(),
                 stamp_root_job_id=current_root_job_id(),
+                trace_id=trace_id,
+                span_id=span_id,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 item_index_base=0,
             )
@@ -1315,6 +1324,8 @@ class SubJobEnqueuer:
             resolved_batch_id,
             parent_id=current_parent_id(),
             stamp_root_job_id=current_root_job_id(),
+            trace_id=trace_id,
+            span_id=span_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )
@@ -1406,18 +1417,19 @@ class SubJobEnqueuer:
         """Write one already-built member of an autonomous plain batch.
 
         The plain-batch fallback builds every member's args once (the single
-        validation pass) and then writes each here. This is the per-member
-        work ``enqueue`` does — the producer span, its trace/span ids stamped
-        onto the args, the warn-once ``unique_for`` note, and the autonomous
-        write accounting — without a second build (and its second payload
-        validation).
+        validation pass) and then writes each here. Preserve a batch-captured
+        or item-explicit trace context; only use this member's producer span
+        when neither trace field was supplied. The remaining per-member work
+        (the producer span, the warn-once ``unique_for`` note, and autonomous
+        write accounting) stays here without a second payload validation.
         """
         with enqueue_span(
             args.actor,
             args.queue,
             identity_key=args.identity_key if args.identity_key is not None else "",
         ) as (span, extracted_trace_id, extracted_span_id):
-            args = replace(args, trace_id=extracted_trace_id, span_id=extracted_span_id)
+            if args.trace_id is None and args.span_id is None:
+                args = replace(args, trace_id=extracted_trace_id, span_id=extracted_span_id)
             if span.is_recording():
                 # Why the guard: on a non-recording span (no SDK, sampling)
                 # set_attribute discards the value, so the str() of the job

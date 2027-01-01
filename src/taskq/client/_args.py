@@ -64,11 +64,22 @@ __all__ = [
     "build_enqueue_args",
     "build_extras_batch_row",
     "build_finalizer_args",
+    "current_trace_context",
     "enqueue_span",
     "validate_idempotency",
 ]
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
+
+
+def current_trace_context() -> tuple[str | None, str | None]:
+    """Capture the active trace and span IDs once for a batch call."""
+    if not otel_enabled():
+        return None, None
+    context = trace.get_current_span().get_span_context()
+    if not context.is_valid:
+        return None, None
+    return format(context.trace_id, "032x"), format(context.span_id, "016x")
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +542,8 @@ def build_batch_args(
     *,
     parent_id: "JobId | None" = None,
     stamp_root_job_id: "JobId | None" = None,
+    trace_id: str | None = None,
+    span_id: str | None = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index_base: int | None = 0,
     allow_queue_override: bool = False,
@@ -562,6 +575,9 @@ def build_batch_args(
     call and passed both here, every item carries them. Pure like the rest
     of the module — no contextvar read inside.
 
+    ``trace_id`` and ``span_id`` are the call-level defaults captured by the
+    caller. An item-level value overrides only its matching default.
+
     ``allow_queue_override`` gates forwarding ``EnqueueItem.queue`` into
     ``EnqueueArgs.queue_override``: only producer-facing clients may pass
     ``True``; sub-job fan-out keeps the shared builder unpinned and refuses a
@@ -590,6 +606,8 @@ def build_batch_args(
             idempotency_scope=item.idempotency_scope,
             metadata=item.metadata,
             start_to_close=item.start_to_close,
+            trace_id=item.trace_id if item.trace_id is not None else trace_id,
+            span_id=item.span_id if item.span_id is not None else span_id,
             tags=item.tags,
             idempotency_max_bytes=idempotency_max_bytes,
             item_index=item_index,
@@ -657,6 +675,8 @@ def build_finalizer_args(
     max_pending: int | None = None,
     parent_id: "JobId | None" = None,
     stamp_root_job_id: "JobId | None" = None,
+    trace_id: str | None = None,
+    span_id: str | None = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index: int | None = None,
     allow_queue_override: bool = False,
@@ -687,6 +707,9 @@ def build_finalizer_args(
     finalizer: the finalizer is no batch member, but it is still the
     parent's child in the fan-out tree.
 
+    ``trace_id`` and ``span_id`` are call-level defaults, overridden by
+    the finalizer's explicit values when supplied.
+
     ``allow_queue_override`` has the same gate as :func:`build_batch_args`:
     producer-facing clients forward the finalizer's ``queue`` override, while
     sub-job fan-out refuses one instead of silently pinning or dropping it.
@@ -709,6 +732,8 @@ def build_finalizer_args(
         idempotency_scope=finalizer.idempotency_scope,
         metadata=dict(finalizer.metadata),
         start_to_close=finalizer.start_to_close,
+        trace_id=finalizer.trace_id if finalizer.trace_id is not None else trace_id,
+        span_id=finalizer.span_id if finalizer.span_id is not None else span_id,
         max_pending=max_pending,
         tags=finalizer.tags,
         idempotency_max_bytes=idempotency_max_bytes,
