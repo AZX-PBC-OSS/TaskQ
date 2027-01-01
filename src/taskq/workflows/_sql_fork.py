@@ -174,10 +174,10 @@ SELECT r.id, r.actor, r.queue, r.payload, 'succeeded'::"{schema}".job_status, 0,
        r.retry_base_seconds, r.retry_cap_seconds, r.retry_backoff, r.retry_jitter,
        r.code_version
 FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[], $6::text[],
-    $7::text[], $8::jsonb[], $9::text[], $10::text[], $11::smallint[],
+    $1::uuid[], $2::text[], $3::text[], $4::text[]::jsonb[], $5::smallint[], $6::text[],
+    $7::text[], $8::text[]::jsonb[], $9::text[], $10::text[], $11::smallint[],
     $12::interval[], $13::text[], $14::integer[], $15::double precision[],
-    $16::double precision[], $17::text[], $18::double precision[], $19::jsonb[],
+    $16::double precision[], $17::text[], $18::double precision[], $19::text[]::jsonb[],
     $20::int[], $21::uuid[], $22::text[]
 ) AS r(
     id, actor, queue, payload, max_attempts, retry_kind, step_key, metadata,

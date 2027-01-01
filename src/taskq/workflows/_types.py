@@ -740,7 +740,9 @@ class FinalizeResult:
 def _jsonb(value: object, *, default: str = "{}") -> str:
     """Encode a jsonb bind value (dict → str; None → *default* — the
     node-row payload columns are not NULL, so an absent payload binds the
-    empty document, never NULL)."""
+    empty document, never NULL). SQL must bind this encoded text as
+    ``text::jsonb`` (or ``text[]::jsonb[]``): a caller-owned asyncpg jsonb
+    codec would otherwise encode the JSON text a second time."""
     if value is None:
         return default
     if isinstance(value, str):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import asyncpg
@@ -23,7 +24,8 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
 from taskq.workflows._sql import WorkflowSql
-from taskq.workflows._sql_finalize import FANIN_FAILURES_BYTE_CAP
+from taskq.workflows._sql_finalize import COLLECT_TRUNCATION_RECEIPT_SQL, FANIN_FAILURES_BYTE_CAP
+from taskq.workflows._sql_fork import fork_sql
 from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows._types import _jsonb
 from taskq.workflows.engine import finalize_node, render_workflow_sql
@@ -41,6 +43,120 @@ from tests._wf_fixtures import (
 )
 
 # ── Pin 1: the deps = -1 fingerprint (the snapshot write) ───────────────
+
+
+def test_encoded_workflow_jsonb_binds_are_text_first(wf_sql: WorkflowSql) -> None:
+    """A caller-owned asyncpg jsonb encoder must not serialize TaskQ's
+    already-encoded JSON strings a second time."""
+    fork_statements = fork_sql(wf_sql.schema)
+    statements = (
+        wf_sql.terminal_mark,
+        wf_sql.ledger_terminal_by_id,
+        wf_sql.exit_skip,
+        wf_sql.outbox_insert,
+        wf_sql.fail_closed_cascade,
+        wf_sql.collect_fan_in_append,
+        wf_sql.node_insert,
+        wf_sql.fork_children,
+        wf_sql.fork_join_node,
+        wf_sql.decision_event_insert,
+        wf_sql.flow_run_insert,
+        wf_sql.flow_run_insert_do_select,
+        COLLECT_TRUNCATION_RECEIPT_SQL,
+        fork_statements.seeded_nodes_insert,
+        fork_statements.pending_nodes_insert,
+    )
+    for statement in statements:
+        assert re.search(r"\$\d+::jsonb(?:\[\])?", statement) is None, statement
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("encoder", [str, json.dumps], ids=["decode-only", "full-codec"])
+async def test_custom_jsonb_codec_stores_final_result_and_metadata_once(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_schema: Any,
+    wf_sql: WorkflowSql,
+    encoder: Any,
+) -> None:
+    """A pool-owned jsonb encoder must not turn already-encoded result or
+    metadata binds into JSON strings."""
+
+    async def register_jsonb_codec(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb",
+            encoder=encoder,
+            decoder=json.loads,
+            schema="pg_catalog",
+            format="text",
+        )
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    job_id = await seed_running_node(wf_conn, wf_schema, flow_id)
+    worker_id, attempt, claim_epoch = await claim_view(wf_conn, wf_schema, job_id)
+    ledger_id, claimed_at = await seed_ledger_claim(
+        wf_conn,
+        wf_schema,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key="a",
+        attempt=attempt,
+        epoch=claim_epoch,
+    )
+    expected_result = {"nested": {"answer": 42}, "items": ["a", "b"]}
+    expected_metadata = {"codec_probe": {"accepted": True}}
+
+    pool = await asyncpg.create_pool(
+        module_pg_schema.pg_dsn,
+        min_size=1,
+        max_size=1,
+        init=register_jsonb_codec,
+    )
+    try:
+        async with pool.acquire() as conn:
+            encoded_result = json.dumps(expected_result)
+            double_encoded = await conn.fetchval("SELECT $1::jsonb", encoded_result)
+            text_first = await conn.fetchval("SELECT $1::text::jsonb", encoded_result)
+            text_array = await conn.fetchval("SELECT $1::text[]::jsonb[]", [encoded_result])
+        if encoder is json.dumps:
+            assert double_encoded == encoded_result
+        else:
+            assert double_encoded == expected_result
+        assert text_first == expected_result
+        assert text_array == [expected_result]
+
+        finalized = await finalize_node(
+            pool,
+            wf_sql,
+            flow_id=flow_id,
+            job_id=job_id,
+            step_key="a",
+            worker_id=worker_id,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            outcome="succeeded",
+            result=expected_result,
+            metadata=expected_metadata,
+            ledger_id=ledger_id,
+            ledger_claimed_at=claimed_at,
+        )
+    finally:
+        await pool.close()
+
+    assert finalized.applied
+    stored = await wf_conn.fetchrow(
+        f'SELECT result, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+        job_id,
+    )
+    ledger = await wf_conn.fetchrow(
+        f'SELECT result FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        ledger_id,
+    )
+    assert stored is not None and ledger is not None
+    assert json.loads(str(stored["result"])) == expected_result
+    assert json.loads(str(ledger["result"])) == expected_result
+    stored_metadata = json.loads(str(stored["metadata"]))
+    assert stored_metadata["codec_probe"] == expected_metadata["codec_probe"]
 
 
 @pytest.mark.integration

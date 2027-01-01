@@ -319,7 +319,7 @@ INSERT INTO {schema}.jobs
     (id, actor, queue, payload, attempt, max_attempts, retry_kind,
      step_key, trace_id, metadata, idempotency_scope, idempotency_key,
      required_worker_schema, identity_key, run_epoch, created_at)
-VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, '__flow__', $7, $8::jsonb, $9, $10, $11, $12, 1,
+VALUES ($1, $2, $3, $4::text::jsonb, 0, $5, $6, '__flow__', $7, $8::text::jsonb, $9, $10, $11, $12, 1,
         clock_timestamp())
 """
 

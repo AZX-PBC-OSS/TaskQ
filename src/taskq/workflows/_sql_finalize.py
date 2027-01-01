@@ -205,7 +205,7 @@ def _wf_emit_validated_reservation_width(alias: str, *, caller_safe: bool = Fals
 #: decide, never be swallowed by the unwrap.
 COLLECT_TRUNCATION_RECEIPT_SQL = """\
 UPDATE {schema}.jobs
-SET metadata = metadata || $2::jsonb
+SET metadata = metadata || $2::text::jsonb
 WHERE id = $1
 """
 
@@ -219,7 +219,7 @@ WITH upd AS (
     UPDATE {schema}.jobs
     SET status = $2::"{schema}".job_status,
         finished_at = clock_timestamp(),
-        result = $3::jsonb,
+        result = $3::text::jsonb,
         result_size_bytes = $4,
         error_class = $5,
         error_message = $6,
@@ -236,7 +236,7 @@ WITH upd AS (
         -- survives for re-arm; rows without one are unchanged. $11 merges the
         -- transition's compact engine metadata (wf_route / wf_skip / wf_exit /
         -- wf_loop_outcome / wf_result_hash) in the same write.
-        metadata = (metadata - 'wf_emit_reservation') || $11::jsonb,
+        metadata = (metadata - 'wf_emit_reservation') || $11::text::jsonb,
         -- THE RESULT'S EXPIRY (the vanilla mark_succeeded's
         -- lateral equivalent): the SUCCEEDED terminal stamps
         -- result_expires_at from the ROW'S OWN COHORT's stored
@@ -450,7 +450,7 @@ JOIN {schema}.jobs j ON j.id = w.join_job_id
 OUTBOX_INSERT_SQL = """\
 INSERT INTO {schema}.wf_outbox
     (id, join_job_id, flow_id, consumer_step_key, map_index, bindings)
-VALUES ($1, $2, $3, $4, $5::bigint, $6::jsonb)
+VALUES ($1, $2, $3, $4, $5::bigint, $6::text::jsonb)
 """
 
 
@@ -459,11 +459,11 @@ VALUES ($1, $2, $3, $4, $5::bigint, $6::jsonb)
 EXIT_SKIP_SQL_TEMPLATE = """\
 UPDATE {schema}.jobs
 SET status = 'succeeded',
-    result = $2::jsonb,
+    result = $2::text::jsonb,
     finished_at = clock_timestamp(),
     -- No held page-width reservation survives a terminal row for re-arm; $4
     -- merges the skip's compact metadata (wf_skip / wf_result_hash) here.
-    metadata = (metadata - 'wf_emit_reservation') || $4::jsonb,
+    metadata = (metadata - 'wf_emit_reservation') || $4::text::jsonb,
     -- THE OWED COUNTER IS CLEARED WITH THE SKIP. A skipped row is terminal, so
     -- tx2's DECREMENT_SQL (which requires status = 'pending') can never reach
     -- it: leaving the counter alone leaves every exit-skipped row owing a
@@ -503,7 +503,7 @@ RETURNING id, step_key, map_index
 #: envelope. $1 job id, $2 JSON envelope.
 DECISION_EVENT_INSERT_SQL = """\
 INSERT INTO {schema}.job_events (job_id, occurred_at, kind, detail)
-VALUES ($1, clock_timestamp(), 'decision', $2::jsonb)
+VALUES ($1, clock_timestamp(), 'decision', $2::text::jsonb)
 RETURNING id
 """
 
@@ -536,7 +536,7 @@ INSERT INTO {schema}.jobs
      idempotency_scope, idempotency_key, priority, start_to_close, fairness_key,
      required_worker_schema, retry_base_seconds, retry_cap_seconds,
      retry_backoff, retry_jitter)
-VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, $7, $8::bigint, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+VALUES ($1, $2, $3, $4::text::jsonb, 0, $5, $6, $7, $8::bigint, $9, $10, $11, $12::text::jsonb, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 """
 
 # The static create's set-based node insert: the same row shape as
@@ -554,8 +554,8 @@ INSERT INTO {schema}.jobs
      start_to_close, fairness_key, required_worker_schema,
      retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter)
 SELECT * FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[],
-    $6::text[], $7::text[], $8::smallint[], $9::jsonb[], $10::text[],
+    $1::uuid[], $2::text[], $3::text[], $4::text[]::jsonb[], $5::smallint[],
+    $6::text[], $7::text[], $8::smallint[], $9::text[]::jsonb[], $10::text[],
     $11::text[], $12::smallint[], $13::interval[], $14::text[], $15::integer[],
     $16::double precision[], $17::double precision[], $18::text[],
     $19::double precision[]
@@ -584,9 +584,9 @@ INSERT INTO {schema}.jobs
      required_worker_schema)
 SELECT fanout.*, parent.required_worker_schema
 FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[],
+    $1::uuid[], $2::text[], $3::text[], $4::text[]::jsonb[], $5::smallint[],
     $6::text[], $7::uuid[], $8::bigint[], $9::text[], $10::text[],
-    $11::jsonb[], $12::text[], $13::text[], $14::smallint[], $15::interval[],
+    $11::text[]::jsonb[], $12::text[], $13::text[], $14::smallint[], $15::interval[],
     $16::text[], $17::double precision[], $18::double precision[],
     $19::text[], $20::double precision[]
 ) AS fanout(
@@ -1310,7 +1310,7 @@ INSERT INTO {schema}.jobs
      parent_id, step_key, deps_pending, trace_id, metadata,
      idempotency_scope, idempotency_key, priority, start_to_close, fairness_key,
      required_worker_schema)
-VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16,
+VALUES ($1, $2, $3, $4::text::jsonb, 0, $5, $6, $7, $8, $9, $10, $11::text::jsonb, $12, $13, $14, $15, $16,
         (SELECT parent.required_worker_schema FROM {schema}.jobs AS parent WHERE parent.id = $7))
 """
 
@@ -1406,7 +1406,7 @@ WITH edges AS (
 ),
 blocked AS (
     UPDATE {schema}.jobs j
-    SET metadata = j.metadata || $2::jsonb
+    SET metadata = j.metadata || $2::text::jsonb
     FROM edges
     WHERE j.id = edges.child_id
       AND j.status = 'pending'
@@ -1467,8 +1467,8 @@ peer_targets AS (
         -- — its own terminal write owns that release.
         metadata = CASE
             WHEN p.status = 'running'
-                THEN p.metadata || '{{"cancel_phase": "cooperative"}}'::jsonb || $4::jsonb
-            ELSE (p.metadata - 'wf_emit_reservation') || $4::jsonb
+                THEN p.metadata || '{{"cancel_phase": "cooperative"}}'::jsonb || $4::text::jsonb
+            ELSE (p.metadata - 'wf_emit_reservation') || $4::text::jsonb
         END
     WHERE p.id <> $1::uuid
       AND p.status IN ('pending', 'scheduled', 'running')
@@ -1717,10 +1717,10 @@ SET metadata = jsonb_set(
                     )
             WHEN octet_length(
                      (
-                         COALESCE(j.metadata->'failures', '[]'::jsonb) || $2::jsonb
+                         COALESCE(j.metadata->'failures', '[]'::jsonb) || $2::text::jsonb
                      )::text
                  ) <= $3::int
-                THEN COALESCE(j.metadata->'failures', '[]'::jsonb) || $2::jsonb
+                THEN COALESCE(j.metadata->'failures', '[]'::jsonb) || $2::text::jsonb
             ELSE jsonb_build_object(
                      '__truncated__',
                      jsonb_array_length(COALESCE(j.metadata->'failures', '[]'::jsonb))

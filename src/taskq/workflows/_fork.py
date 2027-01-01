@@ -233,7 +233,7 @@ async def insert_fork(
             adopted = await conn.fetchval(
                 f"UPDATE {wsql.schema}.jobs "  # noqa: S608  # Why: the schema is the bundle's validated identifier; every value is a bound parameter.
                 "SET deps_pending = deps_pending + $1, "
-                "metadata = jsonb_set(metadata || $2::jsonb, '{consumers}', $3::jsonb, true) "
+                "metadata = jsonb_set(metadata || $2::text::jsonb, '{consumers}', $3::text::jsonb, true) "
                 "WHERE id = $4 AND status = 'pending' "
                 "RETURNING id",
                 len(children),
