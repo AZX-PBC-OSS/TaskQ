@@ -265,13 +265,28 @@ jobs:
       # bound cannot fire inside a job cap that fires first - the leg goes
       # silent at 99% and cancels with zero output. The load-sensitive and
       # timescale tiers likewise have their own lanes below.
-      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, and Dragonfly images for integration modules
         if: matrix.scope == 'full'
         run: |
           set -euo pipefail
-          docker pull -q postgres:18-alpine
-          docker pull -q timescale/timescaledb:2.32.1-pg18
-          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          pull_image() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              if docker pull -q "$image"; then
+                return 0
+              fi
+              echo "pull failed for $image (attempt $attempt/3)" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::failed to pull $image after 3 attempts" >&2
+            return 1
+          }
+          pull_image postgres:18-alpine
+          pull_image timescale/timescaledb:2.32.1-pg18
+          pull_image edoburu/pgbouncer:v1.25.2-p0
+          pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run the suite (all extras, minus slow and load-sensitive)
         env:
@@ -456,9 +471,23 @@ jobs:
       - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
-          docker pull -q postgres:18-alpine
-          docker pull -q timescale/timescaledb:2.32.1-pg18
-          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          pull_image() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              if docker pull -q "$image"; then
+                return 0
+              fi
+              echo "pull failed for $image (attempt $attempt/3)" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::failed to pull $image after 3 attempts" >&2
+            return 1
+          }
+          pull_image postgres:18-alpine
+          pull_image timescale/timescaledb:2.32.1-pg18
+          pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
       - name: Run the extra's own tests
         # Scope pytest to modules whose items match this leg's marker
         # expression before applying --fail-on-skip. Passing no paths would
@@ -507,9 +536,23 @@ jobs:
       - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
-          docker pull -q postgres:18-alpine
-          docker pull -q timescale/timescaledb:2.32.1-pg18
-          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          pull_image() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              if docker pull -q "$image"; then
+                return 0
+              fi
+              echo "pull failed for $image (attempt $attempt/3)" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::failed to pull $image after 3 attempts" >&2
+            return 1
+          }
+          pull_image postgres:18-alpine
+          pull_image timescale/timescaledb:2.32.1-pg18
+          pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
       - name: Run both families together
         # Same module-scoping rule as test-extras: pass only modules whose
         # items can match this pair's marker expression so --fail-on-skip
@@ -565,9 +608,23 @@ jobs:
       - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
-          docker pull -q postgres:18-alpine
-          docker pull -q timescale/timescaledb:2.32.1-pg18
-          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          pull_image() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              if docker pull -q "$image"; then
+                return 0
+              fi
+              echo "pull failed for $image (attempt $attempt/3)" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::failed to pull $image after 3 attempts" >&2
+            return 1
+          }
+          pull_image postgres:18-alpine
+          pull_image timescale/timescaledb:2.32.1-pg18
+          pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run the hypertable family
         env:
@@ -748,12 +805,27 @@ jobs:
       # tier's executions of the same code, not exclusive to it). This job
       # stays the one place the fast+integration suite runs with coverage;
       # the slow tier's lane owns the wall-clock families.
-      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
-          docker pull -q postgres:18-alpine
-          docker pull -q timescale/timescaledb:2.32.1-pg18
-          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          pull_image() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              if docker pull -q "$image"; then
+                return 0
+              fi
+              echo "pull failed for $image (attempt $attempt/3)" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::failed to pull $image after 3 attempts" >&2
+            return 1
+          }
+          pull_image postgres:18-alpine
+          pull_image timescale/timescaledb:2.32.1-pg18
+          pull_image edoburu/pgbouncer:v1.25.2-p0
+          pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run tests with coverage gate
         env:
