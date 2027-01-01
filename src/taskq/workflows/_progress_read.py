@@ -73,7 +73,7 @@ __all__ = [
 class ReplayFace:
     """One replay read's outcome.
 
-    * ``mode='full'`` — no retained ring proves that the cursor fell
+    * ``mode='full'``: no retained ring proves that the cursor fell
       behind its history; an unrotated node whose first event is later is
       not a gap. The replay tail reconstructs the display.
     * ``mode='partial'``: NAMED conservative loss evidence from a rotated
@@ -558,8 +558,8 @@ async def progress_stream_generator(
     ``poll_s`` interval, never correctness.
 
     *page_limit* bounds each replay page. A page that fills it (and
-    advances the cursor) is re-read immediately — the same full-batch
-    drain the lifecycle event feed uses — so a consumer far behind
+    advances the cursor) is re-read immediately, the same full-batch
+    drain the lifecycle event feed uses, so a consumer far behind
     catches up at query speed instead of one page per poll interval. The
     idle sleep or listener wait runs only once the replay is caught up
     (or a full page did not advance the cursor, so a non-advancing source

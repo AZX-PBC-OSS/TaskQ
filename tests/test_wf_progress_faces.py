@@ -1107,7 +1107,7 @@ async def _expire_child_results(
     wf_conn: asyncpg.Connection, wf_schema: str, parent_id: JobId, *, include_join: bool
 ) -> None:
     """Stamp the map's succeeded child results' TTL into the past (the join
-    row too when ``include_join``) so the next sweep expires them — the
+    row too when ``include_join``) so the next sweep expires them: the
     per-row retention ordering where item rows go before the later-finishing
     join."""
 
@@ -1130,7 +1130,7 @@ async def test_map_aggregate_decodes_the_late_join_after_item_results_expire(
     """Per-row result retention sweeps a map's item rows before its
     later-finishing join: the join's full collected list is then the only
     aggregate input, and the read decodes it through the REAL child-results
-    query — never a plausible empty map."""
+    query, never a plausible empty map."""
 
     n = 3
     flow_id, runner, source = await _map_flow(
@@ -1161,7 +1161,7 @@ async def test_map_aggregate_fails_closed_when_the_late_join_is_truncated(
     wf_sql: WorkflowSql,
 ) -> None:
     """Item rows expired, the late join's result a bounded summary: the read
-    fails closed with the typed error naming the join — its item detail rows
+    fails closed with the typed error naming the join: its item detail rows
     are gone, so the prefix is never handed back as the collect."""
     from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 
@@ -1318,7 +1318,7 @@ async def test_map_aggregate_never_reports_a_partial_collect_when_one_item_resul
 ) -> None:
     """Per-row retention swept ONE of the map's item results while the
     succeeded join still holds the full collect: the read must never hand
-    back the surviving subset as if it were the whole map — it either
+    back the surviving subset as if it were the whole map; it either
     decodes the full collect or fails closed. A succeeded join row proves
     every item once finished, so a short item list here is retention loss,
     not an in-flight map."""
@@ -1581,7 +1581,7 @@ def _join_row(result: object, *, fork_seeded: bool | None = False) -> dict[str, 
     ("join_result", "expected"),
     [
         (json.dumps({"value": [{"risk": 0}, {"risk": 1}]}), [{"risk": 0}, {"risk": 1}]),
-        # the empty list IS the genuinely empty map's shape — still decoded
+        # the empty list IS the genuinely empty map's shape, still decoded
         (json.dumps({"value": []}), []),
         # an already-decoded codec face (a connection jsonb codec's dict)
         ({"value": [{"risk": 7}]}, [{"risk": 7}]),
@@ -1619,7 +1619,7 @@ async def test_lone_non_seeded_join_row_fails_closed(
     join_result: object, reason_fragment: str
 ) -> None:
     """A lone NON-seeded join row whose result is missing, truncated, or not
-    a list fails closed with the typed error — never a plausible empty map.
+    a list fails closed with the typed error, never a plausible empty map.
     The reason describes the join honestly (it is not a seeded fork join)."""
     from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 
@@ -1703,7 +1703,7 @@ async def test_partial_item_detail_fails_closed_when_the_join_cannot_supply_the_
     join_result: object, reason_fragment: str
 ) -> None:
     """A partial item set plus an unavailable join (expired or truncated)
-    fails closed with the typed error naming the join — never the surviving
+    fails closed with the typed error naming the join, never the surviving
     subset as if it were the whole map."""
     from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 

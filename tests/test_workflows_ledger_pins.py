@@ -729,7 +729,7 @@ def _jsonb_type_name(value: object) -> str:
 
 class _CodecResultRowConn:
     """A connection double whose ``fetchrow`` already decoded ``jsonb`` into
-    Python values — the shape a caller-owned codec returns from a read."""
+    Python values, the shape a caller-owned codec returns from a read."""
 
     def __init__(self, flow_id: JobId, job_id: JobId, result: object) -> None:
         self._flow_id = flow_id
@@ -837,8 +837,8 @@ async def test_ledger_reads_decode_raw_json_text_result(value: object) -> None:
     ids=[name for name, _ in JSONB_DECODED_VALUES],
 )
 async def test_ledger_reads_accept_already_decoded_python_values(value: object) -> None:
-    """A codec double that returns already-decoded values — including a bare
-    non-JSON string — replays through every ledger read path without raising."""
+    """A codec double that returns already-decoded values, including a bare
+    non-JSON string, replays through every ledger read path without raising."""
     flow_id, job_id = JobId(new_uuid()), JobId(new_uuid())
     conn = _CodecResultRowConn(flow_id, job_id, value)
 

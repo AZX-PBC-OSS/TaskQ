@@ -21,7 +21,7 @@ ported verbatim from the proof's shape):
 4.  ``PROGRESS_REPLAY_NODE_SQL`` — the SSE face's node-scoped replay.
 5.  ``PROGRESS_REPLAY_RUN_SQL`` — the SSE face's run-scoped replay.
 6.  ``PROGRESS_RING_OLDEST_NODE_SQL`` — the named-partial check (node).
-7.  ``PROGRESS_RING_OLDEST_RUN_SQL`` — the named-partial check (run,
+7.  ``PROGRESS_RING_OLDEST_RUN_SQL``: the named-partial check (run,
     including any rotated per-node ring).
 8.  ``PROGRESS_STATE_READ_NODE_SQL`` — the state re-sync / backfill (node).
 9.  ``PROGRESS_STATE_READ_RUN_SQL`` — the state re-sync / backfill (run).
@@ -171,7 +171,7 @@ LIMIT $3::int
 # unrotated node's older event mask another node's rotated ring, while
 # gating on the dropped counter keeps an unrotated late-starting node from
 # falsely marking a complete run partial. Stream owners come from the
-# flow's own stream rows (which carry flow_id), not the hot jobs table —
+# flow's own stream rows (which carry flow_id), not the hot jobs table:
 # terminal-job archival removes the jobs row while the node's progress
 # counter and ring remain. Retention prevents an unrotated counter from
 # retiring before its ring: both retention arms hold an unrotated stream
@@ -238,7 +238,7 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 # seeded fork's auto-join supply the same full collect when the fork has no
 # item rows. A join row (the reader's ``.join`` / non-``.item:``
 # classification) whose result has since been swept to NULL is STILL
-# returned — seeded or not — so the reader can fail closed instead of
+# returned, seeded or not, so the reader can fail closed instead of
 # silently masquerading as an empty map: per-row result retention lets the
 # item rows expire before a later-finishing join, and a resultless
 # non-seeded join would otherwise vanish from this read entirely. The
