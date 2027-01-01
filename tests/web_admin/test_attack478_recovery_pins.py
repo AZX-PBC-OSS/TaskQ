@@ -68,8 +68,8 @@ requires_node = pytest.mark.skipif(
 # Virtual-clock harness. Everything the module can observe is scripted:
 # the page's config island, the badge mode, the section attributes, fetch
 # bodies per URL (the server's ETag contract modelled once: an
-# If-None-Match equal to the row's progress_seq is answered 304 with no
-# body), a manually driven
+# If-None-Match equal to the row's status-aware validator is answered 304
+# with no body), a manually driven
 # EventSource whose handlers the scenario fires, and an advance() that
 # runs due timers in order. stats is the pin's liveness counter set.
 _HARNESS = r"""

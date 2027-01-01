@@ -577,7 +577,7 @@ Both routes run in two phases:
      (including tree mode's `400` for any cursor), before SSE slot acquisition, before
      `pubsub()` and `subscribe()`, and before any Postgres checkout.
    - **Poll state:** before any Postgres checkout and before `If-None-Match` / `304`
-     evaluation, so unauthorized callers cannot inspect `progress_seq` ETags.
+     evaluation, so unauthorized callers cannot inspect status-and-sequence ETags.
 
 ### Fail-closed error contract
 

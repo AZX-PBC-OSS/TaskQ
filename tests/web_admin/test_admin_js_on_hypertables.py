@@ -1624,8 +1624,8 @@ async def test_the_state_endpoint_is_engine_identical(lab: _Lab) -> None:
     """Integrator question: is the poll-state wire contract — the snapshot
     body, the 304/ETag conditional semantics (and the terminal rows' honest
     exception: a terminal body always answers 200, because the downloaded
-    terminal status is what stops the client's poll loop), the 404 for an
-    archived id, the 503 degrade without a broker, and the 400 for a
+    terminal status is what stops the client's poll loop), the archived
+    terminal snapshot, the 503 degrade without a broker, and the 400 for a
     malformed reconnect cursor — engine-identical?"""
     running = lab.plan.running
 

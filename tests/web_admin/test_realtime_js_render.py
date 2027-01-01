@@ -14,8 +14,8 @@ so the contract these pins hold is what a polling page owes its operator:
 3. the driver never steals the viewport: no scrollIntoView anywhere, so an
    append or patch never jumps the scroll position;
 4. the poll cadence does not re-download unchanged data: the poll carries
-   ``If-None-Match`` with the progress sequence the page already rendered
-   and an unchanged tick is answered 304 with no body at all;
+   ``If-None-Match`` with the status-aware validator for the snapshot the
+   page already rendered, and an unchanged tick is answered 304 with no body;
 5. the badge states the mode calmly: a dropped stream does not flip it to
    ``polling-degraded`` (EventSource reconnects on its own; polling keeps
    the data fresh meanwhile; the periodic probe owns badge transitions).
@@ -500,9 +500,9 @@ def test_a_changed_field_patches_exactly_its_own_nodes() -> None:
 def test_unchanged_poll_ticks_download_nothing_and_render_nothing() -> None:
     """The poll cadence must not re-download or re-render data the page
     already has: once the page has rendered a progress sequence, every
-    poll carries ``If-None-Match`` with that sequence, an unchanged tick
-    is answered 304 (no state bytes to parse), and the tick performs zero
-    DOM mutations."""
+    poll carries ``If-None-Match`` with that status-aware validator, an
+    unchanged tick is answered 304 (no state bytes to parse), and the tick
+    performs zero DOM mutations."""
     out = _drive("unchanged-cadence")
     dom, net = out["dom"], out["net"]
     dom_segments, net_segments = _segments(dom), _segments(net)

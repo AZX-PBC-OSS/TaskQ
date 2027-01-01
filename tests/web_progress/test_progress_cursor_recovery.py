@@ -20,9 +20,9 @@ no later seq ever recovers it. The poll-side terminal exemption is the
 client mirror of the stream's own terminal-delivery rule.
 
 The client driving follows the assembled (#487) client's shapes: the poll
-is conditional (``If-None-Match`` carries the rendered sequence, a 304
-tick has no body to parse), the render is update-in-place (the entry is
-appended once and patched, so the render log is the log of DOM writes),
+is conditional (``If-None-Match`` carries the rendered status-and-sequence
+validator, a 304 tick has no body to parse), the render is update-in-place
+(the entry is appended once and patched, so the render log is the log of DOM writes),
 and the poll's terminal observation tears the poller and the stream down.
 """
 
@@ -286,9 +286,9 @@ def _wire_event(job_id: Any, seq: int, percent: float) -> ProgressEvent:
 # ── The client harness (the test_realtime_js_mode_probe.py shape) ─────
 #
 # Driving the assembled client: the poll is conditional (the request
-# carries ``If-None-Match`` once the page has a sequence; a 304 answer has
-# no body), the render is update-in-place (the entry is appended once,
-# every later tick patches nodes in place), and the DOM-write log is the
+# carries ``If-None-Match`` once the page has a status-aware validator;
+# a 304 answer has no body), the render is update-in-place (the entry is
+# appended once, every later tick patches nodes in place), and the DOM-write log is the
 # render record: a ``width`` write is a percent render, a ``text`` write
 # on the meta line starts with the rendered percentage.
 
