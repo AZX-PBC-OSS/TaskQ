@@ -216,6 +216,7 @@ nav:
       - Observability: api-reference/obs.md
       - Operational Insights: api-reference/insights.md
       - Operations: api-reference/operations.md
+      - Cancellation shields: api-reference/shield.md
       - Progress: api-reference/progress.md
       - Testing: api-reference/testing.md
       - Migrations: api-reference/migrate.md

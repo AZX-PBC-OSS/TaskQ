@@ -23,14 +23,23 @@ import pytest
 import structlog
 from pydantic import BaseModel
 
+import taskq._shield as _shield_impl
+import taskq.shield as public_shield
 from taskq._ids import new_uuid
-from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
+from taskq.shield import shield_until_complete, shield_with_retrieval
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.cancel import ActiveJobRegistry, _CancelController
 from taskq.worker.shutdown import ShutdownPhase
+
+
+def test_public_module_reexports_both_shield_helpers() -> None:
+    """The documented module exposes the tested implementation unchanged."""
+    assert public_shield.__all__ == ["shield_until_complete", "shield_with_retrieval"]
+    assert public_shield.shield_until_complete is _shield_impl.shield_until_complete
+    assert public_shield.shield_with_retrieval is _shield_impl.shield_with_retrieval
 
 
 class _SeedPayload(BaseModel):
