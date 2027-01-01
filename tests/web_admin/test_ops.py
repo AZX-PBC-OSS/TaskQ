@@ -265,6 +265,32 @@ def test_schedules_template_renders_data(
     assert "0" in html
 
 
+def test_schedules_template_masks_credentials_in_legacy_failure_text(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("schedules.html")
+    html = template.render(
+        cron_installed=True,
+        schedules=[
+            {
+                "actor": "cleanup",
+                "cron_expr": "0 3 * * *",
+                "timezone": "UTC",
+                "next_fire_at": "2025-01-02T03:00:00+00:00",
+                "enabled": True,
+                "overlap_policy": "allow",
+                "last_fired_at": None,
+                "last_fire_error": "connection failed at pg://operator:canary-secret@db.internal",
+                "consecutive_failures": 1,
+            },
+        ],
+    )
+    assert "canary-secret" not in html
+    assert "operator:***" in html
+
+
 def test_schedules_template_renders_overlap_mode(
     monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
 ) -> None:
