@@ -33,6 +33,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
 
+from taskq._decisions import DecisionPage, Page
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
     BatchFilter,
@@ -70,6 +71,15 @@ from taskq.dlq import (
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
+)
+from taskq.inspection import (
+    DEFAULT_CHILD_LIMIT,
+    DEFAULT_DECISION_LIMIT,
+    DEFAULT_MAX_ANCESTOR_DEPTH,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_NODES,
+    JobTreeView,
+    LineageNode,
 )
 from taskq.types import (
     BackpressureSnapshot,
@@ -186,6 +196,37 @@ class TaskQClient(Protocol):
 
     async def list(self, filter: JobFilter) -> JobPage:
         """Page jobs matching *filter*."""
+        ...
+
+    async def get_job_tree(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        max_ancestor_depth: int = DEFAULT_MAX_ANCESTOR_DEPTH,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        max_nodes: int = DEFAULT_MAX_NODES,
+    ) -> JobTreeView | None:
+        """Return a bounded lineage tree for a job."""
+        ...
+
+    async def list_children(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | UUID | None = None,
+        limit: int = DEFAULT_CHILD_LIMIT,
+    ) -> Page[LineageNode]:
+        """Page direct child jobs."""
+        ...
+
+    async def list_decisions(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | None = None,
+        limit: int = DEFAULT_DECISION_LIMIT,
+    ) -> DecisionPage:
+        """Page recorded decisions for a job."""
         ...
 
     async def cancel(self, job_id: JobId, reason: str | None = None) -> CancelResult:

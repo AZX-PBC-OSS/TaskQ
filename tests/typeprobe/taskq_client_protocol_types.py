@@ -34,6 +34,7 @@ from taskq import (
     DeadLetterFilter,
     DeadLetterPage,
     DeadLetterSummary,
+    DecisionPage,
     DiscardBatchResult,
     EnqueueItem,
     IdempotencyKey,
@@ -42,6 +43,9 @@ from taskq import (
     JobHandle,
     JobPage,
     JobRow,
+    JobTreeView,
+    LineageNode,
+    Page,
     QueueSummary,
     RedriveBatchResult,
     RedriveOutcome,
@@ -83,6 +87,16 @@ async def produce(payload: Payload) -> Result:
 def accepts_taskq_client(client: TaskQClient) -> None:
     """A service's injection point: anything satisfying the protocol is accepted."""
     _ = client
+
+
+async def inspection_operations_preserve_their_types(
+    client: TaskQClient,
+) -> tuple[JobTreeView | None, Page[LineageNode], DecisionPage]:
+    return (
+        await client.get_job_tree("job-id"),
+        await client.list_children("job-id"),
+        await client.list_decisions("job-id"),
+    )
 
 
 def expects_result_batch(handle: BatchHandle[Result]) -> None:
