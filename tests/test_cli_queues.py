@@ -134,6 +134,7 @@ class _FakeConn:
                     "prev_transaction_timeout": "0",
                     "prev_transaction_timeout_ms": 0,
                     "applied_statement_timeout_ms": 1750,
+                    "prev_plan_cache_mode": "auto",
                 }
             ]
         if "generate_series" in query:
