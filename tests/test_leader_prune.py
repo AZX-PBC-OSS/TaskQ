@@ -1181,6 +1181,75 @@ async def test_no_fk_expiry_deletes_expired_parent_attempts_and_spares_kept(
     )
 
 
+async def test_no_fk_parent_expiry_bounds_attempt_deletes_to_the_batch_size(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A parent with several attempts must not turn one bounded expiry batch
+    into an oversized attempt-row delete when its drain is cut after commit."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    expired = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    for attempt in (1, 2):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+    gate_answers = iter([True, False])
+
+    result = await archive_expiry_sweep(
+        pg_conn,
+        batch_size=1,
+        schema=schema,
+        drain_gate=lambda: next(gate_answers),
+    )
+
+    assert result.exhausted is False
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 1
+    )
+    assert await _count(pg_conn, "jobs_archive", where=f"id = '{expired}'", schema=schema) == 1, (
+        "a parent whose attempts remain must stay in the archive, never leave one behind"
+    )
+
+
+async def test_no_fk_parent_expiry_drains_a_long_retry_history_across_batches(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A parent with more attempts than one batch's row budget still loses
+    all of them: the drain continues batch after bounded batch (the
+    remaining-parent probe keeps the day open) and the parent leaves only
+    with its last attempt."""
+    await _apply(pg_conn, settings)
+    schema = settings.schema_name
+    await pg_conn.execute(
+        f'ALTER TABLE "{schema}".job_attempts_archive '
+        "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+    )
+    expired = await _seed_archive_row(
+        pg_conn,
+        schema,
+        expire_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    for attempt in (1, 2, 3):
+        await _seed_archive_attempt(pg_conn, expired, schema=schema, attempt=attempt)
+
+    result = await archive_expiry_sweep(pg_conn, batch_size=1, schema=schema)
+
+    assert result.exhausted is True
+    assert result.total_deleted == 1
+    assert (
+        await _count(pg_conn, "job_attempts_archive", where=f"job_id = '{expired}'", schema=schema)
+        == 0
+    )
+    assert await _count(pg_conn, "jobs_archive", where=f"id = '{expired}'", schema=schema) == 0
+
+
 async def test_no_fk_orphan_backlog_drains_automatically_and_standalone(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:

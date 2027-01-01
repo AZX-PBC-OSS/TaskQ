@@ -264,6 +264,15 @@ class TestFollowerPark:
         """
         leader, _deps, _backend, _conn, _pool, _shutdown = await _unit_leader()
         leader._deps.settings.leader_wake_jitter = 0.0
+        # A 30 s tick makes the pin's gap stall-immune: the wake still
+        # returns the park at ~0.05 s, while a park that slept the tick
+        # now takes the full 30 s, so the "well before the tick" bound
+        # (30 % of the tick) keeps its meaning with seconds of
+        # OS-deschedule headroom instead of the 100 ms a 0.5 s tick left
+        # - the same deschedule that false-reds a correct park in the
+        # stop-race pin below.
+        tick = 30.0
+        leader._deps.settings.heartbeat_interval = tick
         wake = asyncio.Event()
         leader._wake_event = wake  # the merged shape: one wake event, the subscription re-points it at the backend's for the run; the park consumes this object.
         loop = asyncio.get_running_loop()
@@ -277,7 +286,7 @@ class TestFollowerPark:
         await leader._follower_park()
         elapsed = loop.time() - start
         await arriver
-        assert elapsed < 0.3 * _HEARTBEAT_INTERVAL, (
+        assert elapsed < 0.3 * tick, (
             f"a set wake must return the park before the tick; took {elapsed:.3f}s"
         )
 
@@ -292,6 +301,13 @@ class TestFollowerPark:
         """
         leader, _deps, _backend, _conn, _pool, _shutdown = await _unit_leader()
         leader._deps.settings.leader_wake_jitter = 0.2
+        # The upper bound splits the drawn 0.15 s damping delay from a
+        # park that slept the tick instead of damping; a 30 s tick makes
+        # that gap seconds wide, so an OS deschedule of this process
+        # cannot push the CORRECT damped return (0.15 s) past it. The
+        # lower bound is the pin proper and is structural: the drawn
+        # delay is a 0.15 s timeout floor no scheduling can shrink.
+        leader._deps.settings.heartbeat_interval = 30.0
         import random as random_mod
 
         monkeypatch.setattr(random_mod, "uniform", lambda a, b: 0.15)
@@ -302,8 +318,9 @@ class TestFollowerPark:
         start = loop.time()
         await leader._follower_park()
         elapsed = loop.time() - start
-        assert 0.14 <= elapsed <= 0.4, (
-            f"the jitter must damp a wake before the re-elect; returned after {elapsed:.3f}s"
+        assert 0.14 <= elapsed <= 5.0, (
+            f"the jitter must damp a wake before the re-elect; returned after {elapsed:.3f}s "
+            f"(the drawn delay is 0.150s; the tick it must not sleep is 30s)"
         )
 
     async def test_follower_park_without_wake_sleeps_the_tick(self) -> None:
@@ -350,15 +367,32 @@ class TestFollowerPark:
         ``shutdown_start_event`` are set while the park is inside
         ``_wait_next_tick``'s wait, so the wake wins that race
         (``woken=True``) and only the consume door can refuse it.
+
+        The door's proof is the damping never starting, observed the way
+        the interrupt test below observes it: the jitter draw is the
+        damping path's first act, so a refused wake never draws it. A
+        wall-clock bound cannot carry this pin - the park returns when
+        the racing events land whether damped or not (the damping wait
+        is itself bounded on the stop signals), so a measured interval
+        is the racer's sleep plus whatever the OS did to this process;
+        descheduled ~100 ms, the CORRECT park "returns after 0.151 s"
+        with the refusal intact, and a quarter of tight-loop runs flake
+        on exactly that.
         """
         leader, deps, _backend, _conn, _pool, _shutdown = await _unit_leader()
         leader._deps.settings.leader_wake_jitter = 0.2
         import random as random_mod
 
-        monkeypatch.setattr(random_mod, "uniform", lambda a, b: 0.15)
+        damping_drawn = False
+
+        def _pinned_uniform(_a: float, _b: float) -> float:
+            nonlocal damping_drawn
+            damping_drawn = True
+            return 0.15
+
+        monkeypatch.setattr(random_mod, "uniform", _pinned_uniform)
         wake = asyncio.Event()
         leader._wake_event = wake
-        loop = asyncio.get_running_loop()
 
         async def _race() -> None:
             # Let the park settle into its wait, then land the stop and
@@ -369,18 +403,15 @@ class TestFollowerPark:
             wake.set()
 
         racer = asyncio.create_task(_race())
-        start = loop.time()
         await leader._follower_park()
-        elapsed = loop.time() - start
         await racer
-        # The damped re-elect the jitter sleep schedules never fires: the
-        # refusal returned the park before the (pinned, deterministic)
-        # damped delay elapsed, so no election attempt can be reaching
-        # for the row inside the jitter window.
-        assert elapsed < 0.14, (
-            f"a wake that races the stop must be refused at the consume door, "
-            f"never damped into a fast re-elect; the park returned after "
-            f"{elapsed:.3f}s (the damped delay is 0.150s)"
+        # The damped re-elect the jitter draw would schedule never fires:
+        # the refusal cut the park off before the damping path's first
+        # act, so no election attempt can be reaching for the row inside
+        # the jitter window.
+        assert not damping_drawn, (
+            "a wake that races the stop must be refused at the consume door, "
+            "never damped into a fast re-elect: the damping delay was drawn"
         )
         # The wake is still consumed: a stale wake must not outlive the
         # tick it interrupted.

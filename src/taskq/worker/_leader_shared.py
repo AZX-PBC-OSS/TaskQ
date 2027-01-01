@@ -1199,21 +1199,47 @@ def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     return _apply_expiry_floor(_EXPIRY_CTE_SQL.format(schema=schema), floor)
 
 
-# The no-foreign-key expiry variant is the same materialized window and
-# delete, returning the deleted ids so the follow-up attempt delete in the
-# same transaction targets exactly the parents this batch removed. The bare
-# `_EXPIRY_CTE_SQL` stays byte-identical for every existing plan/prepare pin.
-_NOFK_EXPIRY_CTE_SQL = _EXPIRY_CTE_SQL.replace(
-    ") SELECT status, count(*) AS cnt FROM deleted GROUP BY status",
-    ") SELECT id, status FROM deleted",
-    1,
-)
+# The no-foreign-key expiry batch is THREE statements in one transaction,
+# not the FK shape's single CTE: the candidate window below, a row-bounded
+# drain of the windowed parents' attempts, and a parent DELETE whose
+# attempt-free guard (see _compose_expiry_no_fk_delete_sql) removes only
+# parents whose attempts this transaction already deleted. The attempts
+# drain FIRST, bounded by the same batch size that bounds parents: a parent
+# with a long retry history (the attempts table permits 32,767 per job)
+# must not turn one bounded parent batch into an oversized attempt-row
+# transaction, whose statement-timeout abort would roll the parent delete
+# back with it and re-select the same oversized batch forever. Because a
+# parent leaves jobs_archive only after its attempts are gone, an
+# aborted batch leaves the parent in place, a crash after commit removes
+# both sides, and no commit can leave a parentless attempt. Every committed
+# batch's attempt deletes stay committed, so the drain keeps making bounded
+# progress across batches.
+# The drain and the guard carry no started_at floor: a cross-floor attempt
+# (started below the attempts policy's horizon while its parent expires
+# above the jobs_archive floor) leaves with its parent instead of becoming
+# a disable-blocking orphan the floor-bounded automatic orphan scan skips.
 
 
-def _compose_expiry_ids_sql(schema: str, floor: datetime | None) -> str:
-    """Render the no-FK expiry statement that returns deleted parent ids."""
+def _compose_expiry_window_ids_sql(schema: str, floor: datetime | None) -> str:
+    """The no-FK batch's expired-parent candidate window, as its own statement.
+
+    The same selection as ``_EXPIRY_CTE_SQL``'s ``expired`` CTE (the stable
+    ``statement_timestamp()`` bound ``jobs_archive_expire_at_idx`` serves,
+    oldest-first, ``LIMIT``-terminated), split out so the attempt drain can
+    run between the selection and the parent delete. The window carries the
+    policy floor; the statements it feeds stay floor-free on the attempt
+    side (see the block comment above).
+    """
     require_schema(schema)
-    return _apply_expiry_floor(_NOFK_EXPIRY_CTE_SQL.format(schema=schema), floor)
+    sql = (
+        f'SELECT id FROM "{schema}".jobs_archive'
+        " WHERE expire_at < statement_timestamp()"
+        " ORDER BY expire_at"
+        " LIMIT $1"
+    )
+    if floor is not None:
+        sql = sql.replace(_EXPIRY_WINDOW_ANCHOR, _EXPIRY_WINDOW_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+    return sql
 
 
 def _compose_expiry_remaining_sql(schema: str, floor: datetime | None) -> str:
@@ -1249,10 +1275,70 @@ _ARCHIVE_ATTEMPT_SHAPE_SQL = (
 )
 
 
-def _delete_expired_parent_attempts_sql(schema: str) -> str:
-    """Delete every attempt of the expired parent ids, with no floor filter."""
+def _compose_expiry_attempt_drain_sql(schema: str, *, triple_key: bool) -> str:
+    """One row-bounded delete of the windowed expired parents' attempts.
+
+    The doomed window walks the windowed parent ids (``unnest``) and seeks
+    each parent's attempts down the table's own leading unique key
+    (``(job_id, attempt)`` on plain tables, ``(job_id, attempt, started_at)``
+    on converted hypertables) under a per-parent ``LIMIT`` capped again by
+    the statement-level ``LIMIT`` - so every plan node is bounded whatever
+    the retry histories behind the windowed parents hold: one parent cannot
+    exceed the budget (the per-parent limit), the batch cannot exceed it
+    either (the outer limit), and no node scans the attempts population (an
+    equality seek per windowed parent, ``ORDER BY`` the index's own key
+    order, ``MATERIALIZED`` so the ``DELETE`` cannot inline the join). The
+    ``USING`` match on those exact keys makes the deleted set the window's
+    rows and nothing more. No ``started_at`` floor: the drain is keyed by
+    the window's parent ids (the floor already bounded the window), and a
+    cross-floor attempt must leave with its parent rather than wait for the
+    chunk policy.
+    """
     require_schema(schema)
-    return f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = ANY($1::uuid[])'
+    if triple_key:
+        inner_cols = "a.attempt, a.started_at"
+        outer_cols = "ja.attempt, ja.started_at"
+        match = "t.job_id = d.job_id AND t.attempt = d.attempt AND t.started_at = d.started_at"
+    else:
+        inner_cols = "a.attempt"
+        outer_cols = "ja.attempt"
+        match = "t.job_id = d.job_id AND t.attempt = d.attempt"
+    return (
+        "WITH doomed AS MATERIALIZED ("
+        "SELECT k.job_id, " + outer_cols + " "
+        "FROM unnest($1::uuid[]) AS k(job_id) "
+        "CROSS JOIN LATERAL ("
+        f'SELECT {inner_cols} FROM "{{schema}}".job_attempts_archive a '
+        "WHERE a.job_id = k.job_id "
+        f"ORDER BY {inner_cols} "
+        "LIMIT $2"
+        ") ja "
+        "LIMIT $2"
+        f') DELETE FROM "{{schema}}".job_attempts_archive t'
+        " USING doomed d"
+        f" WHERE {match}"
+    ).format(schema=schema)
+
+
+def _compose_expiry_no_fk_delete_sql(schema: str, floor: datetime | None) -> str:
+    """The no-FK batch's parent delete: the windowed ids, re-verified.
+
+    The id-keyed delete re-checks the expiry bound at write time (the same
+    discipline every windowed write here carries) and the attempt-free
+    guard, so a parent only leaves ``jobs_archive`` once this transaction's
+    drain removed its last attempt - the invariant that keeps an
+    interrupted no-FK batch from ever committing a parentless attempt.
+    """
+    require_schema(schema)
+    floor_pred = _EXPIRY_FLOOR_PRED if floor is not None else ""
+    return (
+        'DELETE FROM "{schema}".jobs_archive p'
+        " WHERE p.id = ANY($1::uuid[])"
+        " AND p.expire_at < statement_timestamp()" + floor_pred + " AND NOT EXISTS ("
+        'SELECT 1 FROM "{schema}".job_attempts_archive ja'
+        " WHERE ja.job_id = p.id)"
+        " RETURNING p.id, p.status"
+    ).format(schema=schema)
 
 
 def _orphan_attempts_slice_sql(schema: str, *, triple_key: bool, with_floor: bool = False) -> str:
@@ -1492,9 +1578,18 @@ async def _run_orphan_attempts_slice(
         nonlocal attempts_floor
 
         # Conversion DDL must not land between the catalog decision and this
-        # slice's read/delete. ACCESS SHARE blocks the FK/unique-key changes
-        # while leaving ordinary archive reads and writes alone.
-        await conn.execute(f'LOCK TABLE "{schema}".job_attempts_archive IN ACCESS SHARE MODE')
+        # slice's read/delete. The same parent-first, root-only ACCESS SHARE
+        # the expiry batch takes: the roots are what the conversion's
+        # FK-parent-first DDL lock takes exclusively, so this slice and the
+        # DDL serialize without a lock cycle (an attempts-first lock here
+        # would cycle against the conversion through the parent probe's
+        # jobs_archive read), while ONLY keeps every chunk lock with the
+        # row-level statements themselves - the slice's floor-bounded reads,
+        # never the chunks the attempts retention policy owns.
+        await conn.execute(
+            f'LOCK TABLE ONLY "{schema}".jobs_archive, ONLY "{schema}".job_attempts_archive '
+            "IN ACCESS SHARE MODE"
+        )
         shape = await _archive_attempt_shape(conn, schema=schema)
         if shape.has_parent_fk:
             return _OrphanSliceOutcome(slice_rows=0, deleted_rows=0, has_parent_fk=True)
@@ -2299,9 +2394,10 @@ async def _run_expiry_batch(
     *,
     schema: str,
     cascade_parent_sql: str,
-    no_fk_parent_sql: str,
-    args: tuple[object, ...],
-    delete_attempts_sql: str,
+    no_fk_window_sql: str,
+    no_fk_parent_delete_sql: str,
+    size: int,
+    floor: datetime | None,
     statement_timeout_ms: int,
     sizer: SweepBatchSizer | None,
     force_custom_plan: bool,
@@ -2309,30 +2405,63 @@ async def _run_expiry_batch(
     """Delete one bounded parent batch against the key shape it actually has.
 
     ``enable_hypertables`` drops the archive-attempt foreign key while workers
-    remain active. Holding ``ACCESS SHARE`` on the attempt table across the
-    catalog probe and parent DELETE blocks that drop until this batch commits:
-    a confirmed key therefore still supplies its cascade at the write, while a
-    key already removed selects the explicit attempt deleter. The lock is
-    compatible with ordinary reads and writes and never runs outside the
-    batch's bounded transaction.
+    remain active. Holding ``ACCESS SHARE`` on both archive tables across the
+    catalog probe and the batch's statements blocks that drop until this batch
+    commits: a confirmed key therefore still supplies its cascade at the write.
+    Parent-first lock order matches the conversion, so the two paths cannot
+    deadlock each other. The lock is compatible with ordinary reads and
+    writes and never runs outside the batch's bounded transaction.
+
+    The FK shape is one statement: the cascade ``DELETE`` removes parents and
+    their attempts together. The no-FK shape is three, in one transaction:
+    the candidate window (expired parents, bounded by *size*), a row-bounded
+    drain of those parents' attempts (bounded by *size* again, no
+    ``started_at`` floor so cross-floor attempts leave with their parents),
+    and the parent ``DELETE``, whose attempt-free guard restricts it to
+    parents whose attempts this transaction already removed - so one batch
+    deletes at most *size* parents and *size* attempt rows, and a parent
+    never leaves without its attempts (an aborted batch leaves the parent
+    in place, never a parentless attempt).
     """
 
     async def work() -> _ExpiryBatch:
-        await conn.execute(f'LOCK TABLE "{schema}".job_attempts_archive IN ACCESS SHARE MODE')
+        # ONLY the table roots, never the chunk descendants: the conversion's
+        # DDL takes ACCESS EXCLUSIVE on these same roots (its FK-parent-first
+        # LOCK statement), so a parent-first ACCESS SHARE here serializes the
+        # two flows without a lock cycle - while leaving every chunk lock to
+        # the row-level statements themselves, which the policy floor bounds
+        # away from the chunks the retention policy owns (an unqualified
+        # LOCK would propagate ACCESS SHARE to every jobs_archive chunk and
+        # collide with the policy worker's chunk drops).
+        await conn.execute(
+            f'LOCK TABLE ONLY "{schema}".jobs_archive, ONLY "{schema}".job_attempts_archive '
+            "IN ACCESS SHARE MODE"
+        )
         attempt_shape = await _archive_attempt_shape(conn, schema=schema)
-        parent_sql = cascade_parent_sql if attempt_shape.has_parent_fk else no_fk_parent_sql
-        rows = await conn.fetch(parent_sql, *args)
-        if rows and not attempt_shape.has_parent_fk:
-            parent_ids = [row["id"] for row in rows]
-            await conn.execute(delete_attempts_sql, parent_ids)
-        return _ExpiryBatch(rows=rows, attempt_shape=attempt_shape)
+        # The cascade statement and the no-FK window share one bind shape:
+        # the batch size (their LIMIT) and, under a policy floor, the floor.
+        parent_args: tuple[object, ...] = (size,) if floor is None else (size, floor)
+        if attempt_shape.has_parent_fk:
+            rows = await conn.fetch(cascade_parent_sql, *parent_args)
+            return _ExpiryBatch(rows=rows, attempt_shape=attempt_shape)
+        ids = [row["id"] for row in await conn.fetch(no_fk_window_sql, *parent_args)]
+        no_fk_rows: Sequence[asyncpg.Record] = ()
+        if ids:
+            drain_sql = _compose_expiry_attempt_drain_sql(
+                schema, triple_key=attempt_shape.has_triple_key
+            )
+            await conn.execute(drain_sql, ids, size)
+            delete_args: tuple[object, ...] = (ids,) if floor is None else (ids, floor)
+            no_fk_rows = await conn.fetch(no_fk_parent_delete_sql, *delete_args)
+        return _ExpiryBatch(rows=no_fk_rows, attempt_shape=attempt_shape)
 
     return await _run_bounded_batch(
         conn,
         work,
         statement_timeout_ms=statement_timeout_ms,
-        # LOCK + shape probe + parent DELETE + the optional attempt DELETE.
-        statement_count=4,
+        # LOCK + shape probe + (the FK shape's one cascade DELETE) or (the
+        # no-FK window + attempt drain + guarded parent DELETE).
+        statement_count=5,
         sweep_name="archive_expiry",
         sizer=sizer,
         force_custom_plan=force_custom_plan,
@@ -2374,14 +2503,19 @@ async def archive_expiry_sweep(
     self-committing batch at a time.
 
     Each batch is one ``_EXPIRY_CTE_SQL`` statement on the vanilla
-    (foreign-key) shape, or the same expired-parent delete followed in the
-    same transaction by an explicit ``DELETE FROM job_attempts_archive WHERE
-    job_id = ANY($ids)`` on a no-FK shape (converted hypertables, where the
-    conversion dropped the cascade). Every batch commits before the next
-    runs, under the same server-side ``statement_timeout`` and breaker
-    semantics as :func:`prune_terminal_jobs`. *drain_gate* is called before
-    every batch; a ``False`` return stops the drain with the batches already
-    committed.
+    (foreign-key) shape, where the cascade removes each deleted parent's
+    attempts with it. On a no-FK shape (converted hypertables, where the
+    conversion dropped the cascade) each batch is three bounded statements
+    in one transaction: the same expired-parent window, a row-bounded drain
+    of those parents' attempts (no ``started_at`` floor, so cross-floor
+    attempts leave with their parents), and the parent delete, which only
+    removes parents whose attempts are already gone - so ``batch_size``
+    bounds attempt rows as tightly as parent rows, and an aborted batch
+    leaves the parent in place, never a parentless attempt. Every batch
+    commits before the next runs, under the same server-side
+    ``statement_timeout`` and breaker semantics as :func:`prune_terminal_jobs`.
+    *drain_gate* is called before every batch; a ``False`` return stops the
+    drain with the batches already committed.
 
     A zero or short batch does not end the drain while an existence probe
     still sees expired parents: a compressed chunk can trail its compression
@@ -2454,8 +2588,8 @@ async def _archive_expiry_sweep_with_progress(
             conn, schema, "jobs_archive", "finished_at", now=expire_before
         )
         cascade_expiry_sql = _compose_expiry_sql(schema, floor)
-        no_fk_expiry_sql = _compose_expiry_ids_sql(schema, floor)
-        delete_attempts_sql = _delete_expired_parent_attempts_sql(schema)
+        no_fk_window_sql = _compose_expiry_window_ids_sql(schema, floor)
+        no_fk_parent_delete_sql = _compose_expiry_no_fk_delete_sql(schema, floor)
         shape: _ArchiveAttemptShape | None = None
 
         attempts = 0
@@ -2469,14 +2603,14 @@ async def _archive_expiry_sweep_with_progress(
             size = _effective_prune_batch_size(batch_size, sizer)
             _record_prune_batch_size("archive_expiry", size, sizer)
             attempts += 1
-            args: tuple[object, ...] = (size,) if floor is None else (size, floor)
             batch = await _run_expiry_batch(
                 conn,
                 schema=schema,
                 cascade_parent_sql=cascade_expiry_sql,
-                no_fk_parent_sql=no_fk_expiry_sql,
-                args=args,
-                delete_attempts_sql=delete_attempts_sql,
+                no_fk_window_sql=no_fk_window_sql,
+                no_fk_parent_delete_sql=no_fk_parent_delete_sql,
+                size=size,
+                floor=floor,
                 statement_timeout_ms=statement_timeout_ms,
                 sizer=sizer,
                 force_custom_plan=floor is not None,

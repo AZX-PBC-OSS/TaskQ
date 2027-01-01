@@ -548,11 +548,11 @@ Failover time at the defaults:
    `TASKQ_PRUNE_*`.
 8. **Archive expiry**, daily at 04:00 UTC by default: hard-deletes archived rows
    once `expire_at` has passed, cascading to `job_attempts_archive` on vanilla
-   Postgres. On hypertables the foreign key is dropped, so the sweep deletes
-   every attempt of each expired parent explicitly in the same bounded batch
-   and runs a bounded keyset orphan-attempt cleanup pass; TSL chunk retention
-   additionally owns the aged end below its policy horizon. Controlled by
-   `TASKQ_ARCHIVE_EXPIRY_*`.
+   Postgres. On hypertables the foreign key is dropped, so the sweep drains
+   each expired parent's attempts in bounded batches first and removes the
+   parent only once its attempts are gone, then runs a bounded keyset
+   orphan-attempt cleanup pass; TSL chunk retention additionally owns the
+   aged end below its policy horizon. Controlled by `TASKQ_ARCHIVE_EXPIRY_*`.
 9. **Queue-depth sampling:** every 15 seconds, for the gauges.
 10. **Reservation sampling:** every 15 seconds, for the gauges.
 11. **Backlog detection:** samples jobs by status and the oldest due age every

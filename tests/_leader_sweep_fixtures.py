@@ -508,6 +508,21 @@ class _FakeConnForPrune(FakeConn):
             return pending if pending is not None else []
         if "WITH expired AS MATERIALIZED" in sql:
             return self._next_scripted_batch()
+        if (
+            sql.lstrip().upper().startswith("DELETE")
+            and "jobs_archive" in sql
+            and "USING unnest(" not in sql
+        ):
+            # The no-FK expiry batch's guarded parent delete. A no-FK batch
+            # with a non-empty candidate window consumes two scripted answers
+            # in order: the window's ids, then this delete's rows; an empty
+            # window consumes one (the drain and the delete are both keyed
+            # by the window and never run without it).
+            return self._next_scripted_batch()
+        if "ORDER BY expire_at" in sql and "WITH" not in sql:
+            # The no-FK expiry batch's candidate window (the bare SELECT the
+            # attempt drain and the guarded parent delete are keyed by).
+            return self._next_scripted_batch()
         if "ORDER BY job_id" in sql and "job_attempts_archive" in sql:
             return self._next_orphan_slice()
         if "jobs_archive p WHERE p.id = ANY" in sql:

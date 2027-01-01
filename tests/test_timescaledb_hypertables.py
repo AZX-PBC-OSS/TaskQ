@@ -60,16 +60,18 @@ from taskq.testing._shared_containers import (
     skip_test_without_docker,
     with_ephemeral_data,
 )
-from taskq.testing.assertions import plain_cli_output
+from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.timescale import (
     HypertableReport,
     StorageMode,
     TimescaleDBUnavailableError,
+    _convert_archive_tables,  # pyright: ignore[reportPrivateUsage]  # Why: drive the real conversion's parent-first DDL lock sequence against the live sweep.
     disable_hypertables,
     enable_hypertables,
 )
 from taskq.worker import _leader_shared as leader_shared_mod
 from taskq.worker._leader_shared import (
+    _compose_expiry_attempt_drain_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production no-FK expiry statements, not a copy.
     _orphan_attempts_delete_sql,  # pyright: ignore[reportPrivateUsage]  # Why: pin the production orphan-slice statements, not a copy.
     _orphan_attempts_slice_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
 )
@@ -1064,6 +1066,101 @@ async def test_archive_expiry_tracks_foreign_key_removal_during_conversion(
         await convert_conn.close()
 
 
+async def test_archive_expiry_lock_order_does_not_deadlock_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    timescale_dsn: str,
+    ts_schema: str,
+) -> None:
+    """The sweep's shape lock must use the conversion's parent-first order.
+
+    A conversion holding ``jobs_archive`` while dropping the attempts FK must
+    not meet a sweep holding the attempts table and waiting for the parent.
+    """
+    schema = ts_schema
+    sweep_conn = await asyncpg.connect(timescale_dsn)
+    convert_conn = await asyncpg.connect(timescale_dsn)
+    monitor_conn = await asyncpg.connect(timescale_dsn)
+    expiry_shape_started = asyncio.Event()
+    resume_expiry = asyncio.Event()
+    conversion_task: asyncio.Task[Any] | None = None
+    sweep_task: asyncio.Task[Any] | None = None
+    try:
+        await _migrate(sweep_conn, schema)
+        await _seed_archived_parent_with_attempt(
+            sweep_conn,
+            schema,
+            finished_at=datetime.now(UTC),
+            expire_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+        # A deadlock is a defect, not a successful retry: make the first one
+        # visible instead of allowing the DDL retry ladder to hide it.
+        monkeypatch.setattr("taskq.timescale._DDL_DEADLOCK_MAX_ATTEMPTS", 1)
+
+        real_attempt_shape = leader_shared_mod._archive_attempt_shape  # pyright: ignore[reportPrivateUsage]  # Why: hold the real post-lock shape read while the real conversion contends for the same tables.
+        shape_calls = 0
+
+        async def _pause_after_expiry_shape_lock(*args: Any, **kwargs: Any) -> Any:
+            nonlocal shape_calls
+            shape_calls += 1
+            if shape_calls == 1:
+                expiry_shape_started.set()
+                await resume_expiry.wait()
+            return await real_attempt_shape(*args, **kwargs)
+
+        monkeypatch.setattr(
+            leader_shared_mod, "_archive_attempt_shape", _pause_after_expiry_shape_lock
+        )
+        sweep_task = asyncio.create_task(
+            archive_expiry_sweep(sweep_conn, schema=schema, batch_size=10)
+        )
+        await asyncio.wait_for(expiry_shape_started.wait(), timeout=10.0)
+        convert_pid = await convert_conn.fetchval("SELECT pg_backend_pid()")
+        conversion_task = asyncio.create_task(
+            _convert_archive_tables(
+                convert_conn,
+                schema,
+                _ts_settings(timescale_dsn, schema),
+                [],
+            )
+        )
+
+        async def _conversion_is_waiting_for_the_attempts_table() -> bool:
+            return (
+                await monitor_conn.fetchval(
+                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1",
+                    convert_pid,
+                )
+                == "Lock"
+            )
+
+        await wait_for_condition(
+            _conversion_is_waiting_for_the_attempts_table,
+            description="conversion must contend for the archive tables",
+            timeout=10.0,
+        )
+        resume_expiry.set()
+        await asyncio.wait_for(conversion_task, timeout=30.0)
+        result = await asyncio.wait_for(sweep_task, timeout=30.0)
+
+        assert result.total_deleted == 1
+        assert result.exhausted is True
+        assert await sweep_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 0
+        assert (
+            await sweep_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive') == 0
+        )
+    finally:
+        resume_expiry.set()
+        for task in (conversion_task, sweep_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await sweep_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await sweep_conn.close()
+        await convert_conn.close()
+        await monitor_conn.close()
+
+
 async def test_archive_expiry_deletes_cross_floor_attempt_and_disable_succeeds(
     ts_conn: asyncpg.Connection, ts_schema: str, timescale_dsn: str
 ) -> None:
@@ -1148,7 +1245,7 @@ async def test_orphan_attempt_cleanup_respects_policy_floor_and_standalone_is_fu
     )
 
 
-async def test_archive_expiry_ambiguous_orphan_policy_skips_deletes_and_reports_unexhausted(
+async def test_archive_expiry_ambiguous_orphan_policy_skips_deletes_without_blocking_exhaustion(
     monkeypatch: pytest.MonkeyPatch, ts_conn: asyncpg.Connection, ts_schema: str
 ) -> None:
     now = datetime.now(UTC)
@@ -1161,7 +1258,7 @@ async def test_archive_expiry_ambiguous_orphan_policy_skips_deletes_and_reports_
     monkeypatch.setattr(leader_shared_mod, "probe_retention_policy_with_availability", _ambiguous)
     result = await archive_expiry_sweep(ts_conn, schema=ts_schema, batch_size=100)
 
-    assert result.exhausted is False
+    assert result.exhausted is True
     assert (
         await ts_conn.fetchval(
             f"SELECT count(*) FROM {ts_schema}.job_attempts_archive WHERE job_id = $1", orphan
@@ -1272,6 +1369,55 @@ async def test_archive_orphan_attempts_keyset_is_index_bounded_on_converted_hype
     delete_plan = "\n".join(r[0] for r in delete_plan_rows)
     assert "job_attempts_archive_job_attempt_started_at_uniq" in delete_plan, delete_plan
     assert "Seq Scan on _hyper" not in delete_plan, delete_plan
+
+
+async def test_archive_expiry_attempt_drain_is_index_bounded_on_converted_hypertable(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """The no-FK expiry batch's attempt drain walks the windowed parent ids
+    and seeks each parent's attempts down the converted hypertable's
+    ``(job_id, attempt, started_at)`` unique key, each parent capped by the
+    per-parent limit and the whole walk by the outer limit - never a chunk
+    Seq Scan, and never a population Sort above the join (a Sort inside the
+    lateral is TimescaleDB's ChunkAppend losing per-chunk index order, and
+    the per-parent limit bounds it to that one parent's attempts)."""
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        SELECT gen_random_uuid(), 'test_actor', 'default', '{{"v":1}}'::jsonb, 3,
+            'transient', 'succeeded', now(), now() + interval '1 hour',
+            now() - interval '1 hour', now(), now() + interval '365 days'
+        FROM generate_series(1, 500)"""
+    )
+    await ts_conn.execute(
+        f"""INSERT INTO "{ts_schema}".job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        SELECT id, gs, finished_at, finished_at, 'succeeded'
+        FROM "{ts_schema}".jobs_archive, generate_series(1, 3) AS gs"""
+    )
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".job_attempts_archive')
+
+    parent_ids = [
+        row[0]
+        for row in await ts_conn.fetch(f'SELECT id FROM "{ts_schema}".jobs_archive LIMIT 100')
+    ]
+    drain_sql = _compose_expiry_attempt_drain_sql(ts_schema, triple_key=True)
+    plan_rows = await ts_conn.fetch(f"EXPLAIN (FORMAT TEXT) {drain_sql}", parent_ids, 1000)
+    plan = "\n".join(r[0] for r in plan_rows)
+    # The doomed window (everything above the DELETE's own CTE re-scan) is
+    # the bound; the DELETE join below it is the planner's choice over the
+    # already-bounded doomed rows, the same trade-off the plain-shape pin
+    # documents.
+    window_subtree = plan.split("CTE Scan on doomed", 1)[0]
+    assert "Function Scan on unnest" in window_subtree, plan
+    assert "job_attempts_archive_job_attempt_started_at_uniq" in window_subtree, plan
+    assert "Seq Scan on _hyper" not in window_subtree, plan
+    join_prefix = window_subtree.split("->  Nested Loop", 1)[0]
+    assert "Sort" not in join_prefix, f"a Sort above the unnest walk sorts the population:\n{plan}"
+    assert window_subtree.count("->  Limit") >= 2, (
+        f"the outer limit and the per-parent limit must both bound the walk:\n{plan}"
+    )
 
 
 # ── Differential: prune agrees across vanilla and hypertable ──────────────

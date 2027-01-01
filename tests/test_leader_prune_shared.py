@@ -1151,8 +1151,14 @@ async def test_archive_expiry_rechecks_drain_gate_before_orphan_policy_read(
     monkeypatch.setattr(
         leader_shared_mod, "probe_retention_policy_with_availability", _unexpected_policy_read
     )
+    deleted = new_uuid()
     conn = _FakeConnForPrune(
-        batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+        batch_rows=[
+            # The no-FK batch's candidate window, then its guarded parent
+            # delete: one parent deleted against a window of one.
+            [_FakeRecord({"id": deleted})],
+            [_FakeRecord({"id": deleted, "status": "succeeded"})],
+        ],
         archive_attempts_fk=False,
         expiry_remaining=False,
     )
@@ -1169,17 +1175,45 @@ async def test_archive_expiry_rechecks_drain_gate_before_orphan_policy_read(
     assert any("AS remaining" in sql for sql, _ in conn.fetch_calls)
 
 
-async def test_archive_expiry_no_fk_batch_deletes_attempts_for_expired_parent_ids() -> None:
-    """On a no-FK schema the expired-parent batch explicitly deletes every
-    attempt of the parents it removed, with no started_at floor filter."""
+async def test_archive_expiry_no_fk_batch_drains_attempts_bounded_before_parents() -> None:
+    """On a no-FK schema one bounded batch windows expired parents, drains
+    their attempts row-bounded by the batch size with no started_at floor,
+    and deletes only attempt-free parents - in that order, one transaction."""
+
+    class _SequencedConn(_FakeConnForPrune):
+        """Records the parent-phase statement order across fetch/execute."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.parent_phase: list[str] = []
+
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if "ORDER BY expire_at" in sql and "WITH" not in sql:
+                self.parent_phase.append("window")
+            elif (
+                sql.lstrip().upper().startswith("DELETE")
+                and "jobs_archive" in sql
+                and "USING unnest(" not in sql
+            ):
+                self.parent_phase.append("parent_delete")
+            return await super().fetch(sql, *args)
+
+        async def execute(self, sql: str, *args: object) -> str:
+            if "WITH doomed AS MATERIALIZED" in sql:
+                self.parent_phase.append("attempt_drain")
+            return await super().execute(sql, *args)
+
     parent_one = new_uuid()
     parent_two = new_uuid()
-    conn = _FakeConnForPrune(
+    conn = _SequencedConn(
         batch_rows=[
+            # One no-FK batch consumes two scripted answers in order: the
+            # candidate window's ids, then the guarded parent delete's rows.
+            [_FakeRecord({"id": parent_one}), _FakeRecord({"id": parent_two})],
             [
                 _FakeRecord({"id": parent_one, "status": "succeeded"}),
                 _FakeRecord({"id": parent_two, "status": "failed"}),
-            ]
+            ],
         ],
         archive_attempts_fk=False,
     )
@@ -1189,14 +1223,37 @@ async def test_archive_expiry_no_fk_batch_deletes_attempts_for_expired_parent_id
     assert result.total_deleted == 2
     assert result.by_status == {"succeeded": 1, "failed": 1}
     assert result.exhausted is True
-    attempt_deletes = [
+    assert conn.parent_phase == ["window", "attempt_drain", "parent_delete"]
+
+    window_calls = [
         (sql, args)
-        for sql, args in conn.execute_calls
-        if "DELETE FROM" in sql and "job_attempts_archive" in sql
+        for sql, args in conn.fetch_calls
+        if "ORDER BY expire_at" in sql and "WITH" not in sql
     ]
-    assert len(attempt_deletes) == 1
-    delete_sql, delete_args = attempt_deletes[0]
-    assert "started_at" not in delete_sql
+    assert len(window_calls) == 1
+    assert window_calls[0][1] == (10,)
+
+    attempt_drains = [
+        (sql, args) for sql, args in conn.execute_calls if "WITH doomed AS MATERIALIZED" in sql
+    ]
+    assert len(attempt_drains) == 1, "the batch must drain the windowed parents' attempts"
+    drain_sql, drain_args = attempt_drains[0]
+    assert "started_at >=" not in drain_sql, "the drain carries no started_at floor"
+    assert "LIMIT $2" in drain_sql
+    assert list(drain_args[0]) == [parent_one, parent_two]  # type: ignore[arg-type]
+    assert drain_args[1] == 10, "the drain is row-bounded by the batch size"
+
+    delete_calls = [
+        (sql, args)
+        for sql, args in conn.fetch_calls
+        if sql.lstrip().upper().startswith("DELETE")
+        and "jobs_archive" in sql
+        and "USING unnest(" not in sql
+    ]
+    assert len(delete_calls) == 1
+    delete_sql, delete_args = delete_calls[0]
+    assert "NOT EXISTS" in delete_sql, "the parent delete only removes attempt-free parents"
+    assert "expire_at < statement_timestamp()" in delete_sql, "the delete re-verifies expiry"
     assert list(delete_args[0]) == [parent_one, parent_two]  # type: ignore[arg-type]
 
 

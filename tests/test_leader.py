@@ -267,6 +267,13 @@ class FakeConn:
             return "SELECT 1"  # the wake broadcast; the tag is unread
         if "pg_advisory_unlock" in sql:
             return "SELECT 1"  # the release's execute round; the verdict rides fetchval
+        if (
+            normalized.startswith("LOCK TABLE ONLY")
+            and ".JOBS_ARCHIVE" in normalized
+            and ".JOB_ATTEMPTS_ARCHIVE" in normalized
+            and normalized.endswith("IN ACCESS SHARE MODE")
+        ):
+            return "LOCK TABLE"  # the archive batch's conversion-fencing lock
         if "set_config" in sql:
             return "SELECT 1"  # the batch's SET LOCAL statement_timeout apply/restore
         raise AssertionError(

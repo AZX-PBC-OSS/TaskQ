@@ -931,6 +931,9 @@ class MaintenanceLeader:
         # so a demoted pod stops exporting stale cron counts rather than
         # claiming 0 over a table it no longer samples.
         _otel.clear_disabled_schedules_count()
+        # The skip-depth gauge is likewise sampled only by the leader's cron
+        # tick; its own contract makes the series absent on a non-leader.
+        _otel.clear_cron_slots_behind_cache()
         # Clear the leader-sampled wf-progress rollup to absent so a demoted
         # pod never keeps serving a frozen state="blocked" count after recovery
         # on the new leader.

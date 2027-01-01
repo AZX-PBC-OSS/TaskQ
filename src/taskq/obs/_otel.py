@@ -3894,6 +3894,12 @@ _failure_disabled_schedules_gauge = _module_observable_gauge(
 _cron_slots_behind_cache: dict[str, int] = {}
 
 
+def clear_cron_slots_behind_cache() -> None:
+    """Clear the leader-observable skip-depth series on demotion."""
+    global _cron_slots_behind_cache
+    _cron_slots_behind_cache = {}
+
+
 def update_cron_slots_behind(data: Mapping[str, int]) -> None:
     """Merge one cron tick's observed per-actor skip depths into the gauge.
 

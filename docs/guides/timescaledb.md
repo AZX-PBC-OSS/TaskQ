@@ -350,13 +350,24 @@ because no table may reference a hypertable. The expiry sweep handles that
 schema explicitly:
 
 - **Parent-linked attempt deletion.** Whenever the foreign key is absent, an
-  expiry batch that deletes expired `jobs_archive` parents also deletes every
-  `job_attempts_archive` row for those parent job ids in the same bounded
-  transaction (`WHERE job_id = ANY(...)`), with **no** `started_at` floor
-  filter. This covers Apache, policy-less, and TSL deployments, including a
-  cross-floor attempt (`attempt.started_at < floor <= parent.finished_at`) whose
-  parent expires above the policy floor: the attempt leaves with its parent
-  instead of becoming an orphan.
+  expiry batch first windows expired parents (bounded by the batch size), then
+  deletes at most one batch of their `job_attempts_archive` rows — a
+  row-bounded drain keyed by the windowed parent ids, seeking each parent's
+  attempts down the table's own unique key, with **no** `started_at` floor
+  filter — and finally deletes only the parents whose attempts are already
+  gone. `batch_size` therefore bounds attempt rows as tightly as parent rows:
+  a parent with a long retry history (the schema permits 32,767 attempts per
+  job) cannot turn one bounded parent batch into an oversized attempt-row
+  transaction. Because a parent leaves `jobs_archive` only after its attempts
+  do, an aborted batch leaves the parent in place and a crash after commit
+  removes both sides; no commit can leave a parentless attempt. Every
+  committed batch's attempt deletes stay committed, so a statement-timeout
+  abort costs one bounded batch instead of
+  wedging the same oversized one forever. This covers Apache, policy-less,
+  and TSL deployments, including a cross-floor attempt
+  (`attempt.started_at < floor <= parent.finished_at`) whose parent expires
+  above the policy floor: the attempt leaves with its parent instead of
+  becoming an orphan.
 - **Bounded automatic orphan-backlog cleanup.** After parent expiry on a no-FK
   schema, the sweep keyset-scans `job_attempts_archive` along its existing
   unique key (`(job_id, attempt)` on plain tables, `(job_id, attempt,

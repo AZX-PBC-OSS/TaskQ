@@ -77,6 +77,8 @@ _LEADER_ONLY_GAUGES: tuple[str, ...] = (
     "taskq.maintenance_leader.lease_expires_in_seconds",
     "taskq.cron.disabled_schedules",
     "taskq.cron.failure_disabled_schedules",
+    "taskq.cron.consecutive_failures",
+    "taskq.cron.slots_behind",
     "taskq.wf_progress_nodes_total",
     "taskq.ratelimit.bucket_tokens",
     "taskq.maintenance_leader.sweep_last_success_seconds",
@@ -88,6 +90,7 @@ _LEADER_ONLY_GAUGES: tuple[str, ...] = (
 def _isolated_leader_gauges(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
     """Re-create the leader-only observable gauges from their production specs."""
     otel_mod.set_otel_enabled(True)
+    monkeypatch.setattr(otel_mod, "_cron_slots_behind_cache", {})  # pyright: ignore[reportPrivateUsage]  # Why: isolate the leader-observable cron gauge's process cache.
     return setup_meter(monkeypatch, extra_instruments=_LEADER_ONLY_GAUGES)
 
 
@@ -236,6 +239,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
     obs_mod.update_disabled_schedules_count(3)
     obs_mod.update_failure_disabled_schedules_count(1)
+    obs_mod.update_cron_slots_behind({"demo_actor": 2})
     obs_mod.update_ratelimit_bucket_tokens_cache({("api", "token_bucket"): 5.0})
     otel_mod.record_sweep_success("expired_locks")
     obs_mod.update_wf_progress_cache({("demo_wf", "blocked"): 1})
@@ -269,6 +273,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     ] == [30.0]
     assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == [3]
     assert [p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")] == [1]
+    assert [p.value for p in _points(reader, "taskq.cron.slots_behind")] == [2]
     assert [p.value for p in _points(reader, "taskq.ratelimit.bucket_tokens")] == [5.0]
     assert _sweep_success_values(reader, "expired_locks")
     assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == [1]
@@ -378,6 +383,70 @@ async def test_demoted_cron_tick_does_not_republish_disabled_schedule_gauges(
     assert fired == 0
     assert _points(reader, "taskq.cron.disabled_schedules") == []
     assert _points(reader, "taskq.cron.failure_disabled_schedules") == []
+
+
+async def test_demoted_cron_tick_fences_commit_gauge_emission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale cron term must not publish its sampled failure or skip-depth gauges."""
+    from datetime import timedelta
+
+    from taskq.testing.clock import FakeClock
+    from taskq.testing.in_memory import InMemoryBackend
+    from taskq.worker.cron_loop import tick_cron
+    from tests._cron_helpers import (
+        NOW,
+        FakeCronConn,
+        FakeCronRecord,
+        make_actor_config_row,
+        make_schedule_row,
+    )
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    is_leader = LeaderFlag()
+    is_leader.set()
+    leader = _leader(is_leader)
+
+    class _DemotingTickConn(FakeCronConn):
+        async def fetchrow(self, sql: str, *args: object) -> object:
+            if "jsonb_object_agg" in sql:
+                # The whole-table sample is the tick's last read before its
+                # commit-gated emission. Demote at that exact boundary.
+                leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercise the real synchronous demotion and cache clear.
+                return FakeCronRecord({"totals": '{"runaway_actor": 2}'})
+            return await super().fetchrow(sql, *args)
+
+    conn = _DemotingTickConn(
+        schedule_rows=[
+            make_schedule_row(
+                actor="runaway_actor",
+                next_fire_at=NOW - timedelta(minutes=10),
+            )
+        ],
+        actor_config_rows=[make_actor_config_row(actor="runaway_actor")],
+    )
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_CRON_CATCH_UP_WINDOW": "300",
+        },
+        validate=False,
+    )
+    backend = InMemoryBackend(clock=FakeClock(NOW))
+
+    async with conn.transaction():
+        fired = await tick_cron(
+            conn,
+            settings,
+            backend,
+            "taskq",
+            new_uuid(),
+            is_leader=lambda: is_leader.is_set(),
+        )
+
+    assert fired == 1
+    assert _points(reader, "taskq.cron.consecutive_failures") == []
+    assert _points(reader, "taskq.cron.slots_behind") == []
 
 
 @pytest.mark.parametrize(

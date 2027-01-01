@@ -2208,8 +2208,11 @@ async def tick_cron(
         # Last, so it settles the series on what the database holds
         # whatever the per-event deltas above added: the deltas describe
         # what this tick did, the reconciliation describes what every
-        # process has left behind.
-        reconcile_cron_failures(failure_totals)
+        # process has left behind. Per-event deltas remain commit-truthful
+        # after demotion, but a stale term must not publish its whole-table
+        # sample over the new leader's current-state series.
+        if is_leader is None or is_leader():
+            reconcile_cron_failures(failure_totals)
 
         if disabled_counts_after is not None and (is_leader is None or is_leader()):
             update_disabled_schedules_count(disabled_counts_after.disabled)
@@ -2337,7 +2340,7 @@ async def tick_cron(
         # Empty when the tick had no fires or suppressions at all -- an
         # idle tick publishes nothing rather than clearing observations it
         # did not make.
-        if slots_behind:
+        if slots_behind and (is_leader is None or is_leader()):
             update_cron_slots_behind(slots_behind)
 
     await _emit_on_commit(conn, _emit, schema=schema)

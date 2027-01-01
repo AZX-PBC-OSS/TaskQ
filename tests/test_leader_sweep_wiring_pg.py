@@ -15,7 +15,7 @@ the loop's own control flow, not a statement.
 """
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, timedelta
 
@@ -178,17 +178,43 @@ async def _run_loop_for_ticks(
     *,
     ticks: int,
     until: "asyncio.Event | None" = None,
+    when: "Callable[[], bool] | None" = None,
 ) -> None:
     """Run the real _sweep_loop for ~*ticks* cadence intervals under the
-    lifecycle supervisor, which stops it gracefully on exit."""
+    lifecycle supervisor, which stops it gracefully on exit.
+
+    A bare *ticks* count is a wall-clock sleep, and the loop stops at the
+    next spec boundary once shutdown lands - by design, so a stop stays
+    bounded - while the first tick pays every spec's first-parse cost at
+    once. A loaded first tick therefore ends the run somewhere inside the
+    tick table's prefix, and an assertion on a later table entry fails on
+    machine timing, not on the wiring. *until* (an event) and *when* (a
+    polled condition) instead end the run when the statement the caller
+    pins has actually run, still bounded: *ticks* windows' worth of load
+    headroom, after which the wait fails loudly rather than passing
+    vacuously.
+    """
+    from time import monotonic
+
     from taskq.worker import _leader_sweeps
     from tests._loop_control import managed_loop
 
+    bound = ticks * _SWEEP_INTERVAL * 40
     async with managed_loop(
         lambda shutdown: _leader_sweeps._sweep_loop(ctx, shutdown), name="sweep-loop"
     ):
         if until is not None:
-            await asyncio.wait_for(until.wait(), timeout=ticks * _SWEEP_INTERVAL * 40)
+            await asyncio.wait_for(until.wait(), timeout=bound)
+        elif when is not None:
+            deadline = monotonic() + bound
+            while not when():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"the sweep loop ran for {bound:.0f}s without the "
+                        "statement under test being issued"
+                    )
+                await asyncio.sleep(min(_SWEEP_INTERVAL, remaining))
         else:
             await asyncio.sleep(ticks * _SWEEP_INTERVAL)
 
@@ -400,7 +426,11 @@ async def test_event_retention_runs_one_batch_per_tick_on_real_rows(
     proxy = _RecordingPoolProxy(module_pg_pool, schema)
     ctx = _ctx(module_pg_schema, proxy)
 
-    await _run_loop_for_ticks(ctx, ticks=3)
+    # Wait on the retention DELETE itself, not a tick count: the loop
+    # stops at the next spec boundary on shutdown, so a loaded first tick
+    # must extend the run instead of ending it inside the tick table's
+    # prefix, before the retention spec's turn.
+    await _run_loop_for_ticks(ctx, ticks=3, when=lambda: proxy.event_retention_deletes >= 1)
 
     assert proxy.event_retention_deletes >= 1, (
         "the leader loop never drove the real event-retention DELETE - the "
@@ -460,7 +490,11 @@ async def test_keyed_row_reclaim_runs_one_batch_per_tick_on_real_rows(
 
     proxy = _RecordingPoolProxy(module_pg_pool, schema)
     ctx = _ctx(module_pg_schema, proxy, KEYED_ROW_RECLAIM_PERIOD="60")
-    await _run_loop_for_ticks(ctx, ticks=3)
+    # Wait on the keyed-row reclaim DELETE itself, not a tick count: the
+    # reclaim sits deep in the tick table, so a loaded first tick must
+    # extend the run instead of ending it inside the table's prefix,
+    # before the reclaim spec's turn.
+    await _run_loop_for_ticks(ctx, ticks=3, when=lambda: proxy.keyed_reclaim_deletes >= 1)
 
     assert proxy.keyed_reclaim_deletes >= 1, (
         "the loop never drove the real keyed-row reclaim DELETE - the "

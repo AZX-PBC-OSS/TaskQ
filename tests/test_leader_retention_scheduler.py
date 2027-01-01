@@ -1784,8 +1784,14 @@ async def test_orphan_cap_does_not_block_archive_expiry_day(
                 clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
             return result
 
+    deleted = new_uuid()
     conn = _AdvancePastFireConn(
-        batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+        batch_rows=[
+            # The no-FK batch's candidate window, then its guarded parent
+            # delete: one parent deleted against a window of one.
+            [_FakeRecord({"id": deleted})],
+            [_FakeRecord({"id": deleted, "status": "succeeded"})],
+        ],
         archive_attempts_fk=False,
         present_parent_ids={key_one, key_two, key_three},
         orphan_slices=[
@@ -1838,8 +1844,14 @@ async def test_new_archive_expiry_loop_starts_orphan_cursor_at_beginning(
     key_three = UUID(int=3)
 
     def make_conn() -> _FakeConnForPrune:
+        deleted = new_uuid()
         return _FakeConnForPrune(
-            batch_rows=[[_FakeRecord({"id": new_uuid(), "status": "succeeded"})]],
+            batch_rows=[
+                # The no-FK batch's candidate window, then its guarded
+                # parent delete: one parent deleted against a window of one.
+                [_FakeRecord({"id": deleted})],
+                [_FakeRecord({"id": deleted, "status": "succeeded"})],
+            ],
             archive_attempts_fk=False,
             present_parent_ids={key_one, key_two, key_three},
             orphan_slices=[
