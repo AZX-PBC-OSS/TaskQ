@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -274,6 +275,22 @@ def test_cli_ready_socket_absent_in_process() -> None:
         env={"TASKQ_HEALTH_SOCKET_PATH": "/tmp/definitely_does_not_exist_ready.sock"},  # noqa: S108 # Why: test fixture - deliberately uses non-existent path for negative test.
     )
     assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "unreachable" in plain_cli_output(result.stderr).lower()
+
+
+def test_ops_health_ready_example_uses_supported_socket_setting() -> None:
+    """The documented command uses the setting the CLI actually reads."""
+    docs = Path(__file__).resolve().parents[1] / "docs" / "guides" / "ops.md"
+    content = docs.read_text(encoding="utf-8")
+    assert "TASKQ_HEALTH_SOCKET_PATH=/run/taskq.sock taskq health ready" in content
+    assert "taskq health ready --socket" not in content
+
+    result = runner.invoke(
+        app,
+        ["health", "ready"],
+        env={"TASKQ_HEALTH_SOCKET_PATH": "/tmp/doctor-doc-smoke-missing.sock"},  # noqa: S108  # Why: test fixture deliberately points to a nonexistent socket.
+    )
+    assert result.exit_code == 1
     assert "unreachable" in plain_cli_output(result.stderr).lower()
 
 

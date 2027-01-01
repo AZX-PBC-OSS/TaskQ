@@ -494,15 +494,18 @@ Start with the health surfaces:
 ```bash
 taskq doctor
 taskq queues depth
-taskq health ready --socket /run/taskq.sock
+TASKQ_HEALTH_SOCKET_PATH=/run/taskq.sock taskq health ready
 ```
 
-`taskq doctor` reports leader state, worker liveness, queue health, retiring
-queues and their blockers, actor capacity, the detected storage mode, and
-hot-table health. `taskq queues depth` prints pending, scheduled, running, and
-failed counts per queue; live rows are grouped by effective routing queue and
-failed rows keep the recorded placement label. The admin UI shows the same data
-with drill-down pages.
+`taskq doctor` reports stored actor and queue configuration issues, unserved
+or stranded work, retiring queues and their blockers, capacity inconsistencies,
+attributed worker stalls, traffic insights, storage mode, PostgreSQL engine and
+hot-table health. Pass `--platform-grace-seconds` to check the configured
+shutdown budget against the orchestrator's stop grace. It does not report
+leader liveness or migration state. `taskq queues depth` prints pending,
+scheduled, running, and failed counts per queue; live rows are grouped by
+effective routing queue and failed rows keep the recorded placement label.
+The admin UI shows the same data with drill-down pages.
 
 The metric families worth a dashboard are slot utilisation, oldest pending
 and due age, queue depth beside live workers, stranded jobs, sweep freshness

@@ -159,11 +159,11 @@ taskq worker --actors myapp.actors:registry_map
 The `module:attr` string must resolve to a `Mapping[str, ActorRef]` or an
 `Iterable[ActorRef]` at import time. Anything else prints an error and exits 1.
 
-**Generator registries are unsafe.** The resolved object must be a reusable
-`Mapping` or a `list`/`tuple`, not a generator. The CLI iterates it twice while
-type-checking: the first pass exhausts a generator, the second sees an empty
-sequence, and the worker boots with an empty registry. Every dispatched job then
-fails with `dispatch-actor-not-found`.
+The CLI accepts any `Iterable[ActorRef]`, including a generator. It materializes
+the iterable once before validation and builds the registry from that list, so
+the CLI does not consume a generator twice. Code that reuses a one-shot iterable
+outside this CLI loader should materialize it first or pass a reusable mapping
+or sequence.
 
 ## Queue selection
 

@@ -99,9 +99,12 @@ that falls as jobs promote and rises as arrivals land is healthy flow. A count
 that never moves while a due job ages is a stalled promoter.
 
 `taskq_jobs_scheduled_count` is a label-free twin of
-`taskq_jobs_by_status{status="scheduled"}`, sampled by the same leader tick.
+`taskq_jobs_by_status{status="scheduled"}`, sampled by the same per-worker
+backlog-detection tick.
 Prometheus pairs both sides of a vector comparison only when the label sets
-match, so the label-free twin keeps the expression able to fire.
+match, so the label-free twin keeps the expression able to fire. Each worker
+publishes its own sample; the two values on one scrape target describe the
+same database snapshot.
 
 **How to confirm.**
 
