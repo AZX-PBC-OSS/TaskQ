@@ -521,14 +521,17 @@ class _FailOnNthLivenessConn:
     n-th liveness write (the tick-2 failure), recording every liveness
     call's bound payload."""
 
-    def __init__(self, fail_on: int) -> None:
+    def __init__(self, fail_on: int, gate: asyncio.Event | None = None) -> None:
         self._fail_on = fail_on
+        self._gate = gate
         self._inner = _RecordingExecConn()
         self.liveness_calls: list[tuple[str, tuple[object, ...]]] = []
 
     async def execute(self, sql: str, *args: object) -> str:
         if "last_seen_at = clock_timestamp()" in sql:
             self.liveness_calls.append((sql, args))
+            if len(self.liveness_calls) == 1 and self._gate is not None:
+                await self._gate.wait()
             if len(self.liveness_calls) == self._fail_on:
                 raise asyncpg.QueryCanceledError("budget")
         return await self._inner.execute(sql, *args)
@@ -629,7 +632,12 @@ async def test_failed_tick_keeps_the_idle_drain_metrics_only(
     saved = hb_mod._loop_idle_fraction
     monkeypatch.setattr(hb_mod, "_loop_idle_fraction", idle_hist)
 
-    conn = _FailOnNthLivenessConn(fail_on=2)  # tick 1 commits, tick 2 fails
+    # Hold tick 1 inside its liveness write until the tick-2 samples are
+    # seeded: tick 2 cannot start until tick 1's write returns, so the
+    # samples are guaranteed to fall in tick 2's window regardless of
+    # host scheduling.
+    tick1_gate = asyncio.Event()
+    conn = _FailOnNthLivenessConn(fail_on=2, gate=tick1_gate)  # tick 1 commits, tick 2 fails
     deps = _make_deps(
         heartbeat_pool=_SharedPool(conn),  # type: ignore[arg-type]  # Why: the stand-in mirrors the asyncpg.Pool surface the loop uses.
         heartbeat_interval=0.5,
@@ -650,11 +658,12 @@ async def test_failed_tick_keeps_the_idle_drain_metrics_only(
             timeout=10.0,
         )
 
-    await _liveness_reached(1)  # tick 1's write landed
+    await _liveness_reached(1)  # tick 1's write is held at the gate
     # Samples recorded inside tick 2's window: the tick that will fail
     # (its drain happens before the failing write).
     for parked in (True, False):
         deps.loop_idle.record_sample(parked=parked)
+    tick1_gate.set()  # let tick 1 finish; tick 2 now drains these samples
     await _liveness_reached(3)  # tick 2 attempted (failed), tick 3 committed
     shutdown.set()
     await task
