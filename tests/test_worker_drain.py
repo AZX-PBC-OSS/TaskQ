@@ -214,7 +214,9 @@ async def _run_one_job_with_fake_dispatch(
             )
         )
         await asyncio.wait_for(dispatch_event.wait(), timeout=2.0)
-        await asyncio.wait_for(loop_task, timeout=2.0)
+        # Exception rendering precedes loop-scoped waiter teardown; this is a
+        # deadlock bound, not a latency assertion.
+        await asyncio.wait_for(loop_task, timeout=10.0)
 
     await loop_scope.shutdown()
     await thread_scope.shutdown()

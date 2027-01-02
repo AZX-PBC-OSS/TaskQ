@@ -582,7 +582,7 @@ async def test_run_until_drained_handles_reservation_unavailable() -> None:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            raise ReservationUnavailable("gpu_pool", timedelta(seconds=10))
+            raise ReservationUnavailable("gpu_pool", timedelta(seconds=10), source="rate_limit")
         return {"ok": True}
 
     backend.register_stub("res_actor", res_stub)
@@ -623,7 +623,7 @@ async def test_run_until_drained_stops_when_admission_never_recovers() -> None:
     backend = _make_backend(clock)
 
     def deny_stub(payload: object, ctx: object) -> object:
-        raise ReservationUnavailable("gpu_pool", timedelta(seconds=10))
+        raise ReservationUnavailable("gpu_pool", timedelta(seconds=10), source="rate_limit")
 
     backend.register_stub("res_actor", deny_stub)
 

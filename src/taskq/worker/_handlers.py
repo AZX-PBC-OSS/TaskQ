@@ -95,6 +95,7 @@ from taskq.retry import (
     apply_jitter,
     decide_after_failure,
     invoke_on_retry_exhausted,
+    reservation_denial_backoff,
     safe_mark_failed_or_retry,
 )
 from taskq.settings import WorkerSettings
@@ -1179,16 +1180,23 @@ async def _handle_reservation_class_denied(
     # without a per-tenant time series.
     record_reservation_denial(e.bucket_name, e.source)
     report_partition_denial(e)
-    # The raw retry_after is a synchroniser under mass denial: every job
-    # denied in the same round carries the same hint (identical token
-    # deficit for same-round rate-limit denials, one lease horizon for
-    # slot denials), so the herd re-attempts in lockstep and each cycle
-    # costs claim + acquire + snooze per job. Spread it with the actor's
-    # retry jitter, the same knob and formula the failure backoff uses ,
-    # before handing it to the snooze arm, whose MIN_DEFERRAL_INTERVAL
-    # floor still applies downstream. Timing-only: retry_after is
-    # advisory, never an admission or budget decision.
-    retry_after = apply_jitter(e.retry_after, actor_config.retry.jitter)
+    # A reservation concurrency refusal prices the earliest unexpired lease,
+    # which is the crash bound rather than a live holder's completion time;
+    # parking for a full lease strands the job past capacity that frees
+    # moments later. Reschedule on the shared short growing jittered ladder
+    # (keyed on the denial counter), never past the lease hint so a shorter
+    # advisory hint still bounds the wait. Uniform for
+    # every unexpired held slot refusal: acquire carries no holder-liveness
+    # verdict, and dead-worker slot reclaim stays its own mechanism. Rate-limit
+    # denials and key_capacity guardrails keep the raw retry_after hint, spread
+    # by the actor's retry jitter: every fielder of the same hint would
+    # otherwise re-attempt in lockstep. Timing-only either way: the result is
+    # advisory, never an admission or budget decision, and the snooze arm's
+    # MIN_DEFERRAL_INTERVAL floor still applies downstream.
+    if e.source == "reservation" and e.reason != "key_capacity":
+        retry_after = reservation_denial_backoff(job.rate_limit_blocked_count, cap=e.retry_after)
+    else:
+        retry_after = apply_jitter(e.retry_after, actor_config.retry.jitter)
     ack = snoozed_ack_recovery(backend, job, outcome=outcome)
     tri = await _terminal_write_with_retry(
         lambda: backend.mark_snoozed(

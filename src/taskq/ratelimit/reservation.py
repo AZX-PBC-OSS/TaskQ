@@ -1,9 +1,10 @@
 """Concurrency reservation primitive using pre-allocated slot rows.
 
 PG-only, no Redis fast path. Slot rows live in ``taskq.reservation_slots``;
-acquisition uses a ``FOR UPDATE SKIP LOCKED`` CTE that, on the denial
-branch, reports the earliest held lease's expiry as the retry hint in the
-same statement. The heartbeat loop (``src/taskq/worker/heartbeat.py``)
+acquisition uses a ``FOR UPDATE SKIP LOCKED`` CTE over the free slot and
+runs a second, denial-only hint statement on the same connection checkout
+to report the earliest held lease's expiry as the retry hint. The
+heartbeat loop (``src/taskq/worker/heartbeat.py``)
 already extends ``reservation_slots.lease_expires_at`` in the same
 transaction as job locks; this module does not modify the heartbeat.
 
@@ -104,13 +105,12 @@ ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
     last_used_at = clock_timestamp()
 WHERE reservation_slots.keyed OR EXCLUDED.keyed"""
 
-# One statement, one row, both outcomes. The acquire branch is the
-# original CTE untouched except for the last_used_at stamp. The denial
-# branch rides the same round trip:
-# ``earliest_held`` is an aggregate (exactly one row even over zero
-# matches), so the LEFT JOIN yields one row whose acquired fields are
-# NULL when nothing was acquired, the Python side reads the hint off
-# that row instead of issuing a second statement.
+# One statement, one row when a slot was acquired, zero rows on denial.
+# The free-slot seek takes the first acquirable row under FOR UPDATE SKIP
+# LOCKED and the UPDATE stamps it, returning the acquired slot index and
+# acquisition time. A denial returns nothing, keeping the bucket-wide
+# retry-hint aggregate off the successful acquire path entirely; the
+# caller runs _DENIAL_HINT_SQL_TEMPLATE only when no row came back.
 #
 # The acquirability predicate below, ``job_id is NULL or
 # lease_expires_at < clock_timestamp()`` AND ``NOT draining``, is the
@@ -138,20 +138,7 @@ WHERE reservation_slots.keyed OR EXCLUDED.keyed"""
 # one whose registered reservation still believes the old slot count -
 # because the truth lives on the row, not in the process.
 #
-# The hint is computed server-side (``clock_timestamp()``, the same
-# clock the leases are stamped with and the free-slot predicate reads)
-# so app↔DB clock skew cannot stretch or shrink it. It is NULL when no
-# live-held row exists, every row free but row-locked by a peer acquire
-# (the skip locked case), or a durable run-coupled hold, and the caller
-# substitutes the flat constant. greatest clamps the
-# microsecond skew between the WHERE's and the SELECT's own
-# ``clock_timestamp()`` evaluations inside this one statement. Draining
-# rows are excluded from the hint for the same reason they are excluded
-# from the acquire: their holder releases into deletion, so its expiry
-# frees no capacity and a hint computed from it would promise a retry
-# that cannot succeed.
-#
-# The last_used_at stamp rides the acquired arm's UPDATE, the same
+# The last_used_at stamp rides the acquiring UPDATE, the same
 # statement that modifies the row also refreshes its staleness mark,
 # avoiding a dedicated stamping round trip. Only the acquired row is
 # stamped; the fleet reclaim sweep groups by bucket and decides on
@@ -166,18 +153,33 @@ WITH free_slot AS (
     ORDER BY slot_index
     LIMIT 1
     FOR UPDATE SKIP LOCKED
-),
-acquired AS (
-    UPDATE "{schema}".reservation_slots
-    SET job_id            = $2,
-        held_by_worker_id = $3,
-        acquired_at       = clock_timestamp(),
-        lease_expires_at  = clock_timestamp() + $4 * INTERVAL '1 second',
-        last_used_at      = clock_timestamp()
-    WHERE (bucket_name, slot_index) IN (SELECT $1, slot_index FROM free_slot)
-    RETURNING slot_index, acquired_at
-),
-earliest_held AS (
+)
+UPDATE "{schema}".reservation_slots
+SET job_id            = $2,
+    held_by_worker_id = $3,
+    acquired_at       = clock_timestamp(),
+    lease_expires_at  = clock_timestamp() + $4 * INTERVAL '1 second',
+    last_used_at      = clock_timestamp()
+WHERE bucket_name = $1
+  AND slot_index = (SELECT slot_index FROM free_slot)
+RETURNING slot_index, acquired_at"""
+
+# The denial-only retry hint, run on the same connection checkout only when
+# _ACQUIRE_SQL_TEMPLATE acquired nothing. Its earliest held expiry is
+# computed server-side (``clock_timestamp()``, the same clock the leases
+# are stamped with and the free-slot predicate reads) so app↔DB clock skew
+# cannot stretch or shrink it. It is NULL when no live-held row exists -
+# slots freed between the acquire and this statement, every row free but
+# row-locked by a peer acquire (the skip locked case), or a durable
+# run-coupled hold - and the caller substitutes the flat constant.
+# greatest clamps the microsecond skew between the WHERE's and the
+# SELECT's own ``clock_timestamp()`` evaluations inside this one statement.
+# Draining rows are excluded from the hint for the same reason they are
+# excluded from the acquire: their holder releases into deletion, so its
+# expiry frees no capacity and a hint computed from it would promise a
+# retry that cannot succeed.
+_DENIAL_HINT_SQL_TEMPLATE = """\
+WITH live AS (
     SELECT min(lease_expires_at) AS earliest_expires_at
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
@@ -185,13 +187,11 @@ earliest_held AS (
       AND NOT draining
       AND lease_expires_at >= clock_timestamp()
 )
-SELECT a.slot_index,
-       a.acquired_at,
-       CASE
-           WHEN h.earliest_expires_at IS NULL THEN NULL
-           ELSE GREATEST(EXTRACT(EPOCH FROM (h.earliest_expires_at - clock_timestamp())), 0)
+SELECT CASE
+           WHEN earliest_expires_at IS NULL THEN NULL
+           ELSE GREATEST(EXTRACT(EPOCH FROM (earliest_expires_at - clock_timestamp())), 0)
        END::float8 AS retry_after_seconds
-FROM earliest_held h LEFT JOIN acquired a ON true"""
+FROM live"""
 
 # The last_used_at stamp rides the release exactly as it rides the
 # acquire: the row the release frees is the row whose staleness must
@@ -764,10 +764,10 @@ class _InMemorySlotTable:
             # Every slot is held with a live lease, or draining: the honest
             # re-attempt time is the earliest expiry among the holders whose
             # release can actually free capacity, plus the safety margin,
-            # mirroring the PG arm's denial-branch hint. A draining row's
+            # mirroring the PG denial hint statement. A draining row's
             # release deletes it instead of freeing it, so its expiry can
             # never admit a new job and contributes no hint (PG excludes the
-            # same rows from ``earliest_held``). A durable workflow run hold
+            # same rows from its live-lease aggregate). A durable workflow run hold
             # has no lease, and an expired lease is acquirable above, so
             # neither contributes an expiry; with none at all the
             # flat constant is the fallback, as it is on PG for the skip
@@ -955,6 +955,7 @@ class ConcurrencyReservation:
 
     __slots__ = (
         "_acquire_sql",
+        "_denial_hint_sql",
         "_ensure_sql",
         "_keyed",
         "_lease",
@@ -998,6 +999,7 @@ class ConcurrencyReservation:
         _validate_schema(schema)
         self._ensure_sql = _ENSURE_SLOTS_SQL_TEMPLATE.format(schema=schema)
         self._acquire_sql = _ACQUIRE_SQL_TEMPLATE.format(schema=schema)
+        self._denial_hint_sql = _DENIAL_HINT_SQL_TEMPLATE.format(schema=schema)
         self._release_sql = _RELEASE_SQL_TEMPLATE.format(schema=schema)
 
         if clock is not None:
@@ -1238,10 +1240,13 @@ class ConcurrencyReservation:
             )
             return slot_index
 
-        # No explicit transaction: the acquire is one data-modifying-CTE
-        # statement, atomic on its own, its FOR UPDATE SKIP LOCKED row
-        # lock lives exactly as long as the statement, so begin/COMMIT
-        # would be two extra round trips per reserved job.
+        # No explicit transaction: a successful acquire is one autocommit
+        # data-modifying-CTE statement whose FOR UPDATE SKIP LOCKED row
+        # lock lives exactly as long as that statement, and a denial adds
+        # one hint read on the same checkout; begin/COMMIT would only add
+        # round trips per reserved job.
+        slot_lease: SlotLease | None = None
+        hint_seconds: float | None = None
         async with _bounded_checkout(pool, "reservation_acquire", acquire_timeout=timeout) as conn:
             row = await conn.fetchrow(
                 self._acquire_sql,
@@ -1250,14 +1255,20 @@ class ConcurrencyReservation:
                 worker_id,
                 self._lease.total_seconds(),
             )
+            if row is not None:
+                slot_lease = SlotLease(row["slot_index"], row["acquired_at"])
+            else:
+                # Denial only: read the earliest live non-draining held
+                # lease on the same connection checkout. NULL when no such
+                # row is readable (slots freed since the acquire, skip
+                # locked, durable holds); the flat constant is the fallback.
+                hint_row = await conn.fetchrow(self._denial_hint_sql, self._name)
+                if hint_row is not None:
+                    hint_seconds = hint_row["retry_after_seconds"]
 
-        if row is None or row["slot_index"] is None:
-            # Denial branch of the acquire statement: the acquired fields
-            # are NULL and the hint column carries the earliest held
-            # lease's remaining seconds (NULL when no live-held row was
-            # readable). The margin is added client-side so both arms ,
-            # this and the in-memory twin, share one definition of it.
-            hint_seconds = row["retry_after_seconds"] if row is not None else None
+        if slot_lease is None:
+            # The margin is added client-side so both arms, this and the
+            # in-memory twin, share one definition of it.
             retry_after = (
                 timedelta(seconds=float(hint_seconds)) + RESERVATION_RETRY_HINT_MARGIN
                 if hint_seconds is not None
@@ -1270,7 +1281,6 @@ class ConcurrencyReservation:
             )
             raise ReservationUnavailable(self._name, retry_after)
 
-        slot_lease = SlotLease(row["slot_index"], row["acquired_at"])
         logger.debug(
             "reservation-acquired",
             bucket_name=self._name,

@@ -8,9 +8,9 @@ seat free.
 What the rows must show: the step WAITS (its row parks with the
 denial's own stamp on it — the reason and the denied bucket, read off
 the row; no failure, no attempt spent), the seats show who held them,
-and the step goes again when the denial's retry hint says the seats may
-be free — the hint is derived from the seats' own lease expiries, so
-the reservation's short lease keeps the wait short.
+and the step goes again on a short growing denial backoff capped by the
+denial's retry hint: the hint is derived from the seats' own lease
+expiries, so the reservation's short lease keeps the wait short.
 
 Run it:
 
@@ -111,9 +111,9 @@ async def main() -> None:
         )
 
         say(
-            "The holders stand up; the seats free; the step goes again at the"
-            " denial's retry hint (the parked row's snooze rides the hint the"
-            " denial derived from the seats' own lease expiries) and finishes:"
+            "The holders stand up; the seats free; the step goes again on its"
+            " short growing denial backoff capped by the denial's retry hint"
+            " (derived from the seats' own lease expiries) and finishes:"
         )
         await wait_all_runs_terminal(pool, SCHEMA, [flow_id], worker=worker, timeout=240)
         final = await step_state(pool, flow_id)
@@ -129,8 +129,8 @@ async def main() -> None:
         await worker.stop()
         await pool.close()
         say("")
-        say("The guard worked: no failure, no burned attempt — the step waited")
-        say("out the denial's retry hint and finished when it went again.")
+        say("The guard worked: no failure, no burned attempt; the step backed")
+        say("off and finished when the seats freed.")
     finally:
         await tq.close()
 
@@ -184,8 +184,10 @@ async def step_state(pool: asyncpg.Pool, flow_id: str) -> dict[str, object]:
 
 async def step_state_while(pool: asyncpg.Pool, flow_id: str) -> tuple[dict[str, object], int]:
     """Sample the step's row and the seats' occupancy TOGETHER while the
-    seats are held; the last sample taken during the hold is the wait's
-    face (the sample after the seats free is not the wait's)."""
+    seats are held; the wait's face is the parked state carrying the
+    denial's own stamp (the sample after the seats free is not the wait's).
+    A sample during a re-claim attempt can catch the row briefly running,
+    so the loop observes each sample and stops at the parked denial face."""
     import time
 
     deadline = time.monotonic() + 60
@@ -197,6 +199,8 @@ async def step_state_while(pool: asyncpg.Pool, flow_id: str) -> tuple[dict[str, 
         if held < 2:
             break
         last, last_held = state, held
+        if state["status"] in ("pending", "scheduled") and state["released_reason"]:
+            return state, held
         await asyncio.sleep(0.2)
     return last, last_held
 

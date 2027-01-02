@@ -47,12 +47,13 @@ Model (from ``backend/_sweeps.py`` ``_SWEEP_1_SQL``, ``heartbeat.py``
   worker slot at claim/run/fail/retry round-trip rate; the pins below
   hold the tiers to it.
 
-The denial-snooze ladder was audited and is not red:
-``_handle_reservation_class_denied`` jitters the raw hint and
-``mark_snoozed`` floors it at ``MIN_DEFERRAL_INTERVAL`` (1 s) on both
-tiers; each cycle additionally costs claim + acquire + snooze and is
-bounded by per-actor concurrency. Sweep 1's policy-derived delay is a
-damper, not a zero-backoff loop.
+The denial-snooze pacing is bounded:
+``_handle_reservation_class_denied`` jitters a rate-limit or key-capacity
+raw hint, paces reservation concurrency refusals on the short growing
+capped ladder, and ``mark_snoozed`` floors either delay at
+``MIN_DEFERRAL_INTERVAL`` (1 s) on both tiers; each cycle additionally
+costs claim + acquire + snooze and is bounded by per-actor concurrency.
+Sweep 1's policy-derived delay is a damper, not a zero-backoff loop.
 """
 
 from __future__ import annotations

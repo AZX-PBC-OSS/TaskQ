@@ -134,7 +134,7 @@ serves, and how long its locks survive a crash.
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
 | `TASKQ_MAX_CONCURRENCY` | `max_concurrency` | int | `8` | `>= 1` | Upper bound on jobs one worker runs at once. The worker pool is sized at `int(max_concurrency * 1.5)`. |
-| `TASKQ_QUEUES` | `queues` | list[str] | `["default"]` | comma-separated; letters, digits, `_`, `.`, `-`; no `:` | Queues this worker consumes. |
+| `TASKQ_QUEUES` | `queues` | list[str] | `["default"]` | comma-separated; unique names; letters, digits, `_`, `.`, `-`; no `:` | Queues this worker consumes. |
 | `TASKQ_QUEUE_CONCURRENCY_RESERVED` | `queue_concurrency_reserved` | JSON object | `{}` | values `>= 1`; total `<=` `TASKQ_MAX_CONCURRENCY`; subscribed queues only | Slots reserved for a queue that other queues cannot borrow. |
 | `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` | `queue_concurrency_weights` | JSON object | `{}` | values `>= 1`; subscribed queues only | Relative weights for sharing the elastic slots that remain after the reserved counts. |
 | `TASKQ_QUEUES_STRICT` | `queues_strict` | bool | `false` | | Refuses an enqueue whose queue no registered actor routes to, before any write, instead of storing a row no worker claims. `allow_unregistered=True` overrides it for one submit. |
@@ -467,6 +467,7 @@ several at once; `MultipleValidationErrors` is also a `DotEnvModelError`.
 | With the watchdog enabled, `dispatcher_command_timeout + period` must stay below `max(period * watchdog_tick_grace_factor, watchdog_stale_floor)` for the period-1 leader loops (`scheduled_wake`, `cron`), for `leader.stranded_jobs` (`period = TASKQ_STRANDED_JOBS_INTERVAL`), and for `leader.sweep` (`period = TASKQ_SWEEP_INTERVAL`). | A slow leader iteration, sampler read, or sweep tick must not look like a stuck loop. At the defaults the timeout has to stay under 9 seconds. |
 | `TASKQ_ISOLATE_POOL_SIZE` must not exceed `TASKQ_MAX_CONCURRENCY`. | The worker cannot run more isolated actors than its concurrency allows. |
 | Queue maps must name subscribed queues, use unique names, hold values of at least 1, and keep the reserved total within `TASKQ_MAX_CONCURRENCY`. | The capacity plan has to describe the queues the worker actually serves. |
+| Subscribed `queues` must list each queue once. | Duplicate names produce duplicate dispatch candidates and fewer unique claims per round. This applies to each worker's effective queue list: its own or inherited from `[defaults]`. |
 | `TASKQ_SCHEMA_NAME` must be a SQL identifier of 63 characters or fewer. | It reaches SQL as an identifier and forms the NOTIFY channel names. |
 | Format checks cover queue names, `TASKQ_SSO_BACKEND`, `TASKQ_LOG_FORMAT`, `TASKQ_LOG_LEVEL`, `TASKQ_LOG_EVENTS_LEVEL`, the `HH:MM` times, the cron expressions, `TASKQ_ADMIN_UI_FRAME_ANCESTORS`, `TASKQ_WORKER_LABEL`, `TASKQ_WORKGROUP_INSTANCE`, `TASKQ_REDIS_PROTOCOL`, the three boot policies (`TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY`, `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY`, `TASKQ_ACTOR_QUEUE_DRIFT_POLICY`), and `TASKQ_ACTOR_DEFAULTS`. | A typo fails loudly instead of falling back to a value you did not choose. |
 

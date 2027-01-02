@@ -145,6 +145,16 @@ The geometry below pins each stage to the round's own constants:
   per-claimed-row recount (O(oversample x cap^2) per round: measured 28/648/2550/10100
   running-index rows at caps 5/25/50/100, ~cap/2 after this CTE).
   Pinned by tests/test_dispatch_running_rows_scope_bound.py.
+* the running-identity check is candidate-scoped: ``identity_dedup``'s
+  anti-join is a correlated LATERAL ``LIMIT 1`` index probe on
+  ``jobs_identity_status_idx`` (or the partial ``jobs_identity_active_idx``)
+  per identity-keyed candidate, never a fleet-wide read of every running
+  row with an identity_key. The removed ``running_identities`` CTE was a
+  single-reference CTE the planner could inline; measured with 1000
+  unrelated identity-keyed running rows it planned as a Seq Scan of all
+  1000 rows where the candidate probe does one indexed seek per
+  candidate (the partial ``jobs_identity_active_idx`` may heap-filter
+  ``status='running'``). Pinned by tests/test_dispatch_running_rows_scope_bound.py.
 * the terminal UPDATE re-finds its rows through
   ``j.id = any(ARRAY(SELECT id FROM eligible))``, the id array
   materializes once as an InitPlan and the ScalarArrayOp is served
@@ -1076,19 +1086,11 @@ capped_running AS MATERIALIZED (
 -- (jobs_actor_running_idx, actor-filtered, index-only on all-visible
 -- pages), never the fleet's. The best-effort
 -- TOCTOU doctrine the CTE's comment carried moves with the count.)
--- Best-effort under concurrent dispatchers: this snapshot is read once at
--- the start of the CTE and is not re-checked after `locked` takes its
--- FOR UPDATE SKIP LOCKED row locks, so two dispatchers running this query
--- concurrently can each see the same identity_key as "not yet running" and
--- both admit one job for it (TOCTOU). The bound is ~<= num_concurrent_
--- dispatchers admitted per identity_key per dispatch round, not a hard 1;
--- callers that need a strict single-flight guarantee per identity_key
--- must not rely on this CTE alone.
-running_identities AS (
-  SELECT actor, identity_key
-  FROM "{schema}".jobs
-  WHERE status = 'running' AND identity_key IS NOT NULL
-),
+-- (No running_identities CTE either: its unscoped
+-- `WHERE status = 'running' AND identity_key IS NOT NULL` could inline
+-- into a fleet-wide read when candidates carried identity keys. The
+-- identity anti-join lives in identity_dedup below as a candidate-scoped
+-- indexed LIMIT 1 probe.)
 -- Which (actor, bucket) pairs have a live hold right now, derived from
 -- holder state alone: reservation_slots.job_id points at the claimed
 -- jobs row, whose actor is the holder. The derivation needs no
@@ -1511,13 +1513,37 @@ __REPENDED_LATERAL__
 ),
 identity_dedup AS (
   (
+    -- Candidate-scoped identity anti-join: one indexed LIMIT 1 probe per
+    -- candidate on jobs_identity_status_idx (or the partial
+    -- jobs_identity_active_idx), never a fleet-wide running-identity scan.
+    -- The lateral's LIMIT 1 keeps the probe correlated: the planner cannot
+    -- pull it up into a hash anti-join over a scan of the fleet's running
+    -- rows. The probe projects the matched identity_key and filters on its
+    -- NULLability (not a constant marker) so identity_dedup's column
+    -- estimate stays stable; a constant marker collapses it and flips
+    -- sliding_locked into rescanning ranked once per candidate.
+    -- Best-effort under concurrent dispatchers: the probe reads this
+    -- statement's snapshot before `locked` takes its FOR UPDATE SKIP LOCKED
+    -- row locks and is not re-checked after, so two dispatchers running
+    -- concurrently can each see the same identity_key as "not yet running"
+    -- and both admit one job for it (TOCTOU). The bound is ~<=
+    -- num_concurrent_dispatchers admitted per identity_key per dispatch
+    -- round, not a hard 1; callers that need a strict single-flight
+    -- guarantee per identity_key must not rely on this check alone.
     SELECT DISTINCT ON (c.actor, c.identity_key)
       c.id, c.actor, c.fairness_key, c.fairness_rank, c.priority, c.scheduled_at, c.residual,
       c.actor_claimed_at, c.max_concurrent
     FROM candidates c
-    LEFT JOIN running_identities ri ON ri.actor = c.actor AND ri.identity_key = c.identity_key
-    WHERE ri.identity_key IS NULL
-      AND c.identity_key IS NOT NULL
+    LEFT JOIN LATERAL (
+      SELECT ri_job.identity_key
+      FROM "{schema}".jobs ri_job
+      WHERE ri_job.actor = c.actor
+        AND ri_job.identity_key = c.identity_key
+        AND ri_job.status = 'running'
+      LIMIT 1
+    ) ri ON true
+    WHERE c.identity_key IS NOT NULL
+      AND ri.identity_key IS NULL
     ORDER BY c.actor, c.identity_key, c.priority DESC, c.scheduled_at, c.id
   )
   UNION ALL

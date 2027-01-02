@@ -372,7 +372,7 @@ async def test_two_flow_rows_sharing_a_reservation_run_one_body_at_a_time(
             "schema_name": wf_schema,
             "LOCK_LEASE": 60,
             "HEARTBEAT_INTERVAL": 10,
-            "MAX_CONCURRENCY": 1,  # the local retry budget: 2 — the denial propagates fast
+            "MAX_CONCURRENCY": 1,  # the fixed local retry window is independent of concurrency
         }
     )
     starved_deps = WorkerDeps(

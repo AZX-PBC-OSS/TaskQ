@@ -45,6 +45,7 @@ from taskq._di import ProviderRegistry
 from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope
 from taskq._forkguard import take_parent_fork_event
 from taskq._ids import new_uuid
+from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_OWNER_CODE
@@ -90,6 +91,7 @@ from taskq.ratelimit.registry import (
     report_partition_denial,
 )
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.retry import reservation_denial_backoff
 from taskq.settings import WorkerSettings, validate_actor_defaults_mode
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
 from taskq.worker._consumer import (
@@ -99,6 +101,7 @@ from taskq.worker._consumer import (
     _claim_live_worker_pool,
     _interrupted_actor_hold,
     _release_unstarted_row,
+    _wait_for_bucket_release,
 )
 from taskq.worker._handlers import (  # pyright: ignore[reportPrivateUsage]  # Why: the SlotPoolAcquireError arm disowns the claimed row exactly as dispatch's terminal-write-infra arm does; same private-seam rationale.
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,
@@ -130,7 +133,6 @@ from taskq.worker.queue_caps import warn_queue_partition_footguns
 from taskq.worker.queue_ops import QueueRow
 from taskq.worker.shutdown import ShutdownPhase, drain_local_queue_to_pending
 from taskq.worker.startup import capacity_field_diverges
-from taskq.worker.workgroup import reap_cancelled_child
 
 __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: _main is lazily re-exported via __getattr__
     "_emit_resolved_capacity_startup_lines",
@@ -1488,9 +1490,11 @@ def _flow_denial_terms(
     ``rate_limit_blocked_count`` and leaves ``snooze_count`` alone, so a row that
     starved for capacity never reads as one that asked to wait. The delay is the
     denial's own kind: a run's seats are held for the run's whole life (no lease
-    to price), so they are paced by the row's own patience ladder; a step-level
-    bucket's holder does hold a lease, so its ``retry_after`` hint stands; a
-    fail-closed park is budget-free backpressure, never a capacity signal.
+    to price), so they climb the shared reservation denial ladder uncapped; a
+    step-level bucket's holder does hold a lease, so the same short growing
+    ladder is capped by its ``retry_after`` hint (never past that hint);
+    rate-limit and step-level key-capacity denials keep the raw hint;
+    a fail-closed park is budget-free backpressure, never a capacity signal.
     """
     from taskq.workflows._run_reservations import run_reservation_backoff
 
@@ -1504,7 +1508,13 @@ def _flow_denial_terms(
                 "reservation_denied",
                 reason,
             )
-        return gate.denied.retry_after, "reservation_denied", reason
+        if gate.denied.reason == "key_capacity":
+            return gate.denied.retry_after, "reservation_denied", reason
+        return (
+            reservation_denial_backoff(job.rate_limit_blocked_count, cap=gate.denied.retry_after),
+            "reservation_denied",
+            reason,
+        )
     return timedelta(seconds=10), "reservation_denied", "unavailable"
 
 
@@ -1776,6 +1786,7 @@ async def _flow_rate_limit_gate(
             settings=deps.settings,
             job_log=job_log,
             deps=deps,
+            wait_for_release=_wait_for_bucket_release,
         )
     except ReservationUnavailable as exc:
         record_ratelimit_denial("postgres")
@@ -2454,6 +2465,81 @@ async def _dispatch_flow_job(
     return execution.outcome
 
 
+class _ConsumerTakeWaiter:
+    """Loop-scoped take race shared by both consumer loops.
+
+    The two stop-event waiter tasks are allocated once on enter and reused for
+    every take, so a take with an item already queued allocates no task and an
+    idle take allocates only its queue-get task. Exiting the context cancels
+    and reaps the stop waiters on every path, and each take cancels and reaps
+    its queue-get task when a stop wins or the loop is cancelled.
+    """
+
+    def __init__(
+        self,
+        local_queue: asyncio.Queue[JobRow],
+        shutdown_event: asyncio.Event,
+        producer_stop_event: asyncio.Event,
+    ) -> None:
+        self._local_queue = local_queue
+        self._shutdown_event = shutdown_event
+        self._producer_stop_event = producer_stop_event
+        self._shutdown_wait: asyncio.Task[bool] | None = None
+        self._producer_stop_wait: asyncio.Task[bool] | None = None
+
+    async def __aenter__(self) -> "_ConsumerTakeWaiter":
+        self._shutdown_wait = asyncio.create_task(self._shutdown_event.wait())
+        self._producer_stop_wait = asyncio.create_task(self._producer_stop_event.wait())
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        waiters = [
+            task for task in (self._shutdown_wait, self._producer_stop_wait) if task is not None
+        ]
+        await cancel_and_reap_tasks(waiters)
+
+    async def take(self) -> JobRow | None:
+        """Return the next job, or ``None`` when a stop signal ends the loop.
+
+        A taken job is returned even when ``shutdown_event`` won the same
+        turn, so the loop dispatches it before its next stop check. When
+        ``producer_stop_event`` is set, including on a same-turn both-done
+        race, the taken row belongs to the drain hand-back instead.
+        """
+        if self._shutdown_event.is_set() or self._producer_stop_event.is_set():
+            return None
+        # Yield one scheduler turn before taking: the task-based race this
+        # replaces always suspended here, so same-turn queue and stop completions
+        # keep their both-done classification instead of bypassing the race.
+        await asyncio.sleep(0)
+        try:
+            job = self._local_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            if self._shutdown_event.is_set() or self._producer_stop_event.is_set():
+                return None
+        else:
+            # A shutdown-only both-done turn still dispatches the row it took;
+            # producer-stop instead leaves the taken row to the drain hand-back.
+            if self._producer_stop_event.is_set():
+                return None
+            return job
+        assert self._shutdown_wait is not None
+        assert self._producer_stop_wait is not None
+        q_get: asyncio.Task[JobRow] = asyncio.create_task(self._local_queue.get())
+        try:
+            done, _pending = await asyncio.wait(
+                [q_get, self._shutdown_wait, self._producer_stop_wait],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if q_get not in done:
+                return None
+            if self._producer_stop_event.is_set():
+                return None
+            return q_get.result()
+        finally:
+            await cancel_and_reap_tasks([q_get])
+
+
 async def consumer_loop_stub(
     deps: WorkerDeps,
     local_queue: asyncio.Queue[JobRow],
@@ -2467,201 +2553,154 @@ async def consumer_loop_stub(
     """Pull one job per iteration, register, sleep sentinel, write terminal status.
 
     Outer loop: ``while not (shutdown_event.is_set() or deps.producer_stop_event.is_set())``.
-    Races ``local_queue.get()`` against ``shutdown_event.wait()`` and
-    ``deps.producer_stop_event.wait()``; on a stop win the queue waiter is
-    cancelled and the stub returns cleanly.
+    A queued job is taken without allocating a task, and an idle take races
+    against the loop-scoped ``shutdown_event`` and ``producer_stop_event``
+    waiters; on a stop win the queue waiter is cancelled and the stub returns
+    cleanly. A job taken on a ``shutdown_event``-only both-done turn still
+    dispatches, while ``producer_stop_event`` suppresses dispatch so draining
+    owns the row.
 
     On job get the stub registers in ``deps.active_jobs``, awaits a cancellable
     sentinel, writes terminal state via ``backend`` (shielded), and deregisters
     in ``finally``.
     """
-    while not (shutdown_event.is_set() or deps.producer_stop_event.is_set()):
-        q_get = asyncio.create_task(local_queue.get())
-        shut_wait = asyncio.create_task(shutdown_event.wait())
-        stop_wait = asyncio.create_task(deps.producer_stop_event.wait())
-        try:
-            _done, pending = await asyncio.wait(
-                [q_get, shut_wait, stop_wait],
-                return_when=asyncio.FIRST_COMPLETED,
+    async with _ConsumerTakeWaiter(local_queue, shutdown_event, deps.producer_stop_event) as waiter:
+        while not (shutdown_event.is_set() or deps.producer_stop_event.is_set()):
+            job = await waiter.take()
+            if job is None:
+                return
+
+            # Record the claim intent before dispatch and registration: between
+            # this take and register() the DB row is running, locked here, and
+            # invisible to active_jobs without it. The token scopes this
+            # iteration's resolve_claim below to its own claim: a same-worker
+            # re-claim can re-mark the key before this iteration unwinds.
+            _claim = deps.active_jobs.mark_claimed(
+                job.id,
+                job.claim_epoch,
+                routing_queue=job.claimed_routing_queue or job.queue,
             )
-            # cancel all the losers first, then reap each — the reaper's own
-            # concurrent cancellation must not orphan the siblings.
-            for task in pending:
-                task.cancel()
-            for task in pending:
-                await reap_cancelled_child(task)
-            if q_get not in _done:
-                # A stop signal won the race and nothing was taken.
-                return
-            if deps.producer_stop_event.is_set():
-                # draining owns every row this worker holds: the get taken
-                # a row on the same turn the drain began. The hand-back
-                # re-pends it to the fleet (the take moved only the
-                # in-process queue entry, never the DB row), so running
-                # the stale local copy here would execute the job body
-                # twice. Return without dispatching.
-                return
-            # Why fall through on a shutdown_event-only both-done turn:
-            # the get has already taken the job out of local_queue and no
-            # drain owns it (producer_stop_event is unset), returning here
-            # would discard it with no consumer run, no terminal write, and
-            # no release, leaving recovery to lock-lease expiry. The taken
-            # job runs this final iteration; the outer while's shutdown
-            # check then exits the loop.
-        finally:
-            # Cover our own cancellation at the wait point: cancel all the
-            # pending waiters first, then reap each — our own cancel (the
-            # reaper's re-raise) is noted and re-raised after the bounded
-            # reap, never swallowed, never orphaning the siblings.
-            own: asyncio.CancelledError | None = None
-            for task in (q_get, shut_wait, stop_wait):
-                if not task.done():
-                    task.cancel()
-            for task in (q_get, shut_wait, stop_wait):
-                try:
-                    if not task.done():
-                        await reap_cancelled_child(task)
-                except asyncio.CancelledError as exc:
-                    own = exc
-            if own is not None:
-                raise own
 
-        job: JobRow = q_get.result()
+            # No wake here: this take moves the slot from the queue to the
+            # claim intent (qsize -1, intent_count +1), net availability
+            # unchanged: the producer would wake only to re-park. The slot
+            # is signalled when this iteration releases it, in the finally
+            # below.
 
-        # Record the claim intent before dispatch and registration: between
-        # this take and register() the DB row is running, locked here, and
-        # invisible to active_jobs without it. The waiter cleanup above can
-        # yield after the get, so the registry's epoch guard is what stops a
-        # delayed stale local copy displacing a newer take's coverage.
-        # The token is what scopes this iteration's resolve_claim below
-        # to its own claim: a same-worker re-claim can re-mark the key
-        # before this iteration unwinds.
-        _claim = deps.active_jobs.mark_claimed(
-            job.id,
-            job.claim_epoch,
-            routing_queue=job.claimed_routing_queue or job.queue,
-        )
+            current_task = asyncio.current_task()
+            if current_task is None:
+                raise RuntimeError("consumer_loop_stub must run inside a TaskGroup")
 
-        # No wake here: this take moves the slot from the queue to the
-        # claim intent (qsize -1, intent_count +1), net availability
-        # unchanged — the producer would wake only to re-park. The slot
-        # is signalled when this iteration releases it, in the finally
-        # below.
-
-        current_task = asyncio.current_task()
-        if current_task is None:
-            raise RuntimeError("consumer_loop_stub must run inside a TaskGroup")
-
-        # The one parent context: tag inheritance and the fan-out lineage
-        # stamps — every child enqueue in the actor body carries this job's id
-        # as parent_id and the tree's root as root_job_id, the exact
-        # pending-children accounting the client's backpressure read serves
-        # and the tree identity descendant progress publishing keys on.
-        lineage = resolve_job_lineage(job)
-        with parent_tags(
-            tuple(job.tags),
-            job_id=job.id,
-            root_job_id=lineage.children_root_job_id,
-        ):
-            ctx: JobContext[_StubPayload] = JobContext(
+            # The one parent context: tag inheritance and the fan-out lineage
+            # stamps: every child enqueue in the actor body carries this job's id
+            # as parent_id and the tree's root as root_job_id, the exact
+            # pending-children accounting the client's backpressure read serves
+            # and the tree identity descendant progress publishing keys on.
+            lineage = resolve_job_lineage(job)
+            with parent_tags(
+                tuple(job.tags),
                 job_id=job.id,
-                actor=job.actor,
-                queue=job.queue,
-                attempt=job.attempt,
-                claim_epoch=job.claim_epoch,
-                snooze_count=job.snooze_count,
-                worker_id=worker_id,
-                payload=_StubPayload(),
-                parent_id=job.parent_id,
-                root_job_id=lineage.root_job_id,
-                _decision_sink=as_decision_sink(backend),
-                jobs=SubJobEnqueuer(
-                    loop_scope_resolved=None,
-                    worker_pool=None,
-                    backend=backend,
-                    actor_defaults=validate_actor_defaults_mode(
-                        getattr(
-                            getattr(deps, "settings", None),
-                            "actor_defaults",
-                            "literal",
-                        )
-                    ),
-                    idempotency_max_bytes=int(
-                        getattr(
-                            getattr(deps, "settings", None),
-                            "idempotency_key_max_bytes",
-                            MAX_IDEMPOTENCY_KEY_BYTES,
-                        )
-                    ),
-                ),
-                log=bind_job_context(
-                    _consumer_log,
+                root_job_id=lineage.children_root_job_id,
+            ):
+                ctx: JobContext[_StubPayload] = JobContext(
                     job_id=job.id,
                     actor=job.actor,
                     queue=job.queue,
                     attempt=job.attempt,
-                    identity_key=job.identity_key,
-                    trace_id=job.trace_id or "",
-                ),
-            )
+                    claim_epoch=job.claim_epoch,
+                    snooze_count=job.snooze_count,
+                    worker_id=worker_id,
+                    payload=_StubPayload(),
+                    parent_id=job.parent_id,
+                    root_job_id=lineage.root_job_id,
+                    _decision_sink=as_decision_sink(backend),
+                    jobs=SubJobEnqueuer(
+                        loop_scope_resolved=None,
+                        worker_pool=None,
+                        backend=backend,
+                        actor_defaults=validate_actor_defaults_mode(
+                            getattr(
+                                getattr(deps, "settings", None),
+                                "actor_defaults",
+                                "literal",
+                            )
+                        ),
+                        idempotency_max_bytes=int(
+                            getattr(
+                                getattr(deps, "settings", None),
+                                "idempotency_key_max_bytes",
+                                MAX_IDEMPOTENCY_KEY_BYTES,
+                            )
+                        ),
+                    ),
+                    log=bind_job_context(
+                        _consumer_log,
+                        job_id=job.id,
+                        actor=job.actor,
+                        queue=job.queue,
+                        attempt=job.attempt,
+                        identity_key=job.identity_key,
+                        trace_id=job.trace_id or "",
+                    ),
+                )
 
-            # The registration is captured for the exit path below (issue
-            # 461): deregister must pop this attempt's entry, not a
-            # bare-id pop of whatever the key holds if a re-claim
-            # overwrote it mid-run.
-            _stub_entry = await deps.active_jobs.register(
-                job.id,
-                current_task,
-                ctx,  # type: ignore[arg-type]  # Why: JobContext[_StubPayload] is a JobContext[BaseModel]; pyright cannot widen Generic[TChild] to Generic[TParent] without explicit covariance.
-                routing_queue=job.claimed_routing_queue or job.queue,
-            )
+                # The registration is captured for the exit path below (issue
+                # 461): deregister must pop this attempt's entry, not a
+                # bare-id pop of whatever the key holds if a re-claim
+                # overwrote it mid-run.
+                _stub_entry = await deps.active_jobs.register(
+                    job.id,
+                    current_task,
+                    ctx,  # type: ignore[arg-type]  # Why: JobContext[_StubPayload] is a JobContext[BaseModel]; pyright cannot widen Generic[TChild] to Generic[TParent] without explicit covariance.
+                    routing_queue=job.claimed_routing_queue or job.queue,
+                )
 
-            try:
                 try:
-                    await asyncio.wait_for(
-                        ctx.cancel_event.wait(),
-                        timeout=stub_work_timeout,
+                    try:
+                        await asyncio.wait_for(
+                            ctx.cancel_event.wait(),
+                            timeout=stub_work_timeout,
+                        )
+                    except asyncio.CancelledError:
+                        # shield_with_retrieval, not plain asyncio.shield: a second
+                        # cancel landing while this write is detached must not
+                        # strand its outcome unretrieved (see taskq._shield).
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await _stub_terminal_write(backend, job, worker_id, cancelled=True)
+                        raise
+                    except TimeoutError:
+                        pass
+
+                    await _stub_terminal_write(
+                        backend, job, worker_id, cancelled=ctx.cancellation_requested
                     )
+                    # fallback_result_ttl is not forwarded here: the stub path has
+                    # no actor registry and therefore no @actor(result_ttl=...)
+                    # literal to supply. If the stored actor_config.result_ttl is
+                    # cleared (NULL), the enqueue-pinned expiry survives, the
+                    # original bug, on the one path that structurally cannot fix
+                    # itself. This is acceptable because the stub is a test/dev
+                    # sentinel, not a production consumer. The real consumer
+                    # (_consumer.py) resolves the literal from the registry and
+                    # passes it through mark_succeeded_with_conn.
+
                 except asyncio.CancelledError:
-                    # shield_with_retrieval, not plain asyncio.shield: a second
-                    # cancel landing while this write is detached must not
-                    # strand its outcome unretrieved (see taskq._shield).
                     with contextlib.suppress(asyncio.CancelledError):
                         await _stub_terminal_write(backend, job, worker_id, cancelled=True)
                     raise
-                except TimeoutError:
-                    pass
 
-                await _stub_terminal_write(
-                    backend, job, worker_id, cancelled=ctx.cancellation_requested
-                )
-                # fallback_result_ttl is not forwarded here: the stub path has
-                # no actor registry and therefore no @actor(result_ttl=...)
-                # literal to supply. If the stored actor_config.result_ttl is
-                # cleared (NULL), the enqueue-pinned expiry survives, the
-                # original bug, on the one path that structurally cannot fix
-                # itself. This is acceptable because the stub is a test/dev
-                # sentinel, not a production consumer. The real consumer
-                # (_consumer.py) resolves the literal from the registry and
-                # passes it through mark_succeeded_with_conn.
+                except Exception:
+                    _consumer_log.exception("consumer-stub-error", job_id=str(job.id))
 
-            except asyncio.CancelledError:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await _stub_terminal_write(backend, job, worker_id, cancelled=True)
-                raise
-
-            except Exception:
-                _consumer_log.exception("consumer-stub-error", job_id=str(job.id))
-
-            finally:
-                deps.active_jobs.resolve_claim(job.id, _claim)
-                await deps.active_jobs.deregister(job.id, _stub_entry)
-                # The slot release: the producer's availability
-                # subtracts active jobs, so the slot frees here, at the
-                # resolve/deregister that end the claim's occupancy —
-                # wake the producer the moment accounting settles.
-                if slot_freed_event is not None:
-                    slot_freed_event.set()
+                finally:
+                    deps.active_jobs.resolve_claim(job.id, _claim)
+                    await deps.active_jobs.deregister(job.id, _stub_entry)
+                    # The slot release: the producer's availability
+                    # subtracts active jobs, so the slot frees here, at the
+                    # resolve/deregister that end the claim's occupancy,
+                    # wake the producer the moment accounting settles.
+                    if slot_freed_event is not None:
+                        slot_freed_event.set()
 
 
 async def di_consumer_loop(
@@ -2682,9 +2721,12 @@ async def di_consumer_loop(
     """Pull one job per iteration and dispatch via dispatch_one_job.
 
     Outer loop: ``while not (shutdown_event.is_set() or deps.producer_stop_event.is_set())``.
-    Races ``local_queue.get()`` against ``shutdown_event.wait()`` and
-    ``deps.producer_stop_event.wait()``; on a stop win the queue waiter is
-    cancelled and the loop returns cleanly.
+    A queued job is taken without allocating a task, and an idle take races
+    against the loop-scoped ``shutdown_event`` and ``producer_stop_event``
+    waiters; on a stop win the queue waiter is cancelled and the loop returns
+    cleanly. A job taken on a ``shutdown_event``-only both-done turn still
+    dispatches, while ``producer_stop_event`` suppresses dispatch so draining
+    owns the row.
 
     Each job is dispatched through dispatch_one_job which composes
     build_actor_scope + consume_one_job, providing DI-aware actor
@@ -2698,443 +2740,386 @@ async def di_consumer_loop(
         )
     clock: Clock = clock_obj
 
-    while not (shutdown_event.is_set() or deps.producer_stop_event.is_set()):
-        _fork_at = take_parent_fork_event()
-        if _fork_at is not None:
-            # The heartbeat loop carries the same report; this one gets the
-            # job's log context on a fork that landed mid-dispatch. Report
-            # and continue: the parent's connections were not written by
-            # the child unless the child also used them, and a protocol
-            # -dead pooled connection is discarded and rebuilt by the pool
-            # (the in-flight job sees a transient error, not silence).
-            _consumer_log.error(
-                "fork-detected-in-worker-process",
-                fork_age_secs=round(time.monotonic() - _fork_at, 3),
-                detail=(
-                    "a fork() happened in this worker process while its "
-                    "connections were live; the child inherits every socket "
-                    "(pools, LISTEN, redis, the loop's pipes). A job body or "
-                    "library must not fork: use subprocess.Popen (default "
-                    "close_fds=True drops the inherited descriptors), or "
-                    "open fresh resources in the child after the fork."
-                ),
-            )
-        q_get = asyncio.create_task(local_queue.get())
-        shut_wait = asyncio.create_task(shutdown_event.wait())
-        stop_wait = asyncio.create_task(deps.producer_stop_event.wait())
-        try:
-            _done, pending = await asyncio.wait(
-                [q_get, shut_wait, stop_wait],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            # cancel all the losers first, then reap each — the reaper's own
-            # concurrent cancellation must not orphan the siblings.
-            for task in pending:
-                task.cancel()
-            for task in pending:
-                await reap_cancelled_child(task)
-            if q_get not in _done:
-                # A stop signal won the race and nothing was taken.
-                return
-            if deps.producer_stop_event.is_set():
-                # draining owns every row this worker holds: the get taken
-                # a row on the same turn the drain began. Running it would
-                # double-execute, the row is locked to this worker and
-                # never reached the active-jobs registry, so the hand-back
-                # (the orchestrator's draining pass for rows claimed before
-                # it ran, the producer's exit pass for a claim round that
-                # committed after) re-pends it to the fleet while this
-                # loop's stale local copy would also run here. Return
-                # without dispatching. The taken row needs no release from
-                # this loop: the take moved only the in-process queue
-                # entry, never the DB row, so whichever hand-back pass
-                # runs finds it exactly as claimed.
-                return
-            # Why fall through on a shutdown_event-only both-done turn:
-            # the get has already taken the job out of local_queue and no
-            # drain owns it (producer_stop_event is unset, this is the
-            # external-exit path, not a graceful-shutdown orchestration) ,
-            # returning here would discard it with no dispatch, no
-            # terminal write, and no release, leaving recovery to
-            # lock-lease expiry. The taken job runs this final iteration;
-            # the outer while's shutdown check then exits the loop.
-        finally:
-            # Cover our own cancellation at the wait point: cancel all the
-            # pending waiters first, then reap each — our own cancel (the
-            # reaper's re-raise) is noted and re-raised after the bounded
-            # reap, never swallowed, never orphaning the siblings.
-            own: asyncio.CancelledError | None = None
-            for task in (q_get, shut_wait, stop_wait):
-                if not task.done():
-                    task.cancel()
-            for task in (q_get, shut_wait, stop_wait):
-                try:
-                    if not task.done():
-                        await reap_cancelled_child(task)
-                except asyncio.CancelledError as exc:
-                    own = exc
-            if own is not None:
-                raise own
-
-        job: JobRow = q_get.result()
-
-        # Record the claim intent before dispatch and registration: between
-        # this take and register() the DB row is running, locked here, and
-        # invisible to active_jobs without it. The waiter cleanup above can
-        # yield after the get, so the registry's epoch guard is what stops a
-        # delayed stale local copy displacing a newer take's coverage.
-        # The token scopes this iteration's resolve_claim below to its
-        # own claim: a same-worker re-claim's take
-        # can re-mark the key while this iteration's attempt unwinds.
-        _claim = deps.active_jobs.mark_claimed(
-            job.id,
-            job.claim_epoch,
-            routing_queue=job.claimed_routing_queue or job.queue,
-        )
-
-        # No wake here: this take moves the slot from the queue to the
-        # claim intent (qsize -1, intent_count +1), net availability
-        # unchanged — the producer would wake only to re-park. Every
-        # path below that releases the slot (the resolve_claim that
-        # ends the claim's occupancy) sets the event exactly there.
-
-        # A claimed row carrying the flow lineage (metadata.flow_id — the
-        # engine's stamp on every node row) executes through the workflow
-        # machinery, never through the actor registry: the body resolves from
-        # the registered definition (the flow root's stamped workflow
-        # name) and runs via the runner's ledger-claim/finalize machinery (the
-        # same tx1/tx2 + the fences — not a second execution semantics; the
-        # in-process driver and this door differ only in who claimed). The seam
-        # resolves lazily (the import law): a worker that never installed
-        # taskq[flows] has no seam — and the dispatch fence (the workers row's
-        # workflow_execution capability) never hands it a workflow row in the
-        # first place, so falling through to the actor-not-found parking below
-        # is the defined legacy behavior, not a snooze loop.
-        if job.metadata.get("flow_id") is not None:
-            _flow_seam = _workflow_execution_seam()
-            if _flow_seam is not None:
-                # the same queue-cap reservation the vanilla path prepends for
-                # its jobs, acquired from the same registry through the same
-                # denial-retry helper. A denial holds the step's claim — the
-                # row snoozed back to the pending pool (the slot law the holds
-                # keep), the deny observable (the denials counter), the worker
-                # not parked (the loop moves on).
-                _raw_flow_rl = loop_scope.resolved_cache().get(RateLimitRegistry)
-                _flow_gate = await _flow_rate_limit_gate(
-                    _raw_flow_rl if isinstance(_raw_flow_rl, RateLimitRegistry) else None,
-                    clock,
-                    job,
-                    worker_id,
-                    deps,
-                    job_log=_consumer_log.bind(
-                        job_id=str(job.id), actor=job.actor, queue=job.queue
+    async with _ConsumerTakeWaiter(local_queue, shutdown_event, deps.producer_stop_event) as waiter:
+        while not (shutdown_event.is_set() or deps.producer_stop_event.is_set()):
+            _fork_at = take_parent_fork_event()
+            if _fork_at is not None:
+                # The heartbeat loop carries the same report; this one gets the
+                # job's log context on a fork that landed mid-dispatch. Report
+                # and continue: the parent's connections were not written by
+                # the child unless the child also used them, and a protocol
+                # -dead pooled connection is discarded and rebuilt by the pool
+                # (the in-flight job sees a transient error, not silence).
+                _consumer_log.error(
+                    "fork-detected-in-worker-process",
+                    fork_age_secs=round(time.monotonic() - _fork_at, 3),
+                    detail=(
+                        "a fork() happened in this worker process while its "
+                        "connections were live; the child inherits every socket "
+                        "(pools, LISTEN, redis, the loop's pipes). A job body or "
+                        "library must not fork: use subprocess.Popen (default "
+                        "close_fds=True drops the inherited descriptors), or "
+                        "open fresh resources in the child after the fork."
                     ),
                 )
-                if _flow_gate.conflict is None and (
-                    _flow_gate.denied is not None or _flow_gate.dependency_failure is not None
-                ):
-                    try:
-                        await _snooze_flow_denial(backend, job, worker_id, deps, _flow_gate)
-                    finally:
-                        deps.active_jobs.resolve_claim(job.id, _claim)
-                        if slot_freed_event is not None:
-                            slot_freed_event.set()
-                    continue
-                try:
-                    _flow_outcome = await _dispatch_flow_job(
-                        deps=deps,
-                        backend=backend,
-                        job=job,
-                        worker_id=worker_id,
-                        enqueuer=enqueuer,
-                        flow_seam=_flow_seam,
-                        # the acquired queue-cap reservation rides the door —
-                        # released in the door's own finally (the hold's slot
-                        # law: a held outcome releases too, the wait is not
-                        # occupancy). The run's own seats do NOT ride it: they
-                        # belong to the run, and this door's finally must never
-                        # release them.
-                        flow_slot=(
-                            (_flow_gate.acquired, _flow_gate.registry)
-                            if _flow_gate.acquired and _flow_gate.registry is not None
-                            else None
+            job = await waiter.take()
+            if job is None:
+                return
+
+            # Record the claim intent before dispatch and registration: between
+            # this take and register() the DB row is running, locked here, and
+            # invisible to active_jobs without it. The token scopes this
+            # iteration's resolve_claim below to its own claim: a same-worker
+            # re-claim's take can re-mark the key while this iteration's attempt unwinds.
+            _claim = deps.active_jobs.mark_claimed(
+                job.id,
+                job.claim_epoch,
+                routing_queue=job.claimed_routing_queue or job.queue,
+            )
+
+            # No wake here: this take moves the slot from the queue to the
+            # claim intent (qsize -1, intent_count +1), net availability
+            # unchanged: the producer would wake only to re-park. Every
+            # path below that releases the slot (the resolve_claim that
+            # ends the claim's occupancy) sets the event exactly there.
+
+            # A claimed row carrying the flow lineage (metadata.flow_id, the
+            # engine's stamp on every node row) executes through the workflow
+            # machinery, never through the actor registry: the body resolves from
+            # the registered definition (the flow root's stamped workflow
+            # name) and runs via the runner's ledger-claim/finalize machinery (the
+            # same tx1/tx2 + the fences, not a second execution semantics; the
+            # in-process driver and this door differ only in who claimed). The seam
+            # resolves lazily (the import law): a worker that never installed
+            # taskq[flows] has no seam, and the dispatch fence (the workers row's
+            # workflow_execution capability) never hands it a workflow row in the
+            # first place, so falling through to the actor-not-found parking below
+            # is the defined legacy behavior, not a snooze loop.
+            if job.metadata.get("flow_id") is not None:
+                _flow_seam = _workflow_execution_seam()
+                if _flow_seam is not None:
+                    # the same queue-cap reservation the vanilla path prepends for
+                    # its jobs, acquired from the same registry through the same
+                    # denial-retry helper. A denial holds the step's claim: the
+                    # row snoozed back to the pending pool (the slot law the holds
+                    # keep), the deny observable (the denials counter), the worker
+                    # not parked (the loop moves on).
+                    _raw_flow_rl = loop_scope.resolved_cache().get(RateLimitRegistry)
+                    _flow_gate = await _flow_rate_limit_gate(
+                        _raw_flow_rl if isinstance(_raw_flow_rl, RateLimitRegistry) else None,
+                        clock,
+                        job,
+                        worker_id,
+                        deps,
+                        job_log=_consumer_log.bind(
+                            job_id=str(job.id), actor=job.actor, queue=job.queue
                         ),
-                        # the attempt's admission header (one read, shared with
-                        # the execution door) and the structural deadlock the
-                        # gate proved, if any: the door fails the node
-                        # deterministically instead of running it.
-                        header=_flow_gate.header,
-                        admission_refusal=_flow_gate.conflict,
                     )
-                except _flow_seam.WorkflowRootMissingError:
-                    # Durable run-root corruption: the run's __flow__ row is
-                    # gone, so the run cannot progress. Re-running cannot help
-                    # until the root is restored, so perform a single bounded
-                    # budget-free release at the configured delay rather than
-                    # misclassifying it as a body-resolution failure or looping
-                    # in generic dispatch recovery. The stranded-jobs detector's
-                    # workflow_root_missing leg surfaces it.
-                    _consumer_log.error(
-                        "dispatch-workflow-root-missing",
-                        job_id=str(job.id),
-                        actor=job.actor,
-                        flow_id=str(job.metadata.get("flow_id")),
-                    )
+                    if _flow_gate.conflict is None and (
+                        _flow_gate.denied is not None or _flow_gate.dependency_failure is not None
+                    ):
+                        try:
+                            await _snooze_flow_denial(backend, job, worker_id, deps, _flow_gate)
+                        finally:
+                            deps.active_jobs.resolve_claim(job.id, _claim)
+                            if slot_freed_event is not None:
+                                slot_freed_event.set()
+                        continue
                     try:
-                        await _release_unstarted_claim(
-                            backend,
-                            job,
-                            worker_id,
-                            deps,
-                            event_prefix="dispatch-workflow-root-missing",
-                            snooze_for=timedelta(seconds=10),
-                            metadata_update={"released_reason": "workflow-root-missing"},
-                            workflow_cancel=True,
+                        _flow_outcome = await _dispatch_flow_job(
+                            deps=deps,
+                            backend=backend,
+                            job=job,
+                            worker_id=worker_id,
+                            enqueuer=enqueuer,
+                            flow_seam=_flow_seam,
+                            # the acquired queue-cap reservation rides the door,
+                            # released in the door's own finally (the hold's slot
+                            # law: a held outcome releases too, the wait is not
+                            # occupancy). The run's own seats do NOT ride it: they
+                            # belong to the run, and this door's finally must never
+                            # release them.
+                            flow_slot=(
+                                (_flow_gate.acquired, _flow_gate.registry)
+                                if _flow_gate.acquired and _flow_gate.registry is not None
+                                else None
+                            ),
+                            # the attempt's admission header (one read, shared with
+                            # the execution door) and the structural deadlock the
+                            # gate proved, if any: the door fails the node
+                            # deterministically instead of running it.
+                            header=_flow_gate.header,
+                            admission_refusal=_flow_gate.conflict,
                         )
-                    finally:
+                    except _flow_seam.WorkflowRootMissingError:
+                        # Durable run-root corruption: the run's __flow__ row is
+                        # gone, so the run cannot progress. Re-running cannot help
+                        # until the root is restored, so perform a single bounded
+                        # budget-free release at the configured delay rather than
+                        # misclassifying it as a body-resolution failure or looping
+                        # in generic dispatch recovery. The stranded-jobs detector's
+                        # workflow_root_missing leg surfaces it.
+                        _consumer_log.error(
+                            "dispatch-workflow-root-missing",
+                            job_id=str(job.id),
+                            actor=job.actor,
+                            flow_id=str(job.metadata.get("flow_id")),
+                        )
+                        try:
+                            await _release_unstarted_claim(
+                                backend,
+                                job,
+                                worker_id,
+                                deps,
+                                event_prefix="dispatch-workflow-root-missing",
+                                snooze_for=timedelta(seconds=10),
+                                metadata_update={"released_reason": "workflow-root-missing"},
+                                workflow_cancel=True,
+                            )
+                        finally:
+                            deps.active_jobs.resolve_claim(job.id, _claim)
+                            if slot_freed_event is not None:
+                                slot_freed_event.set()
+                        continue
+                    except _flow_seam.WorkflowBodyUnresolvableError:
+                        # a stamped workflow name no process carries, a
+                        # hand-crafted row. the same defined parking an
+                        # unregistered actor gets: the snooze cadence,
+                        # budget-free, the stranded-jobs detector the witness.
+                        # loud, never a silent wedge.
+                        _consumer_log.error(
+                            "dispatch-workflow-body-unresolvable",
+                            job_id=str(job.id),
+                            actor=job.actor,
+                            flow_id=str(job.metadata.get("flow_id")),
+                        )
+                        try:
+                            await _release_unstarted_claim(
+                                backend,
+                                job,
+                                worker_id,
+                                deps,
+                                event_prefix="dispatch-workflow-unresolvable",
+                                snooze_for=timedelta(seconds=10),
+                                metadata_update={"released_reason": "workflow-body-unresolvable"},
+                                workflow_cancel=True,
+                            )
+                        finally:
+                            deps.active_jobs.resolve_claim(job.id, _claim)
+                            if slot_freed_event is not None:
+                                slot_freed_event.set()
+                        continue
+                    except SlotPoolAcquireError:
+                        # The vanilla leg's own shape, mirrored: the door's
+                        # pool acquire failed: infrastructure, not a job outcome.
+                        # The row is still running under this worker's lock with no
+                        # runner left to move it: disown it (the heartbeat stops
+                        # renewing the lease, the reclaim sweep hands it back)
+                        # exactly as the vanilla leg disowns its own
+                        # SlotPoolAcquireError. the loop must survive: an uncaught
+                        # transient here would kill the whole consumer loop (every
+                        # co-resident job stalled behind the corpse) and leak the
+                        # claim intent (the hand-back fences firing forever).
+                        _disown_job(deps.disowned_jobs, job)
                         deps.active_jobs.resolve_claim(job.id, _claim)
                         if slot_freed_event is not None:
                             slot_freed_event.set()
-                    continue
-                except _flow_seam.WorkflowBodyUnresolvableError:
-                    # a stamped workflow name no process carries, a
-                    # hand-crafted row. the same defined parking an
-                    # unregistered actor gets — the snooze cadence,
-                    # budget-free, the stranded-jobs detector the witness.
-                    # loud, never a silent wedge.
-                    _consumer_log.error(
-                        "dispatch-workflow-body-unresolvable",
-                        job_id=str(job.id),
-                        actor=job.actor,
-                        flow_id=str(job.metadata.get("flow_id")),
-                    )
-                    try:
-                        await _release_unstarted_claim(
-                            backend,
-                            job,
-                            worker_id,
-                            deps,
-                            event_prefix="dispatch-workflow-unresolvable",
-                            snooze_for=timedelta(seconds=10),
-                            metadata_update={"released_reason": "workflow-body-unresolvable"},
-                            workflow_cancel=True,
+                        continue
+                    except Exception:
+                        # The door's other failures (the ledger claim's
+                        # transient, a finalize write's connection loss): the
+                        # vanilla leg's own generic arm, mirrored: counted,
+                        # logged, the claim resolved, the loop alive. The row
+                        # recovers by the same machinery that owns every
+                        # interrupted attempt (the reconcile's refund, the
+                        # reclaim sweep's re-claim; the ledger's arbiter
+                        # dedupes the completed side effects).
+                        _consumer_log.exception(
+                            "dispatch-flow-failed",
+                            job_id=str(job.id),
+                            actor=job.actor,
                         )
-                    finally:
+                        deps.drain_failures += 1
                         deps.active_jobs.resolve_claim(job.id, _claim)
                         if slot_freed_event is not None:
                             slot_freed_event.set()
-                    continue
-                except SlotPoolAcquireError:
-                    # The vanilla leg's own shape, mirrored: the door's
-                    # pool acquire failed — infrastructure, not a job outcome.
-                    # The row is still running under this worker's lock with no
-                    # runner left to move it: disown it (the heartbeat stops
-                    # renewing the lease, the reclaim sweep hands it back)
-                    # exactly as the vanilla leg disowns its own
-                    # SlotPoolAcquireError. the loop must survive: an uncaught
-                    # transient here would kill the whole consumer loop (every
-                    # co-resident job stalled behind the corpse) and leak the
-                    # claim intent (the hand-back fences firing forever).
-                    _disown_job(deps.disowned_jobs, job)
+                        continue
+                    if _flow_outcome == "failed":
+                        deps.drain_failures += 1
                     deps.active_jobs.resolve_claim(job.id, _claim)
                     if slot_freed_event is not None:
                         slot_freed_event.set()
                     continue
-                except Exception:
-                    # The door's other failures (the ledger claim's
-                    # transient, a finalize write's connection loss): the
-                    # vanilla leg's own generic arm, mirrored — counted,
-                    # logged, the claim resolved, the loop alive. The row
-                    # recovers by the same machinery that owns every
-                    # interrupted attempt (the reconcile's refund, the
-                    # reclaim sweep's re-claim; the ledger's arbiter
-                    # dedupes the completed side effects).
-                    _consumer_log.exception(
-                        "dispatch-flow-failed",
-                        job_id=str(job.id),
-                        actor=job.actor,
+
+            if job.actor not in actor_registry:
+                _consumer_log.error(
+                    "dispatch-actor-not-found",
+                    job_id=str(job.id),
+                    actor=job.actor,
+                )
+                # Release the claimed job instead of leaving it 'running' until
+                # lease expiry, a worker whose registry has the actor can then
+                # pick it up. The short delay keeps this worker from re-claiming
+                # it in a hot loop.
+                #
+                # Contract: an unregistered actor parks the job budget-free using
+                # ``outcome="released"`` so ``mark_snoozed`` refunds the claim's
+                # attempt increment without incrementing ``snooze_count`` or
+                # ``rate_limit_blocked_count``, recording ``released_reason`` and
+                # the short backoff delay in one bounded transition; the
+                # stranded-jobs detector surfaces it.
+                try:
+                    release_outcome = await _release_unstarted_claim(
+                        backend,
+                        job,
+                        worker_id,
+                        deps,
+                        event_prefix="dispatch-actor-not-found",
+                        snooze_for=timedelta(seconds=10),
+                        metadata_update={"released_reason": "actor-not-found"},
+                        outcome="released",
                     )
-                    deps.drain_failures += 1
+                finally:
+                    # This exit path bypasses the dispatch finally below: drop the
+                    # claim intent here, or a stale id would fence a future claim
+                    # of the same row out of every hand-back pass. The release
+                    # ends the claim's occupancy, so it signals the producer here
+                    # too: the path's own slot release.
                     deps.active_jobs.resolve_claim(job.id, _claim)
                     if slot_freed_event is not None:
                         slot_freed_event.set()
-                    continue
-                if _flow_outcome == "failed":
-                    deps.drain_failures += 1
-                deps.active_jobs.resolve_claim(job.id, _claim)
-                if slot_freed_event is not None:
-                    slot_freed_event.set()
+                # The release outcome must be read, not dropped: "scheduled"
+                # released the row, "failed" terminalised it on the deadline arm,
+                # "cancelled" means the operator's cancel landed on the row and
+                # this worker's fenced fall-through terminalised it (see
+                # _release_unstarted_claim), and "noop" means the row stopped being
+                # this worker's to move between claim and release (a reclaim
+                # re-pended it, or the fence declined it), so the new owner holds
+                # it and there is nothing to release. A discarded outcome would
+                # make the fenced-out write indistinguishable from a landed one,
+                # and a landed cancel indistinguishable from a no-op.
+                if release_outcome == "failed":
+                    _consumer_log.info(
+                        "dispatch-actor-not-found-release-deadline-exceeded",
+                        job_id=str(job.id),
+                        actor=job.actor,
+                    )
                 continue
 
-        if job.actor not in actor_registry:
-            _consumer_log.error(
-                "dispatch-actor-not-found",
-                job_id=str(job.id),
-                actor=job.actor,
+            actor_ref = actor_registry[job.actor]
+            # The attempt runs in a per-job child task, and the child is what
+            # consume_one_job registers as the job's inflight attempt
+            # (asyncio.current_task() inside the child). Registering this loop
+            # task instead (awaiting dispatch_one_job inline) would let the
+            # cancel ladder's phase-2 escalation
+            # (cancel.py's deliver_first_cancel(active.task)) cancel the whole loop:
+            # CancelledError is a BaseException, the handlers below catch only
+            # SlotPoolAcquireError and Exception, so it would propagate out of the
+            # while, the TaskGroup would discard the cancelled sibling, nothing
+            # would respawn it, and the slot would never serve another row (the producer's
+            # availability counts queue depth minus active jobs, never live
+            # consumers, so the worker stranded max_concurrency rows and parked).
+            # The child scopes every cancel of a registered attempt task to the
+            # one job: phase-2 escalation, the shutdown orchestrator's
+            # cancelling/forcing phases, and the isolate path all cancel the
+            # child, this loop survives, and the cancel's delivery semantics are
+            # the inline ones (a cancel of this loop while it awaits the child
+            # propagates into the child first, through the same frames an inline
+            # cancel hits).
+            dispatch_task = asyncio.create_task(
+                dispatch_one_job(
+                    backend=backend,
+                    deps=deps,
+                    job=job,
+                    worker_id=worker_id,
+                    registry=registry,
+                    process_scope=process_scope,
+                    thread_scope=thread_scope,
+                    loop_scope=loop_scope,
+                    actor_ref=actor_ref,  # type: ignore[arg-type]  # Why: ActorRef[Any, Any] is not ActorRef[BaseModel, BaseModel | None]; pyright cannot widen the generic parameters, but the runtime contract is sound, actor_ref carries the correct payload_type and fn.
+                    actor_config=actor_ref.config,
+                    clock=clock,
+                    active_jobs=deps.active_jobs,
+                    max_retry_backoff=deps.settings.max_retry_backoff,
+                    enqueuer=enqueuer,
+                ),
+                name=f"job-attempt:{job.id}",
             )
-            # Release the claimed job instead of leaving it 'running' until
-            # lease expiry, a worker whose registry has the actor can then
-            # pick it up. The short delay keeps this worker from re-claiming
-            # it in a hot loop.
-            #
-            # Contract: an unregistered actor parks the job budget-free using
-            # ``outcome="released"`` so ``mark_snoozed`` refunds the claim's
-            # attempt increment without incrementing ``snooze_count`` or
-            # ``rate_limit_blocked_count``, recording ``released_reason`` and
-            # the short backoff delay in one bounded transition; the
-            # stranded-jobs detector surfaces it.
             try:
-                release_outcome = await _release_unstarted_claim(
-                    backend,
-                    job,
-                    worker_id,
-                    deps,
-                    event_prefix="dispatch-actor-not-found",
-                    snooze_for=timedelta(seconds=10),
-                    metadata_update={"released_reason": "actor-not-found"},
-                    outcome="released",
-                )
+                try:
+                    outcome = await dispatch_task
+                except asyncio.CancelledError:
+                    # Route by who was cancelled. This loop task's own
+                    # cancellation (the TaskGroup's teardown cancel, count
+                    # elevated) or any shutdown signal means the child was killed
+                    # as part of the worker coming down: re-raise, the loop dies
+                    # with its job. The
+                    # remaining case is the child alone being cancelled while
+                    # this loop lives: an operator cancel's phase-2 escalation
+                    # (or an actor that raised CancelledError itself). The child
+                    # already terminalised the job through its own CancelledError
+                    # handler (mark_cancelled, or mark_interrupted on a shutdown
+                    # origin); the CancelledError out of the await is the job's
+                    # outcome surfacing, not this loop's death. Absorb it as the
+                    # cancelled outcome and keep serving: the loop's survival is
+                    # the invariant, one stuck job must not take the slot with
+                    # it. No uncancel() is owed: this task was never cancelled,
+                    # its count is untouched on this path.
+                    current = asyncio.current_task()
+                    if (
+                        (current is not None and current.cancelling() > 0)
+                        or shutdown_event.is_set()
+                        or deps.producer_stop_event.is_set()
+                        or deps.shutdown_phase is not ShutdownPhase.NONE
+                    ):
+                        raise
+                    outcome = "cancelled"
+                    _consumer_log.info(
+                        "dispatch-force-cancelled-slot-continues",
+                        job_id=str(job.id),
+                        actor=job.actor,
+                    )
+                if outcome == "failed":
+                    deps.drain_failures += 1
+            except SlotPoolAcquireError:
+                # Infrastructure, not a job outcome: counting this as a drain
+                # failure would make a Kubernetes Job / CI drain step report
+                # job failures that never happened. The acquire was recorded
+                # (counter) and logged (per-occurrence cause, job id) at the
+                # raise site. The row though is still running under this
+                # worker's lock with no runner left to move it: disown it so
+                # the heartbeat stops renewing the lease and the reclaim
+                # sweep hands it back - the same treatment the
+                # actor-not-found release-failure arm above gets (leaving
+                # the job to lease reclaim would be a no-op: the tick's
+                # renewal keeps that lease alive forever, so the recovery
+                # it names never comes and the row stays lost).
+                _disown_job(deps.disowned_jobs, job)
+                continue
+            except Exception:
+                _consumer_log.exception("dispatch-failed", job_id=str(job.id))
+                deps.drain_failures += 1
             finally:
-                # This exit path bypasses the dispatch finally below: drop the
-                # claim intent here, or a stale id would fence a future claim
-                # of the same row out of every hand-back pass. The release
-                # ends the claim's occupancy, so it signals the producer here
-                # too — the path's own slot release.
+                # The claim intent's life ends here on every path: register()
+                # absorbed it when the job ran, and every non-running path
+                # (skip, release, acquire failure, error) is past the window
+                # the intent exists to fence. Resolving in the loop's own
+                # finally cannot straddle a drain: the row is no longer
+                # running-and-unowned by the time this runs. Identity-scoped
+                # to this iteration's token: a
+                # same-worker re-claim's take can have re-marked the key
+                # while this iteration's attempt was unwinding, and this
+                # resolve must not erase the live claim's intent.
                 deps.active_jobs.resolve_claim(job.id, _claim)
+                # The slot release: the producer's availability subtracts
+                # active jobs, so the slot this job held frees at the
+                # deregister dispatch_one_job's own finally has run by every
+                # path that reaches here. The wake is what re-arms the
+                # producer the moment accounting settles; without it a
+                # finished job's replacement claim would wait for the
+                # fallback poll tick.
                 if slot_freed_event is not None:
                     slot_freed_event.set()
-            # The release outcome must be read, not dropped: "scheduled"
-            # released the row, "failed" terminalised it on the deadline arm,
-            # "cancelled" means the operator's cancel landed on the row and
-            # this worker's fenced fall-through terminalised it (see
-            # _release_unstarted_claim), and "noop" means the row stopped being
-            # this worker's to move between claim and release (a reclaim
-            # re-pended it, or the fence declined it), so the new owner holds
-            # it and there is nothing to release. A discarded outcome would
-            # make the fenced-out write indistinguishable from a landed one,
-            # and a landed cancel indistinguishable from a no-op.
-            if release_outcome == "failed":
-                _consumer_log.info(
-                    "dispatch-actor-not-found-release-deadline-exceeded",
-                    job_id=str(job.id),
-                    actor=job.actor,
-                )
-            continue
-
-        actor_ref = actor_registry[job.actor]
-        # The attempt runs in a per-job child task, and the child is what
-        # consume_one_job registers as the job's inflight attempt
-        # (asyncio.current_task() inside the child). Registering this loop
-        # task instead (awaiting dispatch_one_job inline) would let the
-        # cancel ladder's phase-2 escalation
-        # (cancel.py's deliver_first_cancel(active.task)) cancel the whole loop:
-        # CancelledError is a BaseException, the handlers below catch only
-        # SlotPoolAcquireError and Exception, so it would propagate out of the
-        # while, the TaskGroup would discard the cancelled sibling, nothing
-        # would respawn it, and the slot would never serve another row (the producer's
-        # availability counts queue depth minus active jobs, never live
-        # consumers, so the worker stranded max_concurrency rows and parked).
-        # The child scopes every cancel of a registered attempt task to the
-        # one job: phase-2 escalation, the shutdown orchestrator's
-        # cancelling/forcing phases, and the isolate path all cancel the
-        # child, this loop survives, and the cancel's delivery semantics are
-        # the inline ones (a cancel of this loop while it awaits the child
-        # propagates into the child first, through the same frames an inline
-        # cancel hits).
-        dispatch_task = asyncio.create_task(
-            dispatch_one_job(
-                backend=backend,
-                deps=deps,
-                job=job,
-                worker_id=worker_id,
-                registry=registry,
-                process_scope=process_scope,
-                thread_scope=thread_scope,
-                loop_scope=loop_scope,
-                actor_ref=actor_ref,  # type: ignore[arg-type]  # Why: ActorRef[Any, Any] is not ActorRef[BaseModel, BaseModel | None]; pyright cannot widen the generic parameters, but the runtime contract is sound, actor_ref carries the correct payload_type and fn.
-                actor_config=actor_ref.config,
-                clock=clock,
-                active_jobs=deps.active_jobs,
-                max_retry_backoff=deps.settings.max_retry_backoff,
-                enqueuer=enqueuer,
-            ),
-            name=f"job-attempt:{job.id}",
-        )
-        try:
-            try:
-                outcome = await dispatch_task
-            except asyncio.CancelledError:
-                # Route by who was cancelled. This loop task's own
-                # cancellation (the TaskGroup's teardown cancel, count
-                # elevated) or any shutdown signal means the child was killed
-                # as part of the worker coming down: re-raise, the loop dies
-                # with its job. The
-                # remaining case is the child alone being cancelled while
-                # this loop lives: an operator cancel's phase-2 escalation
-                # (or an actor that raised CancelledError itself). The child
-                # already terminalised the job through its own CancelledError
-                # handler (mark_cancelled, or mark_interrupted on a shutdown
-                # origin); the CancelledError out of the await is the job's
-                # outcome surfacing, not this loop's death. Absorb it as the
-                # cancelled outcome and keep serving: the loop's survival is
-                # the invariant, one stuck job must not take the slot with
-                # it. No uncancel() is owed: this task was never cancelled,
-                # its count is untouched on this path.
-                current = asyncio.current_task()
-                if (
-                    (current is not None and current.cancelling() > 0)
-                    or shutdown_event.is_set()
-                    or deps.producer_stop_event.is_set()
-                    or deps.shutdown_phase is not ShutdownPhase.NONE
-                ):
-                    raise
-                outcome = "cancelled"
-                _consumer_log.info(
-                    "dispatch-force-cancelled-slot-continues",
-                    job_id=str(job.id),
-                    actor=job.actor,
-                )
-            if outcome == "failed":
-                deps.drain_failures += 1
-        except SlotPoolAcquireError:
-            # Infrastructure, not a job outcome: counting this as a drain
-            # failure would make a Kubernetes Job / CI drain step report
-            # job failures that never happened. The acquire was recorded
-            # (counter) and logged (per-occurrence cause, job id) at the
-            # raise site. The row though is still running under this
-            # worker's lock with no runner left to move it: disown it so
-            # the heartbeat stops renewing the lease and the reclaim
-            # sweep hands it back - the same treatment the
-            # actor-not-found release-failure arm above gets (leaving
-            # the job to lease reclaim would be a no-op: the tick's
-            # renewal keeps that lease alive forever, so the recovery
-            # it names never comes and the row stays lost).
-            _disown_job(deps.disowned_jobs, job)
-            continue
-        except Exception:
-            _consumer_log.exception("dispatch-failed", job_id=str(job.id))
-            deps.drain_failures += 1
-        finally:
-            # The claim intent's life ends here on every path: register()
-            # absorbed it when the job ran, and every non-running path
-            # (skip, release, acquire failure, error) is past the window
-            # the intent exists to fence. Resolving in the loop's own
-            # finally cannot straddle a drain: the row is no longer
-            # running-and-unowned by the time this runs. Identity-scoped
-            # to this iteration's token: a
-            # same-worker re-claim's take can have re-marked the key
-            # while this iteration's attempt was unwinding, and this
-            # resolve must not erase the live claim's intent.
-            deps.active_jobs.resolve_claim(job.id, _claim)
-            # The slot release: the producer's availability subtracts
-            # active jobs, so the slot this job held frees at the
-            # deregister dispatch_one_job's own finally has run by every
-            # path that reaches here. The wake is what re-arms the
-            # producer the moment accounting settles; without it a
-            # finished job's replacement claim would wait for the
-            # fallback poll tick.
-            if slot_freed_event is not None:
-                slot_freed_event.set()
 
 
 async def register_worker(

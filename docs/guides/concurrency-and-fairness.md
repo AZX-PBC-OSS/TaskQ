@@ -52,16 +52,16 @@ Ask what must happen when the bound is reached.
 Only the leased-slot mechanisms strictly bound concurrent executions.
 `ConcurrencyReservation`, queue `max_concurrent`, queue `max_concurrent_per_key`,
 and `run_reservations` store
-slot rows in `{schema}.reservation_slots`. Acquiring a slot is one read-and-write
-statement against a single slot row, so no second dispatcher can slip through a
-read-then-decide window.
+slot rows in `{schema}.reservation_slots`. A successful acquire is one atomic
+read-and-write statement, and a denial adds only a read-only hint query, so no
+second dispatcher can slip through a read-then-decide window.
 
 Actor `max_concurrent` is a damper because dispatch reads the running count once
 per round, before it takes `FOR UPDATE SKIP LOCKED` row locks, and never
 rechecks. Concurrent dispatchers can each admit up to the residual, so the
 over-dispatch bound is `(num_producers - 1) * max_concurrent` per round, and
 those jobs really do run. `identity_key` does not fix this: its
-`running_identities` snapshot is read in the same statement, before the same row
+identity anti-join reads the same statement snapshot, before the same row
 locks, so two dispatchers can each see an identity as idle and both admit a job
 for it. `max_concurrent=1` plus an `identity_key` gives you roughly one job per
 identity, which is useful for fairness and useless as a mutex.
@@ -85,8 +85,13 @@ use does not. Check the row count for the bucket, or call
 `reservation.slot_rows_exist(pool)`, when a denial looks unexpected.
 
 When a rate limit, reservation, queue cap, or partition budget denies admission,
-the actor body never runs. The job reschedules at `now + retry_after`, the slot
-is freed, and no retry budget is spent. A denial writes no attempt or event rows.
+the actor body never runs and no retry budget is spent. Rate-limit denials and
+vanilla or workflow step-level `key_capacity` guardrails derive their wait from
+`retry_after` (with configured jitter where applicable). A leased-slot
+reservation concurrency denial first re-probes locally for a fixed short window,
+then uses a short growing ladder capped by its lease hint. A run-level
+`run_reservations` wait uses the same ladder uncapped and without the step-level
+local re-probe. A denial writes no attempt or event rows.
 For a vanilla job, contention is carried by `rate_limit_blocked_count` on the job
 row and `metadata.awaiting` names the bucket. A workflow row's flow-dispatch
 denial also increments `rate_limit_blocked_count`; its

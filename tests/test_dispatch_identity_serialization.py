@@ -3,10 +3,10 @@
 ``identity_key`` enforces a "one job per identity at a time" invariant:
 ``identity = lambda p: f"account:{{p.account_id}}"`` - each account
 serialises to at most one running job at a time, in addition to
-TaskQ's own ``max_concurrent`` cap. The dispatch CTE's
-``running_identities`` not EXISTS clause is the critical
-constraint: even when ``max_concurrent`` allows more, only one job
-per ``(actor, identity_key)`` pair transitions to ``running``.
+TaskQ's own ``max_concurrent`` cap. The dispatch CTE's candidate-scoped
+identity anti-join is the critical constraint: even when
+``max_concurrent`` allows more, only one job per ``(actor, identity_key)``
+pair transitions to ``running``.
 
 The sub-enqueue DI shape tests verify the DI wiring and transaction
 atomicity that actors using a secondary datastore client rely on:
@@ -16,8 +16,8 @@ client + ``ctx.jobs.enqueue`` inside actor body. The stub
 async methods only) intended to exercise the DI registration and
 call pattern only - it is not a full client interface.
 
-See the dispatch CTE at ``dispatch.py:141-144`` (not EXISTS on
-``running_identities``).
+See ``src/taskq/backend/_dispatch_sql.py``'s ``identity_dedup`` CTE for
+the anti-join.
 """
 
 import asyncio
@@ -227,8 +227,8 @@ async def test_identity_key_serialization(clean_jobs_app: JobsApp) -> None:
     Enqueues 5 jobs with ``identity_key="account:42"`` for an actor
     with ``max_concurrent=10`` (cap not binding), then runs 2 dispatch
     rounds sequentially with ``limit=1``. After the first dispatch
-    puts one identity in running, the second round sees that identity
-    in ``running_identities`` and dispatches 0 - satisfying the
+    puts one identity in running, the second round's anti-join sees
+    that identity already running and dispatches 0 - satisfying the
     per-identity serialization invariant even though the actor cap
     allows 10.
     """

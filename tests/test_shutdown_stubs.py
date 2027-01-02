@@ -9,19 +9,28 @@
 
 import asyncio
 import contextlib
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
-from typing import cast
+from datetime import UTC, datetime
+from typing import Any, cast
 from unittest.mock import create_autospec
 
+import pytest
 from pydantic import BaseModel
 
+import taskq.worker.run as run_module
+from taskq._di import ProviderRegistry
 from taskq._ids import new_uuid
+from taskq.actor import ActorRef
 from taskq.backend._protocol import Backend, JobId, JobRow
+from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
+from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
+from taskq.testing.clock import FakeClock
 from taskq.worker.cancel import _ActiveJob
 from taskq.worker.deps import WorkerDeps
-from taskq.worker.run import consumer_loop_stub, producer_loop_stub
+from taskq.worker.run import consumer_loop_stub, di_consumer_loop, producer_loop_stub
 from tests._stub_job_row import make_job as _make_job
 
 
@@ -614,3 +623,322 @@ async def test_consumer_stub_stops_dequeuing_once_producer_stop_is_set() -> None
     # No terminal write for a job this worker no longer owns.
     backend.mark_succeeded.assert_not_called()  # type: ignore[attr-defined]
     backend.mark_cancelled.assert_not_called()  # type: ignore[attr-defined]
+
+
+# ── shared take-waiter task allocation and exit cleanup ────────────────────
+
+
+class _DiScopeStub:
+    """Duck-typed DI scope providing the Clock the DI consumer loop reads."""
+
+    def __init__(self) -> None:
+        self._clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+
+    def get(self, key: object) -> object:
+        return self._clock
+
+
+class _TaskCreationCounter:
+    """Records every ``asyncio.create_task`` allocation while installed."""
+
+    def __init__(self) -> None:
+        self.tasks: list[asyncio.Task[Any]] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_create_task = asyncio.create_task
+
+        def _counting_create_task(
+            coro: Coroutine[Any, Any, Any], **kwargs: Any
+        ) -> asyncio.Task[Any]:
+            task = real_create_task(coro, **kwargs)
+            self.tasks.append(task)
+            return task
+
+        monkeypatch.setattr(asyncio, "create_task", _counting_create_task)
+
+
+class _TrickleQueue(asyncio.Queue[JobRow]):
+    """Queue that signals when a consumer is blocked in ``await get()``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_awaited = asyncio.Event()
+
+    async def get(self) -> JobRow:
+        self.get_awaited.set()
+        return await super().get()
+
+
+def _make_actor_ref() -> ActorRef[Any, Any]:
+    async def _actor_fn(payload: object, ctx: object) -> None:
+        return None
+
+    return ActorRef(
+        name="test_actor",
+        queue="default",
+        fn=_actor_fn,
+        wants_ctx=True,
+        dependencies={},
+        payload_type=None,  # type: ignore[arg-type]  # Why: dispatch_one_job is doubled at the execution boundary; payload_type is never read.
+        result_adapter=None,  # type: ignore[arg-type]  # Why: dispatch_one_job is doubled at the execution boundary; result_adapter is never read.
+        retry=RetryPolicy(),
+        result_ttl=None,
+    )
+
+
+def _start_consumer_for_loop(
+    kind: str,
+    deps: WorkerDeps,
+    queue: asyncio.Queue[JobRow],
+    shutdown_event: asyncio.Event,
+    monkeypatch: pytest.MonkeyPatch,
+    on_consumed: Callable[[JobId], None],
+    *,
+    fail_dispatch: bool = False,
+) -> asyncio.Task[None]:
+    """Start either consumer loop on the real production entry point."""
+    loop = asyncio.get_running_loop()
+    backend = _make_backend_mock()
+    if kind == "stub":
+
+        def _on_succeeded(job_id: object, *args: object, **kwargs: object) -> None:
+            on_consumed(cast(JobId, job_id))
+            if fail_dispatch:
+                raise RuntimeError("mark_succeeded failure")
+
+        backend.mark_succeeded.side_effect = _on_succeeded  # type: ignore[attr-defined]
+        return loop.create_task(
+            consumer_loop_stub(
+                deps,
+                queue,
+                shutdown_event,
+                backend=backend,
+                worker_id=new_uuid(),
+                stub_work_timeout=0.0,
+            )
+        )
+
+    async def _dispatch_one_job(**kwargs: object) -> str:
+        job = cast(JobRow, kwargs["job"])
+        on_consumed(job.id)
+        if fail_dispatch:
+            raise RuntimeError("dispatch failure")
+        return "succeeded"
+
+    monkeypatch.setattr(run_module, "dispatch_one_job", _dispatch_one_job)
+    scope = _DiScopeStub()
+    return loop.create_task(
+        di_consumer_loop(
+            deps,
+            queue,
+            shutdown_event,
+            backend=backend,
+            worker_id=new_uuid(),
+            registry=ProviderRegistry(),
+            process_scope=scope,  # type: ignore[arg-type]  # Why: duck-typed scope stub exposes only the Clock provider this loop reads.
+            thread_scope=scope,  # type: ignore[arg-type]  # Why: duck-typed scope stub is passed through the doubled dispatch seam.
+            loop_scope=scope,  # type: ignore[arg-type]  # Why: duck-typed scope stub is passed through the doubled dispatch seam.
+            actor_registry={"test_actor": _make_actor_ref()},
+            enqueuer=SubJobEnqueuer(loop_scope_resolved=None, worker_pool=None, backend=backend),
+        )
+    )
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_prequeued_takes_allocate_only_loop_scoped_waiters(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    count = 5
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    for _ in range(count):
+        queue.put_nowait(_make_job())
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+
+    def _on_consumed(job_id: JobId) -> None:
+        consumed.append(job_id)
+        if len(consumed) == count:
+            shutdown_event.set()
+
+    counter = _TaskCreationCounter()
+    counter.install(monkeypatch)
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, _on_consumed)
+    await task
+    assert len(consumed) == count
+
+    # di_consumer_loop spawns one pre-existing per-job dispatch child task;
+    # subtract those so the bound covers only the take-waiter mechanism.
+    dispatch_tasks = count if kind == "di" else 0
+    waiter_tasks = len(counter.tasks) - dispatch_tasks
+    assert waiter_tasks <= 2, (
+        f"{kind} pre-queued takes allocated {waiter_tasks} waiter tasks; "
+        "queued fast-path takes must allocate none and only the two loop-scoped "
+        "stop waiters should exist"
+    )
+    assert waiter_tasks < 3 * count
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_trickled_takes_allocate_one_get_task_per_idle_take(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    count = 5
+    deps = _stub_deps()
+    queue = _TrickleQueue()
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+    job_done = asyncio.Event()
+
+    def _on_consumed(job_id: JobId) -> None:
+        consumed.append(job_id)
+        job_done.set()
+        if len(consumed) == count:
+            shutdown_event.set()
+
+    counter = _TaskCreationCounter()
+    counter.install(monkeypatch)
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, _on_consumed)
+    for _ in range(count):
+        await queue.get_awaited.wait()
+        queue.get_awaited.clear()
+        queue.put_nowait(_make_job())
+        await job_done.wait()
+        job_done.clear()
+    await task
+    assert len(consumed) == count
+
+    # di_consumer_loop spawns one pre-existing per-job dispatch child task;
+    # subtract those so the bound covers only the take-waiter mechanism.
+    dispatch_tasks = count if kind == "di" else 0
+    waiter_tasks = len(counter.tasks) - dispatch_tasks
+    assert waiter_tasks <= 2 + count, (
+        f"{kind} trickled takes allocated {waiter_tasks} waiter tasks for "
+        f"{count} jobs; expected at most one queue-get task per idle take plus "
+        "the two loop-scoped stop waiters"
+    )
+    assert waiter_tasks < 3 * count
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_prequeued_shutdown_race_still_dispatches_the_taken_job(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    job = _make_job()
+    queue.put_nowait(job)
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, consumed.append)
+    # Let the consumer enter its pre-take scheduler yield, then win the same
+    # turn as the already-queued row. A shutdown-only both-done turn must run
+    # that row rather than leaving it locked until lease expiry.
+    await asyncio.sleep(0)
+    shutdown_event.set()
+    await task
+
+    assert consumed == [job.id]
+    assert queue.qsize() == 0
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_shutdown_fallthrough_leaves_no_pending_tasks(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+    loop = asyncio.get_running_loop()
+    before = len(asyncio.all_tasks(loop))
+
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, consumed.append)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    job = _make_job()
+    queue.put_nowait(job)
+    shutdown_event.set()
+    await task
+
+    assert consumed == [job.id]
+    assert len(asyncio.all_tasks(loop)) == before
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_producer_stop_leaves_no_pending_tasks(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+    loop = asyncio.get_running_loop()
+    before = len(asyncio.all_tasks(loop))
+
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, consumed.append)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    job = _make_job()
+    queue.put_nowait(job)
+    deps.producer_stop_event.set()
+    await task
+
+    assert consumed == []
+    assert queue.qsize() == 0, "the queue get and drain signal must complete in the same turn"
+    assert len(asyncio.all_tasks(loop)) == before
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_cancel_while_idle_leaves_no_pending_tasks(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+    loop = asyncio.get_running_loop()
+    before = len(asyncio.all_tasks(loop))
+
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, consumed.append)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert consumed == []
+    assert len(asyncio.all_tasks(loop)) == before
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_dispatch_failure_leaves_no_pending_tasks(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    job = _make_job()
+    queue.put_nowait(job)
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+    loop = asyncio.get_running_loop()
+    before = len(asyncio.all_tasks(loop))
+
+    def _on_consumed(job_id: JobId) -> None:
+        consumed.append(job_id)
+        shutdown_event.set()
+
+    task = _start_consumer_for_loop(
+        kind,
+        deps,
+        queue,
+        shutdown_event,
+        monkeypatch,
+        _on_consumed,
+        fail_dispatch=True,
+    )
+    await task
+
+    assert consumed == [job.id]
+    assert len(asyncio.all_tasks(loop)) == before

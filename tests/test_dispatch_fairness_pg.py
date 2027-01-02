@@ -114,8 +114,8 @@ async def test_concurrent_dispatch_identity_key_bounded_overcount(
 ) -> None:
     """Identity-key exclusivity is best-effort under concurrent dispatchers.
 
-    ``running_identities`` is an unlocked SELECT evaluated once per dispatch
-    statement, so two concurrent dispatchers can each admit one job for the
+    The identity anti-join reads the dispatch statement's snapshot without a
+    lock, so two concurrent dispatchers can each admit one job for the
     same identity_key (TOCTOU). Within a single statement the identity_dedup
     rank admits at most one, so the documented bound is one job per
     concurrent dispatcher. This test codifies that bound: with two

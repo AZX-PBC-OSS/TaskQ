@@ -42,6 +42,7 @@ __all__ = [
     "parse_queue_int_mapping",
     "plan_pass1",
     "validate_queue_int_mapping",
+    "validate_subscribed_queue_names",
 ]
 
 type BudgetedPassStage = Literal["pass1", "pass2"]
@@ -49,7 +50,7 @@ type BudgetedPassStage = Literal["pass1", "pass2"]
 
 
 class QueueCapacityValidationError(ValueError):
-    """Configuration error for per-queue worker capacity budgets.
+    """Configuration error for subscribed queues and their capacity budgets.
 
     Subclasses :class:`ValueError` so callers catching ``ValueError`` (CLI,
     workgroup loader, unit tests) handle it uniformly, while carrying
@@ -62,15 +63,57 @@ class QueueCapacityValidationError(ValueError):
         super().__init__(message)
 
 
-def _check_queue_name(name: str, *, where: str, field_name: str) -> None:
+def _validate_queue_name_charset(name: str) -> None:
     from taskq.backend._protocol import (
         _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: single canonical queue-name validator; lazy import keeps this module cycle-free when _protocol imports our carriers.
     )
 
+    _validate_queue_name(name)
+
+
+def _check_queue_name(name: str, *, where: str, field_name: str) -> None:
+    """Validate *name* against the canonical rule, carrying its detail under *where*."""
     try:
-        _validate_queue_name(name)
+        _validate_queue_name_charset(name)
     except ValueError as exc:
         raise QueueCapacityValidationError(f"{where}: {exc}", field_name=field_name) from exc
+
+
+def validate_subscribed_queue_names(
+    queues: Sequence[object], *, field_name: str = "queues"
+) -> list[str]:
+    """Validate a subscribed queue list against the one shared policy.
+
+    Every list entry must be a string satisfying the canonical queue-name
+    charset, and the list must not repeat a queue. Settings load, workgroup
+    config, and the capacity-policy builder all call this helper, so their
+    charset and duplicate-queue acceptance cannot drift. Charset rejections
+    wrap the canonical validator's detail under the offending list position.
+    Returns a fresh ``list[str]`` in the caller's original order.
+    """
+    validated: list[str] = []
+    seen: set[str] = set()
+    reported_duplicates: set[str] = set()
+    duplicates: list[str] = []
+    for idx, item in enumerate(queues):
+        if type(item) is not str:
+            raise QueueCapacityValidationError(
+                f"{field_name}[{idx}] must be a string, got {item!r}",
+                field_name=field_name,
+            )
+        _check_queue_name(item, where=f"{field_name}[{idx}]", field_name=field_name)
+        if item in seen and item not in reported_duplicates:
+            reported_duplicates.add(item)
+            duplicates.append(item)
+        seen.add(item)
+        validated.append(item)
+    if duplicates:
+        raise QueueCapacityValidationError(
+            "subscribed queues must be unique; duplicate queue(s): "
+            f"{', '.join(repr(q) for q in duplicates)}. List each queue once.",
+            field_name=field_name,
+        )
+    return validated
 
 
 def validate_queue_int_mapping[K, V](
@@ -165,6 +208,10 @@ class QueueCapacityPolicy:
         )
         clean_weights = validate_queue_int_mapping(weights, field_name="queue_concurrency_weights")
 
+        # Subscribed queue names are validated even when budgeted dispatch is
+        # disabled: settings, workgroups, and direct policy callers share one
+        # charset and uniqueness contract.
+        queue_list = validate_subscribed_queue_names(queues, field_name="queues")
         if not clean_reserved and not clean_weights:
             return None
 
@@ -174,31 +221,13 @@ class QueueCapacityPolicy:
                 field_name="max_concurrency",
             )
 
-        queue_list = list(queues)
         if not queue_list:
             raise QueueCapacityValidationError(
                 "queue capacity budgets require at least one subscribed queue",
                 field_name="queues",
             )
 
-        seen: set[str] = set()
-        duplicates: list[str] = []
-        for idx, q in enumerate(queue_list):
-            if type(q) is not str:
-                raise QueueCapacityValidationError(
-                    f"queues[{idx}] must be a string, got {q!r}",
-                    field_name="queues",
-                )
-            _check_queue_name(q, where=f"queues[{idx}]", field_name="queues")
-            if q in seen and q not in duplicates:
-                duplicates.append(q)
-            seen.add(q)
-        if duplicates:
-            raise QueueCapacityValidationError(
-                f"budgeted dispatch requires unique subscribed queues; duplicate queue(s): "
-                f"{', '.join(repr(q) for q in duplicates)}",
-                field_name="queues",
-            )
+        seen = set(queue_list)
 
         unsubscribed_reserved = sorted(q for q in clean_reserved if q not in seen)
         if unsubscribed_reserved:
@@ -281,8 +310,6 @@ class QueueCapacityPolicy:
             if raw_weights is not None
             else {}
         )
-        if not reserved_map and not weights_map:
-            return None
         queues: Sequence[str] = getattr(settings, "queues", ())
         max_concurrency: int = getattr(settings, "max_concurrency", 0)
         return cls.from_values(

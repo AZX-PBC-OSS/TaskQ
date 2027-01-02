@@ -657,6 +657,30 @@ def test_from_toml_invalid_queues_type(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "toml_body",
+    [
+        pytest.param(
+            'actors = "myapp:reg"\n[[workers]]\nname = "w"\nqueues = ["a", "b", "a"]\n',
+            id="worker",
+        ),
+        pytest.param(
+            'actors = "myapp:reg"\n[defaults]\nqueues = ["a", "a"]\n[[workers]]\nname = "w"\n',
+            id="defaults",
+        ),
+    ],
+)
+def test_from_toml_rejects_duplicate_queue_names(tmp_path: Path, toml_body: str) -> None:
+    """A workgroup's queues list must be unique even without capacity budgets."""
+    with pytest.raises(ValueError, match="subscribed queues must be unique") as exc_info:
+        WorkgroupConfig.from_toml(_write_toml(tmp_path, toml_body))
+    message = str(exc_info.value)
+    assert "worker['w']" in message
+    assert "duplicate queue(s): 'a'" in message
+    assert "List each queue once." in message
+    assert "budgeted dispatch" not in message
+
+
+@pytest.mark.parametrize(
     ("toml_body", "typo_key"),
     [
         pytest.param(

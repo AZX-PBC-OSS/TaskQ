@@ -115,6 +115,68 @@ def test_settings_rejects_duplicate_json_object_keys() -> None:
         )
 
 
+def test_settings_rejects_duplicate_subscribed_queues_without_budgets() -> None:
+    with pytest.raises(DotEnvModelError, match="subscribed queues must be unique") as exc_info:
+        WorkerSettings.load_from_dict({"TASKQ_QUEUES": "default,default"})
+    message = str(exc_info.value)
+    assert "duplicate queue(s): 'default'" in message
+    assert "List each queue once." in message
+    assert "budgeted dispatch" not in message
+
+
+def test_policy_rejects_duplicate_queues_without_budgets() -> None:
+    with pytest.raises(
+        QueueCapacityValidationError, match="subscribed queues must be unique"
+    ) as exc_info:
+        QueueCapacityPolicy.from_values(
+            queues=["a", "b", "a", "b"],
+            max_concurrency=4,
+            reserved={},
+            weights={},
+        )
+    message = str(exc_info.value)
+    assert "duplicate queue(s): 'a', 'b'" in message
+    assert "List each queue once." in message
+    assert "budgeted dispatch" not in message
+
+
+def test_policy_from_settings_rejects_duplicate_queues_without_budgets() -> None:
+    settings = SimpleNamespace(
+        queues=["default", "default"],
+        max_concurrency=2,
+        queue_concurrency_reserved={},
+        queue_concurrency_weights={},
+    )
+
+    with pytest.raises(QueueCapacityValidationError, match=r"duplicate queue\(s\): 'default'"):
+        QueueCapacityPolicy.from_settings(settings)
+
+
+@pytest.mark.parametrize(
+    ("bad_name", "detail"),
+    [
+        ("-bad", "the first character '-' is not allowed there"),
+        ("a" * 256, "it exceeds 255 characters (got 256)"),
+    ],
+)
+def test_policy_rejects_invalid_queue_names_with_canonical_detail(
+    bad_name: str, detail: str
+) -> None:
+    with pytest.raises(
+        QueueCapacityValidationError, match=r"queues\[0\]: invalid queue name"
+    ) as exc_info:
+        QueueCapacityPolicy.from_values(
+            queues=[bad_name],
+            max_concurrency=4,
+            reserved={},
+            weights={},
+        )
+    message = str(exc_info.value)
+    assert detail in message
+    if len(bad_name) > 64:
+        assert bad_name not in message
+
+
 @pytest.mark.parametrize(
     ("raw", "match"),
     [
@@ -303,6 +365,27 @@ def test_worker_spec_default_cli_args_always_forwards_empty_json_maps() -> None:
     args = spec.cli_args()
     assert args[args.index("--queue-concurrency-reserved") + 1] == "{}"
     assert args[args.index("--queue-concurrency-weights") + 1] == "{}"
+
+
+def test_cli_worker_rejects_duplicate_queue_flags(monkeypatch: Any) -> None:
+    monkeypatch.delenv("TASKQ_QUEUES", raising=False)
+    result = runner.invoke(
+        app,
+        [
+            "worker",
+            "--actors",
+            _REGISTRY_PATH,
+            "--queues",
+            "default",
+            "--queues",
+            "default",
+        ],
+    )
+    assert result.exit_code == 1
+    output = plain_cli_output(result.stderr)
+    assert "subscribed queues must be unique" in output
+    assert "duplicate queue(s): 'default'" in output
+    assert "List each queue once." in output
 
 
 def test_cli_worker_flags_override_ambient_env_and_validate(monkeypatch: Any) -> None:
@@ -827,6 +910,33 @@ def test_non_worker_commands_ignore_worker_only_queue_capacity_maps(
         assert captured_health_calls[-1][0] == expected_path
         assert captured_health_calls[-1][1].queue_concurrency_reserved == {}
         assert captured_health_calls[-1][1].queue_concurrency_weights == {}
+
+    # Non-worker commands also neither read nor validate ambient TASKQ_QUEUES:
+    # a duplicate list fails worker load, while non-worker loads ignore it and
+    # keep the default queue selection.
+    monkeypatch.setenv("TASKQ_QUEUES", "default,default")
+    with pytest.raises(DotEnvModelError, match="subscribed queues must be unique"):
+        WorkerSettings.load()
+
+    duplicate_env_settings = load_cli_settings(
+        WorkerSettings,
+        field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+    )
+    assert duplicate_env_settings.queues == ["default"]
+
+    captured_doctor_settings.clear()
+    result = runner.invoke(app, ["doctor", "--actors", _REGISTRY_PATH])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert len(captured_doctor_settings) == 1
+    assert captured_doctor_settings[0].queues == ["default"]
+
+    captured_health_calls.clear()
+    health_result = runner.invoke(app, ["health", "live"])
+    assert health_result.exit_code == 0, (
+        f"health live failed: {health_result.output} {health_result.stderr}"
+    )
+    assert len(captured_health_calls) == 1
+    assert captured_health_calls[0][1].queues == ["default"]
 
 
 @pytest.mark.asyncio

@@ -278,7 +278,7 @@ async def act2_rate_limiting(
     _print_log_events(log_path, "rate-limit-decision", limit=6)
 
     print("\n  what the denial did to the job rows: a denied dispatch re-pends the")
-    print("  row as 'scheduled' with scheduled_at = now + retry_after, never")
+    print("  row as 'scheduled' after retry jitter spreads the retry_after hint, never")
     print("  consuming retry budget. The insights wait split below reads these")
     print("  rows as the 'deferred' segment.")
     insight = await run_taskq_cli(

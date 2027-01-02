@@ -282,7 +282,9 @@ async def test_consume_reservation_unavailable_calls_mark_snoozed_with_metadata(
     call = backend.mark_snoozed_calls[0]
     assert call["metadata_update"] == {"awaiting": "reservation:gpu_pool"}
     assert call["outcome"] == "reservation_denied"
-    assert call["delay"] == timedelta(seconds=10)
+    delay = call["delay"]
+    assert isinstance(delay, timedelta)
+    assert timedelta(seconds=0.8) <= delay <= timedelta(seconds=1.2)
 
 
 # ── CancelledError ────────────────────────────────────────────────────────

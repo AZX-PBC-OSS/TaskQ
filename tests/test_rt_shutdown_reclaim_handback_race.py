@@ -665,12 +665,12 @@ async def test_stale_take_cannot_displace_newer_claim_intent(
 ) -> None:
     """A delayed stale take must not unfence the newer claim's intent.
 
-    A queue ``get()`` can complete before the consumer's waiter's cleanup
-    yields, so two consumers can record their takes out of queue order. If the
-    older row's lease was reclaimed and queued again, the newer take can install
-    epoch 2 before the older take records epoch 1. The older token must not
-    replace that newer coverage: the drain would otherwise re-pend epoch 2 while
-    its consumer is still in the take-to-register window.
+    The epoch guard is defense-in-depth: stale and newer local copies can
+    record their takes out of order. If the older row's lease was reclaimed
+    and queued again, the newer take can install epoch 2 before the older take
+    records epoch 1. The older token must not replace that newer coverage: the
+    drain would otherwise re-pend epoch 2 while its consumer is still in the
+    take-to-register window.
     """
     deps = clean_jobs_app.deps
     backend = clean_jobs_app.backend
@@ -704,7 +704,7 @@ async def test_stale_take_cannot_displace_newer_claim_intent(
     deps.active_jobs.mark_enqueued(job_id, second[0].claim_epoch)
 
     # The newer consumer records its take first. The older consumer then
-    # resumes from its post-get cleanup and records the stale local copy.
+    # resumes from its delayed take and records the stale local copy.
     live_token = deps.active_jobs.mark_claimed(job_id, second[0].claim_epoch)
     stale_token = deps.active_jobs.mark_claimed(job_id, first[0].claim_epoch)
     try:

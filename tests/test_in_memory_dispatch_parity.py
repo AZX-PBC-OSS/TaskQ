@@ -65,6 +65,7 @@ from taskq.backend._protocol import (
     CancelPhase,
     EnqueueArgs,
     ErrorInfo,
+    IdentityKey,
     JobFilter,
     JobId,
     JobRow,
@@ -112,6 +113,7 @@ def _args(
     queue: str,
     fairness_key: str | None = None,
     queue_override: str | None = None,
+    identity_key: str | None = None,
     max_attempts: int = 3,
     scheduled_at: datetime = _SCHEDULED_AT,
     priority: int = 0,
@@ -128,6 +130,7 @@ def _args(
         scheduled_at=scheduled_at,
         fairness_key=fairness_key,
         queue_override=queue_override,
+        identity_key=IdentityKey(identity_key) if identity_key is not None else None,
         priority=priority,
     )
 
@@ -344,6 +347,56 @@ async def test_empty_queues_list_dispatches_identically_in_both_backends(
         "src/taskq/testing/_dispatch.py:44). The mirror is greener than "
         "production: tests see jobs flow while a real worker claims nothing."
     )
+
+
+@pytest.mark.parametrize(
+    "identity_keys",
+    [
+        pytest.param((None, None), id="identity-less"),
+        pytest.param(("dup-identity-0", "dup-identity-1"), id="identity-keyed"),
+    ],
+)
+async def test_duplicate_queue_names_claim_identical_unique_jobs(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    identity_keys: tuple[str | None, str | None],
+) -> None:
+    """A duplicated queue list must not duplicate candidates or reduce the
+    unique jobs a bounded round claims on either backend."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_duplicate_queues"
+    queue = "parity_duplicate_queue"
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        await _setup_pg_queue(conn, schema, queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=queue)
+
+    args_list = [
+        _args(job_id=new_job_id(), actor=actor, queue=queue, identity_key=key)
+        for key in identity_keys
+    ]
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    mem_backend = await _make_in_memory(args_list)
+    names = {args.id: f"job-{idx}" for idx, args in enumerate(args_list)}
+    expected = set(names.values())
+
+    pg_rows = await pg_backend.dispatch_batch(new_uuid(), [queue, queue], 2, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(new_uuid(), [queue, queue], 2, _LEASE)
+
+    assert _claimed(pg_rows, names) == expected, (
+        "PostgresBackend did not claim every unique job from a duplicated queue "
+        f"list: claimed {_claimed(pg_rows, names)}; duplicate candidates consumed "
+        "the round limit instead of being deduplicated"
+    )
+    assert len(pg_rows) == 2, "the round must return each claimed job once"
+    assert _claimed(mem_rows, names) == expected, (
+        "InMemoryBackend did not claim every unique job from a duplicated queue "
+        f"list: claimed {_claimed(mem_rows, names)}"
+    )
+    assert len(mem_rows) == 2, "the round must return each claimed job once"
+    assert _claimed(mem_rows, names) == _claimed(pg_rows, names)
 
 
 # ── Divergence 2: NULL fairness_key under round_robin ─────────────────

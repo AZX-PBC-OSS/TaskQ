@@ -49,7 +49,6 @@ class TestDispatchStrictFifoSql:
         # is a no-op permission, so one template serves both.
         assert "WITH RECURSIVE params AS" in rendered
         expected_ctes = [
-            "running_identities AS",
             "per_actor_capacity AS",
             "candidates AS",
             "identity_dedup AS",

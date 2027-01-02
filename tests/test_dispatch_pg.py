@@ -236,8 +236,8 @@ async def test_identity_serialization_concurrent(
         await backend.enqueue(make_enqueue_args(actor="I", identity_key="K"))
 
     # Sequential dispatch rounds with limit=1 so at most 1 identity per round.
-    # First round dispatches 1 (empty running_identities, limited by limit=1).
-    # Subsequent rounds see the identity in running_identities, dispatch 0.
+    # First round dispatches 1 (no running identity yet, limited by limit=1).
+    # Subsequent rounds see the identity already running, dispatch 0.
     round_1 = await backend.dispatch_batch(
         worker_id=worker_id,
         queues=["default"],

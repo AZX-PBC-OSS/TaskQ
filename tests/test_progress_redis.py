@@ -762,15 +762,20 @@ async def test_root_tree_stream_receives_live_descendant_and_closes_at_rest(
 
                     # The opening event proves both subscriptions and the opening
                     # root read have completed, so no child event can race ahead of
-                    # the subscriber. Keep the child running until the subscriber
-                    # receives its live progress event so the fire-and-forget
-                    # progress publish cannot trail the inline terminal publish
-                    # and close the stream before progress arrives.
+                    # the subscriber. Progress publishes are fire-and-forget, so a
+                    # single publish may be lost to the unconfirmed-subscribe window
+                    # or a transient broker failure. Republish until the subscriber
+                    # observes progress: the test verifies live fan-out convergence,
+                    # not one unretried packet arriving, and keeping the child
+                    # running until then stops the inline terminal publish from
+                    # closing the stream ahead of progress.
                     progress_observed = asyncio.Event()
 
                     async def _child_actor(payload: _Empty, ctx: JobContext[_Empty]) -> None:
-                        await ctx.progress(step=1, percent=50.0, detail="one-shot")
-                        await progress_observed.wait()
+                        while not progress_observed.is_set():
+                            await ctx.progress(step=1, percent=50.0, detail="one-shot")
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(progress_observed.wait(), timeout=0.25)
 
                     events: list[ProgressEvent] = []
                     async with asyncio.TaskGroup() as tasks:

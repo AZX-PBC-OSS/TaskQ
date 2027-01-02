@@ -1284,10 +1284,9 @@ class ActiveJobRegistry:
         # ran inside the window would re-pend a row this process is about
         # to execute, and the fleet would run it concurrently. The intent
         # map closes that window: the mark lands before actor admission,
-        # and every hand-back pass excludes both maps. The post-get waiter
-        # cleanup can yield first, so ``mark_claimed`` also refuses to let a
-        # delayed stale take replace a newer claim's intent. Keyed by id
-        # to a claim token, not a bare set: the token is what makes
+        # and every hand-back pass excludes both maps. ``mark_claimed`` also
+        # refuses to let a delayed stale take replace a newer claim's intent.
+        # Keyed by id to a claim token, not a bare set: the token is what makes
         # ``resolve_claim`` identity-scoped. A
         # stale attempt's loop iteration can unwind after a same-worker
         # re-claim took the row again (the re-claim's own
@@ -1394,12 +1393,11 @@ class ActiveJobRegistry:
     ) -> ClaimIntent:
         """Record a queue take's claim identity for the hand-back passes.
 
-        Called after the take's waiter cleanup and before actor admission or
-        registration. That cleanup can yield, so stale and newer local copies
-        can record their takes out of order; the epoch guard below keeps the
-        newer claim covered. The take moves the row's coverage from the queued
-        map to the intent map, so the claim-to-register chain has no unfenced
-        window once the mark lands.
+        Called immediately after the take and before actor admission or
+        registration. The epoch guard below keeps the newer claim covered if
+        stale and newer local copies record their takes out of order. The take
+        moves the row's coverage from the queued map to the intent map, so the
+        claim-to-register chain has no unfenced window once the mark lands.
 
         Returns the claim token the caller must hand back to
         ``resolve_claim`` at exit: the same key can be re-marked by a
@@ -1418,10 +1416,10 @@ class ActiveJobRegistry:
         current = self._claim_intents.get(job_id)
         removed: list[str | None] = []
         added: list[str | None] = []
-        # The post-get waiter cleanup can yield, so a consumer holding a
-        # stale local copy can record its take after the newer re-claim's
-        # consumer. Replacing a newer intent or removing a newer queued entry
-        # would leave the current DB claim outside the hand-back exclusions.
+        # A consumer holding a stale local copy can record its take after the
+        # newer re-claim's consumer. Replacing a newer intent or removing a
+        # newer queued entry would leave the current DB claim outside the
+        # hand-back exclusions.
         if current is None or current.claim_epoch <= claim_epoch:
             if current is not None:
                 removed.append(current.routing_queue)

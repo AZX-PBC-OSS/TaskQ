@@ -189,7 +189,10 @@ concurrency cap, partition budget, and round-robin cohort, not the actor's home
 queue settings. One process serves any subset of queues per polling round. Actors
 choose their home queue with `@actor(queue="...")`; a worker that does not subscribe
 to a job's effective queue never claims that job. Pass `--queues` once per name;
-use `TASKQ_QUEUES` for comma-separated input.
+use `TASKQ_QUEUES` for comma-separated input. Queue names must be unique: a
+repeated name in `TASKQ_QUEUES`, repeated `--queues` flags, or each workgroup
+worker's effective `queues` array (its own or inherited from `[defaults]`) is
+rejected at load, so list each queue once.
 
 ### Actors on unconsumed queues
 
@@ -518,7 +521,10 @@ TRANSIENT scope whose teardown runs after each job regardless of outcome.
 
 Each consumer iteration:
 
-1. **Dequeue** from `local_queue`, racing `shutdown_event`.
+1. **Dequeue** from `local_queue`, racing `shutdown_event` and
+   `producer_stop_event`. A row taken on a shutdown-only race still dispatches
+   in this iteration; when `producer_stop_event` is set (draining), the row is
+   not dispatched and the drain hand-back re-pends it to the fleet.
 2. **Actor lookup.** A missing actor logs `dispatch-actor-not-found` and releases
    the claim (`outcome="released"`, `released_reason="actor-not-found"`) with a 10 s
    snooze, so the row returns to `scheduled` without consuming an attempt or
@@ -532,7 +538,17 @@ Each consumer iteration:
    the producer span.
 6. **Rate-limit and reservation acquire** when the actor declares them and a
    registry is registered at LOOP scope. A denial snoozes the job and the actor is
-   not invoked.
+   not invoked. A reservation concurrency refusal is first re-probed locally with
+   an initial acquire plus ten re-attempts at a 0.1 s cadence (independent of
+   `max_concurrency`, woken immediately by a local bucket release); once that
+   window exhausts, the job reschedules on a shared short growing jittered ladder
+   (`1s → 2s → 4s → 8s → 15s → 30s`, ±20%) keyed on
+   `rate_limit_blocked_count` and capped by the denial's lease hint, so a short
+   wait is not parked for a full lease. The ladder applies uniformly to every
+   unexpired held-slot refusal, including a slot whose holder died before lease
+   expiry; dead-worker slot reclaim and lease expiry are unchanged. Rate-limit
+   denials and `key_capacity` guardrails keep the raw `retry_after` hint spread
+   by the actor's retry jitter.
 7. **Actor invocation** with `(payload, ctx, **di_kwargs)`. With a LOOP-scope
    `asyncpg.Connection`, the invocation and `mark_succeeded_with_conn` share one
    transaction, so the status update and any sub-enqueues commit together.

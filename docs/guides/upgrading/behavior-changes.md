@@ -1,11 +1,62 @@
 # Behaviour changes
 
-This page lists changes that alter what TaskQ does without changing what it
-accepts. Most of them raise nothing, so nothing points you at the call site.
-Audit them explicitly, then check the defaults, the log and metric renames, and
-the recent additions.
+This page lists changes that alter what TaskQ does or what configuration it
+accepts. Most of them raise nothing, so nothing points you at the call site;
+configuration rejections name the offending value and the remediation. Audit
+them explicitly, then check the defaults, the log and metric renames, and the
+recent additions.
 
 ## Unreleased
+
+### Duplicate subscribed queue names are rejected at worker and workgroup load
+
+`TASKQ_QUEUES`, repeated `--queues` flags, and each workgroup worker's effective
+`queues` array (its own or inherited from `[defaults]`) now
+reject duplicate queue names at load, even when no per-queue capacity budgets
+are configured. `WorkerSettings.load_from_dict` raises `DotEnvModelError`
+(`taskq worker` prints the message and exits `1`), and direct
+`QueueCapacityPolicy.from_values` or workgroup validation raises `ValueError`
+naming the duplicate queue(s) and asking you to list each queue once. Before
+this change, worker and unbudgeted workgroup load accepted duplicates, and a
+duplicated queue list could make PostgreSQL dispatch fan out duplicate
+identity-less candidates and claim fewer unique jobs in a bounded round than
+were available. Non-worker commands (`taskq doctor`, `taskq health *`, and
+hypertable migrations) do not read or validate `TASKQ_QUEUES`.
+
+Fix affected configs by listing each queue once: `TASKQ_QUEUES=default,priority`
+or `--queues default --queues priority`. Direct
+`PostgresBackend.dispatch_batch(queues=[...])` callers that still pass
+duplicates now get the same deduplicated candidate set as `InMemoryBackend`.
+
+### Reservation denial retries are bounded and reschedule on a short growing ladder
+
+Two timings change for jobs refused a concurrency reservation slot (leased-slot
+buckets, queue caps, per-partition budgets, and workflow step-level buckets):
+
+- The consumer's local re-probe of a denied acquire is now an initial acquire plus
+  ten re-attempts at a 0.1 s cadence (about one second), woken immediately by a
+  local release. It no longer scales with `max_concurrency`, which previously
+  allowed up to
+  `2 × max_concurrency` re-attempts and amplified database load and consumer-slot
+  contention on large workers. A bare call without settings uses the same bound.
+- When the local window exhausts, a reservation concurrency refusal reschedules on
+  a shared short growing jittered ladder (`1s → 2s → 4s → 8s → 15s → 30s`,
+  ±20%), keyed on `rate_limit_blocked_count` and capped by the denial's lease hint.
+  Before this change the job was parked for the holder's remaining lease (typically
+  60 s or more), so a live holder finishing moments later left the job waiting
+  until lease expiry. The ladder applies uniformly to every unexpired held-slot
+  refusal, including a slot abandoned by a dead worker before its lease expires;
+  dead-worker slot reclaim, lease-expiry sweeps, and heartbeat slot renewal are
+  unchanged. Run-level `run_reservations` waiting already used this ladder and its
+  pacing is unchanged.
+
+Rate-limit denials (`source="rate_limit"`) and vanilla or workflow step-level
+`key_capacity` guardrails do not use this lease-capped ladder; their existing
+`retry_after` handling is unchanged, including actor retry jitter on the vanilla
+actor path. Run-level keyed-materialisation refusals keep the existing uncapped
+run ladder described above. A denied job still consumes no retry budget and
+writes no attempt or event rows. The denial never terminalises it by itself;
+`schedule_to_close` can still expire through the ordinary deadline path.
 
 ### `GET /api/job/{job_id}/state` validates status and sequence and serves archived terminal snapshots
 

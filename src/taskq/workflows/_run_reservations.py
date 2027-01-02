@@ -30,7 +30,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Final
 from uuid import UUID
 
 import asyncpg
@@ -41,7 +40,7 @@ from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 from taskq.exceptions import ReservationUnavailable
 from taskq.obs import get_logger, safe_str
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.retry import apply_jitter
+from taskq.retry import reservation_denial_backoff
 from taskq.workflows._sql import WorkflowSql
 
 __all__ = [
@@ -55,37 +54,19 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-#: The wait ladder a denied run-reservation waiter climbs, keyed on the row's
-#: ``rate_limit_blocked_count``.
-#:
-#: A run seat has no lease: its holder keeps it until its run terminalises, which
-#: can be minutes, hours or a human's response time. The lease-priced
-#: ``retry_after`` hint every other admission denial carries is therefore
-#: meaningless here (it prices a crash, not a completion), so the waiter is paced
-#: by its own patience instead — long enough that a saturated bucket costs one
-#: claim/deny cycle per waiter per rung rather than a spin, short enough that the
-#: first rungs still pick up a seat the moment its holder finishes.
-_RUN_RESERVATION_BACKOFF_LADDER_S: Final[tuple[float, ...]] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
-
-#: The ladder's multiplicative-symmetric jitter: waiters denied in one round
-#: would otherwise re-attempt in lockstep on every rung.
-_RUN_RESERVATION_BACKOFF_JITTER: Final[float] = 0.2
-
 
 def run_reservation_backoff(blocked_count: int) -> timedelta:
     """The wait before a run-reservation waiter re-attempts its claim.
 
-    *blocked_count* is the row's ``rate_limit_blocked_count`` as the denied
-    attempt read it (the denial's own write increments it), so successive
-    denials climb ``1s -> 2s -> 4s -> 8s -> 15s -> 30s`` and stay at the ceiling
-    after that. The rung is spread by ``±20%`` — distinct waiters de-synchronise,
-    and one rung's band never overlaps the next.
+    A run seat has no lease: its holder keeps it until its run terminalises,
+    which can be minutes, hours or a human's response time. The lease-priced
+    ``retry_after`` hint is therefore not used to cap this wait (it prices a
+    crash, not a completion), so the waiter is paced by the shared reservation
+    denial ladder instead: long enough that a saturated bucket costs one
+    claim/deny cycle per waiter per rung rather than a spin, short enough that
+    the first rungs still pick up a seat the moment its holder finishes.
     """
-    rung = min(max(blocked_count, 0), len(_RUN_RESERVATION_BACKOFF_LADDER_S) - 1)
-    return apply_jitter(
-        timedelta(seconds=_RUN_RESERVATION_BACKOFF_LADDER_S[rung]),
-        _RUN_RESERVATION_BACKOFF_JITTER,
-    )
+    return reservation_denial_backoff(blocked_count)
 
 
 async def blocking_ancestor_roots(

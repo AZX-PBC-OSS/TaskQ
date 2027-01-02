@@ -522,8 +522,8 @@ async def test_the_run_seat_outlives_a_step_level_rate_limit_denial(
 
         assert gate.denied is not None and gate.denied.bucket_name == step_bucket
         assert gate.run_reservation_denied is False, (
-            "a step-level denial was misreported as a run-level one (its own "
-            "lease-priced hint is the right cadence there)"
+            "a step-level denial was misreported as a run-level one (the "
+            "lease-capped growing ladder is the right cadence there)"
         )
         seats = await wf_pool.fetch(
             f'SELECT bucket_name FROM "{wf_schema}".reservation_slots '  # noqa: S608
@@ -2454,8 +2454,11 @@ async def test_a_saturated_partition_parks_the_node_as_a_capacity_denial(
         "retired label's bucket is the budget bypass this pins"
     )
     assert gate.denied.reason == "concurrency"
-    _delay, outcome, denial_reason = _flow_denial_terms(gate, job)
+    delay, outcome, denial_reason = _flow_denial_terms(gate, job)
     assert (outcome, denial_reason) == ("reservation_denied", "capacity")
+    assert timedelta(seconds=0.8) <= delay <= timedelta(seconds=1.2), (
+        "a step-level held-slot refusal waits on the short ladder's first rung, not the 30s lease hint"
+    )
     await _snooze_flow_denial(backend, job, worker_id, deps, gate)
     row = await _job_columns(wf_pool, wf_schema, job.id)
     assert row["rate_limit_blocked_count"] == 1

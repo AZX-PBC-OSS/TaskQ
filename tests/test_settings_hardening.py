@@ -66,7 +66,7 @@ def test_worker_label_valid_loads() -> None:
 
 
 def test_queues_item_bad_charset_rejected_at_load() -> None:
-    with pytest.raises(ValidationError, match=r"queues\[1\] must be a valid queue name"):
+    with pytest.raises(ValidationError, match=r"queues\[1\]: invalid queue name"):
         _load(TASKQ_QUEUES="default,has space")
 
 
@@ -74,7 +74,7 @@ def test_queues_item_nul_rejected_at_load() -> None:
     """A NUL is outside the queue-name charset, so the same per-item rule
     rejects it - before it can reach the registration INSERT's text[]
     parameter as an opaque asyncpg 22021."""
-    with pytest.raises(ValidationError, match=r"queues\[1\] must be a valid queue name"):
+    with pytest.raises(ValidationError, match=r"queues\[1\]: invalid queue name"):
         _load(TASKQ_QUEUES="default,ba\x00d")
 
 
@@ -83,13 +83,39 @@ def test_queues_item_colon_rejected_at_load() -> None:
     namespace, so a queue named "foo:eu" would derive the same cap name as
     queue "foo" in an "eu" sub-namespace. The worker's ``queues`` list is
     an enforcing chokepoint for that, not just a declaration."""
-    with pytest.raises(ValidationError, match=r"queues\[1\] must be a valid queue name"):
+    with pytest.raises(ValidationError, match=r"queues\[1\]: invalid queue name"):
         _load(TASKQ_QUEUES="default,foo:eu")
+
+
+def test_queues_item_leading_hyphen_reports_first_character_rule() -> None:
+    with pytest.raises(ValidationError, match=r"queues\[1\]: invalid queue name") as exc_info:
+        _load(TASKQ_QUEUES="default,-bad")
+    assert "the first character '-' is not allowed there" in str(exc_info.value)
+
+
+def test_queues_item_overlong_name_reports_char_bound_with_bounded_echo() -> None:
+    overlong = "a" * 256
+    with pytest.raises(ValidationError, match=r"queues\[1\]: invalid queue name") as exc_info:
+        _load(TASKQ_QUEUES=f"default,{overlong}")
+    message = str(exc_info.value)
+    error_detail = message.split("\nError:", 1)[1]
+    assert "it exceeds 255 characters (got 256)" in error_detail
+    assert f"{'a' * 64}..." in error_detail
+    assert overlong not in error_detail
 
 
 def test_queues_valid_names_load() -> None:
     s = _load(TASKQ_QUEUES="default,high_priority,q-1.2")
     assert s.queues == ["default", "high_priority", "q-1.2"]
+
+
+def test_duplicate_queue_names_rejected_at_settings_load() -> None:
+    with pytest.raises(ValidationError, match="subscribed queues must be unique") as exc_info:
+        _load(TASKQ_QUEUES="default,high,default")
+    message = str(exc_info.value)
+    assert "duplicate queue(s): 'default'" in message
+    assert "List each queue once." in message
+    assert "budgeted dispatch" not in message
 
 
 def test_queues_leading_digit_names_load() -> None:

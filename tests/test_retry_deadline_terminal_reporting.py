@@ -316,7 +316,7 @@ async def test_a_reservation_denial_past_the_deadline_names_the_bucket(
         raise ReservationUnavailable("shard-a", timedelta(minutes=10))
 
     job, worker_id = await _running_job(
-        backend, schedule_to_close=_START + timedelta(minutes=1), retry_kind="indefinite"
+        backend, schedule_to_close=_START + timedelta(milliseconds=500), retry_kind="indefinite"
     )
     recorder = _Recorder()
     _, exporter = setup_tracer(monkeypatch)
