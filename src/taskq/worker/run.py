@@ -2583,7 +2583,7 @@ async def consumer_loop_stub(
 
             # No wake here: this take moves the slot from the queue to the
             # claim intent (qsize -1, intent_count +1), net availability
-            # unchanged — the producer would wake only to re-park. The slot
+            # unchanged: the producer would wake only to re-park. The slot
             # is signalled when this iteration releases it, in the finally
             # below.
 
@@ -2592,7 +2592,7 @@ async def consumer_loop_stub(
                 raise RuntimeError("consumer_loop_stub must run inside a TaskGroup")
 
             # The one parent context: tag inheritance and the fan-out lineage
-            # stamps — every child enqueue in the actor body carries this job's id
+            # stamps: every child enqueue in the actor body carries this job's id
             # as parent_id and the tree's root as root_job_id, the exact
             # pending-children accounting the client's backpressure read serves
             # and the tree identity descendant progress publishing keys on.
@@ -2697,7 +2697,7 @@ async def consumer_loop_stub(
                     await deps.active_jobs.deregister(job.id, _stub_entry)
                     # The slot release: the producer's availability
                     # subtracts active jobs, so the slot frees here, at the
-                    # resolve/deregister that end the claim's occupancy —
+                    # resolve/deregister that end the claim's occupancy,
                     # wake the producer the moment accounting settles.
                     if slot_freed_event is not None:
                         slot_freed_event.set()
@@ -2779,19 +2779,19 @@ async def di_consumer_loop(
 
             # No wake here: this take moves the slot from the queue to the
             # claim intent (qsize -1, intent_count +1), net availability
-            # unchanged — the producer would wake only to re-park. Every
+            # unchanged: the producer would wake only to re-park. Every
             # path below that releases the slot (the resolve_claim that
             # ends the claim's occupancy) sets the event exactly there.
 
-            # A claimed row carrying the flow lineage (metadata.flow_id — the
+            # A claimed row carrying the flow lineage (metadata.flow_id, the
             # engine's stamp on every node row) executes through the workflow
             # machinery, never through the actor registry: the body resolves from
             # the registered definition (the flow root's stamped workflow
             # name) and runs via the runner's ledger-claim/finalize machinery (the
-            # same tx1/tx2 + the fences — not a second execution semantics; the
+            # same tx1/tx2 + the fences, not a second execution semantics; the
             # in-process driver and this door differ only in who claimed). The seam
             # resolves lazily (the import law): a worker that never installed
-            # taskq[flows] has no seam — and the dispatch fence (the workers row's
+            # taskq[flows] has no seam, and the dispatch fence (the workers row's
             # workflow_execution capability) never hands it a workflow row in the
             # first place, so falling through to the actor-not-found parking below
             # is the defined legacy behavior, not a snooze loop.
@@ -2800,7 +2800,7 @@ async def di_consumer_loop(
                 if _flow_seam is not None:
                     # the same queue-cap reservation the vanilla path prepends for
                     # its jobs, acquired from the same registry through the same
-                    # denial-retry helper. A denial holds the step's claim — the
+                    # denial-retry helper. A denial holds the step's claim: the
                     # row snoozed back to the pending pool (the slot law the holds
                     # keep), the deny observable (the denials counter), the worker
                     # not parked (the loop moves on).
@@ -2833,7 +2833,7 @@ async def di_consumer_loop(
                             worker_id=worker_id,
                             enqueuer=enqueuer,
                             flow_seam=_flow_seam,
-                            # the acquired queue-cap reservation rides the door —
+                            # the acquired queue-cap reservation rides the door,
                             # released in the door's own finally (the hold's slot
                             # law: a held outcome releases too, the wait is not
                             # occupancy). The run's own seats do NOT ride it: they
@@ -2884,7 +2884,7 @@ async def di_consumer_loop(
                     except _flow_seam.WorkflowBodyUnresolvableError:
                         # a stamped workflow name no process carries, a
                         # hand-crafted row. the same defined parking an
-                        # unregistered actor gets — the snooze cadence,
+                        # unregistered actor gets: the snooze cadence,
                         # budget-free, the stranded-jobs detector the witness.
                         # loud, never a silent wedge.
                         _consumer_log.error(
@@ -2911,7 +2911,7 @@ async def di_consumer_loop(
                         continue
                     except SlotPoolAcquireError:
                         # The vanilla leg's own shape, mirrored: the door's
-                        # pool acquire failed — infrastructure, not a job outcome.
+                        # pool acquire failed: infrastructure, not a job outcome.
                         # The row is still running under this worker's lock with no
                         # runner left to move it: disown it (the heartbeat stops
                         # renewing the lease, the reclaim sweep hands it back)
@@ -2928,7 +2928,7 @@ async def di_consumer_loop(
                     except Exception:
                         # The door's other failures (the ledger claim's
                         # transient, a finalize write's connection loss): the
-                        # vanilla leg's own generic arm, mirrored — counted,
+                        # vanilla leg's own generic arm, mirrored: counted,
                         # logged, the claim resolved, the loop alive. The row
                         # recovers by the same machinery that owns every
                         # interrupted attempt (the reconcile's refund, the
@@ -2984,7 +2984,7 @@ async def di_consumer_loop(
                     # claim intent here, or a stale id would fence a future claim
                     # of the same row out of every hand-back pass. The release
                     # ends the claim's occupancy, so it signals the producer here
-                    # too — the path's own slot release.
+                    # too: the path's own slot release.
                     deps.active_jobs.resolve_claim(job.id, _claim)
                     if slot_freed_event is not None:
                         slot_freed_event.set()

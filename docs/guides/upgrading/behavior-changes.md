@@ -40,8 +40,8 @@ buckets, queue caps, per-partition budgets, and workflow step-level buckets):
   `2 × max_concurrency` re-attempts and amplified database load and consumer-slot
   contention on large workers. A bare call without settings uses the same bound.
 - When the local window exhausts, a reservation concurrency refusal reschedules on
-  a shared short growing jittered ladder — `1s → 2s → 4s → 8s → 15s → 30s`
-  (±20%), keyed on `rate_limit_blocked_count` — capped by the denial's lease hint.
+  a shared short growing jittered ladder (`1s → 2s → 4s → 8s → 15s → 30s`,
+  ±20%), keyed on `rate_limit_blocked_count` and capped by the denial's lease hint.
   Before this change the job was parked for the holder's remaining lease (typically
   60 s or more), so a live holder finishing moments later left the job waiting
   until lease expiry. The ladder applies uniformly to every unexpired held-slot

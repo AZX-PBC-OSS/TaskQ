@@ -62,7 +62,7 @@ def run_reservation_backoff(blocked_count: int) -> timedelta:
     which can be minutes, hours or a human's response time. The lease-priced
     ``retry_after`` hint is therefore not used to cap this wait (it prices a
     crash, not a completion), so the waiter is paced by the shared reservation
-    denial ladder instead — long enough that a saturated bucket costs one
+    denial ladder instead: long enough that a saturated bucket costs one
     claim/deny cycle per waiter per rung rather than a spin, short enough that
     the first rungs still pick up a seat the moment its holder finishes.
     """

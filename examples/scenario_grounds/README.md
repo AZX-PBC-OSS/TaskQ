@@ -76,7 +76,7 @@ Evidence: the step waits — its row parked with the denial's own stamp
 read off it (the reason and the denied bucket), no failure and no
 attempt spent; the seats' occupancy read off the reservation table; and
 the step goes again on a short growing denial backoff capped by the
-denial's retry hint — the hint is derived from the seats' own lease
+denial's retry hint: the hint is derived from the seats' own lease
 expiries, so the scenario's five-second lease keeps the cap and the wait
 short.
 

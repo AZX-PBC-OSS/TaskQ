@@ -9,7 +9,7 @@ What the rows must show: the step WAITS (its row parks with the
 denial's own stamp on it — the reason and the denied bucket, read off
 the row; no failure, no attempt spent), the seats show who held them,
 and the step goes again on a short growing denial backoff capped by the
-denial's retry hint — the hint is derived from the seats' own lease
+denial's retry hint: the hint is derived from the seats' own lease
 expiries, so the reservation's short lease keeps the wait short.
 
 Run it:
@@ -129,7 +129,7 @@ async def main() -> None:
         await worker.stop()
         await pool.close()
         say("")
-        say("The guard worked: no failure, no burned attempt — the step backed")
+        say("The guard worked: no failure, no burned attempt; the step backed")
         say("off and finished when the seats freed.")
     finally:
         await tq.close()
