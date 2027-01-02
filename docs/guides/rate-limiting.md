@@ -1107,9 +1107,10 @@ At dispatch time the worker calls `registry.acquire_for_actor()`:
    failed and not retried: it moves to `scheduled` at the denial's backoff
    (spread by the actor's retry jitter on the vanilla actor path) and is
    re-promoted when that time arrives.
-   A reservation concurrency denial first re-probes locally for a fixed short
-   window (ten 0.1 s attempts, independent of `max_concurrency`, woken
-   immediately by a local bucket release) and, if still denied, reschedules on
+   A reservation concurrency denial first re-probes locally with an initial
+   acquire plus ten re-attempts at a 0.1 s cadence (independent of
+   `max_concurrency`, woken immediately by a local bucket release) and, if still
+   denied, reschedules on
    the shared short growing jittered ladder
    (`1s → 2s → 4s → 8s → 15s → 30s`, ±20%) keyed on `rate_limit_blocked_count`
    and capped by the denial's lease hint. The ladder applies uniformly to every

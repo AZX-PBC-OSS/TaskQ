@@ -15,6 +15,7 @@ spinning on a saturated bucket. ``key_capacity`` guardrails keep the raw
 hint path.
 """
 
+import random
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -25,7 +26,7 @@ from opentelemetry.trace import INVALID_SPAN_CONTEXT, NonRecordingSpan
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import CancelPhase, EnqueueArgs, JobId, JobRow
-from taskq.constants import MIN_DEFERRAL_INTERVAL
+from taskq.constants import MIN_DEFERRAL_INTERVAL, RESERVATION_RETRY_HINT_MARGIN
 from taskq.exceptions import ReservationUnavailable
 from taskq.retry import RetryPolicy
 from taskq.testing.actor import FakeBackend, StubActorConfig, as_backend
@@ -330,6 +331,56 @@ def test_workflow_key_capacity_refusal_keeps_the_lease_hint() -> None:
 
     assert delay == _RAW
     assert (outcome, reason) == ("reservation_denied", "capacity")
+
+
+async def test_reservation_slot_refusals_over_an_abandoned_lease_stay_growing_and_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full 60 s abandoned lease costs a small bounded number of writes.
+
+    Every unexpired refusal uses the short growing ladder capped by the
+    remaining lease hint, so the first wait is short and later waits grow
+    instead of spinning through claim/denial writes.
+    """
+    monkeypatch.setattr(
+        "taskq.retry._production_rng",
+        random.Random(7),  # noqa: S311  # Why: deterministic scheduling jitter, not cryptography.
+    )
+    clock = FakeClock(_NOW)
+    backend = FakeBackend()
+    lease_end = _NOW + timedelta(seconds=60)
+    delays: list[timedelta] = []
+    blocked_count = 0
+
+    while clock.now() < lease_end:
+        remaining = lease_end - clock.now()
+        hint = remaining + RESERVATION_RETRY_HINT_MARGIN
+        await _field_denial(
+            backend,
+            _running_job_row(rate_limit_blocked_count=blocked_count),
+            ReservationUnavailable("abandoned_slots", hint),
+            jitter=0.0,
+        )
+        delay = backend.mark_snoozed_calls[-1]["delay"]
+        assert isinstance(delay, timedelta)
+        assert delay <= hint, "a refusal must never wait past the remaining lease hint"
+        delays.append(delay)
+        clock.advance(delay)
+        blocked_count += 1
+        assert len(delays) <= 8, f"unbounded reschedule writes over one lease: {delays}"
+
+    assert 6 <= len(delays) <= 8, (
+        f"a 60 s abandoned lease took {len(delays)} reschedule writes ({delays}): "
+        "the growing ladder must keep the total bounded"
+    )
+    for delay, expected_s in zip(delays[:4], (1.0, 2.0, 4.0, 8.0), strict=True):
+        assert expected_s * 0.8 <= delay.total_seconds() <= expected_s * 1.2, (
+            f"ladder rung around {expected_s}s produced {delay.total_seconds()}s"
+        )
+    assert delays[0] < timedelta(seconds=2), (
+        "the first refusal must wait far shorter than the 60 s lease, or a live holder's "
+        "completion moments later is stranded in scheduled"
+    )
 
 
 # ── The deferral floor still applies under jitter ───────────────────────

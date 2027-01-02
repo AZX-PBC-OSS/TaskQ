@@ -534,10 +534,10 @@ Each consumer iteration:
    the producer span.
 6. **Rate-limit and reservation acquire** when the actor declares them and a
    registry is registered at LOOP scope. A denial snoozes the job and the actor is
-   not invoked. A reservation concurrency refusal is first re-probed locally for
-   a fixed short window (ten 0.1 s attempts, independent of `max_concurrency`,
-   woken immediately by a local bucket release); once that window exhausts, the
-   job reschedules on a shared short growing jittered ladder
+   not invoked. A reservation concurrency refusal is first re-probed locally with
+   an initial acquire plus ten re-attempts at a 0.1 s cadence (independent of
+   `max_concurrency`, woken immediately by a local bucket release); once that
+   window exhausts, the job reschedules on a shared short growing jittered ladder
    (`1s → 2s → 4s → 8s → 15s → 30s`, ±20%) keyed on
    `rate_limit_blocked_count` and capped by the denial's lease hint, so a short
    wait is not parked for a full lease. The ladder applies uniformly to every

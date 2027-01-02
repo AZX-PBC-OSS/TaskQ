@@ -31,9 +31,10 @@ duplicates now get the same deduplicated candidate set as `InMemoryBackend`.
 Two timings change for jobs refused a concurrency reservation slot (leased-slot
 buckets, queue caps, per-partition budgets, and workflow step-level buckets):
 
-- The consumer's local re-probe of a denied acquire is now a fixed window of ten
-  0.1 s attempts (about one second), woken immediately by a local release. It no
-  longer scales with `max_concurrency`, which previously allowed up to
+- The consumer's local re-probe of a denied acquire is now an initial acquire plus
+  ten re-attempts at a 0.1 s cadence (about one second), woken immediately by a
+  local release. It no longer scales with `max_concurrency`, which previously
+  allowed up to
   `2 × max_concurrency` re-attempts and amplified database load and consumer-slot
   contention on large workers. A bare call without settings uses the same bound.
 - When the local window exhausts, a reservation concurrency refusal reschedules on
