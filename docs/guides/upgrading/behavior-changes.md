@@ -19,7 +19,7 @@ naming the duplicate queue(s) and asking you to list each queue once. Before
 this change, worker and unbudgeted workgroup load accepted duplicates, and a
 duplicated queue list could make PostgreSQL dispatch fan out duplicate
 identity-less candidates and claim fewer unique jobs in a bounded round than
-the list contained.
+were available.
 
 Fix affected configs by listing each queue once: `TASKQ_QUEUES=default,priority`
 or `--queues default --queues priority`. Direct

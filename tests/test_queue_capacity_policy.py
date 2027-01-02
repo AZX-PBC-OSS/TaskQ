@@ -140,6 +140,18 @@ def test_policy_rejects_duplicate_queues_without_budgets() -> None:
     assert "budgeted dispatch" not in message
 
 
+def test_policy_from_settings_rejects_duplicate_queues_without_budgets() -> None:
+    settings = SimpleNamespace(
+        queues=["default", "default"],
+        max_concurrency=2,
+        queue_concurrency_reserved={},
+        queue_concurrency_weights={},
+    )
+
+    with pytest.raises(QueueCapacityValidationError, match=r"duplicate queue\(s\): 'default'"):
+        QueueCapacityPolicy.from_settings(settings)
+
+
 @pytest.mark.parametrize(
     ("raw", "match"),
     [

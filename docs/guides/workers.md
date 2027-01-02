@@ -520,7 +520,10 @@ TRANSIENT scope whose teardown runs after each job regardless of outcome.
 
 Each consumer iteration:
 
-1. **Dequeue** from `local_queue`, racing `shutdown_event`.
+1. **Dequeue** from `local_queue`, racing `shutdown_event` and
+   `producer_stop_event`. Queued takes allocate no task; an idle take allocates
+   one queue-get task, while the two stop-event waiters are reused for the
+   consumer loop's lifetime.
 2. **Actor lookup.** A missing actor logs `dispatch-actor-not-found` and releases
    the claim (`outcome="released"`, `released_reason="actor-not-found"`) with a 10 s
    snooze, so the row returns to `scheduled` without consuming an attempt or

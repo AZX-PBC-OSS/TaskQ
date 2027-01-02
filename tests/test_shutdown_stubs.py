@@ -821,6 +821,29 @@ async def test_consumer_loop_trickled_takes_allocate_one_get_task_per_idle_take(
 
 
 @pytest.mark.parametrize("kind", ["stub", "di"])
+async def test_consumer_loop_prequeued_shutdown_race_still_dispatches_the_taken_job(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = _stub_deps()
+    queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    job = _make_job()
+    queue.put_nowait(job)
+    shutdown_event = asyncio.Event()
+    consumed: list[JobId] = []
+
+    task = _start_consumer_for_loop(kind, deps, queue, shutdown_event, monkeypatch, consumed.append)
+    # Let the consumer enter its pre-take scheduler yield, then win the same
+    # turn as the already-queued row. A shutdown-only both-done turn must run
+    # that row rather than leaving it locked until lease expiry.
+    await asyncio.sleep(0)
+    shutdown_event.set()
+    await task
+
+    assert consumed == [job.id]
+    assert queue.qsize() == 0
+
+
+@pytest.mark.parametrize("kind", ["stub", "di"])
 async def test_consumer_loop_shutdown_fallthrough_leaves_no_pending_tasks(
     kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

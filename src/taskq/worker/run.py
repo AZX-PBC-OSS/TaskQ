@@ -2509,15 +2509,20 @@ class _ConsumerTakeWaiter:
         if self._shutdown_event.is_set() or self._producer_stop_event.is_set():
             return None
         # Yield one scheduler turn before taking: the task-based race this
-        # replaces always suspended here, so a stop event set by another ready
-        # task on this turn is observed before a queued row is taken.
+        # replaces always suspended here, so same-turn queue and stop completions
+        # keep their both-done classification instead of bypassing the race.
         await asyncio.sleep(0)
-        if self._shutdown_event.is_set() or self._producer_stop_event.is_set():
-            return None
         try:
-            return self._local_queue.get_nowait()
+            job = self._local_queue.get_nowait()
         except asyncio.QueueEmpty:
-            pass
+            if self._shutdown_event.is_set() or self._producer_stop_event.is_set():
+                return None
+        else:
+            # A shutdown-only both-done turn still dispatches the row it took;
+            # producer-stop instead leaves the taken row to the drain hand-back.
+            if self._producer_stop_event.is_set():
+                return None
+            return job
         assert self._shutdown_wait is not None
         assert self._producer_stop_wait is not None
         q_get: asyncio.Task[JobRow] = asyncio.create_task(self._local_queue.get())

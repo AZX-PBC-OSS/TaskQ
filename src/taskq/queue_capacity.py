@@ -315,8 +315,6 @@ class QueueCapacityPolicy:
             if raw_weights is not None
             else {}
         )
-        if not reserved_map and not weights_map:
-            return None
         queues: Sequence[str] = getattr(settings, "queues", ())
         max_concurrency: int = getattr(settings, "max_concurrency", 0)
         return cls.from_values(
