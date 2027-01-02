@@ -231,8 +231,8 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
         schema=schema,
         pods=("pod-1",),
         actors=((_ACTOR, _SOURCE_QUEUE),),
-        # One consumer slot, matching the one-slot cap under test, keeps the
-        # denial's local re-probe budget (two attempts per slot) short.
+        # One consumer slot matches the one-slot cap under test; the denial's
+        # fixed local re-probe budget does not scale with consumer count.
         settings_overrides={"max_concurrency": "1"},
     ) as fleet:
         pod = fleet.pod("pod-1")

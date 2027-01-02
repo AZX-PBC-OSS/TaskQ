@@ -47,10 +47,13 @@ buckets, queue caps, per-partition budgets, and workflow step-level buckets):
   unchanged. Run-level `run_reservations` waiting already used this ladder and its
   pacing is unchanged.
 
-Rate-limit denials (`source="rate_limit"`) and `key_capacity` guardrails do not
-use this ladder; their existing `retry_after` handling is unchanged, including
-actor retry jitter on the vanilla actor path. A denial still consumes no retry
-budget, writes no attempt or event rows, and terminates only at `schedule_to_close`.
+Rate-limit denials (`source="rate_limit"`) and vanilla or workflow step-level
+`key_capacity` guardrails do not use this lease-capped ladder; their existing
+`retry_after` handling is unchanged, including actor retry jitter on the vanilla
+actor path. Run-level keyed-materialisation refusals keep the existing uncapped
+run ladder described above. A denied job still consumes no retry budget and
+writes no attempt or event rows. The denial never terminalises it by itself;
+`schedule_to_close` can still expire through the ordinary deadline path.
 
 ### `GET /api/job/{job_id}/state` validates status and sequence and serves archived terminal snapshots
 

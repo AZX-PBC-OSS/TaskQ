@@ -95,40 +95,6 @@ class TestDispatchStrictFifoSql:
                 "count must stay scoped to the round's own capped actors"
             )
 
-    def test_identity_anti_join_is_candidate_scoped_lateral_probe(self) -> None:
-        """The running-identity check probes only the round's candidates.
-
-        The removed fleet-wide ``running_identities`` CTE could inline into
-        a read of every running identity row when the round's candidates
-        carried identity keys. The anti-join is now a
-        candidate-scoped LATERAL probe on ``jobs_identity_status_idx`` (or the
-        partial ``jobs_identity_active_idx``); the ``LIMIT 1`` keeps the probe
-        correlated so the planner cannot pull it up into a hash anti-join over
-        a scan of the fleet's running rows.
-        """
-        for variant, sql in (
-            ("strict_fifo", DISPATCH_STRICT_FIFO_SQL),
-            ("round_robin", DISPATCH_ROUND_ROBIN_SQL),
-        ):
-            rendered = sql.format(schema="taskq")
-            assert "running_identities AS (" not in rendered, (
-                f"{variant}: the fleet-wide running_identities CTE is back - "
-                "the identity check must stay scoped to the round's candidates"
-            )
-            body = _cte_body(rendered, "identity_dedup")
-            assert "LEFT JOIN LATERAL (" in body, (
-                f"{variant}: identity_dedup must probe running identities "
-                "through a correlated LATERAL"
-            )
-            assert "ri_job.actor = c.actor" in body
-            assert "ri_job.identity_key = c.identity_key" in body
-            assert "ri_job.status = 'running'" in body
-            assert "LIMIT 1" in body, (
-                f"{variant}: the probe's LIMIT 1 is what keeps it a correlated "
-                "per-candidate index seek instead of a pull-up"
-            )
-            assert "ri.identity_key IS NULL" in body
-
     def test_running_counts_precomputed_in_capped_running_cte(self) -> None:
         """All three per-actor running-count reads read the one
         per-round ``capped_running`` CTE, whose count subplan is

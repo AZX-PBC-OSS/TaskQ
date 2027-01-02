@@ -85,8 +85,13 @@ use does not. Check the row count for the bucket, or call
 `reservation.slot_rows_exist(pool)`, when a denial looks unexpected.
 
 When a rate limit, reservation, queue cap, or partition budget denies admission,
-the actor body never runs. The job reschedules at `now + retry_after`, the slot
-is freed, and no retry budget is spent. A denial writes no attempt or event rows.
+the actor body never runs and no retry budget is spent. Rate-limit denials and
+vanilla or workflow step-level `key_capacity` guardrails derive their wait from
+`retry_after` (with configured jitter where applicable). A leased-slot
+reservation concurrency denial first re-probes locally for a fixed short window,
+then uses a short growing ladder capped by its lease hint. A run-level
+`run_reservations` wait uses the same ladder uncapped and without the step-level
+local re-probe. A denial writes no attempt or event rows.
 For a vanilla job, contention is carried by `rate_limit_blocked_count` on the job
 row and `metadata.awaiting` names the bucket. A workflow row's flow-dispatch
 denial also increments `rate_limit_blocked_count`; its

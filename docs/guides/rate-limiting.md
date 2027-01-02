@@ -1730,7 +1730,7 @@ from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 | Attribute | Type | Description |
 |---|---|---|
 | `bucket_name` | `str` | Name of the primitive that denied the request. |
-| `retry_after` | `timedelta` | How long to wait; always a non-`None` `timedelta >= timedelta(0)`. |
+| `retry_after` | `timedelta` | Advisory retry hint; always a non-`None` `timedelta >= timedelta(0)`. Rate-limit denials and vanilla or workflow step-level `key_capacity` guardrails derive their wait from it; leased reservation concurrency refusals use it to cap the growing reschedule ladder. |
 
 `DEFAULT_RESERVATION_BACKOFF` is `timedelta(seconds=5)`. The registry substitutes it
 when `RateLimitDecision.retry_after` is `None` (a fixed quota exhausted with

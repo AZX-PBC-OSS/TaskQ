@@ -522,8 +522,8 @@ async def test_the_run_seat_outlives_a_step_level_rate_limit_denial(
 
         assert gate.denied is not None and gate.denied.bucket_name == step_bucket
         assert gate.run_reservation_denied is False, (
-            "a step-level denial was misreported as a run-level one (its own "
-            "lease-priced hint is the right cadence there)"
+            "a step-level denial was misreported as a run-level one (the "
+            "lease-capped growing ladder is the right cadence there)"
         )
         seats = await wf_pool.fetch(
             f'SELECT bucket_name FROM "{wf_schema}".reservation_slots '  # noqa: S608

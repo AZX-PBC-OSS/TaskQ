@@ -609,13 +609,18 @@ result you return is the one kept.
 
 ## Backpressure: rate limits, Snooze, RetryAfter
 
-When a rate limit or reservation denies admission, the actor body never runs.
-The job reschedules at `now + retry_after` in the limiter's clock domain, the
-slot is freed, and no retry budget is spent. A denial writes no attempt or
-event rows; contention is carried by `rate_limit_blocked_count` on the job
-row, and `metadata.awaiting` names the bucket. A denial never terminally fails
-a job by itself; `schedule_to_close` can still expire and fail it through the
-ordinary deadline path, and an operator cancel can still terminalise it.
+When a rate limit or reservation denies admission, the actor body never runs
+and no retry budget is spent. Rate-limit denials and vanilla or workflow
+step-level `key_capacity` guardrails derive their wait from `retry_after` in the
+limiter's clock domain (with configured jitter where applicable). A leased-slot
+reservation concurrency denial first re-probes locally for a fixed short window,
+then reschedules on a short growing ladder capped by its lease hint. A run-level
+`run_reservations` wait uses the same ladder uncapped and without the step-level
+local re-probe. A denial writes no attempt or event rows; contention is carried
+by `rate_limit_blocked_count`
+on the job row, and `metadata.awaiting` names the bucket. A denial never
+terminally fails a job by itself; `schedule_to_close` can still expire and fail
+it through the ordinary deadline path, and an operator cancel can still terminalise it.
 
 Three "come back later" signals:
 

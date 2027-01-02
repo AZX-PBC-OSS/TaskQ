@@ -1184,8 +1184,8 @@ async def _handle_reservation_class_denied(
     # which is the crash bound rather than a live holder's completion time;
     # parking for a full lease strands the job past capacity that frees
     # moments later. Reschedule on the shared short growing jittered ladder
-    # (keyed on the denial counter), never past the lease hint so a bucket
-    # with a shorter lease is not stretched beyond its expiry. Uniform for
+    # (keyed on the denial counter), never past the lease hint so a shorter
+    # advisory hint still bounds the wait. Uniform for
     # every unexpired held slot refusal: acquire carries no holder-liveness
     # verdict, and dead-worker slot reclaim stays its own mechanism. Rate-limit
     # denials and key_capacity guardrails keep the raw retry_after hint, spread

@@ -340,13 +340,13 @@ async def _acquire_for_actor_with_denial_retry(
     redis_client_is_worker_owned: bool = False,
 ) -> list[AcquiredResource]:
     """Acquire the actor's rate-limit composition, re-probing a
-    reservation denial locally before accepting its hint-priced snooze.
+    reservation denial locally before rescheduling it.
 
     A denial under a burst-shaped over-admission (the claim admits past a
     queue cap before the holders' acquires commit, the cap's own post-claim
-    acquire is the authority that denies the excess) parks the job for the
-    earliest held lease's remaining life when snoozed, while the holders it
-    lost to complete and release their slots within one body length. The
+    acquire is the authority that denies the excess) must not park the job for
+    the earliest held lease's remaining life: the holders it lost to can
+    complete and release their slots within one body length. The
     lease hint is the CRASH bound (the holder dies, the sweep reclaims at
     expiry), never the completion time of a live holder, so a snooze priced
     from it strands the job past capacity that is about to free. The retry

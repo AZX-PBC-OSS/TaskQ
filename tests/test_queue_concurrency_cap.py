@@ -579,8 +579,8 @@ async def test_in_memory_moved_actor_admission_enforces_the_routing_queues_cap()
     backend.register_actor_config(actor=_MOVED_ACTOR, queue=_LABEL_QUEUE)
     worker_id = new_uuid()
     # The WorkerDeps duck type the DI dispatch path reads, Any-typed at the
-    # crossing (the _as_deps pattern). One consumer slot keeps the denial's
-    # local re-probe budget (two attempts per slot) short and deterministic.
+    # crossing (the _as_deps pattern). One consumer slot matches the one-slot
+    # cap under test; the denial's local re-probe budget is fixed independently.
     deps: Any = FakeWorkerDeps(settings_overrides={"TASKQ_MAX_CONCURRENCY": "1"})
 
     job_ids: list[JobId] = []
