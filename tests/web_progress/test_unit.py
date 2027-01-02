@@ -1305,7 +1305,10 @@ async def test_poll_state_bounds_a_nested_pool_dependency(
     app = FastAPI()
     app.include_router(router, prefix="/jobs")
 
-    async with asyncio.timeout(0.5):
+    # The outer bound only proves the request cannot hang forever; the 0.1s
+    # production deadline (0.05 + 0.05) is what the assertions check. A tight
+    # wall-clock bound can fire under loaded runners before the deadline answers.
+    async with asyncio.timeout(2.0):
         async with _asgi_client(app) as client:
             response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
 
@@ -1478,7 +1481,10 @@ async def test_poll_state_bounds_an_overridden_pool_resolver(
     app.dependency_overrides[resolve_pool] = stalled_override
     app.include_router(router, prefix="/jobs")
 
-    async with asyncio.timeout(0.5):
+    # The outer bound only proves the request cannot hang forever; the 0.1s
+    # production deadline (0.05 + 0.05) is what the assertions check. A tight
+    # wall-clock bound can fire under loaded runners before the deadline answers.
+    async with asyncio.timeout(2.0):
         async with _asgi_client(app) as client:
             response = await client.get(f"/jobs/api/job/{_JOB_ID}/state")
 
@@ -1507,7 +1513,10 @@ async def test_stream_entry_bounds_an_overridden_pool_resolver(
     app.dependency_overrides[resolve_pool] = stalled_override
     app.include_router(router, prefix="/jobs")
 
-    async with asyncio.timeout(0.5):
+    # The outer bound only proves the request cannot hang forever; the 0.1s
+    # production deadline (0.05 + 0.05) is what the assertions check. A tight
+    # wall-clock bound can fire under loaded runners before the deadline answers.
+    async with asyncio.timeout(2.0):
         async with _asgi_client(app) as client:
             response = await client.get(f"/jobs/api/job/{_JOB_ID}/progress/stream")
 
