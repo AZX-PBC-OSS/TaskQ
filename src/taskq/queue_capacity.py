@@ -72,6 +72,7 @@ def _validate_queue_name_charset(name: str) -> None:
 
 
 def _check_queue_name(name: str, *, where: str, field_name: str) -> None:
+    """Validate *name* against the canonical rule, carrying its detail under *where*."""
     try:
         _validate_queue_name_charset(name)
     except ValueError as exc:
@@ -86,8 +87,9 @@ def validate_subscribed_queue_names(
     Every list entry must be a string satisfying the canonical queue-name
     charset, and the list must not repeat a queue. Settings load, workgroup
     config, and the capacity-policy builder all call this helper, so their
-    charset and duplicate-queue acceptance cannot drift. Returns a fresh
-    ``list[str]`` in the caller's original order.
+    charset and duplicate-queue acceptance cannot drift. Charset rejections
+    wrap the canonical validator's detail under the offending list position.
+    Returns a fresh ``list[str]`` in the caller's original order.
     """
     validated: list[str] = []
     seen: set[str] = set()
@@ -99,14 +101,7 @@ def validate_subscribed_queue_names(
                 f"{field_name}[{idx}] must be a string, got {item!r}",
                 field_name=field_name,
             )
-        try:
-            _validate_queue_name_charset(item)
-        except ValueError as exc:
-            raise QueueCapacityValidationError(
-                f"{field_name}[{idx}] must be a valid queue name (letters, "
-                f"digits, '_', '.', '-'; no ':'), got {item!r}",
-                field_name=field_name,
-            ) from exc
+        _check_queue_name(item, where=f"{field_name}[{idx}]", field_name=field_name)
         if item in seen and item not in reported_duplicates:
             reported_duplicates.add(item)
             duplicates.append(item)

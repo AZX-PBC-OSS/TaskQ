@@ -10,7 +10,8 @@ recent additions.
 
 ### Duplicate subscribed queue names are rejected at worker and workgroup load
 
-`TASKQ_QUEUES`, repeated `--queues` flags, and workgroup `queues` arrays now
+`TASKQ_QUEUES`, repeated `--queues` flags, and each workgroup worker's effective
+`queues` array (its own or inherited from `[defaults]`) now
 reject duplicate queue names at load, even when no per-queue capacity budgets
 are configured. `WorkerSettings.load_from_dict` raises `DotEnvModelError`
 (`taskq worker` prints the message and exits `1`), and direct
@@ -19,7 +20,8 @@ naming the duplicate queue(s) and asking you to list each queue once. Before
 this change, worker and unbudgeted workgroup load accepted duplicates, and a
 duplicated queue list could make PostgreSQL dispatch fan out duplicate
 identity-less candidates and claim fewer unique jobs in a bounded round than
-were available.
+were available. Non-worker commands (`taskq doctor`, `taskq health *`, and
+hypertable migrations) do not read or validate `TASKQ_QUEUES`.
 
 Fix affected configs by listing each queue once: `TASKQ_QUEUES=default,priority`
 or `--queues default --queues priority`. Direct

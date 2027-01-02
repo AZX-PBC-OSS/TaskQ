@@ -424,6 +424,7 @@ def reservation_denial_backoff(
     blocked_count: int,
     *,
     cap: timedelta | None = None,
+    rng: random.Random | None = None,
 ) -> timedelta:
     """The wait before a denied reservation waiter re-attempts its acquire.
 
@@ -434,18 +435,21 @@ def reservation_denial_backoff(
     de-synchronise and adjacent uncapped bands do not overlap. *cap* bounds
     the jitter band, used by leased-slot denials so a shorter remaining lease
     hint is never stretched past that hint without collapsing every waiter
-    onto the cap itself.
+    onto the cap itself. *rng* overrides the production jitter source for
+    deterministic callers; omitted, it uses the shared production RNG.
     """
     rung = min(max(blocked_count, 0), len(_RESERVATION_DENIAL_BACKOFF_LADDER_S) - 1)
     raw_s = _RESERVATION_DENIAL_BACKOFF_LADDER_S[rung]
+    source = rng if rng is not None else _production_rng
     if cap is None:
         return apply_jitter(
             timedelta(seconds=raw_s),
             _RESERVATION_DENIAL_BACKOFF_JITTER,
+            rng=source,
         )
     cap_s = cap.total_seconds()
     lower, upper = _capped_jitter_band(raw_s, cap_s, _RESERVATION_DENIAL_BACKOFF_JITTER)
-    return timedelta(seconds=_draw_in_band(lower, upper, _production_rng.random(), cap_s))
+    return timedelta(seconds=_draw_in_band(lower, upper, source.random(), cap_s))
 
 
 def compute_backoff(

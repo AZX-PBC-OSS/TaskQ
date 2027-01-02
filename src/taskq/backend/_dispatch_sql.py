@@ -152,8 +152,9 @@ The geometry below pins each stage to the round's own constants:
   row with an identity_key. The removed ``running_identities`` CTE was a
   single-reference CTE the planner could inline; measured with 1000
   unrelated identity-keyed running rows it planned as a Seq Scan of all
-  1000 rows where the candidate probe does one index-only seek per
-  candidate. Pinned by tests/test_dispatch_running_rows_scope_bound.py.
+  1000 rows where the candidate probe does one indexed seek per
+  candidate (the partial ``jobs_identity_active_idx`` may heap-filter
+  ``status='running'``). Pinned by tests/test_dispatch_running_rows_scope_bound.py.
 * the terminal UPDATE re-finds its rows through
   ``j.id = any(ARRAY(SELECT id FROM eligible))``, the id array
   materializes once as an InitPlan and the ScalarArrayOp is served

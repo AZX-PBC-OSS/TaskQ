@@ -4351,16 +4351,19 @@ class WorkerSettings(TaskQSettings):
         return self.shutdown_budget_is_sufficient_for(has_isolated_actors=False)
 
 
-#: ``WorkerSettings`` field names excluding the worker-dispatch-only per-queue
-#: capacity maps (``queue_concurrency_reserved`` and
-#: ``queue_concurrency_weights``). Non-worker callers (``taskq doctor``,
-#: ``taskq migrate up``/``disable-hypertables``, ``taskq health``, and the
-#: workgroup supervisor's health-pool/grace-window loads) pass this tuple to
-#: ``WorkerSettings.load_with_overrides(..., field_names=...)`` so shared
-#: deployment environments carrying worker-only capacity maps for queues passed
-#: via ``taskq worker --queues`` never block commands that do not run a worker.
+#: ``WorkerSettings`` field names excluding the worker-dispatch-only queue
+#: selection and per-queue capacity maps (``queues``,
+#: ``queue_concurrency_reserved``, and ``queue_concurrency_weights``).
+#: Non-worker callers (``taskq doctor``, ``taskq migrate up``/``disable-hypertables``,
+#: ``taskq health *``, and the workgroup supervisor's health-pool/grace-window
+#: loads) pass this tuple to ``WorkerSettings.load_with_overrides(...,
+#: field_names=...)`` so shared deployment environments carrying worker-only
+#: queue selection or capacity maps for queues passed via ``taskq worker
+#: --queues`` never block commands that do not run a worker. Those non-worker
+#: paths neither read nor validate ambient ``TASKQ_QUEUES`` (including its
+#: charset and duplicate-name checks) and receive the default ``["default"]``.
 SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS: Final[tuple[str, ...]] = tuple(
     name
     for name in WorkerSettings.get_fields()
-    if name not in {"queue_concurrency_reserved", "queue_concurrency_weights"}
+    if name not in {"queues", "queue_concurrency_reserved", "queue_concurrency_weights"}
 )

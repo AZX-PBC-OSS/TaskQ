@@ -207,7 +207,8 @@ After `candidates`, both variants share the same downstream steps:
 identity_dedup      → DISTINCT ON (actor, identity_key) for identity-gated jobs
                       whose identity is not already running (a candidate-scoped
                       LIMIT 1 index probe on jobs_identity_status_idx per
-                      candidate, never a fleet-wide running-identity scan),
+                      candidate (or the partial jobs_identity_active_idx),
+                      never a fleet-wide running-identity scan),
                       UNION ALL non-identity jobs
 ranked              → ROW_NUMBER() OVER (PARTITION BY actor ORDER BY …) as pending_rank
                       MATERIALIZED: the optimization fence that finalizes ranks before the cut

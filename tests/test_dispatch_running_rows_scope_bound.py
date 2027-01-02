@@ -8,8 +8,9 @@ admits, plus (in the capped shape) the polled actor's own running rows.
 The identity anti-join is the same axis: unrelated running rows carrying
 an ``identity_key`` must not be read by the round. It is a candidate-scoped
 LATERAL probe (one indexed ``LIMIT 1`` lookup per candidate identity on
-``jobs_identity_status_idx``), never a fleet-wide running-identity scan,
-and its row work stays flat as the identity-keyed fleet grows.
+``jobs_identity_status_idx`` or the partial ``jobs_identity_active_idx``),
+never a fleet-wide running-identity scan, and its row work stays flat as the
+identity-keyed fleet grows.
 The unguarded statement paid this axis on every round through the
 ``running_per_actor`` CTE: referenced three times, so materialized once
 per round, scanning and aggregating every running row in the fleet

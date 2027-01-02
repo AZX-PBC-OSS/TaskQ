@@ -190,8 +190,9 @@ queue settings. One process serves any subset of queues per polling round. Actor
 choose their home queue with `@actor(queue="...")`; a worker that does not subscribe
 to a job's effective queue never claims that job. Pass `--queues` once per name;
 use `TASKQ_QUEUES` for comma-separated input. Queue names must be unique: a
-repeated name in `TASKQ_QUEUES`, repeated `--queues` flags, or a workgroup
-`queues` list is rejected at load, so list each queue once.
+repeated name in `TASKQ_QUEUES`, repeated `--queues` flags, or each workgroup
+worker's effective `queues` array (its own or inherited from `[defaults]`) is
+rejected at load, so list each queue once.
 
 ### Actors on unconsumed queues
 
@@ -521,9 +522,9 @@ TRANSIENT scope whose teardown runs after each job regardless of outcome.
 Each consumer iteration:
 
 1. **Dequeue** from `local_queue`, racing `shutdown_event` and
-   `producer_stop_event`. Queued takes allocate no task; an idle take allocates
-   one queue-get task, while the two stop-event waiters are reused for the
-   consumer loop's lifetime.
+   `producer_stop_event`. A row taken on a shutdown-only race still dispatches
+   in this iteration; when `producer_stop_event` is set (draining), the row is
+   not dispatched and the drain hand-back re-pends it to the fleet.
 2. **Actor lookup.** A missing actor logs `dispatch-actor-not-found` and releases
    the claim (`outcome="released"`, `released_reason="actor-not-found"`) with a 10 s
    snooze, so the row returns to `scheduled` without consuming an attempt or
