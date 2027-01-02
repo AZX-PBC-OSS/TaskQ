@@ -1713,8 +1713,8 @@ async def test_sliding_window_deny_then_allow() -> None:
 For the denial side against real Redis, the fleet demo
 (`uv run python -m examples.fleet_demo.run_demo`) hammers two Redis-backed limiters
 and shows what a denial does to the job row: the dispatch rolls back, the row
-re-pends as `scheduled` at `now + retry_after_seconds`, and no retry budget is
-consumed.
+re-pends as `scheduled` after the actor's retry jitter spreads the limiter's
+`retry_after_seconds` hint, and no retry budget is consumed.
 
 ---
 

@@ -76,11 +76,11 @@ decision log (`"event":"rate-limit-decision"`, `"allowed":false`) with the
 `retry_after_seconds` the limiter computed before a token or GCRA TAT slot
 frees up.
 
-The denied dispatch is rolled back and the row re-pends as `scheduled` with
-`scheduled_at = now + retry_after`, so the Retry-After becomes the row's due
-time without consuming retry budget (`rate_limit_blocked_count` counts it,
-`attempt` does not move). The insights `wait` table at the end of the act reads
-these rows as the `deferred` segment.
+The denied dispatch is rolled back and the row re-pends as `scheduled` after
+the actor's retry jitter spreads the Retry-After hint, so the jittered hint
+determines the row's due time without consuming retry budget
+(`rate_limit_blocked_count` counts it, `attempt` does not move). The insights
+`wait` table at the end of the act reads these rows as the `deferred` segment.
 
 ## Act 3: the operator cancel and the ownership verdict
 

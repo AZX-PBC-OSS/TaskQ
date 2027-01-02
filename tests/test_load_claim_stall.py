@@ -26,6 +26,12 @@ two deep, two real worker subprocesses at ``TASKQ_MAX_CONCURRENCY``
   acquire run before ``register``) was a blind spot a burst fills with
   double claims - the reported "claimed-but-stalled exceeds the queue's
   cap" (io 17 > 12) at twice the worker's ``max_concurrency``.
+
+The assembled pin at the foot of the module runs all of these together
+through the real production composition - validated ``WorkerSettings``,
+Postgres ``dispatch_batch`` rounds, ``di_consumer_loop`` with its shared
+take waiters, and the real PG ``ConcurrencyReservation`` - and holds the
+cross-slice contract on one capped queue with an identity-keyed job pair.
 """
 
 from __future__ import annotations
@@ -37,18 +43,34 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Literal, cast
 
+import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from taskq._di.registry import ProviderRegistry
+from taskq._di.scope import Scope
 from taskq._ids import new_base62, new_uuid
-from taskq.backend._protocol import Backend, JobRow
+from taskq.actor import actor
+from taskq.backend._protocol import Backend, EnqueueArgs, IdentityKey, JobId, JobRow
+from taskq.backend.clock import Clock, SystemClock
+from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.context import JobContext
 from taskq.exceptions import ReservationUnavailable
-from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit._provider import register_rate_limit_registry
+from taskq.ratelimit.registry import (
+    RateLimitRegistry,
+    queue_concurrency_reservation_name,
+)
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.testing.assertions import wait_for, wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import JobDmlWindow
-from taskq.worker.run import producer_loop
-from tests._fleet import fleet_actor_config, open_fleet
+from taskq.worker.leader import MaintenanceLeader
+from taskq.worker.run import di_consumer_loop, producer_loop
+from tests._di_scopes import BootstrappedScopes
+from tests._dispatch_admission import register_pg_queue_cap
+from tests._fleet import Fleet, fleet_actor_config, open_fleet
 from tests.conftest import interpreter_is_traced
 
 pytestmark = pytest.mark.integration
@@ -567,3 +589,336 @@ async def test_burst_fan_out_does_not_stall_on_a_queue_cap(pg_dsn: str) -> None:
             "every burst job must reach succeeded: a denied claim that "
             "exhausts its local retry must still recover, never strand"
         )
+
+
+# ── Integration: the assembled hot path, all five slices together ───────
+
+
+_ASSEMBLED_QUEUE = "assembled_hotpath_q"
+_HOLDER_ACTOR = "assembled_holder_actor"
+_PEER_ACTOR = "assembled_peer_actor"
+_UNRELATED_ACTOR = "assembled_unrelated_actor"
+# One slot: the round admits the holder and the peer together (the cap
+# damper only folds actors that HOLD, the acquire is the admission
+# authority), so the peer's post-claim acquire is denied against a full
+# bucket - the production over-admission shape, deterministically.
+_ASSEMBLED_CAP_SLOTS = 1
+_ASSEMBLED_CAP_LEASE = timedelta(seconds=60)
+
+
+class _AssembledPayload(BaseModel):
+    marker: str = ""
+
+
+async def _seed_unrelated_running_identity_row(fleet: Fleet, identity_key: str) -> None:
+    """A running row on an identity this worker never dispatches.
+
+    The assembled round must dispatch correctly with an unrelated
+    identity-keyed running population in ``jobs`` - the candidate-scoped
+    identity anti-join reads only the round's own candidates' identities,
+    so this row neither blocks a claim nor prices into the round.
+    """
+    await fleet.fetch(
+        'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, status, priority, scheduled_at, max_attempts, "
+        "retry_kind, attempt, locked_by_worker, lock_expires_at, started_at, "
+        "last_heartbeat_at, identity_key) "
+        "VALUES ($1, $2, $3, '{{\"v\": 1}}'::jsonb, 'running', 0, statement_timestamp(), "
+        "3, 'transient', 1, $4, statement_timestamp() + interval '30 minutes', "
+        "statement_timestamp(), statement_timestamp(), $5)",
+        new_uuid(),
+        _UNRELATED_ACTOR,
+        "assembled_unrelated_q",
+        new_uuid(),
+        identity_key,
+    )
+
+
+async def _assembled_job_state(fleet: Fleet, job_id: JobId) -> asyncpg.Record:
+    """The one job's assembled-path observable: status, denial counter,
+    the awaiting stamp, and PG's own clock beside ``scheduled_at``."""
+    rows = await fleet.fetch(
+        "SELECT id, status, attempt, rate_limit_blocked_count, "
+        "metadata->>'awaiting' AS awaiting, "
+        'scheduled_at, statement_timestamp() AS read_at FROM "{schema}".jobs WHERE id = $1',
+        job_id,
+    )
+    assert len(rows) == 1, f"job {job_id} vanished from jobs"
+    return rows[0]
+
+
+async def test_assembled_hotpath_claims_denies_and_recovers_on_a_capped_queue(
+    pg_dsn: str,
+) -> None:
+    """The five hot-path changes, working together on one real worker loop.
+
+    Composition under test (no stubbed dispatch, no mocked reservation
+    SQL): validated ``WorkerSettings`` feed ``producer_loop``'s PG
+    ``dispatch_batch`` rounds; ``di_consumer_loop`` takes the rows through
+    its loop-scoped take waiters; the queue's leased-slot cap is a real PG
+    ``ConcurrencyReservation`` resolved through the DI loop scope; the
+    maintenance leader owns the scheduled-row re-promotion the denial
+    recovery depends on; a denied claim rides the bounded local retry and
+    the short growing reschedule ladder; a clean shutdown reaps every
+    waiter task.
+
+    Choreography, synchronized by events and PG state (no wall-clock
+    sleeps): the holder's body blocks while it owns the queue's only
+    slot; the identity-less peer is enqueued into a full bucket, denied,
+    and must reschedule on the ladder - seconds, never the 60 s lease
+    hint; the holder's same-identity twin must stay pending the whole
+    time (identity dedup); releasing the holder drains everything and the
+    loops shut down without leaking a task.
+    """
+    schema = f"claim_stall_assembled_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_HOLDER_ACTOR, _ASSEMBLED_QUEUE), (_PEER_ACTOR, _ASSEMBLED_QUEUE)),
+        settings_overrides={
+            "queues": _ASSEMBLED_QUEUE,
+            "max_concurrency": "4",
+            "poll_interval": "0.05",
+            "notify_enabled": "false",
+            "lock_lease": str(int(_ASSEMBLED_CAP_LEASE.total_seconds())),
+        },
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        settings = pod.deps.settings
+        assert tuple(settings.queues) == (_ASSEMBLED_QUEUE,), (
+            "the worker boots on validated, duplicate-free subscribed queues"
+        )
+
+        # The queue's fleet-wide leased-slot cap, stored on the queues row
+        # and registered in the worker's registry exactly as the cap
+        # refresh loop does; the acquire runs against the real bucket.
+        cap_bucket = queue_concurrency_reservation_name(_ASSEMBLED_QUEUE)
+        registry = RateLimitRegistry()
+        await register_pg_queue_cap(
+            pod.deps.worker_pool,
+            fleet.schema,
+            _ASSEMBLED_QUEUE,
+            slots=_ASSEMBLED_CAP_SLOTS,
+            lease=_ASSEMBLED_CAP_LEASE,
+            registry=registry,
+        )
+
+        await _seed_unrelated_running_identity_row(fleet, "unrelated:1")
+        await _seed_unrelated_running_identity_row(fleet, "unrelated:2")
+
+        now = datetime.now(UTC)
+        holder_id = JobId(new_uuid())
+        await pod.backend.enqueue(
+            EnqueueArgs(
+                id=holder_id,
+                actor=_HOLDER_ACTOR,
+                queue=_ASSEMBLED_QUEUE,
+                payload={"marker": str(holder_id)},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=now - timedelta(seconds=1),
+                identity_key=IdentityKey("assembled:holder"),
+            )
+        )
+
+        holder_started = asyncio.Event()
+        holder_release = asyncio.Event()
+        peer_ran = asyncio.Event()
+
+        @actor(name=_HOLDER_ACTOR, queue=_ASSEMBLED_QUEUE)
+        async def _holder_job(
+            payload: _AssembledPayload, ctx: JobContext[_AssembledPayload]
+        ) -> None:
+            del payload, ctx
+            holder_started.set()
+            await holder_release.wait()
+
+        @actor(name=_PEER_ACTOR, queue=_ASSEMBLED_QUEUE)
+        async def _peer_job(payload: _AssembledPayload, ctx: JobContext[_AssembledPayload]) -> None:
+            del payload, ctx
+            peer_ran.set()
+
+        di_registry = ProviderRegistry()
+        di_registry.register_value(Clock, Scope.PROCESS, SystemClock())
+        register_rate_limit_registry(di_registry, registry)
+
+        async with BootstrappedScopes(di_registry, settings=settings) as scopes:
+            enqueuer = SubJobEnqueuer(
+                loop_scope_resolved=scopes.loop_scope.resolved_cache(),
+                worker_pool=pod.deps.worker_pool,
+                backend=pod.backend,
+            )
+            local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
+            shutdown_event = asyncio.Event()
+            slot_freed = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            tasks_before = set(asyncio.all_tasks(loop))
+
+            producer_task = asyncio.create_task(
+                producer_loop(
+                    pod.deps,
+                    local_queue,
+                    shutdown_event,
+                    pod.deps.producer_stop_event,
+                    backend=pod.backend,
+                    worker_id=pod.worker_id,
+                    slot_freed_event=slot_freed,
+                )
+            )
+            leader_task = asyncio.create_task(
+                MaintenanceLeader(
+                    pod.deps,
+                    pod.worker_id,
+                    pod.backend,
+                    clock=SystemClock(),
+                    rate_limit_registry=registry,
+                ).run(shutdown_event)
+            )
+            consumer_tasks = [
+                asyncio.create_task(
+                    di_consumer_loop(
+                        pod.deps,
+                        local_queue,
+                        shutdown_event,
+                        backend=pod.backend,
+                        worker_id=pod.worker_id,
+                        registry=di_registry,
+                        process_scope=scopes.process_scope,
+                        thread_scope=scopes.thread_scope,
+                        loop_scope=scopes.loop_scope,
+                        actor_registry={_HOLDER_ACTOR: _holder_job, _PEER_ACTOR: _peer_job},
+                        enqueuer=enqueuer,
+                        slot_freed_event=slot_freed,
+                    )
+                )
+                for _ in range(settings.max_concurrency)
+            ]
+            try:
+                # The holder's body only runs after its post-claim acquire
+                # won the queue's only slot through the real PG reservation.
+                await wait_for(holder_started, timeout=15.0, description="the holder's acquire")
+                slots = await fleet.fetch(
+                    "SELECT job_id, lease_expires_at, statement_timestamp() AS read_at "
+                    'FROM "{schema}".reservation_slots '
+                    "WHERE bucket_name = $1 AND job_id IS NOT NULL AND NOT draining",
+                    cap_bucket,
+                )
+                assert len(slots) == 1 and slots[0]["job_id"] == holder_id, (
+                    "the holder must own the queue's one leased slot in the real bucket"
+                )
+                assert slots[0]["lease_expires_at"] - slots[0][
+                    "read_at"
+                ] > _ASSEMBLED_CAP_LEASE - timedelta(seconds=10), (
+                    "the held slot's lease is the configured long lease"
+                )
+
+                # The over-admission shape, enqueued into a full bucket: the
+                # peer's actor holds nothing so the claim round admits it,
+                # and its post-claim acquire is the authority that denies it.
+                peer_id = JobId(new_uuid())
+                await pod.backend.enqueue(
+                    EnqueueArgs(
+                        id=peer_id,
+                        actor=_PEER_ACTOR,
+                        queue=_ASSEMBLED_QUEUE,
+                        payload={"marker": str(peer_id)},
+                        max_attempts=3,
+                        retry_kind="transient",
+                        scheduled_at=datetime.now(UTC),
+                    )
+                )
+                # The holder's same-identity twin: identity dedup must keep
+                # it unclaimed for the entire life of the running holder.
+                twin_id = JobId(new_uuid())
+                await pod.backend.enqueue(
+                    EnqueueArgs(
+                        id=twin_id,
+                        actor=_HOLDER_ACTOR,
+                        queue=_ASSEMBLED_QUEUE,
+                        payload={"marker": str(twin_id)},
+                        max_attempts=3,
+                        retry_kind="transient",
+                        scheduled_at=datetime.now(UTC),
+                        identity_key=IdentityKey("assembled:holder"),
+                    )
+                )
+
+                async def _peer_rescheduled() -> bool:
+                    row = await _assembled_job_state(fleet, peer_id)
+                    return (
+                        row["status"] == "scheduled"
+                        and row["rate_limit_blocked_count"] >= 1
+                        and row["awaiting"] == f"reservation:{cap_bucket}"
+                    )
+
+                await wait_for_condition(
+                    _peer_rescheduled,
+                    description="the denied peer's bounded retry exhausting into a reschedule",
+                    timeout=15.0,
+                )
+                row = await _assembled_job_state(fleet, peer_id)
+                delay = row["scheduled_at"] - row["read_at"]
+                assert timedelta(0) < delay <= timedelta(seconds=10), (
+                    f"the denied peer rescheduled {delay.total_seconds():.2f}s out: the "
+                    "growing ladder must price seconds, not the lease hint"
+                )
+                assert delay < _ASSEMBLED_CAP_LEASE, (
+                    "the denial must never park the job for the holder's remaining lease"
+                )
+
+                twin = await _assembled_job_state(fleet, twin_id)
+                assert twin["status"] == "pending" and twin["attempt"] == 0, (
+                    "the holder's same-identity twin must stay unclaimed while the "
+                    "holder runs: identity dedup on the assembled path"
+                )
+
+                # The holder frees its slot (and its identity): the peer's
+                # next ladder rung wins the slot, and the twin dispatches.
+                holder_release.set()
+                await wait_for(
+                    peer_ran,
+                    timeout=30.0,
+                    description="the denied peer completing once the holder released",
+                )
+
+                async def _all_three_succeeded() -> bool:
+                    states = [
+                        (await _assembled_job_state(fleet, j))["status"]
+                        for j in (holder_id, peer_id, twin_id)
+                    ]
+                    return all(s == "succeeded" for s in states)
+
+                await wait_for_condition(
+                    _all_three_succeeded,
+                    description="the holder, the peer and the twin draining to succeeded",
+                    timeout=30.0,
+                )
+
+                # Clean shutdown, part of the claim: the loops exit on the
+                # event, the shared take waiters reap every task, and nothing
+                # new is left pending. Verified here so a graceful-exit
+                # failure fails the test itself.
+                shutdown_event.set()
+                await asyncio.wait_for(
+                    asyncio.gather(producer_task, leader_task, *consumer_tasks),
+                    timeout=30.0,
+                )
+                leaked = set(asyncio.all_tasks(loop)) - tasks_before
+                assert not leaked, (
+                    f"{len(leaked)} task(s) leaked past shutdown: "
+                    f"{[t.get_name() or t.get_coro() for t in leaked]}"
+                )
+                assert not pod.deps.disowned_jobs, "no job may be disowned on this path"
+                assert pod.deps.drain_failures == 0, (
+                    "a denial reschedule is not a failure: the drain counter must stay clean"
+                )
+            finally:
+                # Failure-path teardown: stop the loops and reap without
+                # raising, so a body failure propagates unmasked.
+                shutdown_event.set()
+                for task in (producer_task, leader_task, *consumer_tasks):
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
