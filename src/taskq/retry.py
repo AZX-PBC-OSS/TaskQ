@@ -89,6 +89,7 @@ __all__ = [
     "invoke_on_success",
     "make_rate_limit_aware_classifier",
     "rate_limit_aware_classifier",
+    "reservation_denial_backoff",
     "safe_mark_failed_or_retry",
     "time_budget_as_interval",
 ]
@@ -406,6 +407,45 @@ def apply_jitter(
         raise ValueError(f"jitter must be in [0.0, 1.0], got {jitter}")
     source = rng if rng is not None else _production_rng
     return timedelta(seconds=_jittered_seconds(delay.total_seconds(), jitter, source))
+
+
+_RESERVATION_DENIAL_BACKOFF_LADDER_S: Final[tuple[float, ...]] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+"""The wait ladder a denied reservation waiter climbs, keyed on the row's
+``rate_limit_blocked_count``: short enough that the first rungs still pick up a
+freed slot promptly, long enough that a saturated bucket costs one denial per
+waiter per rung rather than a claim/deny spin."""
+
+_RESERVATION_DENIAL_BACKOFF_JITTER: Final[float] = 0.2
+"""The ladder's multiplicative-symmetric jitter: waiters denied in one round
+would otherwise re-attempt in lockstep on every rung."""
+
+
+def reservation_denial_backoff(
+    blocked_count: int,
+    *,
+    cap: timedelta | None = None,
+) -> timedelta:
+    """The wait before a denied reservation waiter re-attempts its acquire.
+
+    *blocked_count* is the row's ``rate_limit_blocked_count`` as the denied
+    attempt read it (the denial's own write increments it), so successive
+    denials climb ``1s -> 2s -> 4s -> 8s -> 15s -> 30s`` and stay at the
+    ceiling after that. The rung is spread by ``±20%`` so distinct waiters
+    de-synchronise and adjacent uncapped bands do not overlap. *cap* bounds
+    the jitter band, used by leased-slot denials so a shorter remaining lease
+    hint is never stretched past that hint without collapsing every waiter
+    onto the cap itself.
+    """
+    rung = min(max(blocked_count, 0), len(_RESERVATION_DENIAL_BACKOFF_LADDER_S) - 1)
+    raw_s = _RESERVATION_DENIAL_BACKOFF_LADDER_S[rung]
+    if cap is None:
+        return apply_jitter(
+            timedelta(seconds=raw_s),
+            _RESERVATION_DENIAL_BACKOFF_JITTER,
+        )
+    cap_s = cap.total_seconds()
+    lower, upper = _capped_jitter_band(raw_s, cap_s, _RESERVATION_DENIAL_BACKOFF_JITTER)
+    return timedelta(seconds=_draw_in_band(lower, upper, _production_rng.random(), cap_s))
 
 
 def compute_backoff(

@@ -233,31 +233,33 @@ hint prices the earliest held LEASE's expiry, which is the crash bound:
 a LIVE holder frees its slot at its job's completion, an unknown but
 typically sub-lease horizon the acquire statement cannot read. The
 retry spends this process's own consumer slot to re-probe the bucket on
-this cadence, woken early by local releases, before accepting the
-hint-priced snooze."""
+this cadence, woken early by local releases, within a fixed short
+window; beyond it the denial's growing reschedule ladder takes over
+without keeping a consumer slot parked."""
 
-_RESERVATION_DENIAL_RETRY_ATTEMPT_FLOOR: Final[int] = 10
-"""Lower bound on the acquire re-attempts a reservation denial earns
-when the worker's concurrency is unknown (a bare call without
-settings)."""
+_RESERVATION_DENIAL_RETRY_ATTEMPTS: Final[int] = 10
+"""Fixed re-attempt budget for one denied admission, independent of the
+worker's consumer count. Together with the 0.1 s cadence it bounds the
+local probe to about a second: a large worker cannot multiply denied-
+acquire statements per job or head-of-line block its consumer slots on
+a saturated bucket, while a near-term local release still wakes the
+retry immediately. Longer waits belong to the reschedule ladder."""
 
 
-def _denial_retry_attempts(settings: WorkerSettings | None) -> int:
-    """Re-attempt budget for one denied admission.
+async def _wait_for_bucket_release(
+    release_event: asyncio.Event,
+    timeout_s: float,
+) -> bool:
+    """Wait up to *timeout_s* for a local bucket release wake.
 
-    Scaled to the worker's own consumer count: the concurrent-denier
-    population is bounded by it (each denier holds one consumer slot),
-    and under a burst the bucket's holders release roughly one slot per
-    body length, each release letting about one waiting denier win, so a
-    denier needs at most one attempt per release until the denier cohort
-    is drained: twice the consumer count is attempt coverage with
-    margin. A worker with no settings (a bare ``consume_one_job`` call)
-    gets the floor.
+    Returns True when a release woke the wait, False on timeout. The
+    cancellation passed in from the caller propagates unchanged.
     """
-    mc = getattr(settings, "max_concurrency", None)
-    if not isinstance(mc, int) or mc <= 0:
-        return _RESERVATION_DENIAL_RETRY_ATTEMPT_FLOOR
-    return 2 * mc
+    try:
+        await asyncio.wait_for(release_event.wait(), timeout=timeout_s)
+    except TimeoutError:
+        return False
+    return True
 
 
 def _live_worker_pool(
@@ -333,6 +335,7 @@ async def _acquire_for_actor_with_denial_retry(
     clock: Clock,
     settings: WorkerSettings | None,
     job_log: structlog.stdlib.BoundLogger,
+    wait_for_release: Callable[[asyncio.Event, float], Awaitable[bool]],
     deps: WorkerDeps | None = None,
     redis_client_is_worker_owned: bool = False,
 ) -> list[AcquiredResource]:
@@ -347,13 +350,18 @@ async def _acquire_for_actor_with_denial_retry(
     lease hint is the CRASH bound (the holder dies, the sweep reclaims at
     expiry), never the completion time of a live holder, so a snooze priced
     from it strands the job past capacity that is about to free. The retry
-    re-probes the same composition on the local cadence: one acquire
-    statement per attempt, the composition's own rollback-on-denial keeps
-    every attempt all-or-nothing, and no claim, attempt counter, or snooze
-    write moves. When the budget exhausts (genuine saturation: the holders
-    keep their slots for the whole lease because their bodies do), the last
-    denial propagates and the caller's snooze path proceeds exactly as
-    before, its hint and doctrine unchanged.
+    re-probes the same composition on a fixed short local window: one
+    acquire statement per attempt, the composition's own rollback-on-denial
+    keeps every attempt all-or-nothing, and no claim, attempt counter, or
+    snooze write moves. The bound is a small constant independent of
+    ``max_concurrency`` so a wide worker cannot amplify denied acquires or
+    park its consumer slots on a saturated bucket, and a local release still
+    wakes the wait immediately. When the window exhausts (genuine saturation:
+    the holders keep their slots for the whole lease because their bodies
+    do), the last denial propagates and the caller's denial handler
+    reschedules the job on the short growing jittered backoff ladder capped
+    by the lease hint, so capacity that frees soon is still picked up without
+    a claim/deny spin.
 
     Re-raised immediately, never retried: a ``source != "reservation"``
     denial (a rate limit's own decision), a ``key_capacity`` guardrail (an
@@ -372,7 +380,7 @@ async def _acquire_for_actor_with_denial_retry(
         and (redis_client_is_worker_owned or redis_client is deps.redis_client)
     )
 
-    last_attempt = _denial_retry_attempts(settings)
+    last_attempt = _RESERVATION_DENIAL_RETRY_ATTEMPTS
     for attempt in range(last_attempt + 1):
         try:
             attempt_redis = (
@@ -414,11 +422,7 @@ async def _acquire_for_actor_with_denial_retry(
             # token: waking guarantees only that a release happened, the
             # next acquire decides.
             release_event = registry.bucket_release_event(exc.bucket_name)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    release_event.wait(),
-                    timeout=_RESERVATION_DENIAL_RETRY_BACKOFF_S,
-                )
+            await wait_for_release(release_event, _RESERVATION_DENIAL_RETRY_BACKOFF_S)
             release_event.clear()
     raise AssertionError("unreachable: every loop iteration returns or raises")
 
@@ -833,6 +837,7 @@ async def _acquire_rate_limits_or_route_denial(
                 clock=clock,
                 settings=settings,
                 job_log=job_log,
+                wait_for_release=_wait_for_bucket_release,
                 deps=deps,
                 redis_client_is_worker_owned=redis_client_is_worker_owned,
             )

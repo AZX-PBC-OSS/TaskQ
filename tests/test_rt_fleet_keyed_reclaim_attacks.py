@@ -909,9 +909,8 @@ async def test_old_generation_acquire_with_a_live_lease_vetoes_the_sweep(pg_dsn:
         await res.ensure_slots(pool)
         await _age_slots(pool, bucket, _HORIZON * 2)
 
-        # The previous release's acquire arm - the current
-        # _ACQUIRE_SQL_TEMPLATE verbatim minus the last_used_at stamp
-        # (the one line e5d2154 added to it).
+        # The previous release's acquire arm, preserved here without the
+        # last_used_at stamp (the one line e5d2154 added to it).
         old_acquire_sql = f"""\
 WITH free_slot AS (
     SELECT slot_index FROM "{_schema()}".reservation_slots

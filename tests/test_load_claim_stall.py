@@ -12,8 +12,9 @@ two deep, two real worker subprocesses at ``TASKQ_MAX_CONCURRENCY``
   a live holder's completion, so every over-admitted claim parked in
   ``scheduled`` for a full lease while the slots it lost to freed within
   one body length. The consumer now re-probes the acquisition locally
-  (bounded by its own consumer count, woken by local releases) before
-  accepting the snooze.
+  within a fixed short window independent of its consumer count (woken
+  by local releases), then reschedules on the growing denial ladder
+  capped by the lease hint.
 * The producer's empty-round wait did not listen for the consumers'
   slot-release event: a round the cap damper closed (headroom 0 while a
   cohort holds the cap) self-corrects the moment that cohort completes,
@@ -32,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Literal, cast
 
@@ -43,6 +44,7 @@ from taskq.backend._protocol import Backend, JobRow
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.testing.clock import FakeClock
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import producer_loop
@@ -254,9 +256,11 @@ class _FlakyRegistry:
         self.source = source
         self.reason = reason
         self.calls = 0
+        self.bucket_requests = 0
         self.release_event = asyncio.Event()
 
     def bucket_release_event(self, _name: str) -> asyncio.Event:
+        self.bucket_requests += 1
         return self.release_event
 
     async def acquire_for_actor(self, **_kwargs: object) -> list[object]:
@@ -271,22 +275,44 @@ class _FlakyRegistry:
         return []
 
 
+_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _ClockDrivenReleaseWait:
+    """Deterministic stand-in for the release wait, driven by a FakeClock.
+
+    A timeout advances the clock by the requested cadence; *wake_on_call*
+    (1-based) models a local release landing on that wait, setting the
+    bucket event and returning woken without advancing the clock.
+    """
+
+    def __init__(self, clock: FakeClock, *, wake_on_call: int | None = None) -> None:
+        self.clock = clock
+        self.wake_on_call = wake_on_call
+        self.calls: list[tuple[float, bool]] = []
+
+    async def __call__(self, release_event: asyncio.Event, timeout_s: float) -> bool:
+        call_no = len(self.calls) + 1
+        if self.wake_on_call == call_no:
+            release_event.set()
+        woken = release_event.is_set()
+        self.calls.append((timeout_s, woken))
+        if not woken:
+            self.clock.advance(timedelta(seconds=timeout_s))
+        return woken
+
+
 async def test_denial_retry_wins_when_a_local_release_lands() -> None:
     """A denied acquire re-probes on the bucket's release event and wins
-    the freed slot without a snooze: the retry is the mechanism that
-    keeps a burst's over-admitted claims from parking at the lease hint."""
+    the freed slot without a snooze or elapsed backoff: the retry is the
+    mechanism that keeps a burst's over-admitted claims from parking at
+    the lease hint."""
     from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
 
-    registry = _FlakyRegistry(denials=2)
-    # The holders release after ~150ms: the first wake wins the retry.
-    loop = asyncio.get_running_loop()
-
-    def _release_soon() -> None:
-        loop.call_later(0.15, registry.release_event.set)
-
-    loop.call_soon(_release_soon)
-
-    t0 = time.monotonic()
+    registry = _FlakyRegistry(denials=1)
+    clock = FakeClock(_EPOCH)
+    wait = _ClockDrivenReleaseWait(clock, wake_on_call=1)
+    started = clock.monotonic()
     acquired = await _acquire_for_actor_with_denial_retry(
         registry,  # type: ignore[arg-type]
         rate_limits=(),
@@ -296,27 +322,39 @@ async def test_denial_retry_wins_when_a_local_release_lands() -> None:
         payload=None,
         redis_client=None,
         pg_pool=None,
-        clock=None,  # type: ignore[arg-type]
+        clock=clock,
         settings=None,
         job_log=_quiet_log(),
+        wait_for_release=wait,
     )
-    elapsed = time.monotonic() - t0
     assert acquired == []
-    assert registry.calls == 3, "two denials then the win"
-    assert elapsed < 1.0, (
-        f"the retry took {elapsed:.2f}s despite the release wake landing at "
-        "150ms: the retry must ride the bucket's release event, not a fixed "
-        "sleep grid"
-    )
+    assert registry.calls == 2, "one denial then the local-release win"
+    assert registry.bucket_requests == 1, "the retry waits on the denied bucket's release event"
+    assert wait.calls == [(0.1, True)], "the release woke the retry without burning the cadence"
+    assert clock.monotonic() == started, "a local release must retry immediately, not after a wait"
 
 
-async def test_denial_retry_exhausts_to_the_last_hint() -> None:
-    """A bucket that never frees exhausts the budget and re-raises the
-    last denial: the caller's snooze path proceeds with the lease hint
-    exactly as before the retry existed (the churn doctrine's regime)."""
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param(None, id="unknown-concurrency"),
+        pytest.param(SimpleNamespace(max_concurrency=2), id="max-concurrency-2"),
+        pytest.param(SimpleNamespace(max_concurrency=50), id="max-concurrency-50"),
+        pytest.param(SimpleNamespace(max_concurrency=200), id="max-concurrency-200"),
+    ],
+)
+async def test_denial_retry_budget_and_window_are_fixed_independent_of_max_concurrency(
+    settings: object,
+) -> None:
+    """A bucket that never frees exhausts one fixed re-attempt budget and
+    window regardless of the worker's consumer count, then re-raises the
+    last denial so the caller's growing reschedule path takes over."""
     from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
 
     registry = _FlakyRegistry(denials=10**9)
+    clock = FakeClock(_EPOCH)
+    wait = _ClockDrivenReleaseWait(clock)
+    started = clock.monotonic()
     with pytest.raises(ReservationUnavailable) as exc_info:
         await _acquire_for_actor_with_denial_retry(
             registry,  # type: ignore[arg-type]
@@ -327,14 +365,16 @@ async def test_denial_retry_exhausts_to_the_last_hint() -> None:
             payload=None,
             redis_client=None,
             pg_pool=None,
-            clock=None,  # type: ignore[arg-type]
-            settings=SimpleNamespace(max_concurrency=2),
+            clock=clock,
+            settings=settings,  # type: ignore[arg-type]  # Why: the parameter models WorkerSettings' max_concurrency alone, the only attribute the old budget read.
             job_log=_quiet_log(),
+            wait_for_release=wait,
         )
     assert exc_info.value.retry_after == timedelta(seconds=60)
-    assert registry.calls == 2 * 2 + 1, (
-        "the budget is twice the worker's consumer count (the concurrent-"
-        "denier bound) plus the initial attempt"
+    assert registry.calls == 11, "10 fixed re-attempts plus the initial attempt"
+    assert wait.calls == [(0.1, False)] * 10
+    assert clock.monotonic() - started == pytest.approx(1.0), (
+        "the local retry window is a fixed second independent of max_concurrency"
     )
 
 
@@ -343,6 +383,8 @@ async def test_key_capacity_denial_is_never_retried() -> None:
     to reclaim. Its typed reason propagates after the first denial."""
     from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
 
+    clock = FakeClock(_EPOCH)
+    wait = _ClockDrivenReleaseWait(clock)
     registry = _FlakyRegistry(denials=10**9, reason="key_capacity")
     with pytest.raises(ReservationUnavailable) as denial:
         await _acquire_for_actor_with_denial_retry(
@@ -354,13 +396,15 @@ async def test_key_capacity_denial_is_never_retried() -> None:
             payload=None,
             redis_client=None,
             pg_pool=None,
-            clock=None,  # type: ignore[arg-type]
-            settings=SimpleNamespace(max_concurrency=8),
+            clock=clock,
+            settings=SimpleNamespace(max_concurrency=8),  # type: ignore[arg-type]  # Why: the parameter models WorkerSettings' max_concurrency alone.
             job_log=_quiet_log(),
+            wait_for_release=wait,
         )
 
     assert denial.value.reason == "key_capacity"
     assert registry.calls == 1
+    assert wait.calls == [], "a key_capacity denial must not enter the retry wait"
 
 
 async def test_rate_limit_denial_is_never_retried() -> None:
@@ -368,6 +412,8 @@ async def test_rate_limit_denial_is_never_retried() -> None:
     no local retry, the first denial propagates."""
     from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
 
+    clock = FakeClock(_EPOCH)
+    wait = _ClockDrivenReleaseWait(clock)
     registry = _FlakyRegistry(denials=5, source="rate_limit")
     with pytest.raises(ReservationUnavailable):
         await _acquire_for_actor_with_denial_retry(
@@ -379,11 +425,13 @@ async def test_rate_limit_denial_is_never_retried() -> None:
             payload=None,
             redis_client=None,
             pg_pool=None,
-            clock=None,  # type: ignore[arg-type]
-            settings=SimpleNamespace(max_concurrency=8),
+            clock=clock,
+            settings=SimpleNamespace(max_concurrency=8),  # type: ignore[arg-type]  # Why: the parameter models WorkerSettings' max_concurrency alone.
             job_log=_quiet_log(),
+            wait_for_release=wait,
         )
     assert registry.calls == 1, "a rate-limit denial routes, never retries"
+    assert wait.calls == [], "a rate-limit denial must not enter the retry wait"
 
 
 def _quiet_log() -> object:

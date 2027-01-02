@@ -26,6 +26,32 @@ or `--queues default --queues priority`. Direct
 `PostgresBackend.dispatch_batch(queues=[...])` callers that still pass
 duplicates now get the same deduplicated candidate set as `InMemoryBackend`.
 
+### Reservation denial retries are bounded and reschedule on a short growing ladder
+
+Two timings change for jobs refused a concurrency reservation slot (leased-slot
+buckets, queue caps, per-partition budgets, and workflow step-level buckets):
+
+- The consumer's local re-probe of a denied acquire is now a fixed window of ten
+  0.1 s attempts (about one second), woken immediately by a local release. It no
+  longer scales with `max_concurrency`, which previously allowed up to
+  `2 × max_concurrency` re-attempts and amplified database load and consumer-slot
+  contention on large workers. A bare call without settings uses the same bound.
+- When the local window exhausts, a reservation concurrency refusal reschedules on
+  a shared short growing jittered ladder — `1s → 2s → 4s → 8s → 15s → 30s`
+  (±20%), keyed on `rate_limit_blocked_count` — capped by the denial's lease hint.
+  Before this change the job was parked for the holder's remaining lease (typically
+  60 s or more), so a live holder finishing moments later left the job waiting
+  until lease expiry. The ladder applies uniformly to every unexpired held-slot
+  refusal, including a slot abandoned by a dead worker before its lease expires;
+  dead-worker slot reclaim, lease-expiry sweeps, and heartbeat slot renewal are
+  unchanged. Run-level `run_reservations` waiting already used this ladder and its
+  pacing is unchanged.
+
+Rate-limit denials (`source="rate_limit"`) and `key_capacity` guardrails do not
+use this ladder; their existing `retry_after` handling is unchanged, including
+actor retry jitter on the vanilla actor path. A denial still consumes no retry
+budget, writes no attempt or event rows, and terminates only at `schedule_to_close`.
+
 ### `GET /api/job/{job_id}/state` validates status and sequence and serves archived terminal snapshots
 
 The poll-state endpoint's `ETag` now names both the job status and the

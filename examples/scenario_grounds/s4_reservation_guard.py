@@ -8,9 +8,9 @@ seat free.
 What the rows must show: the step WAITS (its row parks with the
 denial's own stamp on it — the reason and the denied bucket, read off
 the row; no failure, no attempt spent), the seats show who held them,
-and the step goes again when the denial's retry hint says the seats may
-be free — the hint is derived from the seats' own lease expiries, so
-the reservation's short lease keeps the wait short.
+and the step goes again on a short growing denial backoff capped by the
+denial's retry hint — the hint is derived from the seats' own lease
+expiries, so the reservation's short lease keeps the wait short.
 
 Run it:
 
@@ -111,9 +111,9 @@ async def main() -> None:
         )
 
         say(
-            "The holders stand up; the seats free; the step goes again at the"
-            " denial's retry hint (the parked row's snooze rides the hint the"
-            " denial derived from the seats' own lease expiries) and finishes:"
+            "The holders stand up; the seats free; the step goes again on its"
+            " short growing denial backoff capped by the denial's retry hint"
+            " (derived from the seats' own lease expiries) and finishes:"
         )
         await wait_all_runs_terminal(pool, SCHEMA, [flow_id], worker=worker, timeout=240)
         final = await step_state(pool, flow_id)
@@ -129,8 +129,8 @@ async def main() -> None:
         await worker.stop()
         await pool.close()
         say("")
-        say("The guard worked: no failure, no burned attempt — the step waited")
-        say("out the denial's retry hint and finished when it went again.")
+        say("The guard worked: no failure, no burned attempt — the step backed")
+        say("off and finished when the seats freed.")
     finally:
         await tq.close()
 

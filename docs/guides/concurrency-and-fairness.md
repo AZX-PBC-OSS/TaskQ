@@ -52,9 +52,9 @@ Ask what must happen when the bound is reached.
 Only the leased-slot mechanisms strictly bound concurrent executions.
 `ConcurrencyReservation`, queue `max_concurrent`, queue `max_concurrent_per_key`,
 and `run_reservations` store
-slot rows in `{schema}.reservation_slots`. Acquiring a slot is one read-and-write
-statement against a single slot row, so no second dispatcher can slip through a
-read-then-decide window.
+slot rows in `{schema}.reservation_slots`. A successful acquire is one atomic
+read-and-write statement, and a denial adds only a read-only hint query, so no
+second dispatcher can slip through a read-then-decide window.
 
 Actor `max_concurrent` is a damper because dispatch reads the running count once
 per round, before it takes `FOR UPDATE SKIP LOCKED` row locks, and never

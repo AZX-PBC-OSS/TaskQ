@@ -37,8 +37,9 @@ The scenarios, one line each; the link on each name is its script:
 4. [The reservation guard](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/scenario_grounds/s4_reservation_guard.py):
    a step and a competing plain actor share a two-seat reservation, and the actor takes
    both seats first. Evidence: the step waits (parked, with the denial's stamp and bucket
-   read off the row, no failure, no attempt spent) and retries when the denial's retry
-   hint says the seats may be free. A five-second lease makes the hint and the wait short.
+   read off the row, no failure, no attempt spent) and retries on a short growing denial
+   backoff capped by the denial's retry hint (derived from the seats' lease expiries).
+   A five-second lease keeps the cap and the wait short.
 5. [Retention, live](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/scenario_grounds/s5_retention_live.py):
    three terminal runs past a five-second horizon and one live run at its gate. Evidence:
    the history rows counted before the sweep and after it prunes, per table; the live run's

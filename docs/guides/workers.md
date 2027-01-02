@@ -534,7 +534,17 @@ Each consumer iteration:
    the producer span.
 6. **Rate-limit and reservation acquire** when the actor declares them and a
    registry is registered at LOOP scope. A denial snoozes the job and the actor is
-   not invoked.
+   not invoked. A reservation concurrency refusal is first re-probed locally for
+   a fixed short window (ten 0.1 s attempts, independent of `max_concurrency`,
+   woken immediately by a local bucket release); once that window exhausts, the
+   job reschedules on a shared short growing jittered ladder
+   (`1s → 2s → 4s → 8s → 15s → 30s`, ±20%) keyed on
+   `rate_limit_blocked_count` and capped by the denial's lease hint, so a short
+   wait is not parked for a full lease. The ladder applies uniformly to every
+   unexpired held-slot refusal, including a slot whose holder died before lease
+   expiry; dead-worker slot reclaim and lease expiry are unchanged. Rate-limit
+   denials and `key_capacity` guardrails keep the raw `retry_after` hint spread
+   by the actor's retry jitter.
 7. **Actor invocation** with `(payload, ctx, **di_kwargs)`. With a LOOP-scope
    `asyncpg.Connection`, the invocation and `mark_succeeded_with_conn` share one
    transaction, so the status update and any sub-enqueues commit together.

@@ -39,19 +39,26 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import structlog
+from opentelemetry.trace import INVALID_SPAN_CONTEXT, NonRecordingSpan
 
-from taskq._ids import new_uuid
-from taskq.backend._protocol import EnqueueArgs
-from taskq.constants import wake_channel
+from taskq._ids import new_job_id, new_uuid
+from taskq.backend._protocol import CancelPhase, EnqueueArgs, JobRow
+from taskq.constants import RESERVATION_RETRY_HINT_MARGIN, wake_channel
+from taskq.exceptions import ReservationUnavailable
 from taskq.retry import (
     RetryPolicy,
     _capped_jitter_band,
     _raw_backoff_seconds,
     compute_backoff,
 )
+from taskq.testing.actor import FakeBackend, StubActorConfig, as_backend
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema, _create_worker
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker._handlers import (  # pyright: ignore[reportPrivateUsage]  # Why: the handler owns the denial reschedule timing under test.
+    _handle_reservation_class_denied,
+)
 from taskq.worker.leader import build_leader_lease_sql
 from taskq.worker.notify import _NotifyEntry
 from tests._ns_patch import patch_ns
@@ -519,6 +526,76 @@ async def test_perpetual_denial_churn_terminates_at_the_denial_deadline() -> Non
         f"the perpetually denied job ended as {row.status}: the denial deadline did not terminate it"
     )
     assert row.error_class == "DeadlineExceeded"
+
+
+def _running_job_row_at(when: datetime, *, blocked_count: int) -> JobRow:
+    return JobRow(
+        id=new_job_id(),
+        actor="denied",
+        queue="denial_q",
+        payload={},
+        payload_schema_ver=1,
+        status="running",
+        priority=0,
+        attempt=1,
+        max_attempts=10,
+        retry_kind="transient",
+        created_at=_START,
+        scheduled_at=when,
+        locked_by_worker=new_uuid(),
+        cancel_phase=CancelPhase.NONE,
+        rate_limit_blocked_count=blocked_count,
+    )
+
+
+@pytest.mark.asyncio
+async def test_reservation_slot_refusals_over_an_abandoned_lease_stay_growing_and_bounded() -> None:
+    """A slot held (or abandoned) for an entire 60 s lease: every unexpired
+    refusal reschedules on the short growing ladder, capped by the remaining
+    lease hint, so the first wait is short and the full lease costs a small
+    bounded number of snooze writes rather than a claim/deny spin."""
+    clock = FakeClock(start=_START)
+    backend = FakeBackend()
+    lease_end = _START + timedelta(seconds=60)
+    delays: list[timedelta] = []
+    blocked_count = 0
+    while clock.now() < lease_end:
+        remaining = lease_end - clock.now()
+        hint = remaining + RESERVATION_RETRY_HINT_MARGIN
+        job = _running_job_row_at(clock.now(), blocked_count=blocked_count)
+        result = await _handle_reservation_class_denied(
+            as_backend(backend),
+            job,
+            job.locked_by_worker,
+            ReservationUnavailable("abandoned_slots", hint),
+            NonRecordingSpan(INVALID_SPAN_CONTEXT),
+            structlog.get_logger("taskq.test"),
+            StubActorConfig(retry=RetryPolicy(jitter=0.0)),
+            awaiting_prefix="reservation:",
+            outcome="reservation_denied",
+            debug_event="consume-reservation-denied-noop",
+        )
+        assert result == "scheduled"
+        delay = backend.mark_snoozed_calls[-1]["delay"]
+        assert isinstance(delay, timedelta)
+        assert delay <= hint, "a refusal must never wait past the remaining lease hint"
+        delays.append(delay)
+        clock.advance(delay)
+        blocked_count += 1
+        assert len(delays) <= 8, f"unbounded reschedule writes over one lease: {delays}"
+
+    assert 6 <= len(delays) <= 8, (
+        f"a 60 s abandoned lease took {len(delays)} reschedule writes ({delays}): "
+        "the growing ladder must keep the total bounded"
+    )
+    for delay, expected_s in zip(delays[:4], (1.0, 2.0, 4.0, 8.0), strict=True):
+        assert expected_s * 0.8 <= delay.total_seconds() <= expected_s * 1.2, (
+            f"ladder rung around {expected_s}s produced {delay.total_seconds()}s"
+        )
+    assert delays[0] < timedelta(seconds=2), (
+        "the first refusal must wait far shorter than the 60 s lease, or a live holder's "
+        "completion moments later is stranded in scheduled"
+    )
 
 
 @pytest.mark.asyncio

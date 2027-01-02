@@ -2716,6 +2716,7 @@ async def test_denial_retry_rotates_to_the_live_worker_pool_and_redis() -> None:
     waited, so the wait must not pin the retired clients."""
     from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly, the seam the acquire boundary and the workflow gate share.
         _acquire_for_actor_with_denial_retry,
+        _wait_for_bucket_release,
     )
 
     settings = _worker_settings()
@@ -2750,6 +2751,7 @@ async def test_denial_retry_rotates_to_the_live_worker_pool_and_redis() -> None:
         clock=FakeClock(_NOW),
         settings=settings,
         job_log=structlog.get_logger("test_consumer"),
+        wait_for_release=_wait_for_bucket_release,
         deps=deps,  # pyright: ignore[reportArgumentType]  # Why: the namespace carries exactly the fields the helper's live resolution reads.
     )
 
@@ -2782,6 +2784,7 @@ async def test_denial_retry_keeps_a_callers_own_redis_client(
     deliberate None, belong to the caller and survive the reload."""
     from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly, the seam the acquire boundary and the workflow gate share.
         _acquire_for_actor_with_denial_retry,
+        _wait_for_bucket_release,
     )
 
     rotated = object()
@@ -2801,6 +2804,7 @@ async def test_denial_retry_keeps_a_callers_own_redis_client(
         clock=FakeClock(_NOW),
         settings=settings,
         job_log=structlog.get_logger("test_consumer"),
+        wait_for_release=_wait_for_bucket_release,
         deps=deps,  # pyright: ignore[reportArgumentType]  # Why: the namespace carries exactly the fields the helper's live resolution reads.
     )
 

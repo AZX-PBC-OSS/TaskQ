@@ -466,9 +466,9 @@ concurrent dispatchers can over-admit by up to `(num_producers - 1) * max_concur
 way to cap "at most N jobs from queue X, fleet-wide" regardless of which actors publish
 to it.
 
-The queue-level cap fills both gaps. It is leased-slot based, so acquiring a slot is a
-single read-and-write statement against one row, with no read-then-decide window, and
-it is a hard cap.
+The queue-level cap fills both gaps. It is leased-slot based, so a successful acquire
+is a single atomic read-and-write statement (a denial adds only a read-only hint
+query), with no read-then-decide window, and it is a hard cap.
 
 ### Mechanism
 
@@ -559,7 +559,9 @@ fires at the limit's cadence, never a burst. A denial snoozes the row back to th
 pending pool budget-free (the worker is not parked, the consumer loop moves on), bumps
 the same `taskq.ratelimit.denials` counter, and the slot releases when the attempt is
 over, so a held node is not occupancy: the queue's capacity returns while the run
-waits.
+waits. A held-slot refusal uses the same fixed local retry window and short growing
+ladder capped by the denial's lease hint; a run's own reservation seat has no lease to
+price, so its waiter climbs the same ladder uncapped.
 
 #### Workflow steps declare their own buckets
 
@@ -1101,10 +1103,22 @@ At dispatch time the worker calls `registry.acquire_for_actor()`:
    release consumes at most its slice. Failures are reported on
    `ratelimit-rollback-failure` and counted in `taskq.ratelimit.refund_failures`; no
    handle is skipped, and the cancellation is re-raised unchanged.
-4. A rate-limited job is rescheduled, not failed and not retried: it moves to
-   `scheduled` at the denial's backoff and is re-promoted when that time arrives.
-   There is no `snoozed` status; query `scheduled` rows and read
-   `rate_limit_blocked_count` on the job row.
+4. A rate-limited job or a `key_capacity` guardrail denial is rescheduled, not
+   failed and not retried: it moves to `scheduled` at the denial's backoff
+   (spread by the actor's retry jitter on the vanilla actor path) and is
+   re-promoted when that time arrives.
+   A reservation concurrency denial first re-probes locally for a fixed short
+   window (ten 0.1 s attempts, independent of `max_concurrency`, woken
+   immediately by a local bucket release) and, if still denied, reschedules on
+   the shared short growing jittered ladder
+   (`1s → 2s → 4s → 8s → 15s → 30s`, ±20%) keyed on `rate_limit_blocked_count`
+   and capped by the denial's lease hint. The ladder applies uniformly to every
+   unexpired held-slot refusal: a live holder's completion frees a slot promptly
+   instead of stranding the job for the full lease, and a slot abandoned by a
+   dead worker follows the same capped ladder until its lease expires (dead-worker
+   slot reclaim and lease-expiry mechanics are unchanged). There is no `snoozed`
+   status; query `scheduled` rows and read `rate_limit_blocked_count` on the job
+   row.
 5. After the actor completes, reservation slots are released and rate-limit tokens are
    consumed permanently. Release uses the same bounded, cancellation-safe helper as
    rollback.

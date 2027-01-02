@@ -18,8 +18,8 @@ from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
 #: The two seats both stages contend for. One reservation, declared once,
 #: shared by name: the workflow's step and the plain actor. The lease is
 #: short on purpose — a denial's retry hint is derived from the held
-#: seats' own lease expiries, so a short lease makes the denial's wait
-#: short (the hint the parked row's snooze obeys).
+#: seats' own lease expiries and caps the short growing reschedule
+#: ladder, so a short lease keeps the denial's wait short.
 SCENE_SLOTS = ConcurrencyReservation("grounds_scene_slots", slots=2, lease=5)
 
 app = WorkflowApp()

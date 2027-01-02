@@ -71,7 +71,10 @@ from taskq.testing.pg import create_worker
 from taskq.worker import _leader_sweeps
 from taskq.worker import _transient as transient_mod
 from taskq.worker import queue_caps as queue_caps_mod
-from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
+from taskq.worker._consumer import (
+    _acquire_for_actor_with_denial_retry,
+    _wait_for_bucket_release,
+)
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
@@ -582,6 +585,7 @@ async def test_clearing_a_cap_during_denial_retry_admits_the_waiting_dispatch(
                         clock=SystemClock(),
                         settings=None,
                         job_log=get_logger("test.queue_cap_clear_retry"),
+                        wait_for_release=_wait_for_bucket_release,
                     )
                 )
                 try:

@@ -90,6 +90,7 @@ from taskq.ratelimit.registry import (
     report_partition_denial,
 )
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.retry import reservation_denial_backoff
 from taskq.settings import WorkerSettings, validate_actor_defaults_mode
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
 from taskq.worker._consumer import (
@@ -99,6 +100,7 @@ from taskq.worker._consumer import (
     _claim_live_worker_pool,
     _interrupted_actor_hold,
     _release_unstarted_row,
+    _wait_for_bucket_release,
 )
 from taskq.worker._handlers import (  # pyright: ignore[reportPrivateUsage]  # Why: the SlotPoolAcquireError arm disowns the claimed row exactly as dispatch's terminal-write-infra arm does; same private-seam rationale.
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,
@@ -1488,9 +1490,11 @@ def _flow_denial_terms(
     ``rate_limit_blocked_count`` and leaves ``snooze_count`` alone, so a row that
     starved for capacity never reads as one that asked to wait. The delay is the
     denial's own kind: a run's seats are held for the run's whole life (no lease
-    to price), so they are paced by the row's own patience ladder; a step-level
-    bucket's holder does hold a lease, so its ``retry_after`` hint stands; a
-    fail-closed park is budget-free backpressure, never a capacity signal.
+    to price), so they climb the shared reservation denial ladder uncapped; a
+    step-level bucket's holder does hold a lease, so the same short growing
+    ladder is capped by its ``retry_after`` hint (never past that hint);
+    rate-limit and step-level key-capacity denials keep the raw hint;
+    a fail-closed park is budget-free backpressure, never a capacity signal.
     """
     from taskq.workflows._run_reservations import run_reservation_backoff
 
@@ -1504,7 +1508,13 @@ def _flow_denial_terms(
                 "reservation_denied",
                 reason,
             )
-        return gate.denied.retry_after, "reservation_denied", reason
+        if gate.denied.reason == "key_capacity":
+            return gate.denied.retry_after, "reservation_denied", reason
+        return (
+            reservation_denial_backoff(job.rate_limit_blocked_count, cap=gate.denied.retry_after),
+            "reservation_denied",
+            reason,
+        )
     return timedelta(seconds=10), "reservation_denied", "unavailable"
 
 
@@ -1776,6 +1786,7 @@ async def _flow_rate_limit_gate(
             settings=deps.settings,
             job_log=job_log,
             deps=deps,
+            wait_for_release=_wait_for_bucket_release,
         )
     except ReservationUnavailable as exc:
         record_ratelimit_denial("postgres")
