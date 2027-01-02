@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.6](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.5...v0.15.6) (2027-01-02)
+
+
+### Continuous Integration
+
+* pre-pull the Docker Compose Redis image with retries ([#1323](https://github.com/AZX-PBC-OSS/TaskQ/issues/1323)) ([755605a](https://github.com/AZX-PBC-OSS/TaskQ/commit/755605a5ea40ceb50c25cd8ad70e23a7e63d4817))
+
 ## [0.15.5](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.15.4...v0.15.5) (2027-01-02)
 
 
