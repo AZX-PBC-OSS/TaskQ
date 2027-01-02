@@ -265,7 +265,7 @@ jobs:
       # bound cannot fire inside a job cap that fires first - the leg goes
       # silent at 99% and cancels with zero output. The load-sensitive and
       # timescale tiers likewise have their own lanes below.
-      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, Redis, and Dragonfly images for integration modules
         if: matrix.scope == 'full'
         run: |
           set -euo pipefail
@@ -287,6 +287,8 @@ jobs:
           pull_image timescale/timescaledb:2.32.1-pg18
           pull_image edoburu/pgbouncer:v1.25.2-p0
           pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          compose_redis_image="$(uv run --no-sync python -c 'import yaml; print(yaml.safe_load(open("docker-compose.yml"))["services"]["redis"]["image"])')"
+          pull_image "${compose_redis_image}"
 
       - name: Run the suite (all extras, minus slow and load-sensitive)
         env:
@@ -468,7 +470,7 @@ jobs:
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
-      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, Redis, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           pull_image() {
@@ -488,6 +490,8 @@ jobs:
           pull_image postgres:18-alpine
           pull_image timescale/timescaledb:2.32.1-pg18
           pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          compose_redis_image="$(uv run --no-sync python -c 'import yaml; print(yaml.safe_load(open("docker-compose.yml"))["services"]["redis"]["image"])')"
+          pull_image "${compose_redis_image}"
       - name: Run the extra's own tests
         # Scope pytest to modules whose items match this leg's marker
         # expression before applying --fail-on-skip. Passing no paths would
@@ -533,7 +537,7 @@ jobs:
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
-      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, Redis, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           pull_image() {
@@ -553,6 +557,8 @@ jobs:
           pull_image postgres:18-alpine
           pull_image timescale/timescaledb:2.32.1-pg18
           pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          compose_redis_image="$(uv run --no-sync python -c 'import yaml; print(yaml.safe_load(open("docker-compose.yml"))["services"]["redis"]["image"])')"
+          pull_image "${compose_redis_image}"
       - name: Run both families together
         # Same module-scoping rule as test-extras: pass only modules whose
         # items can match this pair's marker expression so --fail-on-skip
@@ -605,7 +611,7 @@ jobs:
       # request after 60s of read timeout. Pulling all three here puts that wait
       # on the step, where a slow registry fails the job with the pull in the
       # log instead of inside a test module.
-      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, Redis, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           pull_image() {
@@ -625,6 +631,8 @@ jobs:
           pull_image postgres:18-alpine
           pull_image timescale/timescaledb:2.32.1-pg18
           pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          compose_redis_image="$(uv run --no-sync python -c 'import yaml; print(yaml.safe_load(open("docker-compose.yml"))["services"]["redis"]["image"])')"
+          pull_image "${compose_redis_image}"
 
       - name: Run the hypertable family
         env:
@@ -805,7 +813,7 @@ jobs:
       # tier's executions of the same code, not exclusive to it). This job
       # stays the one place the fast+integration suite runs with coverage;
       # the slow tier's lane owns the wall-clock families.
-      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, and Dragonfly images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, PgBouncer, Redis, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           pull_image() {
@@ -826,6 +834,8 @@ jobs:
           pull_image timescale/timescaledb:2.32.1-pg18
           pull_image edoburu/pgbouncer:v1.25.2-p0
           pull_image docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
+          compose_redis_image="$(uv run --no-sync python -c 'import yaml; print(yaml.safe_load(open("docker-compose.yml"))["services"]["redis"]["image"])')"
+          pull_image "${compose_redis_image}"
 
       - name: Run tests with coverage gate
         env:
